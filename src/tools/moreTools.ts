@@ -1,3 +1,4 @@
+import { promptText } from '../prompts/index.ts';
 import { invalid } from '../common/errors.ts';
 import { MORE_TOOLS_NAME, toolSummary, type ITool, type Tools } from './tools.ts';
 
@@ -11,13 +12,13 @@ export function createMoreTools(tools: () => Tools): ITool {
 	return {
 		name: MORE_TOOLS_NAME,
 		label: '使用更多工具',
-		description: '查看和调用渐进式工具。',
+		description: promptText().tools.moreTools.description,
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ['describe', 'call'], description: 'describe：查看工具的完整说明和参数；call：调用工具' },
-				tool_name: { type: 'string', description: '工具名' },
-				arguments: { type: 'object', description: 'call 时传给工具的参数，按 describe 返回的参数定义填写' },
+				action: { type: 'string', enum: ['describe', 'call'], description: promptText().tools.moreTools.action },
+				tool_name: { type: 'string', description: promptText().tools.moreTools.toolName },
+				arguments: { type: 'object', description: promptText().tools.moreTools.arguments },
 			},
 			required: ['action', 'tool_name'],
 			additionalProperties: false,
@@ -26,19 +27,13 @@ export function createMoreTools(tools: () => Tools): ITool {
 		returns: 'any',
 		describe(memberId) {
 			const progressive = tools().available(memberId).filter(tool => tool.progressive);
-			return [
-				'查看和调用渐进式工具。下方只列出工具名和用途；使用某个工具前，如尚未查看其参数，先用 describe 查看，不要猜测参数。',
-				'查看后，可以用 call 调用，也可以直接调用该工具。',
-				'',
-				...progressive.map(tool => `- ${tool.name}：${toolSummary(tool)}`),
-			].join('\n');
-		},
+			return [promptText().tools.moreTools.header, '', ...progressive.map(tool => promptText().tools.moreTools.item(tool.name, toolSummary(tool)))].join('\n');		},
 		execute(context, args) {
 			const name = args['tool_name'];
-			if (typeof name !== 'string' || !name) throw invalid('tool_name 不能为空');
-			if (args['action'] !== 'describe') throw invalid('action 只能是 describe 或 call');
+			if (typeof name !== 'string' || !name) throw invalid(promptText().tools.moreTools.errorName);
+			if (args['action'] !== 'describe') throw invalid(promptText().tools.moreTools.errorAction);
 			const tool = tools().available(context.memberId).find(item => item.name === name);
-			if (!tool || tool.name === MORE_TOOLS_NAME) throw invalid(`不存在工具 ${name}`);
+			if (!tool || tool.name === MORE_TOOLS_NAME) throw invalid(promptText().tools.moreTools.errorMissing(name));
 			return [
 				`工具 ${tool.name}`,
 				'',
@@ -58,15 +53,15 @@ export function resolveMoreToolsCall(tools: Tools, tool: ITool, args: Record<str
 	if (tool.name !== MORE_TOOLS_NAME || args['action'] !== 'call') return undefined;
 	const name = args['tool_name'];
 	const target = typeof name === 'string' ? tools.get(name) : undefined;
-	if (!target || target.name === MORE_TOOLS_NAME) return { error: `不存在工具 ${String(name)}` };
+	if (!target || target.name === MORE_TOOLS_NAME) return { error: promptText().tools.moreTools.errorMissing(String(name)) };
 	let targetArgs = args['arguments'] ?? {};
 	if (typeof targetArgs === 'string') {
 		try {
 			targetArgs = JSON.parse(targetArgs);
 		} catch {
-			return { error: 'arguments 不是合法的 JSON' };
+			return { error: promptText().tools.moreTools.errorArgsJson };
 		}
 	}
-	if (typeof targetArgs !== 'object' || targetArgs === null || Array.isArray(targetArgs)) return { error: 'arguments 必须是对象' };
+	if (typeof targetArgs !== 'object' || targetArgs === null || Array.isArray(targetArgs)) return { error: promptText().tools.moreTools.errorArgsObject };
 	return { tool: target, args: targetArgs as Record<string, unknown> };
 }

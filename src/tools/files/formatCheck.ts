@@ -7,6 +7,7 @@
  *
  * 只查「能不能解析」，不查「内容是否符合任务要求」——后者没法在这里判断。
  */
+import { promptText } from '../../prompts/index.ts';
 import { parse as parseYaml } from 'yaml';
 
 /** 一个后缀对应的一项检查。limit 是跳过校验的大小，按解析代价定：YAML 比 JSON 慢一到两个数量级。 */
@@ -43,7 +44,7 @@ function inspectJsonLines(content: string): string | undefined {
 			JSON.parse(line);
 		} catch (error) {
 			const reason = (error as Error).message.replace(/^SyntaxError:\s*/, '');
-			return `第 ${index + 1} 行：${reason}`;
+			return promptText().tools.formatCheck.lineNumber(index + 1, reason);
 		}
 	}
 	return undefined;
@@ -58,7 +59,7 @@ function inspectYaml(content: string): string | undefined {
 		const failure = error as Error & { linePos?: readonly { line: number; col: number }[] };
 		const position = failure.linePos?.[0];
 		const message = failure.message.replace(/\s*at line \d+, column \d+.*/s, '').trim();
-		return position ? `${message}（第 ${position.line} 行第 ${position.col} 列）` : message;
+		return position ? promptText().tools.formatCheck.position(message, position.line, position.col) : message;
 	}
 }
 
@@ -91,5 +92,5 @@ export function formatWarning(path: string, content: string): string {
 	const reason = check.inspect(stripBom(content));
 	if (reason === undefined) return '';
 	const shown = reason.length > MAX_REASON ? `${reason.slice(0, MAX_REASON)}…` : reason;
-	return `\n⚠️ 不是合法的 ${check.kind}：${shown}。`;
+	return promptText().tools.formatCheck.invalid(check.kind, shown);
 }

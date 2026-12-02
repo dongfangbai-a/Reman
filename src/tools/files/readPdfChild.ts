@@ -2,6 +2,7 @@
  * read_pdf 的子进程：读 PDF、提取文字、需要时渲染页面。放在子进程里，超时或取消时直接结束进程，
  * 损坏或特意构造的 PDF 也不会卡住运行时。参数从命令行传入，结果通过 IPC 发回。
  */
+import { promptText } from '../../prompts/index.ts';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, sep } from 'node:path';
@@ -45,7 +46,7 @@ class PdfError extends Error { }
 async function main(): Promise<void> {
 	const request = JSON.parse(process.argv[2] ?? '{}') as IPdfRequest;
 	const bytes = readFileSync(request.path);
-	if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new PdfError('不是 PDF 文件');
+	if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new PdfError(promptText().tools.readPdf.errorNotPdf);
 
 	const require = createRequire(import.meta.url);
 	const modulePath = require.resolve('pdfjs-dist/legacy/build/pdf.mjs');
@@ -64,10 +65,10 @@ async function main(): Promise<void> {
 	try {
 		document = await loading.promise;
 	} catch (error) {
-		throw new PdfError((error as { name?: string }).name === 'PasswordException' ? 'PDF 已加密，无法读取' : 'PDF 文件已损坏或格式有误');
+		throw new PdfError((error as { name?: string }).name === 'PasswordException' ? promptText().tools.readPdf.errorEncrypted : promptText().tools.readPdf.errorCorrupt);
 	}
 	const pageCount = document.numPages;
-	if (request.firstPage > pageCount) throw new PdfError(`页码超出范围：该 PDF 共 ${pageCount} 页`);
+	if (request.firstPage > pageCount) throw new PdfError(promptText().tools.readPdf.errorPageRange(pageCount));
 	const lastPage = Math.min(request.lastPage, pageCount);
 	const canvas = request.includeImages ? await import('@napi-rs/canvas') : undefined;
 	for (let pageNumber = request.firstPage; pageNumber <= lastPage; pageNumber++) {

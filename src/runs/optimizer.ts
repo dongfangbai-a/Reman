@@ -1,6 +1,7 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { errorMessage } from '../common/errors.ts';
 import { clipEnd } from '../common/text.ts';
+import { promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember } from '../members/members.ts';
 import type { Messages } from '../messages/messages.ts';
@@ -223,22 +224,23 @@ export class Optimizer {
 		} catch {
 			ops = undefined;
 		}
-		if (!Array.isArray(ops)) return { context: [], memory: [], problems: ['输出不符合要求的 JSON 格式'] };
+		if (!Array.isArray(ops)) return { context: [], memory: [], problems: [promptText().compaction.problems.invalidJson] };
 		const context: ContextOperation[] = [];
 		const memoryOperations: MemoryOperation[] = [];
 		const problems: string[] = [];
+		const pr = promptText().compaction.problems;
 		const used = new Set<number>();
 		let memory = this.memories.read(memberId);
 		for (const op of ops as Record<string, unknown>[]) {
 			if (op?.['op'] === 'summarize' || op?.['op'] === 'prune') {
 				const numbers = Array.isArray(op['ids']) ? [...new Set(op['ids'].map(toNumber))] : [];
 				if (numbers.length === 0 || numbers.some(number => !Number.isInteger(number))) {
-					problems.push(`${op['op']} 的 ids 须为内容编号`);
+					problems.push(promptText().compaction.problems.idsNeedNumbers(String(op['op'])));
 					continue;
 				}
-				const label = `内容编号 ${numbers.join('、')}`;
-				const wrong = numbers.map(number => !request.groups.has(number) ? (request.numbers.has(number) ? `内容编号 ${number} 不在可处理范围内` : `不存在内容编号 ${number}`)
-					: used.has(number) ? `内容编号 ${number} 出现在两个操作中` : undefined).filter(problem => problem !== undefined);
+				const label = pr.label(numbers.join(pr.listSeparator));
+				const wrong = numbers.map(number => !request.groups.has(number) ? (request.numbers.has(number) ? pr.notProcessable(number) : pr.notExist(number))
+					: used.has(number) ? pr.duplicated(number) : undefined).filter(problem => problem !== undefined);
 				if (wrong.length > 0) {
 					problems.push(...wrong);
 					continue;
@@ -246,7 +248,7 @@ export class Optimizer {
 				if (op['op'] === 'summarize') {
 					const summary = typeof op['summary'] === 'string' ? op['summary'].trim() : '';
 					if (!summary) {
-						problems.push(`${label} 的摘要为空`);
+						problems.push(pr.emptySummary(label));
 						continue;
 					}
 					context.push({ op: 'summarize', numbers, summary, keywords: readKeywords(op['keywords']) });
@@ -259,33 +261,33 @@ export class Optimizer {
 					? typeof op['text'] === 'string' ? { op: 'add', text: op['text'] } : undefined
 					: typeof op['old_text'] === 'string' && typeof op['new_text'] === 'string' ? { op: 'replace', oldText: op['old_text'], newText: op['new_text'] } : undefined;
 				if (!operation) {
-					problems.push(`${op['op']} 缺少字段`);
+					problems.push(pr.missingField(String(op['op'])));
 					continue;
 				}
 				const label = operation.op === 'add' ? `memory_add「${snippet(operation.text)}」` : `memory_replace「${snippet(operation.oldText)}」`;
 				try {
 					const next = applyMemoryOperation(memory, operation);
 					if (next.length > MEMORY_HARD_LIMIT) {
-						problems.push(`${label}：修改后记忆共 ${next.length} 字，超过 ${MEMORY_HARD_LIMIT} 字上限`);
+						problems.push(pr.memoryTooLong(label, next.length, MEMORY_HARD_LIMIT));
 						continue;
 					}
 					memory = next;
 					memoryOperations.push(operation);
 				} catch (error) {
-					problems.push(`${label}：${errorMessage(error).split('。')[0]}`);
+					problems.push(pr.operationFailed(label, errorMessage(error).split('。')[0] ?? ''));
 				}
 			} else {
-				problems.push(`无法识别的操作：${snippet(JSON.stringify(op))}`);
+				problems.push(pr.unknownOperation(snippet(JSON.stringify(op))));
 			}
 		}
-		if (!ops.some(op => op?.['op'] === 'summarize' || op?.['op'] === 'prune')) problems.push('缺少摘要或删除内容的操作');
+		if (!ops.some(op => op?.['op'] === 'summarize' || op?.['op'] === 'prune')) problems.push(promptText().compaction.problems.missingCompaction);
 		const unitsOf = (operation: ContextOperation) => operation.numbers.flatMap(number => request.groups.get(number)!);
 		if (request.summaryShare !== undefined && !context.some(operation => unitsOf(operation).some(unit => unit.kind === 'summary'))) {
-			problems.push(`此前整理的摘要占上下文长度的约 ${percent(request.summaryShare)}，超过四分之一，但本方案未处理其中任何一条`);
+			problems.push(promptText().compaction.problems.summariesUnhandled(percent(request.summaryShare)));
 		}
 		// 摘要的长度按整份方案算，不能靠跳过某一条满足：不够短时一条都不执行。放在最前面，压缩失败时的报错只取前几条。
 		if (!shrinks(context.flatMap(operation => operation.op === 'summarize' ? [{ text: operation.summary, keywords: operation.keywords, units: unitsOf(operation) }] : []), context.flatMap(unitsOf))) {
-			problems.unshift('本方案中的摘要合计未显著短于其代替和删除的内容');
+			problems.unshift(promptText().compaction.problems.summariesNotShorter);
 			return { context: [], memory: memoryOperations, problems };
 		}
 		return { context, memory: memoryOperations, problems };
@@ -421,11 +423,11 @@ export class Optimizer {
 	 */
 	private taskText(memberId: string, boundary: number | undefined, leftOut: boolean, summaryShare: number | undefined): string {
 		const scope = [
-			...boundary !== undefined ? [`- 内容编号 ${boundary} 及排在其后的内容是最近的内容，本次不得处理。`] : [],
-			...leftOut ? ['- 上下文过长，本次只提供了其中一部分，其后还有内容。'] : [],
-			...summaryShare !== undefined ? [`- 此前整理的摘要已占上下文长度的约 ${percent(summaryShare)}，超过四分之一：本次必须合并、精简或删除其中一部分。`] : [],
+			...boundary !== undefined ? [promptText().compaction.scope.boundary(boundary)] : [],
+			...leftOut ? [promptText().compaction.scope.leftOut] : [],
+			...summaryShare !== undefined ? [promptText().compaction.scope.summaryShare(percent(summaryShare))] : [],
 		];
-		return [TASK_HEAD, OPERATIONS, ...scope, '', PRINCIPLES, '', memoryTask(this.memories.read(memberId), this.memories.snapshot(memberId)), '', OUTPUT].join('\n');
+		return [promptText().compaction.taskHead, promptText().compaction.operations, ...scope, '', promptText().compaction.principles, '', memoryTask(this.memories.read(memberId), this.memories.snapshot(memberId)), '', promptText().compaction.output].join('\n');
 	}
 }
 
@@ -508,16 +510,13 @@ function percent(share: number): string {
 
 /** 压缩请求里关于记忆的说明。记忆的当前内容和开头的快照一样时只写字数，免得重复。 */
 function memoryTask(current: string, snapshot: string): string {
+	const t = promptText().compaction.memory;
 	const state = !current
-		? '记忆当前为空。'
+		? t.empty
 		: current === snapshot
-			? `记忆的当前内容与开头「# 你的记忆」相同，共 ${current.length} 字。`
-			: `记忆的当前内容（共 ${current.length} 字，以此处为准）：\n${current}`;
-	return `记忆：
-- 开头「# 你的记忆」是你自己记录的长期记忆，不会被压缩。本次处理的内容中，后续仍需要、而摘要未必能长期保留的事实、偏好、约定和分工，可以写入记忆。
-- memory_add：在记忆末尾添加 text。memory_replace：将记忆中的 old_text 替换为 new_text；old_text 必须与记忆当前内容中的原文一致且只出现一次；new_text 为空表示删除。
-- 记忆上限为 ${MEMORY_LIMIT} 字。本次可以暂时超出，但修改后不得超过 ${MEMORY_HARD_LIMIT} 字；超出上限时，可一并合并、删减已有的记忆。
-- ${state}`;
+			? t.same(current.length)
+			: t.current(current.length, current);
+	return [t.heading, t.keep, t.ops, t.limit(MEMORY_LIMIT, MEMORY_HARD_LIMIT), `- ${state}`].join('\n');
 }
 
 /** 按各部分的比例把 total 分下去，取整后加起来正好等于 total（余数给小数部分最大的）。 */
@@ -624,40 +623,6 @@ const OUTPUT_FORMAT: Record<string, unknown> = {
 export const JSON_OBJECT_FORMAT: Record<string, unknown> = { type: 'json_object' };
 
 /** 方案的格式，总是写进任务说明：用 json_object 时只能靠它。 */
-const OUTPUT = `输出：只输出一个 JSON 对象，不含其他文字，格式为 {"ops": [操作, ...]}，至少包含一个操作。每个操作为以下之一：
-- {"op": "summarize", "ids": [编号, ...], "summary": "摘要正文", "keywords": ["关键词", ...]}
-- {"op": "prune", "ids": [编号, ...]}
-- {"op": "memory_add", "text": "添加的内容"}
-- {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}`;
 
-const TASK_HEAD = `【上下文压缩任务】本次不是正常对话，只输出压缩方案。
-上下文即将用尽，必须显著缩减，优先处理已完成的事项。
 
-目标：
-- 不是为整个历史撰写总结，而是对已不需要原文的内容做局部压缩。压缩后的上下文即是你后续继续工作的基础。
-- 摘要是供你自己继续完成任务使用的记忆，不是写给旁观者的概述。后续可能用于答复、决策、调用工具、继续修改、验证结果或追溯责任的信息，均须保留足够的细节。
-- 保留先后顺序、人物关系、关键决策及依据、未完成的事项、正在推进的工作，以及后续可能直接使用的工具结果。
-`;
 
-const OPERATIONS = `操作：
-- 用内容开头的内容编号指明要处理的内容。
-- 你自己输出的思考、文字和工具调用没有内容编号，处理某个编号时随之一并处理：
-  - 工具结果开头的编号，涵盖同一次发出的全部工具调用及其结果，以及紧邻这些调用之前的你的思考和文字；
-  - 未调用工具的思考和文字，归属于其前面最近的编号，例如一问一答时，问题的编号也涵盖你的回答。
-- summarize：用一条摘要代替一条或多条内容。ids 为内容编号中的数字，summary 为摘要正文，keywords 为 1 到 10 个关键词。
-- prune：直接删除低价值内容，不保留摘要。
-- 同一内容编号只能出现在一个操作中。
-- 一份方案中的摘要合计必须显著短于其代替和删除的内容；对很短的内容单独做摘要没有意义。
-- 关键词供日后查找被代替内容的原文：须原样取自被代替的内容（消息、工具调用及结果、你的输出），不取自思考；选择日后查找原文时会用到的具体词语，如文件名、函数名、命令、错误信息片段、ID、专有名词，不用泛化的词语。`;
-
-const PRINCIPLES = `原则：
-- 摘要只写其所代替内容中的信息：摘要会放在被代替内容的原位置，代替多条时放在其中最早一条的位置。
-- 摘要中用「我」指代自己，用名字和 ID 指代其他成员。
-- 内容编号仅用于在本方案中指明要处理的内容，压缩后即失效，不得写入摘要；需要指代其他内容时，写明时间、人物、文件路径或事项名称。
-- 保持来源关系：他人提出的需求、约束和反馈，仍写为他人提出；自己的答复、承诺和已执行的操作，仍写为自己所为；工具结果仍写为工具返回。
-- 真人提出的原始需求、约束和验收标准，尽量保留原话。
-- 按事项拆分摘要，不要为减少操作数量而将不同事项合并为一条。
-- 按后续是否还需直接使用原文来处理：正在进行的工作、未完成的事项和后续仍需直接使用的内容保留原文；已完成、已有结论的内容积极压缩，摘要中写明具体信息而非笼统概括（关键事实和数值、文件路径、命令及其关键结果、错误信息、必要的原文片段）；噪音、重复和明确过时的内容直接删除。
-- 你用 update_plan 写下的计划，无需为保留计划而保留其原文：压缩后，未完成的计划会重新放入上下文。
-- 图片和文件的摘要应描述可见内容或文件用途，不得声称看到了不存在的信息。含图片的内容被摘要时，建议在摘要中记下图片的文件名或路径，便于回看。
-- 此前整理的摘要也按同样标准处理：同一事项的旧摘要与后续内容，在事项完成后可合并为一条；已完成事项的摘要可进一步精简，失去价值的可删除。重新摘要时，须保留旧摘要中仍有用的具体信息和原话。`;

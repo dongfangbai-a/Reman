@@ -1,4 +1,5 @@
 import { invalid, RuntimeError } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import type { ShellLocator } from '../../shells/shells.ts';
 import type { ITerminalReading, Terminals } from '../../terminals/terminals.ts';
 import type { DataProtection } from '../protection.ts';
@@ -92,14 +93,7 @@ export function createTerminalTool(
 	const waitsByArgs = new WeakMap<Record<string, unknown>, IWait>();
 	const waitKey = (memberId: string, terminalId: string) => `${memberId}\n${terminalId}`;
 	const afterText = durationText(backgroundAfterMs);
-	const description = `操作交互式终端：新建终端、输入内容、读取输出，用户也能看到这些终端。用于需要交互或持续运行的程序（如开发服务器、REPL、ssh、会提问的安装脚本），或用户要求使用终端时。
-- 新建终端的起始目录为工作目录。终端可与其他成员共用，知道终端 ID 即可操作。
-- 每次调用在以下任一情况下返回：出现新输出后连续 idle_ms 无新输出；一直没有新输出时同样等满 idle_ms；程序退出。返回不影响程序，程序会继续运行。
-- 调用超过 ${afterText}未返回时会转到后台继续执行，结束时结果会自动推送给你，在此之前可以结束本轮回复或处理其他事情。
-- 要等的程序可能长时间没有任何输出时，把 background 设为 true。
-- 程序需要运行较长时间时（如另一个命令行智能体、耗时的构建），不要反复读取：调用一次，并将 idle_ms 设为略大于程序中途停顿的时间。
-- 使用完毕后，用 close 关闭终端。
-- 遇到需要输入密码、验证码，或需要用户本人确认的提示时，不要猜测，也不要让用户把密码发给你：用 ask_user 请用户接管该终端自行输入，并写明需要用户做什么。用户操作期间你只能读取输出，调用会立即返回；用户交还终端后你会收到通知。`;
+	const description = promptText().tools.terminal.description(afterText);
 	/**
 	 * 在后台执行的那次调用会怎样，接在开头那一句后面，写任务的实际数值。给模型的话里不说「等待转为后台任务」「唤醒」：
 	 * 那是运行时里的说法，模型只认得工具调用、工具结果和收到的内容，所以说「调用转到后台继续执行」「结果推送给你」。
@@ -115,6 +109,7 @@ export function createTerminalTool(
 	const readsText = (terminalId: string) => `系统提示：你已连续 ${READS_BEFORE_HINT} 次读取终端 ${terminalId}，程序仍在运行。如果是在等它完成，无需反复读取：`
 		+ '再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。';
 
+	const t = promptText().tools.terminal;
 	return {
 		name: 'terminal',
 		label: '使用终端',
@@ -122,13 +117,13 @@ export function createTerminalTool(
 		parameters: {
 			type: 'object',
 			properties: {
-				terminal_id: { type: 'string', description: '要操作的终端 ID；不填时新建终端' },
-				input: { type: 'string', description: '要输入的内容，换行表示回车；控制键用 JSON 转义表示，如 Ctrl+C 为 \\u0003，Ctrl+D 为 \\u0004；不填时读取新输出' },
-				idle_ms: { type: 'integer', minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS, description: `输出告一段落的时间（毫秒）：出现新输出后，连续该时长无新输出即视为告一段落并返回；一直没有新输出时，等满该时长也返回。应略大于程序中途停顿的时间：过小会在程序停顿时提前返回，过大则程序结束后要等同样长的时间才返回。默认 ${DEFAULT_IDLE_MS}，最大 ${MAX_IDLE_MS}` },
-				background: { type: 'boolean', description: `为 true 时，等到 idle_ms 之后如果终端没有新输出，这次调用直接转为后台任务：之后的新输出、或程序退出时，结果会自动推送给你，在此之前可以结束本轮回复或处理其他事情。一直没有新输出时，这个后台任务最多等 ${durationText(maxWaitMs)}，到时会自动完成，结果同样推送给你。程序已经结束的直接返回结果` },
-				output: { type: 'string', enum: ['new', 'screen'], description: 'new：上次读取之后的输出（默认）；screen：当前整屏内容，适用于 top、vim 等全屏程序' },
-				close: { type: 'boolean', description: '为 true 时关闭该终端' },
-				ask_user: { type: 'string', description: `请用户接管该终端时，写明需要用户做什么，如「输入 sudo 密码」，网页端会向用户显示；最多 ${MAX_REQUEST_LENGTH} 字。用户交还终端时会通知你` },
+				terminal_id: { type: 'string', description: t.terminalId },
+				input: { type: 'string', description: t.input },
+				idle_ms: { type: 'integer', minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS, description: t.idleMs(DEFAULT_IDLE_MS, MAX_IDLE_MS) },
+				background: { type: 'boolean', description: t.background(durationText(maxWaitMs)) },
+				output: { type: 'string', enum: ['new', 'screen'], description: t.output },
+				close: { type: 'boolean', description: t.close },
+				ask_user: { type: 'string', description: t.askUser(MAX_REQUEST_LENGTH) },
 			},
 			additionalProperties: false,
 		},
@@ -186,16 +181,16 @@ export function createTerminalTool(
 			const input = optionalString(args, 'input');
 			const idleMs = idleOf(args);
 			const wantedBackground = args['background'] === true;
-			if (args['output'] !== undefined && args['output'] !== 'new' && args['output'] !== 'screen') throw invalid('output 只能是 new 或 screen');
+			if (args['output'] !== undefined && args['output'] !== 'new' && args['output'] !== 'screen') throw invalid(t.errorOutput);
 			const mode: 'new' | 'screen' = args['output'] === 'screen' ? 'screen' : 'new';
-			if (args['close'] !== undefined && typeof args['close'] !== 'boolean') throw invalid('close 只能是 true 或 false');
-			if (args['background'] !== undefined && typeof args['background'] !== 'boolean') throw invalid('background 只能是 true 或 false');
+			if (args['close'] !== undefined && typeof args['close'] !== 'boolean') throw invalid(t.errorClose);
+			if (args['background'] !== undefined && typeof args['background'] !== 'boolean') throw invalid(t.errorBackground);
 			const askUser = optionalString(args, 'ask_user')?.trim();
-			if (askUser !== undefined && (!askUser || askUser.length > MAX_REQUEST_LENGTH)) throw invalid(`ask_user 须写明需要用户做什么，最多 ${MAX_REQUEST_LENGTH} 字`);
+			if (askUser !== undefined && (!askUser || askUser.length > MAX_REQUEST_LENGTH)) throw invalid(t.errorAskUser(MAX_REQUEST_LENGTH));
 			const { memberId } = context;
 
 			if (args['close'] === true) {
-				if (!terminalId) throw invalid('关闭终端须提供 terminal_id');
+				if (!terminalId) throw invalid(t.errorTerminalId);
 				// 它自己在等这个终端的后台任务随之结束，不另发结果、不唤醒（见下面的 delivery），在这里说一声。
 				const waiting = waits.get(waitKey(memberId, terminalId));
 				terminals.close(terminalId, { memberId });
@@ -273,7 +268,7 @@ export function createTerminalTool(
 				askedUser: !!askUser && running,
 				closedBy, interrupted: reading.interrupted, output: reading.output,
 				...backgrounded && reading.ended === 'idle' && { ended: `输出已停止 ${durationText(idleMs)}` },
-				...reading.ended === 'silent' && { ended: `${durationText(idleMs)}内无新输出` },
+				...reading.ended === 'silent' && { ended: t.idleNoOutput(durationText(idleMs)) },
 				...backgrounded && reading.ended === 'deadline' && { ended: `已等待 ${durationText(Date.now() - startedAt)}` },
 				...waitingTask && { waitingTask },
 				...noEnter && running && { noEnter },
@@ -298,29 +293,29 @@ export function createTerminalTool(
 				if (!(error instanceof RuntimeError)) throw error;
 			}
 			wait.noticedRunId = context.call?.runId;
-			notify(context.memberId, `系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 ${taskId}）。${waitText(wait)}`);
-			return `[终端 ${wait.terminalId}，${status}${wait.noEnter ? `，${NO_ENTER_TEXT}` : ''}，本次调用已转到后台]\n${output || '（无输出）'}`;
+			notify(context.memberId, t.backgroundNotice(taskId, waitText(wait)));
+			return `${t.backgroundBracket(wait.terminalId, status, wait.noEnter ? `${t.separator}${noEnterText()}` : '')}\n${output || t.noOutput}`;
 		},
 		taskDelivery: args => waitsByArgs.get(args)?.delivery ?? 'wake',
 		taskStatus: taskId => {
 			for (const wait of waits.values()) {
-				if (wait.taskId === taskId) return { summary: `等待终端 ${wait.terminalId}：出现新输出后停止 ${durationText(wait.idleMs)}或程序退出时结束`, returnsAt: wait.deadline };
+				if (wait.taskId === taskId) return { summary: t.taskSummary(wait.terminalId, durationText(wait.idleMs)), returnsAt: wait.deadline };
 			}
 			return undefined;
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
 			const status = result.closedBy !== null
-				? [result.closedBy === 'user' ? '已被用户关闭' : `已被成员 ${result.closedBy} 关闭`]
+				? [result.closedBy === 'user' ? t.closedByUser : t.closedByMember(result.closedBy)]
 				: [
-					result.running ? '运行中' : `已退出，退出码 ${result.exitCode}`,
-					...result.noEnter ? [NO_ENTER_TEXT] : [],
+					result.running ? t.running : t.exited(Number(result.exitCode)),
+					...result.noEnter ? [noEnterText()] : [],
 					...result.ended ? [result.ended] : [],
-					...result.waitingTask ? [`后台任务 ${result.waitingTask} 结束时自动推送结果`] : [],
-					...result.userControlling ? ['用户正在操作，交还时会通知你'] : result.askedUser ? ['已请用户接管，交还时会通知你'] : [],
-					...result.interrupted && result.running ? ['等待已中止，命令可能仍在运行'] : [],
+					...result.waitingTask ? [t.waitingTask(result.waitingTask)] : [],
+					...result.userControlling ? [t.userOperating] : result.askedUser ? [t.askedUser] : [],
+					...result.interrupted && result.running ? [t.waitAborted] : [],
 				];
-			return `[终端 ${result.terminalId}，${status.join('，')}]\n${result.output || '（无输出）'}`;
+			return `${t.bracket(result.terminalId, status.join(t.separator))}\n${result.output || t.noOutput}`;
 		},
 	};
 }
@@ -329,7 +324,7 @@ export function createTerminalTool(
  * 输入的内容没有以回车结尾时，结果第一行的状态里写的话。只说事实，不说「命令没有执行」：有的程序按单个键操作，不用回车。
  * 模型往终端里输入命令时会漏掉末尾的换行，命令只是打在提示符后面；不告诉它，它以为程序已经在运行，接着去等输出。
  */
-const NO_ENTER_TEXT = '本次输入未以回车结尾';
+const noEnterText = () => promptText().tools.terminal.noEnterText;
 
 /** 输入的内容没有以回车结尾。含控制字符的不算：那是在按键（Ctrl+C、方向键），本来就不带回车。 */
 function endsWithoutEnter(input: string): boolean {
@@ -338,24 +333,25 @@ function endsWithoutEnter(input: string): boolean {
 
 /** 时长写成「500 毫秒」「45 秒」「30 分钟」「29 分 30 秒」。 */
 function durationText(ms: number): string {
-	if (ms < 1000) return `${ms} 毫秒`;
+	const t = promptText().tools.terminal;
+	if (ms < 1000) return t.durationMs(ms);
 	const seconds = Math.round(ms / 1000);
-	if (seconds < 60) return `${seconds} 秒`;
+	if (seconds < 60) return t.durationSeconds(seconds);
 	const minutes = Math.floor(seconds / 60);
-	return seconds % 60 === 0 ? `${minutes} 分钟` : `${minutes} 分 ${seconds % 60} 秒`;
+	return seconds % 60 === 0 ? t.durationMinutes(minutes) : t.durationMinutesSeconds(minutes, seconds % 60);
 }
 
 function optionalString(args: Record<string, unknown>, name: string): string | undefined {
 	const value = args[name];
 	if (value === undefined) return undefined;
-	if (typeof value !== 'string') throw invalid(`${name} 必须是字符串`);
+	if (typeof value !== 'string') throw invalid(promptText().tools.terminal.errorString(name));
 	return value;
 }
 
 function idleOf(args: Record<string, unknown>): number {
 	const value = args['idle_ms'] ?? DEFAULT_IDLE_MS;
 	if (typeof value === 'number' && Number.isInteger(value) && value >= MIN_IDLE_MS && value <= MAX_IDLE_MS) return value;
-	throw invalid(`idle_ms 必须是 ${MIN_IDLE_MS} 到 ${MAX_IDLE_MS} 之间的整数；要等更久用 background`);
+	throw invalid(promptText().tools.terminal.errorIdleRange(MIN_IDLE_MS, MAX_IDLE_MS));
 }
 
 /** 输入里的命令：回车都换成换行，去掉其他控制字符。 */

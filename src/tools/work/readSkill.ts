@@ -1,4 +1,5 @@
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import type { Members } from '../../members/members.ts';
 import type { Skills } from '../../skills/skills.ts';
 import type { ITool } from '../tools.ts';
@@ -8,7 +9,7 @@ const LISTED_DESCRIPTION_CHARS = 160;
 
 /** 技能列表和变动说明里写的技能说明。 */
 export function listedDescription(description: string): string {
-	return description.replace(/\s+/g, ' ').slice(0, LISTED_DESCRIPTION_CHARS) || '（无说明）';
+	return description.replace(/\s+/g, ' ').slice(0, LISTED_DESCRIPTION_CHARS) || promptText().tools.readSkill.emptyDescription;
 }
 
 /**
@@ -24,34 +25,34 @@ export function createReadSkillTool(members: Members, skills: Skills): ITool {
 	return {
 		name: 'read_skill',
 		label: '读取技能',
-		description: '读取为你配置的技能（skill）的完整内容。技能是完成某类事务的详细方法，需要时先读取再执行。',
+		description: promptText().tools.readSkill.description,
 		parameters: {
 			type: 'object',
-			properties: { name: { type: 'string', description: '技能名，使用工具说明中列出的名称' } },
+			properties: { name: { type: 'string', description: promptText().tools.readSkill.name } },
 			required: ['name'],
 			additionalProperties: false,
 		},
 		describe(memberId) {
 			const lines = listing(memberId);
 			return [
-				'读取为你配置的技能（skill）的完整内容。技能是完成某类事务的详细方法：要做的事与下方某个技能的说明相符时，先读取该技能，再按其执行。',
+				promptText().tools.readSkill.header,
 				'',
-				...lines.length > 0 ? ['为你配置的技能：', ...lines] : ['为你配置的技能：暂无'],
+				...lines.length > 0 ? [promptText().tools.readSkill.listHead, ...lines] : [promptText().tools.readSkill.listHead + promptText().tools.readSkill.listNone],
 			].join('\n');
 		},
 		execute(context, args) {
 			const name = args['name'];
-			if (typeof name !== 'string' || !name.trim()) throw invalid('name 不能为空');
+			if (typeof name !== 'string' || !name.trim()) throw invalid(promptText().tools.readSkill.errorName);
 			const member = members.require(context.memberId);
 			if (!member.skills.includes(name.trim())) {
-				throw invalid(`未为你配置技能 ${name}${member.skills.length > 0 ? `；为你配置的技能：${member.skills.join('、')}` : ''}`);
+				throw invalid(promptText().tools.readSkill.errorNotConfigured(name, member.skills.length > 0 ? member.skills.join(promptText().directory.listSeparator) : ''));
 			}
 			const skill = skills.get(name.trim());
 			if (!skill) {
 				const issue = skills.snapshot().issues.find(item => item.name === name.trim());
-				throw invalid(issue ? `技能 ${name} 读取失败：${issue.message}。请告知用户检查技能文件夹` : `技能 ${name} 不存在，可能已被删除`);
+				throw invalid(issue ? promptText().tools.readSkill.errorReadFailed(name, issue.message) : promptText().tools.readSkill.errorMissing(name));
 			}
-			return `技能目录：${skill.directory}\n\n${skill.content}`;
+			return promptText().tools.readSkill.content(skill.directory, skill.content);
 		},
 	};
 }

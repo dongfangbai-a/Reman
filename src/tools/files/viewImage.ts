@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { detectImage, type IInputImage, type IToolImage, type Resources } from '../../resources/resources.ts';
 import { resolveToolPath } from '../paths.ts';
 import type { DataProtection } from '../protection.ts';
@@ -21,11 +22,11 @@ export function createViewImageTool(resources: Resources, protection: DataProtec
 		name: 'view_image',
 		label: '查看图片',
 		progressive: true,
-		description: '查看本地图片（png、jpeg、gif、webp）。一次可查看多张。',
+		description: promptText().tools.viewImage.description,
 		parameters: {
 			type: 'object',
 			properties: {
-				paths: { type: 'array', items: { type: 'string' }, description: `图片路径，相对路径以工作目录为基准；最多 ${MAX_IMAGES} 张` },
+				paths: { type: 'array', items: { type: 'string' }, description: promptText().tools.viewImage.paths(MAX_IMAGES) },
 			},
 			required: ['paths'],
 			additionalProperties: false,
@@ -46,7 +47,7 @@ export function createViewImageTool(resources: Resources, protection: DataProtec
 			const lines = results.map(result => {
 				if (!result.image) return `${result.path}：${result.error}`;
 				images.push(result.image);
-				return `${result.path}：第 ${images.length} 张`;
+				return promptText().tools.viewImage.label(result.path, images.length);
 			});
 			return { text: lines.join('\n'), images };
 		},
@@ -56,9 +57,9 @@ export function createViewImageTool(resources: Resources, protection: DataProtec
 /** 图片的绝对路径，相对路径从工作目录算起；参数不对时报错。 */
 function imagePaths(workingDirectory: string, paths: unknown): string[] {
 	if (!Array.isArray(paths) || paths.length === 0 || !paths.every(path => typeof path === 'string' && path.trim())) {
-		throw invalid('paths 必须是非空的路径数组');
+		throw invalid(promptText().tools.viewImage.errorPaths);
 	}
-	if (paths.length > MAX_IMAGES) throw invalid(`一次最多查看 ${MAX_IMAGES} 张图片`);
+	if (paths.length > MAX_IMAGES) throw invalid(promptText().tools.viewImage.tooMany(MAX_IMAGES));
 	return paths.map(path => resolveToolPath(workingDirectory, path as string));
 }
 
@@ -72,7 +73,7 @@ function readImage(path: string): Buffer | string {
 	} catch {
 		return '文件不存在';
 	}
-	if (size > MAX_IMAGE_BYTES) return `图片过大，最大 ${MAX_IMAGE_BYTES / 1024 / 1024} MB`;
+	if (size > MAX_IMAGE_BYTES) return promptText().tools.viewImage.errorTooLarge(MAX_IMAGE_BYTES / 1024 / 1024);
 	const bytes = readFileSync(path);
 	if (!detectImage(bytes)) return '不支持的图片格式（仅支持 png、jpeg、gif、webp）';
 	return bytes;

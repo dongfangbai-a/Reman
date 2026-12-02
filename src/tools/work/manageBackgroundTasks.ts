@@ -1,4 +1,5 @@
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { clipEnd } from '../../common/text.ts';
 import { compactDuration, RECENT_LINES, recentOutput } from '../backgroundText.ts';
 import type { LiveOutputs } from '../liveOutputs.ts';
@@ -38,12 +39,12 @@ export function createManageBackgroundTasksTool(
 		name: 'manage_background_tasks',
 		label: '管理后台任务',
 		progressive: true,
-		description: '查看或取消你的后台任务。执行时间较长的工具调用会自动转为后台任务，结束后结果会作为新内容送达给你。查看时列出每个任务的内容、已运行时长和距超时的剩余时间，shell 任务还包括最近的输出。取消 terminal 的后台任务不影响终端中的程序。',
+		description: promptText().tools.manageBackgroundTasks.description,
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ['list', 'cancel'], description: 'list 列出正在运行的后台任务；cancel 取消一个任务' },
-				task_id: { type: 'string', description: 'cancel 时必填：后台任务 ID（B_ 开头）' },
+				action: { type: 'string', enum: ['list', 'cancel'], description: promptText().tools.manageBackgroundTasks.action },
+				task_id: { type: 'string', description: promptText().tools.manageBackgroundTasks.taskId },
 			},
 			required: ['action'],
 			additionalProperties: false,
@@ -69,23 +70,24 @@ export function createManageBackgroundTasksTool(
 			}
 			if (args['action'] === 'cancel') {
 				const taskId = args['task_id'];
-				if (typeof taskId !== 'string' || !taskId) throw invalid('cancel 须提供 task_id');
+				if (typeof taskId !== 'string' || !taskId) throw invalid(promptText().tools.manageBackgroundTasks.errorTaskId);
+				const t = promptText().tools.manageBackgroundTasks;
 				return tasks.cancelOwn(taskId, context.memberId, context.signal).then(output =>
-					output === undefined ? `已取消后台任务 ${taskId}，任务正在结束；结束后，取消前的输出会作为新内容送达给你。`
-						: output ? `已取消后台任务 ${taskId}，取消前的输出：\n${output}`
-							: `已取消后台任务 ${taskId}，取消前无输出。`);
+					output === undefined ? t.cancelledPending(taskId)
+					: output ? t.cancelledWithOutput(taskId, output)
+						: t.cancelledNoOutput(taskId));
 			}
-			throw invalid('action 只能是 list 或 cancel');
+			throw invalid(promptText().tools.manageBackgroundTasks.errorAction);
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
-			if (result.length === 0) return '没有正在运行的后台任务';
+			if (result.length === 0) return promptText().tools.manageBackgroundTasks.none;
 			return result.map(task => [
-				`- ${task.taskId}：${task.toolName}，${task.returnsOnTimeout ? '已等待' : '已运行'} ${compactDuration(task.runningSeconds)}${timeLeft(task)}`,
-				`  内容：${task.call}`,
+				(() => { const b = promptText().tools.manageBackgroundTasks; return b.item(task.taskId, task.toolName, task.returnsOnTimeout ? b.phaseWaiting : b.phaseRunning, compactDuration(task.runningSeconds), timeLeft(task)); })(),
+				promptText().tools.manageBackgroundTasks.content(task.call),
 				...task.recentOutput === null ? []
-					: task.recentOutput ? [`  最近的输出（最后 ${RECENT_LINES} 行以内）：`, ...task.recentOutput.split('\n').map(line => `    ${line}`)]
-						: ['  最近的输出：（尚无输出）'],
+					: task.recentOutput ? [promptText().tools.manageBackgroundTasks.recentHead(RECENT_LINES), ...task.recentOutput.split('\n').map(line => promptText().tools.manageBackgroundTasks.recentLine(line))]
+						: [promptText().tools.manageBackgroundTasks.recentEmpty],
 			].join('\n')).join('\n');
 		},
 	};
@@ -94,8 +96,9 @@ export function createManageBackgroundTasksTool(
 /** 还剩多久到时限：到时被结束的写「1m40s 后超时」，到时只是返回的写「最晚 21m40s 后返回」。 */
 function timeLeft(task: IRunningTask): string {
 	if (task.timeoutInSeconds === null) return '';
-	if (task.returnsOnTimeout) return task.timeoutInSeconds > 0 ? `，最晚 ${compactDuration(task.timeoutInSeconds)} 后返回` : '，即将返回';
-	return task.timeoutInSeconds > 0 ? `，${compactDuration(task.timeoutInSeconds)} 后超时` : '，即将超时';
+	const b = promptText().tools.manageBackgroundTasks;
+	if (task.returnsOnTimeout) return task.timeoutInSeconds > 0 ? b.returnsBy(compactDuration(task.timeoutInSeconds)) : b.returning;
+	return task.timeoutInSeconds > 0 ? b.timesOutAfter(compactDuration(task.timeoutInSeconds)) : b.timingOut;
 }
 
 /** 做什么：shell 写命令，其他工具写参数 JSON；长的截断。 */

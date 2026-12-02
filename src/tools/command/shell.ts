@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { errorMessage, invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { killProcessTree } from '../../common/process.ts';
 import { NETWORK_DENIED } from '../../sandbox/network.ts';
 import type { ISandboxCommand, Sandbox } from '../../sandbox/sandbox.ts';
@@ -46,31 +47,21 @@ const NONINTERACTIVE: Readonly<Record<string, string>> = {
 /** 命令在哪里执行：沙箱里、到沙箱外（成员要求的，要审批）、沙箱用不了时在本机直接执行。 */
 type Placement = 'sandbox' | 'outside' | 'local';
 
-const BASE_DESCRIPTION = [
-	'在工作目录中执行一条 shell 命令，返回输出（stdout 与 stderr 合并）和退出码。',
-	'命令以非交互方式执行，没有标准输入：不要运行等待输入的命令；需要确认的命令，加上 -y 等参数。',
-	`执行超过 ${BACKGROUND_AFTER_MS / 1000} 秒的命令会自动转为后台任务，完成后结果会送达给你。`,
-	`已知无需等待的命令（如启动开发服务器、耗时较长的构建和测试），将 background 设为 true，等待 ${EARLY_BACKGROUND_AFTER_MS / 1000} 秒后即转为后台任务。`,
-	'转为后台任务的命令到达 timeout_ms 时仍会被终止：需要运行一段时间的程序，将 timeout_ms 设为预计所需的时长；需要更长时间运行的程序，使用终端。',
-].join('');
+const baseDescription = () => promptText().tools.shell.description(BACKGROUND_AFTER_MS / 1000, EARLY_BACKGROUND_AFTER_MS / 1000);
 
 /** 沙箱里执行的规矩。沙箱后来才能用时，工具列表是快照，变动说明里照这段写。 */
-export const SANDBOX_RULES = [
-	'只能写入工作目录，部分文件无法读取；命令结束时，其启动的进程都会随之结束，',
-	'因此需要持续运行的程序（如开发服务器）不要用 &、nohup 放到后台，应直接执行并将 background 设为 true，使其转为后台任务。',
-	'命令因沙箱限制而失败（权限被拒绝）时，可将 outside_sandbox 设为 true 重试，此时需经用户批准。',
-].join('');
+export const sandboxRules = () => promptText().tools.shell.sandboxRules;
 
-const SANDBOX_DESCRIPTION = `命令在沙箱中执行：${SANDBOX_RULES}`;
+const sandboxDescription = () => promptText().tools.shell.sandboxDescription(sandboxRules());
 
-const PARAMETERS = {
-	command: { type: 'string', description: '要执行的命令' },
-	timeout_ms: { type: 'integer', minimum: 1, maximum: MAX_TIMEOUT_MS, description: `命令的最长执行时间（毫秒），到时即终止命令，转为后台任务后同样适用。默认 ${DEFAULT_TIMEOUT_MS}（10 分钟），最大 ${MAX_TIMEOUT_MS}（2 小时）` },
+const parameters = () => ({
+	command: { type: 'string', description: promptText().tools.shell.command },
+	timeout_ms: { type: 'integer', minimum: 1, maximum: MAX_TIMEOUT_MS, description: promptText().tools.shell.timeout(DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) },
 	background: {
 		type: 'boolean',
-		description: `为 true 时只等待 ${EARLY_BACKGROUND_AFTER_MS / 1000} 秒：届时未结束则转为后台任务，返回后台任务 ID 和截至当时的输出；已结束的（如启动即报错）照常返回结果。用于启动开发服务器、耗时较长的构建和测试等无需等待的命令`,
+		description: promptText().tools.shell.earlyBackground(EARLY_BACKGROUND_AFTER_MS / 1000),
 	},
-};
+});
 
 /** 沙箱里失败时，输出里有这些就提示可能是被沙箱挡住了。Windows 上 srt 只记下被挡的网络连接，读写文件被挡只能看输出。 */
 const BLOCKED = /permission denied|access is denied|operation not permitted|拒绝访问/i;
@@ -95,14 +86,14 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 	return {
 		name: 'shell',
 		label: '执行命令',
-		description: BASE_DESCRIPTION,
-		describe: () => sandboxReady() ? `${BASE_DESCRIPTION}${SANDBOX_DESCRIPTION}` : BASE_DESCRIPTION,
+		description: baseDescription(),
+		describe: () => sandboxReady() ? `${baseDescription()}${sandboxDescription()}` : baseDescription(),
 		get parameters() {
 			return {
 				type: 'object',
 				properties: sandboxReady()
-					? { ...PARAMETERS, outside_sandbox: { type: 'boolean', description: '为 true 时在沙箱外执行，须经用户批准。仅在命令因沙箱限制而失败时使用' } }
-					: PARAMETERS,
+					? { ...parameters(), outside_sandbox: { type: 'boolean', description: promptText().tools.shell.outsideSandbox } }
+					: parameters(),
 				required: ['command'],
 				additionalProperties: false,
 			};
@@ -148,24 +139,24 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 			const command = requireCommand(args);
 			const timeoutMs = args['timeout_ms'] ?? DEFAULT_TIMEOUT_MS;
 			if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
-				throw invalid(`timeout_ms 必须是 1 到 ${MAX_TIMEOUT_MS} 之间的整数`);
+				throw invalid(promptText().tools.shell.errorTimeout(MAX_TIMEOUT_MS));
 			}
 			const workingDirectory = context.workingDirectory;
-			if (!existsSync(workingDirectory) || !statSync(workingDirectory).isDirectory()) throw invalid(`工作目录不存在：${workingDirectory}`);
+			if (!existsSync(workingDirectory) || !statSync(workingDirectory).isDirectory()) throw invalid(promptText().tools.shell.errorWorkingDirectory(workingDirectory));
 			const shell = shells.current();
 			if (await placement(context, args) !== 'sandbox') return runCommand(shell, command, workingDirectory, timeoutMs, context.signal, context.liveOutput, logins);
 			const where = await sandbox.placement(workingDirectory, shell);
-			if (!where.sandboxed) throw invalid(`${where.reason}。确有需要时，将 outside_sandbox 设为 true 在沙箱外执行，此时需经用户批准`);
+			if (!where.sandboxed) throw invalid(promptText().tools.shell.errorSandboxRequired(where.reason));
 			const result = await collect(onOutput => {
 				let running: ISandboxCommand;
 				try {
 					running = sandbox.run(workingDirectory, shell.executable, `export ${Object.entries(NONINTERACTIVE).map(([name, value]) => `${name}=${value}`).join(' ')}\n${command}`, onOutput);
 				} catch (error) {
-					throw invalid(`沙箱出错：${errorMessage(error)}`);
+					throw invalid(promptText().tools.shell.errorSandbox(errorMessage(error)));
 				}
 				return {
 					exited: running.exited.then(exit => {
-						if (exit.error !== undefined) throw invalid(`无法在沙箱中执行：${exit.error}`);
+						if (exit.error !== undefined) throw invalid(promptText().tools.shell.errorSandboxExec(String(exit.error)));
 						return exit;
 					}),
 					kill: () => running.kill(),
@@ -191,16 +182,17 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 
 function requireCommand(args: Record<string, unknown>): string {
 	const command = args['command'];
-	if (typeof command !== 'string' || !command.trim()) throw invalid('command 必须是非空字符串');
+	if (typeof command !== 'string' || !command.trim()) throw invalid(promptText().tools.shell.errorCommand);
 	return command;
 }
 
 /** 直接调用时的文字：输出，下一行写怎么结束的，有提示时再写提示。 */
 export function formatCommand(result: ICommandResult): string {
-	const status = result.cancelled ? `${result.cancelled}，命令已终止`
-		: result.timedOut ? '超时，已终止'
-			: result.exitCode !== null ? `退出码 ${result.exitCode}` : `被信号 ${result.signal} 终止`;
-	return `${result.output || '（无输出）'}\n\n[${status}]${result.hint ? `\n${result.hint}` : ''}`;
+	const t = promptText().tools.shell;
+	const status = result.cancelled ? t.cancelledTerminated(result.cancelled)
+		: result.timedOut ? t.timedOut
+			: result.exitCode !== null ? t.exitCode(result.exitCode) : t.signalTerminated(String(result.signal));
+	return `${result.output || t.noOutput}\n\n[${status}]${result.hint ? `\n${result.hint}` : ''}`;
 }
 
 /**
@@ -271,7 +263,7 @@ async function collect(
 
 /** 被中止的原因（「运行已停止」「已取消」「运行时退出」）。 */
 function cancelledReason(signal: AbortSignal): string {
-	return signal.reason instanceof Error && signal.reason.message ? signal.reason.message : '已取消';
+	return signal.reason instanceof Error && signal.reason.message ? signal.reason.message : promptText().tools.shell.cancelDefault;
 }
 
 function withoutViolations({ violations: _, ...result }: ICommandResult & { readonly violations: readonly string[] }): ICommandResult {

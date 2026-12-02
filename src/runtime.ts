@@ -18,6 +18,7 @@ import { Attachments } from './messages/attachments.ts';
 import { Messages } from './messages/messages.ts';
 import { ModelError, OpenAIModelClient, type IModelClient } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
+import { readPromptLanguage, setPromptLanguage } from './prompts/index.ts';
 import { ContextBuilder } from './runs/context.ts';
 import { ContextSnapshots } from './runs/snapshots.ts';
 import { Describer } from './runs/describe.ts';
@@ -188,6 +189,9 @@ export class Runtime {
 	readonly cacheSalt: string;
 
 	constructor(databasePath: string, options: IRuntimeOptions) {
+		// 提示词语言：数据目录里的 prompt.json，或环境变量 REMAN_PROMPT_LANG 覆盖；默认中文。
+		// 必须在建工具和上下文之前定下来：工具描述、系统提示词都在那时取文案。
+		setPromptLanguage(readPromptLanguage(options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'prompt.json')).language);
 		this.cacheSalt = options.secrets?.cacheSalt ?? '';
 		this.events = new EventHub();
 		this.db = Database.open(databasePath, this.events);
