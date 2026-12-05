@@ -334,3 +334,14 @@
 | 平均每次通过花费 | **0.69 元**（$0.213） |
 | 总花费 | **27.43 元**（Baseten 价目 $8.54） |
 | token | 输入 314.04m、命中 308.46m（98.22%）、输出 3.92m |
+
+## 原始证据
+
+248 场（62 题 × 4 次）的原始数据随 Release 发布，不进仓库：
+
+| 附件 | 体积 | sha256 | 内容 |
+|---|---|---|---|
+| `2026-12-05-terminal-bench.tar.gz` | 1.7M | `ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98` | `result.json`、判分输出、日志 |
+| `2026-12-05-artifacts.tar.gz` | 190.7M | `6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0` | `artifacts/`：`runtime.sqlite`、轨迹产物、题目产物 |
+
+解压到 `eval/evidence/` 即可复核（`tar -xzf <附件> -C .`）；索引与全部批次的下载链接见 [EVIDENCE.md](../../EVIDENCE.md)。
