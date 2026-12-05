@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { CircleAlert, FileText, Paperclip, SendHorizontal, X } from 'lucide-react';
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from 'react';
 import type { IMember } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { formatSize } from '../lib/format.ts';
@@ -253,23 +253,64 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	);
 }
 
-/** 把文件拖进一块区域时加入附件：返回这块区域要接的事件，以及是否正拖着文件经过。 */
+/**
+ * 把文件拖进一块区域时加入附件：返回这块区域要接的事件，以及是否正拖着文件经过。
+ *
+ * 拖拽经过子元素时浏览器会连发 dragenter / dragleave，只有进出计数归零才算真的离开了这块区域；
+ * 否则鼠标从子元素上移出去就把提示收掉，或者反过来一直不收。
+ * 拖到窗口外松手收不到 dragleave / drop，靠 dragend、窗口失焦和离开文档兜底，不然边框会一直亮着。
+ */
 export function useFileDrop(onFiles: (files: File[]) => void, enabled = true) {
 	const [dragging, setDragging] = useState(false);
+	const depth = useRef(0);
+	const reset = useCallback(() => {
+		depth.current = 0;
+		setDragging(false);
+	}, []);
+	// 拖拽途中不再收文件了（切到真人成员、成员被删）：别让提示还亮着。
+	useEffect(() => {
+		if (!enabled) reset();
+	}, [enabled, reset]);
+	useEffect(() => {
+		if (!dragging) return;
+		// 有的平台拖到窗口外松手时既不发 dragleave 也不发 drop：离开文档时补一下。
+		const onDocumentLeave = (event: globalThis.DragEvent) => {
+			if (!event.relatedTarget) reset();
+		};
+		window.addEventListener('dragend', reset);
+		window.addEventListener('drop', reset);
+		window.addEventListener('blur', reset);
+		document.addEventListener('dragleave', onDocumentLeave);
+		return () => {
+			window.removeEventListener('dragend', reset);
+			window.removeEventListener('drop', reset);
+			window.removeEventListener('blur', reset);
+			document.removeEventListener('dragleave', onDocumentLeave);
+		};
+	}, [dragging, reset]);
 	return {
 		dragging,
 		handlers: {
+			onDragEnter: (event: DragEvent) => {
+				if (!enabled || !event.dataTransfer.types.includes('Files')) return;
+				event.preventDefault();
+				depth.current += 1;
+				setDragging(true);
+			},
 			onDragOver: (event: DragEvent) => {
 				if (!enabled || !event.dataTransfer.types.includes('Files')) return;
 				event.preventDefault();
 				setDragging(true);
 			},
 			onDragLeave: (event: DragEvent) => {
-				if (event.currentTarget === event.target) setDragging(false);
+				// 拖的不是文件时不动计数，免得把别的拖拽算进来。
+				if (!event.dataTransfer.types.includes('Files')) return;
+				depth.current = Math.max(0, depth.current - 1);
+				if (depth.current === 0) setDragging(false);
 			},
 			onDrop: (event: DragEvent) => {
 				event.preventDefault();
-				setDragging(false);
+				reset();
 				if (enabled) onFiles([...event.dataTransfer.files]);
 			},
 		},

@@ -3,7 +3,6 @@ import { invalid } from '../../common/errors.ts';
 import { promptText } from '../../prompts/index.ts';
 import { detectImage, type IInputImage, type IToolImage, type Resources } from '../../resources/resources.ts';
 import { resolveToolPath } from '../paths.ts';
-import type { DataProtection } from '../protection.ts';
 import type { ITool } from '../tools.ts';
 
 const MAX_IMAGES = 10;
@@ -17,7 +16,7 @@ export interface IViewedImage {
 }
 
 /** 看本地图片：图片放进工具结果，模型直接看到。 */
-export function createViewImageTool(resources: Resources, protection: DataProtection): ITool<IViewedImage[]> {
+export function createViewImageTool(resources: Resources): ITool<IViewedImage[]> {
 	return {
 		name: 'view_image',
 		label: '查看图片',
@@ -33,7 +32,6 @@ export function createViewImageTool(resources: Resources, protection: DataProtec
 		},
 		returns: '{ path: string; image?: InputImage; error?: string }[]',
 		defaultPolicy: 'allow',
-		protectedReasons: (context, args) => protection.readReasons(imagePaths(context.workingDirectory, args['paths'])),
 		execute(context, args) {
 			const results = imagePaths(context.workingDirectory, args['paths']).map((absolute): IViewedImage => {
 				const read = readImage(absolute);

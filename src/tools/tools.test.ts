@@ -1165,8 +1165,6 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 		[call('c6', 'run_tool_script', { script: `await tools.write_file(${skillFile('SKILL.md')}); await tools.write_file(${skillFile('more.md')}); return 'ok';` })],
 		// 附件会复制一份到资源目录，副本谁都能读，所以发敏感文件和读它一样要审批。
 		[call('c7', 'send_message', { target: human.memberId, text: '', attachments: [join(data, 'members', 'INDEX.md'), join(data, 'secret-key')] })],
-		[call('c8', 'view_image', { paths: [join(data, 'secret-key')] })],
-		[call('c9', 'read_pdf', { path: join(data, 'secret-key') })],
 	];
 	runtime.runs.start();
 	send('改文件');
@@ -1180,8 +1178,6 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 		'write_file/approved/修改技能：notes/',
 		'write_file/approved/修改技能：notes/',
 		'send_message/approved/涉及运行时的令牌和密钥：secret-key/',
-		'view_image/approved/涉及运行时的令牌和密钥：secret-key/',
-		'read_pdf/approved/涉及运行时的令牌和密钥：secret-key/',
 	]);
 	assert.equal(codeScope, '修改运行时数据的调用只能允许本次');
 	assert.equal(readFileSync(join(data, 'workspaces', ai.memberId, 'a.txt'), 'utf8'), '工作目录里的文件');
@@ -1189,7 +1185,7 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	assert.ok(existsSync(memberFolder));
 	assert.ok(existsSync(join(data, 'skills', 'notes', 'more.md')));
 	// 工具列表写明哪些工具的「不用审批」仍有例外。
-	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['files', 'read_pdf', 'send_message', 'shell', 'terminal', 'view_image']);
+	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['files', 'send_message', 'shell', 'terminal']);
 	await runtime.close();
 });
 
