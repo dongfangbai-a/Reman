@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
-import { addAi, testModels, testRuntime } from '../testing.ts';
+import { addAi, pinChineseLanguage, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { planNoteText, readPlanItems, type IPlanItem } from './plans.ts';
+
+pinChineseLanguage();
 
 /** 假的模型：第 n 次请求返回 script[n]，并记下每次请求。 */
 class FakeModel implements IModelClient {

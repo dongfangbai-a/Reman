@@ -82,3 +82,29 @@ PB 那一列是「解出的题数（三道题的用例通过率）」：三道�
   （根目录一份两家合并、两个基准目录各一份），`node eval/terminal-bench/tools/verify-benchmarks.mjs` 核对这份文档。
 - 汇总里的 TB 是七道题，PB 是三题；六场复测只在上表里，不进汇总。
 - 选题标准见各目录的 `TASKS.md`。
+
+## FrontierHarness v1.1（62 题 × 4 次任务）
+
+数据集 `frontier-harness-eval@v1.1.0`：62 道题。仍然是单个 AI 成员独自做完，
+`DeepSeek-V4.1-Flash-1017` + `max` 思考、英文题面、上下文窗口 524288；每题 4 次任务，共 248 次。
+
+指标按榜单口径：
+通过率（Pass rate）= 通过次数 ÷ 计分次数；
+平均每次任务花费（Average cost per task）= 总花费 ÷ 次数；
+平均每次任务用时（Average time per task）= 总用时 ÷ 次数；
+每次通过花费（Cost per pass）= 总花费 ÷ 通过次数；
+每次通过用时（Time per pass）= 总用时 ÷ 通过次数（超时但判分有结果的算计分，基础设施失败不计分）。
+花费按 Baseten 官方价目（缓存命中 $0.007、输入 $0.3、输出 $1.2 / 百万 token）。
+
+时间口径：本机容器实测，未含远端 sandbox 的开销（榜单的 time 指标同为 agent 运行时间口径，不含沙箱建/收与排队）。
+
+| 指标 | 数值 | 同模型档榜单位置 |
+|---|---|---|
+| 通过率 | **66.5%**（165 / 248） | **与 KimiCode 并列第 4**（前三：ZCode 69.0%、Claude Code 68.1%、Codex CLI 67.3%） |
+| 平均每次任务花费 | **$0.131** | **第 4 便宜**（更便宜：OpenCode v1 $0.108、Maka $0.117、Pi $0.129） |
+| 平均每次任务用时 | **11.1 分** | **最快**（榜单最快是 OpenCode v2，27 分 08 秒） |
+| 每次通过花费 | **$0.196** | **第 3 便宜**（更便宜：OpenCode v1 $0.177、Maka $0.193） |
+| 每次通过用时 | **16.6 分** | **最快**（榜单最快是 OpenCode v2，40 分 03 秒） |
+
+
+逐场明细见 [FrontierHarness 结果](eval/terminal-bench/RESULTS-frontier-harness-v1.1-deepseek-v4.1-flash.md)。

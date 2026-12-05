@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """判分：对 run.py 产出的目录跑 ProgramBench 官方评测，把结果收成一行表。
 
-    python eval/programbench/eval.py eval/evidence/programbench/1112-1730-cc-sitkevij__hex.61ae69b
+    python eval/programbench/eval.py eval/evidence/programbench/1114-1810-cc-rs__jplot.2a54bcc
     python eval/programbench/eval.py --all          # 把 evidence/programbench 下所有跑过的汇总成表
 
 官方 CLI 是 `programbench eval <目录>`（或 `uvx programbench eval <目录>`）：它会拉题目镜像、

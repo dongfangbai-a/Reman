@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -8,6 +8,7 @@ import type { IMember } from './members/members.ts';
 import { cacheKeyFor } from './models/cacheKey.ts';
 import type { IModelRequest } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
+import { setPromptLanguage } from './prompts/language.ts';
 import { Runtime, type IRuntimeOptions } from './runtime.ts';
 
 /** 测试结束时删掉的临时目录。 */
@@ -29,9 +30,20 @@ export function realPath(path: string): string {
 /** 写进上下文的时间默认停在这一刻：测试跨过午夜时，不会多出一行追加的时间。 */
 const TEST_NOW = Date.UTC(2026, 10, 5, 20, 0);
 
+/** 测试固定用中文提示词：产品默认英文，断言中文文案的用例靠数据目录里的 prompt.json 固定语言。 */
+export function chinesePrompts(directory: string): string {
+	writeFileSync(join(directory, 'prompt.json'), '{"language":"zh"}\n');
+	return directory;
+}
+
+/** 有些用例直接调工具函数、不建运行时：把进程内的提示词语言固定成中文（产品默认英文）。 */
+export function pinChineseLanguage(): void {
+	setPromptLanguage('zh');
+}
+
 /** 测试用的运行时：内存数据库，各个目录放在临时目录里。 */
 export function testRuntime(t: TestContext, options: Partial<IRuntimeOptions> = {}): Runtime {
-	const directory = temporaryDirectory(t);
+	const directory = chinesePrompts(temporaryDirectory(t));
 	return new Runtime(':memory:', {
 		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => TEST_NOW, ...options,
 	});

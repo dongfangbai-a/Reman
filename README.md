@@ -18,6 +18,19 @@
 
 ![群聊：多个成员在一个群里轮流发言、互相 @，右边是计划和运行概况](docs/screenshots/group-chat.webp)
 
+## 基准测试
+
+[FrontierHarness](https://frontierharness.org/) v1.1：62 道题，每题 4 次任务，同一个 `DeepSeek-V4.1-Flash-1017`。
+Reman跑下来的成绩是 **通过率 66.5%**、**平均每次任务花费 $0.131**、**平均每次任务用时 11.1 分**，
+与 KimiCode 并列同模型档第 4，每次通过花费第 3 便宜。
+
+![FrontierHarness v1.1 花费视图：横轴是平均每次任务花费，纵轴是通过率；Reman 落在 66.5% / $0.131](docs/frontier-harness-v1.1-reman.png)
+
+![FrontierHarness v1.1 用时视图：横轴是平均每次任务用时，纵轴是通过率；Reman 实测 11m 06s，低于原图左边界，点位标在左缘](docs/frontier-harness-v1.1-reman-speed.png)
+
+两张图的坐标轴和配色都来自官网同模型档的页面，只补了 Reman 自己的点；用时视图的横轴从 25 分起，
+所以点位贴在左缘并做了标注。完整口径与明细见 [BENCHMARKS.md](BENCHMARKS.md)。
+
 ## 快速开始
 
 ```bash
@@ -48,7 +61,7 @@ Reman 的开发从 10 月 31 日开始，功能开发在 11 月 11 日停止，�
 ## 交流
 
 - QQ 群：1136460980
-- 微信群：扫下面的码加入（11 月 23 日前有效）
+- 微信群：扫下面的码加入（12 月 13 日前有效）
 
 <img src="docs/screenshots/wechat-group.png" width="240" alt="Reman 微信交流群二维码">
 

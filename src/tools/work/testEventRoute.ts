@@ -1,3 +1,4 @@
+import { promptText } from '../../prompts/index.ts';
 import { invalid } from '../../common/errors.ts';
 import type { ExternalEvents, ITrialResult } from '../../external/external.ts';
 import type { ITool } from '../tools.ts';
@@ -20,10 +21,10 @@ export function createTestEventRouteTool(external: ExternalEvents): ITool<ITrial
 		parameters: {
 			type: 'object',
 			properties: {
-				route: { type: 'string', description: '已有的路由名：event-routes 中的文件名，不含 .js' },
-				code: { type: 'string', description: '尚未保存的路由全文' },
-				source: { type: 'string', description: '仅使用该来源的事件' },
-				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `使用最近的事件数量，默认 ${DEFAULT_LIMIT}` },
+				route: { type: 'string', description: promptText().tools.testEventRoute.route },
+				code: { type: 'string', description: promptText().tools.testEventRoute.code },
+				source: { type: 'string', description: promptText().tools.testEventRoute.source },
+				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: promptText().tools.testEventRoute.limit(DEFAULT_LIMIT) },
 			},
 			additionalProperties: false,
 		},
@@ -31,21 +32,21 @@ export function createTestEventRouteTool(external: ExternalEvents): ITool<ITrial
 		async execute(_context, args) {
 			const { route, code, source } = args;
 			const limit = args['limit'] ?? DEFAULT_LIMIT;
-			if ((route === undefined) === (code === undefined)) throw invalid('route 和 code 须提供其中一个');
-			if (route !== undefined && typeof route !== 'string') throw invalid('route 须为路由名');
-			if (code !== undefined && (typeof code !== 'string' || !code.trim())) throw invalid('code 须为路由全文');
-			if (source !== undefined && typeof source !== 'string') throw invalid('source 须为来源名');
-			if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw invalid(`limit 须为 1 到 ${MAX_LIMIT} 的整数`);
+			if ((route === undefined) === (code === undefined)) throw invalid(promptText().tools.testEventRoute.errorOneOf);
+			if (route !== undefined && typeof route !== 'string') throw invalid(promptText().tools.testEventRoute.errorRoute);
+			if (code !== undefined && (typeof code !== 'string' || !code.trim())) throw invalid(promptText().tools.testEventRoute.errorCode);
+			if (source !== undefined && typeof source !== 'string') throw invalid(promptText().tools.testEventRoute.errorSource);
+			if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw invalid(promptText().tools.testEventRoute.errorLimit(MAX_LIMIT));
 			return typeof route === 'string'
 				? await external.trial(route, external.routes.read(route), source, limit)
 				: await external.trial('route', code as string, source, limit);
 		},
 		format(results) {
-			if (results.length === 0) return '事件日志中尚无该路由所处理来源的事件';
+			if (results.length === 0) return promptText().tools.testEventRoute.empty;
 			return results.map(result => [
 				`[${result.time}] ${result.source}：${result.content}`,
-				...result.error !== null ? [`执行出错：${result.error}`] : result.deliveries.length > 0 ? result.deliveries.map(delivery => `- ${delivery}`) : ['不投递'],
-				...result.logs.length > 0 ? ['console 输出：', ...result.logs] : [],
+				...result.error !== null ? [promptText().tools.testEventRoute.errorLine(result.error)] : result.deliveries.length > 0 ? result.deliveries.map(delivery => `- ${delivery}`) : [promptText().tools.testEventRoute.noDeliveries],
+				...result.logs.length > 0 ? [promptText().tools.testEventRoute.logsHead, ...result.logs] : [],
 			].join('\n')).join('\n\n');
 		},
 	};

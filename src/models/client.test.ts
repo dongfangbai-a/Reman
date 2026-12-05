@@ -36,14 +36,25 @@ test('输出了一部分时被中止：按中止报错，不交回半截输出',
 
 test('没收到响应完成就断开：开始输出的每一项都收完了才接受，有一项没收完按中途断开处理', async t => {
 	// 有的兼容服务不发响应完成：每一项都收完了就接受。
-	const whole = await respondWith(t, [REASONING], true);
+	const done = { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: '好', annotations: [] }] } };
+	const whole = await respondWith(t, [done], true);
 	assert.equal(whole.output.length, 1);
+	// 只有思考、没有正文也没有工具调用：当作空回复，可重试。
+	await assert.rejects(respondWith(t, [REASONING], true), /空回复/);
 	// 思考收完了，正文写到一半连接就正常结束了：不交回只有思考的半截回复。
 	const text = [
 		{ type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] } },
 		{ type: 'response.output_text.delta', output_index: 1, item_id: 'msg_1', content_index: 0, delta: '写到一半' },
 	];
 	await assert.rejects(respondWith(t, [REASONING, ...text], true), /模型输出中途断开/);
+});
+
+test('响应完成但正文是空的：当作空回复报错，可重试', async t => {
+	const empty = { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] } };
+	await assert.rejects(respondWith(t, [empty], true), error => {
+		const failure = error as { code?: string; retryable?: boolean };
+		return failure.code === 'empty_response' && failure.retryable === true;
+	});
 });
 
 test('开始输出一项时说是思考、文字还是工具调用和工具名；不认识的项不说', async t => {

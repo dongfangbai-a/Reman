@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { contains, isInside, resolveToolPath } from '../paths.ts';
 import type { DataProtection } from '../protection.ts';
 import type { IBuiltinToolGroup, ITool, IToolContext } from '../tools.ts';
@@ -9,7 +10,7 @@ import { formatWarning } from './formatCheck.ts';
 /** 写文件和改文件在设置里是一项，成员文件的 tools 里写这个名字。 */
 export const FILES_GROUP = 'files';
 
-const PATH_HINT = '路径可以是相对于工作目录的相对路径，也可以是绝对路径。';
+const pathHint = () => promptText().tools.files.pathHint;
 
 /** 一处替换。 */
 interface IEdit {
@@ -37,17 +38,18 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 		},
 	} as const;
 
-	const writeFile: ITool<string> = {
+		const t = promptText().tools.files;
+const writeFile: ITool<string> = {
 		...shared,
 		name: 'write_file',
 		label: '写入文件',
-		description: `新建文本文件，或整体替换已有文件的内容。内容按原样写入；上级文件夹不存在时自动创建，无需事先创建。文件已存在时，仅在 overwrite 为 true 时替换。${PATH_HINT}`,
+		description: t.writeDescription(t.pathHint),
 		parameters: {
 			type: 'object',
 			properties: {
-				path: { type: 'string', description: '文件路径' },
-				content: { type: 'string', description: '文件的全部内容' },
-				overwrite: { type: 'boolean', description: '为 true 时替换已存在的文件' },
+				path: { type: 'string', description: t.path },
+				content: { type: 'string', description: t.content },
+				overwrite: { type: 'boolean', description: t.overwrite },
 			},
 			required: ['path', 'content'],
 			additionalProperties: false,
@@ -55,19 +57,19 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 		execute(context, args) {
 			const path = targetPath(context, args);
 			const content = args['content'];
-			if (typeof content !== 'string') throw invalid('content 必须是字符串');
-			if (args['overwrite'] !== undefined && typeof args['overwrite'] !== 'boolean') throw invalid('overwrite 必须是 true 或 false');
+			if (typeof content !== 'string') throw invalid(t.errorContent);
+			if (args['overwrite'] !== undefined && typeof args['overwrite'] !== 'boolean') throw invalid(t.errorOverwrite);
 			const shown = display(context.workingDirectory, path);
 			if (!existsSync(path)) {
 				mkdirSync(dirname(path), { recursive: true });
 				writeFileSync(path, content, { flag: 'wx' });
-				return `已新建 ${shown}，${lineCount(content)} 行${formatWarning(path, content)}`;
+				return t.created(shown, lineCount(content), formatWarning(path, content));
 			}
-			if (args['overwrite'] !== true) throw invalid(`文件已存在：${shown}。如需整体替换，将 overwrite 设为 true`);
+			if (args['overwrite'] !== true) throw invalid(t.alreadyExists(shown));
 			const original = readText(path);
 			const written = bomOf(original) + (usesCrlf(original) ? content.replace(/\r?\n/g, '\r\n') : content);
 			writeFileSync(path, written);
-			return `已覆盖 ${shown}，原有 ${lineCount(original)} 行，现有 ${lineCount(content)} 行${formatWarning(path, written)}`;
+			return t.overwritten(shown, lineCount(original), lineCount(content), formatWarning(path, written));
 		},
 	};
 
@@ -75,25 +77,21 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 		...shared,
 		name: 'edit_file',
 		label: '修改文件',
-		description: [
-			'修改文本文件：将文件中的原文替换为新文本，一次可修改多处。',
-			'每处的原文须与文件内容一致，且在文件中只出现一次；不唯一时，多带几行上下文；需要全部替换时，设置 replace_all。',
-			`多处按顺序修改，后一处在前一处修改后的内容中查找；任一处失败则全部不修改。${PATH_HINT}`,
-		].join(''),
+		description: t.editDescription(t.pathHint),
 		parameters: {
 			type: 'object',
 			properties: {
-				path: { type: 'string', description: '文件路径' },
+				path: { type: 'string', description: t.path },
 				edits: {
 					type: 'array',
 					minItems: 1,
-					description: '要修改的各处',
+					description: t.edits,
 					items: {
 						type: 'object',
 						properties: {
-							old_text: { type: 'string', description: '要替换的原文' },
-							new_text: { type: 'string', description: '替换后的新文本；删除时为空' },
-							replace_all: { type: 'boolean', description: '为 true 时替换所有匹配之处' },
+							old_text: { type: 'string', description: t.oldText },
+							new_text: { type: 'string', description: t.newText },
+							replace_all: { type: 'boolean', description: t.replaceAll },
 						},
 						required: ['old_text', 'new_text'],
 						additionalProperties: false,
@@ -107,33 +105,33 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 			const path = targetPath(context, args);
 			const edits = parseEdits(args['edits']);
 			const shown = display(context.workingDirectory, path);
-			if (!existsSync(path)) throw invalid(`文件不存在：${shown}。新建文件请使用 write_file`);
+			if (!existsSync(path)) throw invalid(t.missing(shown));
 			const original = readText(path);
 			const bom = bomOf(original);
 			const { text, count } = applyEdits(original.slice(bom.length), edits, usesCrlf(original) ? '\r\n' : '\n');
 			writeFileSync(path, bom + text);
-			return `已修改 ${shown}，${count} 处${formatWarning(path, text)}`;
+			return t.edited(shown, count, formatWarning(path, text));
 		},
 	};
 
-	return { name: FILES_GROUP, label: '修改文件', description: '新建、整体替换和修改文本文件', tools: [writeFile, editFile] };
+	return { name: FILES_GROUP, label: '修改文件', description: promptText().tools.files.groupDescription, tools: [writeFile, editFile] };
 }
 
 function targetPath(context: IToolContext, args: Record<string, unknown>): string {
 	const path = args['path'];
-	if (typeof path !== 'string') throw invalid('path 必须是字符串');
+	if (typeof path !== 'string') throw invalid(promptText().tools.files.errorPath);
 	return resolveToolPath(context.workingDirectory, path);
 }
 
 function parseEdits(value: unknown): IEdit[] {
-	if (!Array.isArray(value) || value.length === 0) throw invalid('edits 必须是非空数组');
+	if (!Array.isArray(value) || value.length === 0) throw invalid(promptText().tools.files.errorEdits);
 	return value.map((item, index) => {
 		const where = value.length > 1 ? `第 ${index + 1} 处的 ` : '';
 		const record = typeof item === 'object' && item !== null ? item as Record<string, unknown> : {};
 		const { old_text: oldText, new_text: newText, replace_all: replaceAll } = record;
-		if (typeof oldText !== 'string' || !oldText) throw invalid(`${where}old_text 必须是非空字符串`);
-		if (typeof newText !== 'string') throw invalid(`${where}new_text 必须是字符串`);
-		if (replaceAll !== undefined && typeof replaceAll !== 'boolean') throw invalid(`${where}replace_all 必须是 true 或 false`);
+		if (typeof oldText !== 'string' || !oldText) throw invalid(promptText().tools.files.errorOldText(where));
+		if (typeof newText !== 'string') throw invalid(promptText().tools.files.errorNewText(where));
+		if (replaceAll !== undefined && typeof replaceAll !== 'boolean') throw invalid(promptText().tools.files.errorReplaceAll(where));
 		return { oldText: oldText.replace(/\r\n/g, '\n'), newText: newText.replace(/\r\n/g, '\n'), replaceAll: replaceAll === true };
 	});
 }
@@ -146,12 +144,12 @@ function applyEdits(text: string, edits: readonly IEdit[], eol: string): { text:
 	let current = text;
 	let count = 0;
 	edits.forEach((edit, index) => {
-		const where = edits.length > 1 ? `第 ${index + 1} 处：` : '';
+		const where = edits.length > 1 ? promptText().tools.files.where(index + 1) : '';
 		let ranges = exactRanges(current, edit.oldText.replace(/\n/g, eol));
 		if (ranges.length === 0) ranges = looseRanges(current, edit.oldText);
-		if (ranges.length === 0) throw invalid(`${where}文件中未找到原文`);
+		if (ranges.length === 0) throw invalid(promptText().tools.files.errorNotFound(where));
 		if (ranges.length > 1 && !edit.replaceAll) {
-			throw invalid(`${where}原文在文件中出现了 ${ranges.length} 处。请多带几行上下文使其唯一，或设置 replace_all 全部替换`);
+			throw invalid(promptText().tools.files.errorNotUnique(where, ranges.length));
 		}
 		const newText = edit.newText.replace(/\n/g, eol);
 		for (const [start, end] of ranges.reverse()) current = current.slice(0, start) + newText + current.slice(end);
@@ -179,9 +177,9 @@ function escapeRegExp(text: string): string {
 }
 
 function readText(path: string): string {
-	if (!statSync(path).isFile()) throw invalid('不是文件');
+	if (!statSync(path).isFile()) throw invalid(promptText().tools.files.errorNotFile);
 	const content = readFileSync(path);
-	if (content.includes(0)) throw invalid('该文件为二进制文件，只能写入和修改文本文件');
+	if (content.includes(0)) throw invalid(promptText().tools.files.errorBinary);
 	return content.toString('utf8');
 }
 

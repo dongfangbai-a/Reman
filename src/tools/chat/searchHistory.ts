@@ -1,5 +1,6 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { addDays, firstInstantFrom, formatLocal, formatOffset, instantsOf, isTimeZone, localTime, offset, parseDateTime, systemTimeZone } from '../../common/time.ts';
 import type { ConversationTarget, IMessage, ISearchableMessage, Messages } from '../../messages/messages.ts';
 import { externalBody, searchText, type Describer } from '../../runs/describe.ts';
@@ -64,26 +65,23 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 		name: NAME,
 		label: '查找历史记录',
 		progressive: true,
-		description: [
-			'查找你自己的历史记录：私聊和群聊消息、用户输入、外部事件、你的输出、工具调用及其结果。',
-			'用于查找你已看不到原文的早期内容，如已被摘要代替或删除的内容；你现在仍能看到原文的内容不会被查找。新消息会直接送达，不要用本工具检查或等待新消息。',
-		].join('\n'),
+		description: promptText().tools.searchHistory.description,
 		defaultPolicy: 'allow',
 		returns: '{ total: number; omitted: number; timeZone: string; offset: string | null; entries: { time: string; text: string }[] }',
 		parameters: {
 			type: 'object',
 			properties: {
-				keywords: { type: 'array', items: { type: 'string' }, description: '关键词，不区分大小写；不写时不按关键词筛选' },
-				match: { type: 'string', enum: ['all', 'any'], description: 'all 要求包含全部关键词，any 包含任一个即可；默认 all' },
-				conversation: { type: 'string', description: '仅查找指定的私聊或群聊：成员 ID（M_ 开头）或群聊 ID（G_ 开头）' },
-				sender: { type: 'string', description: '仅查找该成员发送的消息（成员 ID）' },
-				start_time: { type: 'string', description: `仅查找该时间及以后的内容，格式为 ${TIME_FORMAT}，可省略秒或时刻；按 timezone 解释` },
-				end_time: { type: 'string', description: `仅查找该时间及以前的内容，格式同 start_time；只写日期时包含当天全天，只写到分钟时包含该分钟` },
-				timezone: { type: 'string', description: 'start_time、end_time 所用的时区，结果中的时间也按此时区表示：IANA 时区名，如 America/Chicago。不写时使用运行时所在机器的当前时区。按上下文中的时间查找时，填写该时间所标注的时区' },
-				order: { type: 'string', enum: ['latest', 'oldest'], description: 'latest 先返回较新的，oldest 先返回较早的；默认 latest' },
-				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `最多返回的条数，默认 ${DEFAULT_LIMIT}，最大 ${MAX_LIMIT}；各条合计最多 2.5 万字，超出的条目不返回` },
-				max_chars_per_entry: { type: 'integer', minimum: 1, description: '每条正文最多返回的字符数，超出部分截去；不写时返回全文' },
-				images_only: { type: 'boolean', description: '为 true 时仅查找含图片的内容：带图片附件的消息和用户输入，以及带图片的工具结果' },
+				keywords: { type: 'array', items: { type: 'string' }, description: promptText().tools.searchHistory.keywords },
+				match: { type: 'string', enum: ['all', 'any'], description: promptText().tools.searchHistory.match },
+				conversation: { type: 'string', description: promptText().tools.searchHistory.conversation },
+				sender: { type: 'string', description: promptText().tools.searchHistory.sender },
+				start_time: { type: 'string', description: promptText().tools.searchHistory.startTime(TIME_FORMAT) },
+				end_time: { type: 'string', description: promptText().tools.searchHistory.endTime(TIME_FORMAT) },
+				timezone: { type: 'string', description: promptText().tools.searchHistory.timezone },
+				order: { type: 'string', enum: ['latest', 'oldest'], description: promptText().tools.searchHistory.order },
+				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: promptText().tools.searchHistory.limit(DEFAULT_LIMIT, MAX_LIMIT) },
+				max_chars_per_entry: { type: 'integer', minimum: 1, description: promptText().tools.searchHistory.maxChars },
+				images_only: { type: 'boolean', description: promptText().tools.searchHistory.imagesOnly },
 			},
 			additionalProperties: false,
 		},
@@ -96,11 +94,11 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 			const conversation = readConversation(args['conversation']);
 			const imagesOnly = readImagesOnly(args['images_only']);
 			const sender = args['sender'];
-			if (sender !== undefined && typeof sender !== 'string') throw invalid('sender 必须是成员 ID');
+			if (sender !== undefined && typeof sender !== 'string') throw invalid(promptText().tools.searchHistory.errorSender);
 			const timeZone = readTimeZone(args['timezone']);
 			const startTime = readTime(args, 'start_time', false, timeZone);
 			const endTime = readTime(args, 'end_time', true, timeZone);
-			if (startTime !== undefined && endTime !== undefined && startTime > endTime) throw invalid('start_time 不能晚于 end_time');
+			if (startTime !== undefined && endTime !== undefined && startTime > endTime) throw invalid(promptText().tools.searchHistory.errorTimeOrder);
 
 			const viewer = context.memberId;
 			const lowered = keywords.map(keyword => keyword.toLowerCase());
@@ -186,13 +184,14 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 			};
 		},
 		format(result) {
-			if (result.total === 0) return '未找到匹配的历史记录。本工具只查找你已看不到原文的早期内容（已被摘要代替或删除的内容），你现在仍能看到原文的内容不会被查找。';
-			const zone = `时区为 ${result.timeZone}${result.offset ? `（${result.offset}）` : ''}`;
-			const header = result.total > result.entries.length ? `共找到 ${result.total} 条，显示前 ${result.entries.length} 条，${zone}：` : `找到 ${result.total} 条，${zone}：`;
+			if (result.total === 0) return promptText().tools.searchHistory.empty;
+			const t = promptText().tools.searchHistory;
+			const zone = t.zone(result.timeZone, result.offset);
+			const header = result.total > result.entries.length ? t.headerAll(result.total, result.entries.length, zone) : t.headerSome(result.total, zone);
 			const note = result.omitted > 0
-				? [`（另有 ${result.omitted} 条因合计超过 2.5 万字未返回；可缩小查找范围、减少 limit，或设置 max_chars_per_entry 只返回每条的开头）`]
+				? [t.omittedNote(result.omitted)]
 				: [];
-			return [header, ...result.entries.map(entry => `[${entry.time}] ${entry.text}`), ...note].join('\n\n');
+			return [header, ...result.entries.map(entry => t.entry(entry.time, entry.text)), ...note].join('\n\n');
 		},
 	};
 }
@@ -242,18 +241,18 @@ function renderMessage(describer: Describer, viewer: string, message: IMessage, 
 /** 找到的时间线内容写给成员看的样子：body 是要返回的正文（可能已截断）。 */
 function renderItem(describer: Describer, item: TimelineItem, body: string): string {
 	switch (item.kind) {
-		case 'model_output': return item.output.type === 'message' ? `你直接输出的内容：\n${body}` : `你调用了工具：\n${body}`;
-		case 'tool_result': return `工具 ${item.result.name} 的结果${item.result.isError ? '（出错）' : ''}：\n${body}`;
+		case 'model_output': return item.output.type === 'message' ? promptText().tools.searchHistory.modelMessage(body) : promptText().tools.searchHistory.modelToolCall(body);
+		case 'tool_result': return promptText().tools.searchHistory.toolResult(item.result.name, item.result.isError, body);
 		case 'user_input': return describer.userInput({ ...item.input, text: body });
 		case 'external_event': return describer.externalEvent({ source: item.external.source, meta: {}, text: body });
 		case 'task_result': return describer.taskResult({ ...item.task, output: body });
-		default: throw new Error(`无法查找的内容：${item.kind}`);
+		default: throw new Error(promptText().tools.searchHistory.errorUnsearchable(item.kind));
 	}
 }
 
 function readTimeZone(value: unknown): string {
 	if (value === undefined || value === null) return systemTimeZone();
-	if (typeof value !== 'string' || !isTimeZone(value)) throw invalid(`无法识别的时区「${String(value)}」，须为 IANA 时区名，如 America/Chicago`);
+	if (typeof value !== 'string' || !isTimeZone(value)) throw invalid(promptText().tools.searchHistory.errorTimeZone(String(value)));
 	return value;
 }
 
@@ -261,7 +260,7 @@ function readTime(args: Record<string, unknown>, key: string, end: boolean, time
 	const value = args[key];
 	if (value === undefined || value === null) return undefined;
 	const time = typeof value === 'string' ? timeBoundary(value, end, timeZone) : undefined;
-	if (time === undefined) throw invalid(`${key} 的格式为 ${TIME_FORMAT}，可省略秒或时刻，如 2026-11-01 10:02 或 2026-11-01`);
+	if (time === undefined) throw invalid(promptText().tools.searchHistory.errorTimeFormat(key, TIME_FORMAT));
 	return time;
 }
 
@@ -283,35 +282,35 @@ export function timeBoundary(text: string, end: boolean, timeZone: string): numb
 
 function readKeywords(value: unknown): string[] {
 	if (value === undefined || value === null) return [];
-	if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw invalid('keywords 必须是字符串数组');
+	if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw invalid(promptText().tools.searchHistory.errorKeywords);
 	const keywords = value.filter(keyword => keyword.trim());
-	if (keywords.length > MAX_KEYWORDS) throw invalid(`keywords 最多 ${MAX_KEYWORDS} 个`);
-	if (keywords.some(keyword => keyword.length > MAX_KEYWORD_LENGTH)) throw invalid(`每个关键词最多 ${MAX_KEYWORD_LENGTH} 个字符`);
+	if (keywords.length > MAX_KEYWORDS) throw invalid(promptText().tools.searchHistory.errorKeywordsMax(MAX_KEYWORDS));
+	if (keywords.some(keyword => keyword.length > MAX_KEYWORD_LENGTH)) throw invalid(promptText().tools.searchHistory.errorKeywordLength(MAX_KEYWORD_LENGTH));
 	return keywords;
 }
 
 function readEnum<T extends string>(args: Record<string, unknown>, key: string, values: readonly T[], fallback: T): T {
 	const value = args[key];
 	if (value === undefined || value === null) return fallback;
-	if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) throw invalid(`${key} 只能为 ${values.join(' 或 ')}`);
+	if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) throw invalid(promptText().tools.searchHistory.errorEnum(key, values.join(promptText().tools.searchHistory.valueSeparator)));
 	return value as T;
 }
 
 function readLimit(value: unknown): number {
 	if (value === undefined || value === null) return DEFAULT_LIMIT;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_LIMIT) throw invalid(`limit 必须是 1 到 ${MAX_LIMIT} 的整数`);
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_LIMIT) throw invalid(promptText().tools.searchHistory.errorLimit(MAX_LIMIT));
 	return value;
 }
 
 function readImagesOnly(value: unknown): boolean {
 	if (value === undefined || value === null) return false;
-	if (typeof value !== 'boolean') throw invalid('images_only 必须是布尔值');
+	if (typeof value !== 'boolean') throw invalid(promptText().tools.searchHistory.errorImagesOnly);
 	return value;
 }
 
 function readMaxChars(value: unknown): number | undefined {
 	if (value === undefined || value === null) return undefined;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid('max_chars_per_entry 必须是正整数');
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid(promptText().tools.searchHistory.errorMaxChars);
 	return value;
 }
 
@@ -320,5 +319,5 @@ function readConversation(value: unknown): ConversationTarget | undefined {
 }
 
 function truncate(text: string, chars: number): string {
-	return text.length > chars ? `${text.slice(0, chars)}……（已截断，共 ${text.length} 字）` : text;
+	return text.length > chars ? promptText().tools.searchHistory.truncated(text.slice(0, chars), text.length) : text;
 }

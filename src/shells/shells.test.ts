@@ -1,3 +1,4 @@
+import { pinChineseLanguage } from '../testing.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,8 @@ import { test } from 'node:test';
 import { LoginShells } from '../tools/command/loginShell.ts';
 import { formatCommand, runCommand } from '../tools/command/shell.ts';
 import { ShellLocator, type IShell } from './shells.ts';
+
+pinChineseLanguage();
 
 test('Windows 上优先系统的 Git Bash，跳过 WSL 的 bash.exe；没有时依次用 PortableGit、pwsh、Windows PowerShell', () => {
 	const detect = (files: readonly string[], path: string, portable?: string) => {

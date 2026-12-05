@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
+import { addAi, chinesePrompts, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { toolSummary } from '../tools/tools.ts';
 
@@ -318,7 +318,7 @@ test('运行时重启后上下文不变：开头一样，之前的输入原样�
 	let now = Date.UTC(2026, 10, 5, 20, 0);
 	const directory = temporaryDirectory(t);
 	const open = (model: FakeModel) => new Runtime(join(directory, 'runtime.sqlite'), {
-		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, models: testModels(), modelClient: model, now: () => now,
+		dataDirectory: directory, ...runtimeDirectories(chinesePrompts(directory)), portableGitDirectory: null, models: testModels(), modelClient: model, now: () => now,
 	});
 	const before = new FakeModel();
 	before.script = () => [say('好')];

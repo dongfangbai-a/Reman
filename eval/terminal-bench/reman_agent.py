@@ -30,6 +30,7 @@ NODE = "/opt/reman/node/bin/node"
 APP_DIR = "/opt/reman/app"
 DATA_DIR = "/opt/reman/data"
 PROBE = "/opt/reman/probe.mjs"
+NETCHECK = "/opt/reman/netcheck.mjs"
 INSTRUCTION = "/opt/reman/instruction.txt"
 LOG = "/opt/reman/runtime.log"
 PORT = "6100"
@@ -39,6 +40,14 @@ TOOLS = [
     "shell", "files", "terminal", "view_image", "read_pdf",
     "search_history", "manage_reminders", "run_tool_script",
 ]
+
+
+def tools_list() -> list[str]:
+    """REMAN_EVAL_TOOLS 给了就用它（逗号分隔，可带 custom:<文件夹名>），否则用上面那份默认。"""
+    value = os.environ.get("REMAN_EVAL_TOOLS", "").strip()
+    if not value:
+        return list(TOOLS)
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 # 一次长轮询最多等多久：到了还没停下来就再来一次。
 WAIT_TIMEOUT_SEC = 60.0
@@ -89,42 +98,56 @@ class RemanRuntimeAgent(BaseAgent):
     # ---------------------------------------------------------------- 环境准备
 
     def _bundle(self) -> Path:
-        path = Path(__file__).resolve().parent / "build" / "reman-bundle.tar.gz"
+        # 包在 eval/.cache/build（bundle.mjs 的产物目录，.gitignore 忽略那里）；REMAN_EVAL_BUNDLE 可指定别的。
+        override = os.environ.get("REMAN_EVAL_BUNDLE", "").strip()
+        path = Path(override) if override else Path(__file__).resolve().parents[1] / ".cache" / "build" / "reman-bundle.tar.gz"
         if not path.is_file():
-            raise FileNotFoundError(f"没有打包好的运行时：{path}，先跑 node eval/bundle.mjs")
+            raise FileNotFoundError(f"没有打包好的运行时：{path}，先跑 node eval/terminal-bench/bundle.mjs")
         return path
 
     def _models_json(self) -> str:
         api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("REMAN_EVAL_API_KEY")
+        # 输出上限留空或写 none 时不写这个字段，运行时就不发 max_output_tokens（交给模型自己定）。
+        output_limit = os.environ.get("REMAN_EVAL_MAX_OUTPUT_TOKENS", "").strip()
+        output_limit = "" if output_limit.lower() in ("", "none", "0") else output_limit
         if not api_key:
             raise RuntimeError("要设 DEEPSEEK_API_KEY（运行时请求模型用）")
-        return json.dumps(
+        providers = [
             {
-                "defaultModel": {"provider": self._provider, "model": self._model},
-                "providers": [
+                "id": self._provider,
+                "name": os.environ.get("REMAN_EVAL_PROVIDER_NAME") or self._provider,
+                "baseUrl": os.environ.get("REMAN_EVAL_BASE_URL", "https://api.deepseek.com"),
+                "apiKey": api_key,
+                "models": [
                     {
-                        "id": self._provider,
-                        "name": "DeepSeek",
-                        "baseUrl": os.environ.get("REMAN_EVAL_BASE_URL", "https://api.deepseek.com"),
-                        "apiKey": api_key,
-                        "models": [
-                            {
-                                "model": self._model,
-                                "displayName": self._model,
-                                # 这个值决定什么时候压缩上下文（运行时的触发点是窗口的 0.7）。
-                                "contextWindow": int(
-                                    os.environ.get("REMAN_EVAL_CONTEXT_WINDOW") or 1_000_000
-                                ),
-                                # 一次回复最多多少 token：模型单次能想 384K，不设上限时一份输出就能把窗口撑爆。
-                                "maxOutputTokens": int(
-                                    os.environ.get("REMAN_EVAL_MAX_OUTPUT_TOKENS") or 32_768
-                                ),
-                                "vision": True,
-                            }
-                        ],
+                        "model": self._model,
+                        "displayName": self._model,
+                        # 这个值决定什么时候压缩上下文（运行时的触发点是窗口的 0.7）。
+                        "contextWindow": int(
+                            os.environ.get("REMAN_EVAL_CONTEXT_WINDOW") or 1_000_000
+                        ),
+                        # 一次回复最多多少 token：模型单次能想 384K，不设上限时一份输出就能把窗口撑爆。
+                        # 要完全不限就留空 / 写 none（上面已归一成空串），字段整个不出现。
+                        **({"maxOutputTokens": int(output_limit)} if output_limit else {}),
+                        "vision": True,
                     }
                 ],
-            },
+            }
+        ]
+        # 另加一个供应商给 web 自定义工具的搜索用：有的网关（magpie）只代理模型接口，没有 /v1/tools/search。
+        search_provider = os.environ.get("REMAN_EVAL_SEARCH_PROVIDER", "").strip()
+        if search_provider:
+            providers.append(
+                {
+                    "id": search_provider,
+                    "name": os.environ.get("REMAN_EVAL_SEARCH_NAME") or search_provider,
+                    "baseUrl": os.environ.get("REMAN_EVAL_SEARCH_BASE_URL", "https://api.deepseek.com"),
+                    "apiKey": os.environ.get("REMAN_EVAL_SEARCH_API_KEY") or api_key,
+                    "models": [],
+                }
+            )
+        return json.dumps(
+            {"defaultModel": {"provider": self._provider, "model": self._model}, "providers": providers},
             ensure_ascii=False,
             indent="\t",
         )
@@ -174,11 +197,29 @@ class RemanRuntimeAgent(BaseAgent):
 
         probe_local = Path(__file__).resolve().parent / "container" / "probe.mjs"
         await environment.upload_file(probe_local, PROBE)
+        netcheck_local = Path(__file__).resolve().parent / "container" / "netcheck.mjs"
+        await environment.upload_file(netcheck_local, NETCHECK)
 
         with tempfile.TemporaryDirectory(prefix="reman-eval-") as temp_dir:
             models = Path(temp_dir) / "models.json"
             models.write_text(self._models_json(), encoding="utf-8")
             await environment.upload_file(models, f"{DATA_DIR}/models.json")
+            # web 自定义工具的配置：service 指向搜索供应商（供应商本身写在 models.json 里）。
+            web_service = os.environ.get("REMAN_EVAL_WEB_SERVICE", "").strip()
+            if web_service:
+                custom_tools = Path(temp_dir) / "custom-tools.json"
+                custom_tools.write_text(
+                    json.dumps({"web": {"values": {"service": web_service}}}, ensure_ascii=False, indent="\t"),
+                    encoding="utf-8",
+                )
+                await environment.upload_file(custom_tools, f"{DATA_DIR}/custom-tools.json")
+            # 提示词语言：写进数据目录的 prompt.json，运行时启动时读它（不写时运行时用默认的英文）。
+            prompt_language = os.environ.get("REMAN_EVAL_PROMPT_LANG", "").strip()
+            if prompt_language:
+                prompt_file = Path(temp_dir) / "prompt.json"
+                prompt_file.write_text(json.dumps({"language": prompt_language}, indent="\t") + "\n", encoding="utf-8")
+                await environment.upload_file(prompt_file, f"{DATA_DIR}/prompt.json")
+                self._log(f"提示词语言：{prompt_language}")
             mcp_json = self._mcp_json()
             if mcp_json:
                 mcp_file = Path(temp_dir) / "mcp.json"
@@ -189,7 +230,14 @@ class RemanRuntimeAgent(BaseAgent):
         fix = await environment.exec(
             command=(
                 f"chmod 600 {DATA_DIR}/models.json\n"
-                + (f"chown {agent_user} {DATA_DIR}/models.json {PROBE}\n" if agent_user else "")
+                + (f"chmod 600 {DATA_DIR}/custom-tools.json\n" if os.environ.get("REMAN_EVAL_WEB_SERVICE", "").strip() else "")
+                + (
+                    f"chown {agent_user} {DATA_DIR}/models.json"
+                    + (f" {DATA_DIR}/custom-tools.json" if os.environ.get("REMAN_EVAL_WEB_SERVICE", "").strip() else "")
+                    + f" {PROBE}\n"
+                    if agent_user
+                    else ""
+                )
                 + f"{NODE} --version\n"
             ),
             timeout_sec=60,
@@ -266,8 +314,13 @@ class RemanRuntimeAgent(BaseAgent):
             user=agent_user,
         )
         await self._wait_ready(environment)
+        # 出网检查：只应有模型网关通、外部网站不通（任务容器开了 allowlist）。
+        check = await environment.exec(
+            command=f"{NODE} {NETCHECK} 2>&1 | head -6", timeout_sec=90, user=agent_user or "root",
+        )
+        self._log(f"出网检查：{(check.stdout or check.stderr or '').strip()[:300]}")
 
-        tools_json = json.dumps([*TOOLS, *(f"mcp:{server.name}" for server in self.mcp_servers)])
+        tools_json = json.dumps([*tools_list(), *(f"mcp:{server.name}" for server in self.mcp_servers)])
         workdir = self._working_directory(environment)
         init = await self._probe(
             environment, "init", self._provider, self._model, tools_json, workdir, self._reasoning, timeout_sec=120,
@@ -323,6 +376,19 @@ class RemanRuntimeAgent(BaseAgent):
         # 任务的工作目录一般是 /app；没有就用根目录。
         return "/app" if getattr(environment, "task_env_config", None) is None or True else "/"
 
+    async def _approve_pending(self, environment: BaseEnvironment) -> int:
+        """无人值守：把待审批的调用自动放行，返回放行了几条。
+
+        scope 先要 run（本次运行里同一工具的调用一起放行），改运行时数据的调用只接受 once，probe 会退回 once 再试。
+        审批接口本身出错不中断这一场：下一轮还会再试。
+        """
+        try:
+            result = await self._probe(environment, "approve", "run", timeout_sec=60)
+        except Exception as error:  # noqa: BLE001 - 探不通就当这一轮没审批可放
+            self._log(f"自动放行审批时出错（继续等）：{str(error)[:200]}")
+            return 0
+        return len(result.get("approved") or [])
+
     async def _wait_done(self, environment: BaseEnvironment, ai_id: str, started: float) -> tuple[str, int]:
         """等成员真的停下来。
 
@@ -339,6 +405,10 @@ class RemanRuntimeAgent(BaseAgent):
             if remaining <= 0:
                 return "timeout", polls
             polls += 1
+            # 无人值守：有的动作即使在 allow 策略下也要审批（受保护的改动等），这里一律放行。
+            approved = await self._approve_pending(environment)
+            if approved:
+                self._log(f"自动放行了 {approved} 个待审批的调用")
             # 最后一段别超时：剩下的时间不到一次长轮询就按剩下的等，超时才好按「没做出来」收尾。
             wait_sec = min(WAIT_TIMEOUT_SEC, remaining)
             try:
@@ -389,7 +459,10 @@ class RemanRuntimeAgent(BaseAgent):
             if work.get("settled"):
                 self._log(f"停下了：静默 {work.get('quietMs')} 毫秒")
                 return "idle", polls
-            # 返回了但还在忙（长轮询到点）：接着等。
+            # 返回了但还在忙（长轮询到点）：接着等。等之前再放行一次，免得卡在审批上等满一个超时。
+            approved = await self._approve_pending(environment)
+            if approved:
+                self._log(f"自动放行了 {approved} 个待审批的调用")
 
     async def _stop(self, environment: BaseEnvironment, agent_user: str | None) -> None:
         await environment.exec(

@@ -5,6 +5,7 @@ import {
 	errorText, NAVIGATION_TIMEOUT_MS, VIEWPORT, type Browsers, type BrowserSession, type IBrowserRecord,
 } from '../../browsers/browsers.ts';
 import { RuntimeError, invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import { clipMiddle } from '../../common/text.ts';
 import { formatDuration } from '../../common/time.ts';
 import type { IToolImage, Resources } from '../../resources/resources.ts';
@@ -36,14 +37,10 @@ const HEIGHT_RANGE = [200, 2160] as const;
 const SETTLE_MS = 500;
 const SETTLE_LOAD_MS = 5_000;
 
-const DESCRIPTION = `操作你自己的浏览器：打开网页、读取页面、点击、输入、截图、查看页面日志。用于验证网页、查找资料。浏览器没有窗口，用户无法看到。
-- 点击、输入、打开等会改变页面的操作完成后，直接返回新的页面内容，无需再调用 snapshot。
-- 有 run_tool_script 时，无需根据中间页面做判断的连续操作（如按读取到的编号填写表单后提交、逐个打开多个页面检查报错），可写在 run_tool_script 的脚本中一次完成：中间的页面内容保留在脚本中，只输出所需的结果。
-- 页面弹出的提示框会自动确认；页面打开的新标签页会自动切换过去。
-- 登录状态会保存，下次打开时仍然有效。遇到需要输入密码、验证码，或需要用户本人确认的页面时，不要猜测，也不要让用户把密码发给你，应停止操作并告知用户。`;
+const DESCRIPTION = () => promptText().tools.browser.description;
 
 /** 只说明名字看不出来或者容易误解的动作，其他的用法见各自参数的说明。 */
-const ACTION_DESCRIPTION = 'snapshot 读取页面：返回整个页面的结构和文字，不限于可见部分，可操作的元素带有编号（如 [ref=e5]）；screenshot 截图；scroll 滚动：读取页面时一般不需要，仅在长列表只显示可见部分（滚动加载更多）、或需要截取滚动区域内的画面时使用；console 查看上次查看之后的控制台输出、页面报错和失败的请求；close 关闭整个浏览器';
+const ACTION_DESCRIPTION = () => promptText().tools.browser.actionDescription;
 
 /** 一次操作后的页面：当前标签页、地址、标题，以及这次操作要返回的内容。 */
 export interface IBrowserPage {
@@ -80,32 +77,33 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 		} catch {
 			return undefined;
 		}
-		return await protection.isProtected(path) ? `不能打开运行时数据目录中的文件：${path}` : undefined;
+		return await protection.isProtected(path) ? promptText().tools.browser.protectedPath(path) : undefined;
 	};
+	const t = promptText().tools.browser;
 	return {
 		name: 'browser',
 		label: '使用浏览器',
-		description: DESCRIPTION,
+		description: DESCRIPTION(),
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ACTIONS, description: ACTION_DESCRIPTION },
-				url: { type: 'string', description: 'open：要打开的网址' },
-				new_tab: { type: 'boolean', description: 'open：为 true 时在新标签页打开' },
-				ref: { type: 'string', description: '元素编号，如 e5，仅对最近一次读取的页面有效。click、type、select、hover 必须提供，press、screenshot 可选' },
-				element: { type: 'string', description: '要操作的元素，向用户展示的简短说明，如「登录按钮」' },
-				text: { type: 'string', description: 'type：要输入的文字，替换原有内容；wait：要等待出现的文字' },
-				submit: { type: 'boolean', description: 'type：为 true 时输入后按回车' },
-				key: { type: 'string', description: 'press：按键，如 Enter、Escape、ArrowDown、Control+A' },
-				values: { type: 'array', items: { type: 'string' }, description: 'select：要选择的选项（选项的文字或值）' },
-				direction: { type: 'string', enum: DIRECTIONS, description: 'scroll：滚动方向' },
-				amount: { type: 'number', exclusiveMinimum: 0, maximum: MAX_SCROLL_SCREENS, description: `scroll：滚动的屏数，默认 1，最多 ${MAX_SCROLL_SCREENS}；提供 ref 时滚动该元素所在的滚动区域，否则滚动页面中央所在的区域` },
-				width: { type: 'integer', minimum: WIDTH_RANGE[0], maximum: WIDTH_RANGE[1], description: `resize：页面宽度，${WIDTH_RANGE[0]}–${WIDTH_RANGE[1]}，默认 ${VIEWPORT.width}` },
-				height: { type: 'integer', minimum: HEIGHT_RANGE[0], maximum: HEIGHT_RANGE[1], description: `resize：页面高度，${HEIGHT_RANGE[0]}–${HEIGHT_RANGE[1]}，默认 ${VIEWPORT.height}` },
-				full_page: { type: 'boolean', description: 'screenshot：为 true 时截整个页面' },
-				tab: { type: 'integer', minimum: 1, description: 'switch_tab、close_tab：标签页序号，从 1 开始；close_tab 不提供时关闭当前标签页' },
-				script: { type: 'string', description: 'evaluate：JavaScript 表达式，如 document.title；多句时写成 (() => { ... })()；返回值须能转换为 JSON' },
-				seconds: { type: 'number', exclusiveMinimum: 0, maximum: MAX_WAIT_SECONDS, description: `wait：等待的秒数，最多 ${MAX_WAIT_SECONDS}；提供 text 时为最长等待时间，默认 ${DEFAULT_WAIT_SECONDS}` },
+				action: { type: 'string', enum: ACTIONS, description: ACTION_DESCRIPTION() },
+				url: { type: 'string', description: t.url },
+				new_tab: { type: 'boolean', description: t.newTab },
+				ref: { type: 'string', description: t.ref },
+				element: { type: 'string', description: t.element },
+				text: { type: 'string', description: t.text },
+				submit: { type: 'boolean', description: t.submit },
+				key: { type: 'string', description: t.key },
+				values: { type: 'array', items: { type: 'string' }, description: t.values },
+				direction: { type: 'string', enum: DIRECTIONS, description: t.direction },
+				amount: { type: 'number', exclusiveMinimum: 0, maximum: MAX_SCROLL_SCREENS, description: t.amount(MAX_SCROLL_SCREENS) },
+				width: { type: 'integer', minimum: WIDTH_RANGE[0], maximum: WIDTH_RANGE[1], description: t.width(WIDTH_RANGE[0], WIDTH_RANGE[1], VIEWPORT.width) },
+				height: { type: 'integer', minimum: HEIGHT_RANGE[0], maximum: HEIGHT_RANGE[1], description: t.height(HEIGHT_RANGE[0], HEIGHT_RANGE[1], VIEWPORT.height) },
+				full_page: { type: 'boolean', description: t.fullPage },
+				tab: { type: 'integer', minimum: 1, description: t.tab },
+				script: { type: 'string', description: t.script },
+				seconds: { type: 'number', exclusiveMinimum: 0, maximum: MAX_WAIT_SECONDS, description: t.seconds(MAX_WAIT_SECONDS, DEFAULT_WAIT_SECONDS) },
 			},
 			required: ['action'],
 			additionalProperties: false,
@@ -121,7 +119,8 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 			// 要做什么网页端按参数显示；成员给的元素说明可能和页面上的不一样，所以页面上实际的元素写在原因里。
 			const ref = typeof args['ref'] === 'string' ? args['ref'] : undefined;
 			const element = ref && await browsers.describeElement(context.memberId, ref);
-			return element ? [`其他网站：${url}`, `元素：${element}`] : `其他网站：${url}`;
+			const b = promptText().tools.browser;
+		return element ? [b.approvalSite(url), b.approvalElement(element)] : b.approvalSite(url);
 		},
 		// 要打开的网址不能打开时直接报错，不用审批，也不开浏览器。
 		refuseReason: async (_, args) => parseAction(args) === 'open' ? await forbidden(normalizeUrl(requiredString(args, 'url'))) : undefined,
@@ -148,11 +147,11 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 				const reason = await forbidden(normalizeUrl(requiredString(args, 'url')));
 				if (reason !== undefined) throw invalid(reason);
 			}
-			if (action === 'close') return await browsers.close(memberId) ? '已关闭浏览器' : '浏览器未打开';
+			if (action === 'close') return await browsers.close(memberId) ? promptText().tools.browser.closed : promptText().tools.browser.notOpen;
 			if (action === 'restore') {
-				if (browsers.isOpen(memberId)) throw invalid('浏览器已打开，无需恢复');
+				if (browsers.isOpen(memberId)) throw invalid(promptText().tools.browser.errorAlreadyOpen);
 				const record = browsers.lastTabs(memberId);
-				if (!record) throw invalid('没有可恢复的标签页');
+				if (!record) throw invalid(promptText().tools.browser.errorNoTab);
 				return run(session => restore(session, record, forbidden));
 			}
 			if (action !== 'open' && !browsers.isOpen(memberId)) throw invalid(closedText(browsers.lastTabs(memberId), browsers.idleCloseMs));
@@ -160,14 +159,15 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
-			const lines = [result.tabCount === 0 ? '[没有已打开的标签页]' : `[标签页 ${result.tab}/${result.tabCount}] ${result.title || '（无标题）'} — ${result.url}`];
+			const b = promptText().tools.browser;
+			const lines = [result.tabCount === 0 ? b.noTabs : b.tabLine(result.tab, result.tabCount, result.title || b.untitled, result.url)];
 			lines.push(...result.notes ?? []);
 			if (result.tabs) lines.push(...tabLines(result.tabs, result.tab));
-			if (result.logs) lines.push(result.logs.length > 0 ? result.logs.join('\n') : '（无新日志）');
-			if ('result' in result) lines.push(`返回值：${resultText(result.result)}`);
-			if (result.image) lines.push(`截图 1，文件位于 ${result.image.path}`);
-			if (result.snapshot !== undefined) lines.push(result.snapshot || '（页面为空）');
-			if (result.newErrors > 0 && !result.logs) lines.push(`页面有 ${result.newErrors} 条新的报错，可用 console 查看`);
+			if (result.logs) lines.push(result.logs.length > 0 ? result.logs.join('\n') : b.noLogs);
+			if ('result' in result) lines.push(b.returnValue(resultText(result.result)));
+			if (result.image) lines.push(b.imageLine(result.image.path));
+			if (result.snapshot !== undefined) lines.push(result.snapshot || b.emptyPage);
+			if (result.newErrors > 0 && !result.logs) lines.push(b.newErrors(result.newErrors));
 			return { text: lines.join('\n'), images: result.image ? [result.image] : [] };
 		},
 	};

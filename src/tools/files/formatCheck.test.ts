@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { temporaryDirectory } from '../../testing.ts';
+import { pinChineseLanguage, temporaryDirectory } from '../../testing.ts';
 import { DataProtection } from '../protection.ts';
 import type { IToolContext } from '../tools.ts';
 import { createFileTools } from './fileTools.ts';
 import { formatWarning } from './formatCheck.ts';
+
+pinChineseLanguage();
 
 /** 反斜杠单独取：测试里要写的正是「一个反斜杠」，直接写会跟源码转义混在一起。 */
 const BACKSLASH = String.fromCharCode(92);

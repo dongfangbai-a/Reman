@@ -1,4 +1,5 @@
 import { invalid } from '../../common/errors.ts';
+import { promptText } from '../../prompts/index.ts';
 import type { Members } from '../../members/members.ts';
 import { MAX_ATTACHMENTS, type Attachments } from '../../messages/attachments.ts';
 import type { ConversationTarget, Messages } from '../../messages/messages.ts';
@@ -11,21 +12,21 @@ export function createSendMessageTool(messages: Messages, attachments: Attachmen
 	return {
 		name: 'send_message',
 		label: '发送消息',
-		description: '向一名成员发送私聊消息，或在群聊中发送消息。',
+		description: promptText().tools.sendMessage.description,
 		parameters: {
 			type: 'object',
 			properties: {
-				target: { type: 'string', description: '私聊对象的成员 ID（M_ 开头），或群聊 ID（G_ 开头）' },
-				text: { type: 'string', description: '消息内容；带有附件时可以为空' },
+				target: { type: 'string', description: promptText().tools.sendMessage.target },
+				text: { type: 'string', description: promptText().tools.sendMessage.text },
 				mentions: {
 					type: 'array',
 					items: { type: 'string' },
-					description: '仅用于群聊：要点名的成员 ID；写 ["all"] 表示点名所有人。正文中写名字不算点名；未被点名且未关注该群的成员不会收到提醒',
+					description: promptText().tools.sendMessage.mentions,
 				},
 				attachments: {
 					type: 'array',
 					items: { type: 'string' },
-					description: `作为附件发送的文件路径，相对路径以工作目录为基准；最多 ${MAX_ATTACHMENTS} 个`,
+					description: promptText().tools.sendMessage.attachments(MAX_ATTACHMENTS),
 				},
 			},
 			required: ['target', 'text'],
@@ -35,24 +36,25 @@ export function createSendMessageTool(messages: Messages, attachments: Attachmen
 		protectedReasons: (context, args) => protection.readReasons(attachmentPaths(context.workingDirectory, args['attachments'])),
 		execute(context, args) {
 			const { target, text, mentions } = args;
-			if (typeof target !== 'string') throw invalid('缺少 target');
-			if (typeof text !== 'string') throw invalid('缺少 text');
+			if (typeof target !== 'string') throw invalid(promptText().tools.sendMessage.errorTarget);
+			if (typeof text !== 'string') throw invalid(promptText().tools.sendMessage.errorText);
 			if (mentions !== undefined && (!Array.isArray(mentions) || !mentions.every(item => typeof item === 'string'))) {
-				throw invalid('mentions 必须是字符串数组');
+				throw invalid(promptText().tools.sendMessage.errorMentions);
 			}
 			const paths = attachmentPaths(context.workingDirectory, args['attachments']);
 			const mentionList = (mentions ?? []) as string[];
 			const conversation = parseTarget(target, 'target');
 			const attachmentIds = paths.map(path => attachments.importFile(path).attachmentId);
 			const message = messages.send(context.memberId, conversation, text, mentionList.includes('all') ? 'all' : mentionList, attachmentIds, null, context.call?.itemId ?? null);
-			const withAttachments = attachmentIds.length > 0 ? `，附件 ${attachmentIds.length} 个` : '';
+			const withAttachments = attachmentIds.length > 0 ? promptText().tools.sendMessage.attachmentsSuffix(attachmentIds.length) : '';
 			// 发给谁在调用的参数里已经有了，不再写一遍。
-			if (conversation.kind === 'direct') return `已发送${withAttachments}`;
+			if (conversation.kind === 'direct') return promptText().tools.sendMessage.sent(withAttachments);
 			// 写明点名了谁（按模型给的顺序）：漏了点名时模型能从结果里看出来，自己补发。
-			const mentioned = message.mentionAll ? '点名了所有人'
-				: message.mentionedMemberIds.length > 0 ? `点名了${[...new Set(mentionList)].map(memberId => members.require(memberId).name).join('、')}`
-					: '未点名';
-			return `已发送${withAttachments}，${mentioned}`;
+			const t = promptText().tools.sendMessage;
+			const mentioned = message.mentionAll ? t.mentionedAll
+				: message.mentionedMemberIds.length > 0 ? t.mentioned([...new Set(mentionList)].map(memberId => members.require(memberId).name).join(t.nameSeparator))
+					: t.noneMentioned;
+			return t.sentWithMentions(withAttachments, mentioned);
 		},
 	};
 }
@@ -60,8 +62,8 @@ export function createSendMessageTool(messages: Messages, attachments: Attachmen
 /** 附件的绝对路径，相对路径从工作目录算起；参数不对时报错。 */
 function attachmentPaths(workingDirectory: string, value: unknown): string[] {
 	if (value === undefined) return [];
-	if (!Array.isArray(value) || !value.every(item => typeof item === 'string' && item.trim())) throw invalid('attachments 必须是文件路径数组');
-	if (value.length > MAX_ATTACHMENTS) throw invalid(`一条消息最多 ${MAX_ATTACHMENTS} 个附件`);
+	if (!Array.isArray(value) || !value.every(item => typeof item === 'string' && item.trim())) throw invalid(promptText().tools.sendMessage.errorAttachments);
+	if (value.length > MAX_ATTACHMENTS) throw invalid(promptText().tools.sendMessage.errorTooMany(MAX_ATTACHMENTS));
 	return value.map(path => resolveToolPath(workingDirectory, path as string));
 }
 
@@ -69,5 +71,5 @@ function attachmentPaths(workingDirectory: string, value: unknown): string[] {
 export function parseTarget(value: unknown, name: string): ConversationTarget {
 	if (typeof value === 'string' && value.startsWith('M_')) return { kind: 'direct', memberId: value };
 	if (typeof value === 'string' && value.startsWith('G_')) return { kind: 'group', groupId: value };
-	throw invalid(`${name} 必须是成员 ID（M_ 开头）或群聊 ID（G_ 开头）`);
+	throw invalid(promptText().tools.sendMessage.errorTargetId(name));
 }

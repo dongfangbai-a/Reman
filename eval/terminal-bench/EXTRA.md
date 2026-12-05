@@ -135,7 +135,7 @@ docker 里已经关掉了省电模式（Docker Desktop 的 Resource saver，会�
 
 - **这次反过来**：不固定窗口，**固定阈值**——三家都在 35 万左右压缩，窗口按各家的公式倒推出来（见下表）。
 
-依据：`jobs/reman-1112-1808/embedding-drift-monitor__vFHMzMH/artifacts/logs/artifacts/reman-data/models.json`
+依据：`eval/evidence/terminal-bench/reman-1112-1808/embedding-drift-monitor__vFHMzMH/artifacts/logs/artifacts/reman-data/models.json`
 里只有 `contextWindow: 524288`、没有 `maxOutputTokens`（`src/models/client.ts` 里没配就不传这个字段）；
 cc 那几场的 `claude-code.txt` 里是 `maxOutputTokens: 32000`。
 

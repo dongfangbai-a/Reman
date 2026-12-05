@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, realPath } from '../testing.ts';
+import { addAi, chinesePrompts, realPath } from '../testing.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { DEFAULT_MAX_TERMINALS } from './limits.ts';
 
@@ -16,7 +16,7 @@ function setup(t: TestContext, limits?: { maxAiTerminals: number }) {
 	const directory = mkdtempSync(join(tmpdir(), 'reman-runtime-terminal-'));
 	const terminalSettingsPath = join(directory, 'terminals.json');
 	if (limits) writeFileSync(terminalSettingsPath, `${JSON.stringify(limits)}\n`);
-	const runtime = new Runtime(':memory:', { ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath });
+	const runtime = new Runtime(':memory:', { dataDirectory: chinesePrompts(directory), ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath });
 	t.after(async () => {
 		await runtime.close();
 		await removeDirectory(directory);

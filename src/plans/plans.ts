@@ -1,4 +1,5 @@
 import { invalid } from '../common/errors.ts';
+import { promptText } from '../prompts/index.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import type { Timeline } from '../timeline/timeline.ts';
@@ -23,26 +24,27 @@ export const MAX_PLAN_ITEMS = 20;
 export const MAX_PLAN_ITEM_LENGTH = 60;
 
 /** 计划说明的开头：压缩后放回上下文时，下面接着计划原样的 JSON，和成员调用 update_plan 时写的一样。 */
-export const PLAN_NOTE_HEAD = '上下文已整理。以下是你用 update_plan 写下的当前计划：';
+export const planNoteHead = () => promptText().tools.plans.noteHead;
 
 /** 计划说明在上下文里的文字，不含编号。 */
 export function planNoteText(items: readonly IPlanItem[]): string {
-	return `${PLAN_NOTE_HEAD}\n${JSON.stringify({ items })}`;
+	return `${planNoteHead()}\n${JSON.stringify({ items })}`;
 }
 
 /** 检查 update_plan 的 items 参数，返回去掉首尾空白后的事项。不合要求时报错，写明是第几项。 */
 export function readPlanItems(value: unknown): IPlanItem[] {
-	if (!Array.isArray(value)) throw invalid('items 必须是数组');
-	if (value.length > MAX_PLAN_ITEMS) throw invalid(`计划最多 ${MAX_PLAN_ITEMS} 项，本次有 ${value.length} 项`);
+	const t = promptText().tools.plans;
+	if (!Array.isArray(value)) throw invalid(t.itemsNotArray);
+	if (value.length > MAX_PLAN_ITEMS) throw invalid(t.tooMany(MAX_PLAN_ITEMS, value.length));
 	return value.map((item: unknown, index) => {
-		const position = `第 ${index + 1} 项`;
-		if (typeof item !== 'object' || item === null || Array.isArray(item)) throw invalid(`${position}必须是包含 text 和 status 的对象`);
+		const position = t.position(index + 1);
+		if (typeof item !== 'object' || item === null || Array.isArray(item)) throw invalid(t.itemObject(position));
 		const { text, status } = item as Record<string, unknown>;
-		if (typeof text !== 'string') throw invalid(`${position}的 text 必须是字符串`);
+		if (typeof text !== 'string') throw invalid(t.textNotString(position));
 		const trimmed = text.trim();
-		if (!trimmed) throw invalid(`${position}的 text 不能为空`);
-		if (trimmed.length > MAX_PLAN_ITEM_LENGTH) throw invalid(`${position}有 ${trimmed.length} 字，每项最多 ${MAX_PLAN_ITEM_LENGTH} 字`);
-		if (!PLAN_STATUSES.includes(status as PlanStatus)) throw invalid(`${position}的 status 只能是 ${PLAN_STATUSES.join('、')}`);
+		if (!trimmed) throw invalid(t.textEmpty(position));
+		if (trimmed.length > MAX_PLAN_ITEM_LENGTH) throw invalid(t.textTooLong(position, trimmed.length, MAX_PLAN_ITEM_LENGTH));
+		if (!PLAN_STATUSES.includes(status as PlanStatus)) throw invalid(t.badStatus(position, PLAN_STATUSES.join(t.statusSeparator)));
 		return { text: trimmed, status: status as PlanStatus };
 	});
 }
@@ -97,7 +99,7 @@ export class Plans {
 			const row = this.row(memberId);
 			if (!row || row.items_json === '[]') return;
 			this.db.run('UPDATE plans SET items_json = ?, shown_item_id = NULL, updated_at = ? WHERE member_id = ?', '[]', Date.now(), memberId);
-			this.timeline.appendChangeNotice(memberId, { text: '用户清空了你的计划。', brief: '用户清空了计划' });
+			this.timeline.appendChangeNotice(memberId, { text: promptText().tools.plans.clearedByUser, brief: '用户清空了计划' });
 			this.events.emit({ type: 'plan.changed', memberId });
 		});
 	}
