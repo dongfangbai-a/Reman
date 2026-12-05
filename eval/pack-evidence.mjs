@@ -32,6 +32,7 @@ const { values } = parseArgs({
 		batch: { type: 'string' },
 		out: { type: 'string' },
 		'dry-run': { type: 'boolean', default: false },
+		'release-tag': { type: 'string' },
 		'index-only': { type: 'boolean', default: false },
 	},
 });
@@ -209,8 +210,13 @@ try {
 	// 不在 git 仓库里就留空
 }
 
-// 索引：一个批次一条，重新打同一批次就覆盖
+// 索引：一个批次一条，重新打同一批次就覆盖；--index-only 时保留上次的文件数与打码数
 const index = existsSync(indexPath) ? JSON.parse(readFileSync(indexPath, 'utf8')) : { batches: [] };
+const previous = index.batches.find(entry => entry.batch === batch);
+const previousFiles = new Map((previous?.packages ?? []).map(pkg => [pkg.name, pkg.files]));
+for (const pkg of packed) {
+	if (pkg.files === null) pkg.files = previousFiles.get(pkg.name) ?? null;
+}
 index.batches = index.batches.filter(entry => entry.batch !== batch);
 index.batches.push({
 	batch,
@@ -218,11 +224,27 @@ index.batches.push({
 	packedAt: localDate(),
 	commit,
 	runs: existsSync(evidenceRoot) ? runsOf() : [],
-	redactedFiles: redactedCount,
+	redactedFiles: values['index-only'] ? (previous?.redactedFiles ?? 0) : redactedCount,
+	releaseTag: values['release-tag'] ?? previous?.releaseTag ?? null,
 	packages: packed,
 });
 index.batches.sort((a, b) => a.batch.localeCompare(b.batch));
 writeFileSync(indexPath, `${JSON.stringify(index, null, '\t')}\n`);
+
+
+/** 包的下载链接：配了 releaseTag 就指向 Releases 附件，否则只写包名。 */
+function releaseLink(tag, name) {
+	if (!tag) return `\`${name}\``;
+	let repository = 'https://github.com/dongfangbai-a/Reman';
+	try {
+		const remote = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8' }).trim();
+		const match = remote.match(/github\.com[:/]([^/]+)\/([^/.]+)/);
+		if (match) repository = `https://github.com/${match[1]}/${match[2]}`;
+	} catch {
+		// 没有 origin 就用默认仓库地址
+	}
+	return `[\`${name}\`](${repository}/releases/download/${tag}/${name})`;
+}
 
 // EVIDENCE.md：给别人看的那份索引
 const rows = JSON.parse(readFileSync(join(root, 'eval', 'results.json'), 'utf8')).rows;
@@ -256,7 +278,7 @@ const lines = [
 	'| 批次 | 包 | 大小 | sha256 | 文件数 | 覆盖的运行 | 打包时的代码提交 |',
 	'|---|---|---|---|---|---|---|',
 	...index.batches.flatMap(entry => entry.packages.map(pkg => [
-		`| ${entry.batch} | \`${pkg.name}\` | ${megabytes(pkg.size)} | \`${pkg.sha256}\` | ${pkg.files ?? '—'} |`,
+		`| ${entry.batch} | ${releaseLink(entry.releaseTag, pkg.name)} | ${megabytes(pkg.size)} | \`${pkg.sha256}\` | ${pkg.files ?? '—'} |`,
 		`${entry.runs.length} 个 | \`${entry.commit}\` |`,
 	].join(' '))),
 	'',

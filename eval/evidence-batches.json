@@ -62,12 +62,13 @@
 					"sha256": "e5ab560f65c4af6d1710a4bbc7caa35139ab6b945e0ccb043d181b416d0d4365",
 					"files": null
 				}
-			]
+			],
+			"releaseTag": "v0.1.0"
 		},
 		{
 			"batch": "2026-12-05",
 			"packedAt": "2026-12-05",
-			"commit": "180cdb6",
+			"commit": "b158ca5",
 			"runs": [
 				"reman-1204-0831-adaptive-rejection-sampler",
 				"reman-1204-0832-cancel-async-tasks",
@@ -319,18 +320,19 @@
 				"reman-1205-0439-path-tracing-reverse"
 			],
 			"redactedFiles": 2,
+			"releaseTag": "v0.1.1",
 			"packages": [
-				{
-					"name": "2026-12-05-terminal-bench.tar.gz",
-					"size": 1801750,
-					"sha256": "ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98",
-					"files": 3032
-				},
 				{
 					"name": "2026-12-05-artifacts.tar.gz",
 					"size": 199976170,
 					"sha256": "6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0",
 					"files": 4949
+				},
+				{
+					"name": "2026-12-05-terminal-bench.tar.gz",
+					"size": 1801750,
+					"sha256": "ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98",
+					"files": 3032
 				}
 			]
 		}

@@ -8,7 +8,7 @@
 ```bash
 # 1. 从下表对应批次的 Release 下载包，放到仓库根目录
 # 2. 解压，会在 eval/evidence/ 下展开成原来的目录结构
-tar -xzf 2026-12-05-terminal-bench.tar.gz -C .
+tar -xzf 2026-12-05-artifacts.tar.gz -C .
 
 # 3. 核对：文档里的数字能从这里重算出来
 node eval/terminal-bench/tools/verify-benchmarks.mjs
@@ -20,11 +20,11 @@ node eval/collect-results.mjs
 
 | 批次 | 包 | 大小 | sha256 | 文件数 | 覆盖的运行 | 打包时的代码提交 |
 |---|---|---|---|---|---|---|
-| 2026-11 | `2026-11-artifacts.tar.gz` | 697.2M | `4254f9658f1c90c0787ee2ad41583629595eb4ddd5489019b54e239e4b9f8440` | — | 36 个 | `7215c37` |
-| 2026-11 | `2026-11-programbench.tar.gz` | 81.1M | `e45c7c0cb65fca8217f00d6dbc6a82a1ac758617f2dd69edc591c2b39a3b6acd` | — | 36 个 | `7215c37` |
-| 2026-11 | `2026-11-terminal-bench.tar.gz` | 46.2M | `e5ab560f65c4af6d1710a4bbc7caa35139ab6b945e0ccb043d181b416d0d4365` | — | 36 个 | `7215c37` |
-| 2026-12-05 | `2026-12-05-terminal-bench.tar.gz` | 1.7M | `ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98` | 3032 | 248 个 | `180cdb6` |
-| 2026-12-05 | `2026-12-05-artifacts.tar.gz` | 190.7M | `6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0` | 4949 | 248 个 | `180cdb6` |
+| 2026-11 | [`2026-11-artifacts.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.0/2026-11-artifacts.tar.gz) | 697.2M | `4254f9658f1c90c0787ee2ad41583629595eb4ddd5489019b54e239e4b9f8440` | — | 36 个 | `7215c37` |
+| 2026-11 | [`2026-11-programbench.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.0/2026-11-programbench.tar.gz) | 81.1M | `e45c7c0cb65fca8217f00d6dbc6a82a1ac758617f2dd69edc591c2b39a3b6acd` | — | 36 个 | `7215c37` |
+| 2026-11 | [`2026-11-terminal-bench.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.0/2026-11-terminal-bench.tar.gz) | 46.2M | `e5ab560f65c4af6d1710a4bbc7caa35139ab6b945e0ccb043d181b416d0d4365` | — | 36 个 | `7215c37` |
+| 2026-12-05 | [`2026-12-05-artifacts.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.1/2026-12-05-artifacts.tar.gz) | 190.7M | `6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0` | 4949 | 248 个 | `b158ca5` |
+| 2026-12-05 | [`2026-12-05-terminal-bench.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.1/2026-12-05-terminal-bench.tar.gz) | 1.7M | `ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98` | 3032 | 248 个 | `b158ca5` |
 
 ## 打过的码
 
