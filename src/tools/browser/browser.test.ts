@@ -1,3 +1,4 @@
+import { pinChineseLanguage } from '../../testing.ts';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -13,6 +14,8 @@ import { Resources } from '../../resources/resources.ts';
 import { createBrowserTool, isLocalUrl, normalizeUrl, scrollNote, type IBrowserPage } from './browser.ts';
 import { DataProtection } from '../protection.ts';
 import type { IToolContext } from '../tools.ts';
+
+pinChineseLanguage();
 
 test('本机网页：回环地址、本地文件和空白页', () => {
 	for (const url of ['about:blank', 'http://localhost:5173/', 'https://app.localhost/x', 'http://127.0.0.1:4800/', 'http://127.1.2.3/', 'http://[::1]:3000/', 'file:///C:/a.html']) assert.equal(isLocalUrl(url), true, url);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 判分容器没起来（Windows 资源耗尽、disk、compose 报错）时，用还在跑/还活着的 agent 容器补判分。
 #
-#   ./eval/terminal-bench/rescore.sh eval/evidence/terminal-bench/cc-1111-1854/shadow-relay__RbcZkbV
+#   ./eval/terminal-bench/rescore.sh eval/evidence/terminal-bench/cc-1113-2124/shadow-relay__PxgyhmG
 #
 # 做的事和 Harbor 正常判分完全一样：在 agent 容器里按 task.toml 的 collect 命令生成 patch，
 # 构建题目自带的 tests/Dockerfile，把 patch 应用到干净镜像上跑 test.sh，最后打印 reward。

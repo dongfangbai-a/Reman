@@ -189,7 +189,7 @@ export class Runtime {
 	readonly cacheSalt: string;
 
 	constructor(databasePath: string, options: IRuntimeOptions) {
-		// 提示词语言：数据目录里的 prompt.json，或环境变量 REMAN_PROMPT_LANG 覆盖；默认中文。
+		// 提示词语言：数据目录里的 prompt.json，或环境变量 REMAN_PROMPT_LANG 覆盖；默认英文。
 		// 必须在建工具和上下文之前定下来：工具描述、系统提示词都在那时取文案。
 		setPromptLanguage(readPromptLanguage(options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'prompt.json')).language);
 		this.cacheSalt = options.secrets?.cacheSalt ?? '';

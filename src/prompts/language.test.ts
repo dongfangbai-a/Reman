@@ -20,17 +20,17 @@ const withLanguage = (language: 'zh' | 'en', run: () => void) => {
 	}
 };
 
-test('没有配置时默认中文；prompt.json 写 en 时是英文；写错时回退中文并记原因', t => {
+test('没有配置时默认英文；prompt.json 写 zh 时是中文；写错时回退默认并记原因', t => {
 	const path = join(temporaryDirectory(t), 'prompt.json');
 	assert.deepEqual(readPromptLanguage(path), { language: DEFAULT_PROMPT_LANGUAGE, problem: null });
-	writeFileSync(path, '{"language":"en"}\n');
-	assert.deepEqual(readPromptLanguage(path), { language: 'en', problem: null });
+	writeFileSync(path, '{"language":"zh"}\n');
+	assert.deepEqual(readPromptLanguage(path), { language: 'zh', problem: null });
 	writeFileSync(path, '{"language":"fr"}\n');
 	const wrong = readPromptLanguage(path);
-	assert.equal(wrong.language, 'zh');
+	assert.equal(wrong.language, DEFAULT_PROMPT_LANGUAGE);
 	assert.match(wrong.problem ?? '', /zh 或 en/);
 	writeFileSync(path, 'not json');
-	assert.equal(readPromptLanguage(path).language, 'zh');
+	assert.equal(readPromptLanguage(path).language, DEFAULT_PROMPT_LANGUAGE);
 });
 
 test('环境变量 REMAN_PROMPT_LANG 优先于 prompt.json，值不合法时回退并记原因', t => {
@@ -42,7 +42,7 @@ test('环境变量 REMAN_PROMPT_LANG 优先于 prompt.json，值不合法时回�
 		assert.equal(readPromptLanguage(path).language, 'en');
 		process.env['REMAN_PROMPT_LANG'] = 'de';
 		const wrong = readPromptLanguage(path);
-		assert.equal(wrong.language, 'zh');
+		assert.equal(wrong.language, DEFAULT_PROMPT_LANGUAGE);
 		assert.match(wrong.problem ?? '', /REMAN_PROMPT_LANG/);
 	} finally {
 		if (before === undefined) delete process.env['REMAN_PROMPT_LANG'];

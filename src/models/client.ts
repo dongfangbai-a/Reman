@@ -130,6 +130,9 @@ export class OpenAIModelClient implements IModelClient {
 			: (completed?.output ?? []) as unknown as IModelOutputItem[];
 		// 有些兼容服务不发 response.completed：开始输出的每一项都收完了就接受。有一项没收完是连接没报错就断了，不交回半截回复。
 		if (!completed && (output.length === 0 || [...started].some(index => !outputs.has(index)))) throw new ModelError('stream_incomplete', '模型输出中途断开', true);
+		// 响应正常结束但没有任何能给成员或用户看的内容（正文为空、没有工具调用；只有思考也算）：按可重试错误处理，
+		// 让上层重试；重试用完还是空就报错，不要静默结束成一条「空回复」。
+		if (!hasVisibleOutput(output)) throw new ModelError('empty_response', '模型返回了空回复：既没有正文也没有工具调用', true);
 		const usage = completed?.usage;
 		return {
 			output,
@@ -187,4 +190,14 @@ function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal):
 /** 408、409、429 和 5xx 能重试；其他 4xx 是请求本身的问题，再发一次还是一样。 */
 function retryableStatus(status: number): boolean {
 	return [408, 409, 429].includes(status) || status >= 500;
+}
+
+/** 有没有能给人看的内容：非空的正文，或者一次工具调用。只有思考不算。 */
+function hasVisibleOutput(output: readonly IModelOutputItem[]): boolean {
+	return output.some(item => {
+		if (item.type === 'function_call') return true;
+		if (item.type !== 'message') return false;
+		const content = (item as { content?: readonly { type?: string; text?: string }[] }).content ?? [];
+		return content.some(part => (part.type === 'input_text' || part.type === 'output_text') && (part.text ?? '').trim() !== '');
+	});
 }

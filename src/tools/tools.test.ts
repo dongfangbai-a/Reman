@@ -8,7 +8,7 @@ import { CUSTOM_PREFIX } from '../customTools/definition.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
-import { addAi, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
+import { chinesePrompts, addAi, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { createFileTools } from './files/fileTools.ts';
@@ -48,8 +48,9 @@ function describe(input: readonly object[]): string[] {
 
 function setup(t: TestContext, model: FakeModel, options: Partial<IRuntimeOptions>) {
 	const config = testModels([{ model: 'fake' }]);
-	const directories = runtimeDirectories(temporaryDirectory(t));
-	const runtime = new Runtime(':memory:', { ...directories, models: config, modelClient: model, portableGitDirectory: null, ...options });
+	const directory = chinesePrompts(temporaryDirectory(t));
+	const directories = runtimeDirectories(directory);
+	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...directories, models: config, modelClient: model, portableGitDirectory: null, ...options });
 	const human = runtime.members.createHuman('张三');
 	const ai = addAi(runtime, '沈安');
 	const send = (text: string) => runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, text);
@@ -437,9 +438,10 @@ test('成员自己取消后台任务：等它结束，取消前的输出写在�
 
 test('运行时退出时存下后台任务到那时的输出，下次启动标为中断时交给成员', async t => {
 	const model = new FakeModel();
-	const databasePath = join(temporaryDirectory(t), 'runtime.db');
+	const directory = chinesePrompts(temporaryDirectory(t));
+	const databasePath = join(directory, 'runtime.db');
 	const options: IRuntimeOptions = {
-		...runtimeDirectories(temporaryDirectory(t)), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, extraTools: [halfDone], backgroundAfterMs: 10,
+		dataDirectory: directory, ...runtimeDirectories(directory), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, extraTools: [halfDone], backgroundAfterMs: 10,
 	};
 	const before = new Runtime(databasePath, options);
 	const human = before.members.createHuman('张三');
@@ -707,9 +709,10 @@ test('成员在等用户交还终端时，终端被用户关闭、里面的程�
 
 test('运行时退出时，终端的等待任务按中断处理：下次启动标为中断并告诉成员，不当成正常等完', { skip: !isBash }, async t => {
 	const model = new FakeModel();
-	const databasePath = join(temporaryDirectory(t), 'runtime.db');
+	const directory = chinesePrompts(temporaryDirectory(t));
+	const databasePath = join(directory, 'runtime.db');
 	const options: IRuntimeOptions = {
-		...runtimeDirectories(temporaryDirectory(t)), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, backgroundAfterMs: 400,
+		dataDirectory: directory, ...runtimeDirectories(directory), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, backgroundAfterMs: 400,
 	};
 	// 断言失败也要关掉运行时（终端开着进程不退出），而且要赶在删临时目录之前，所以不用 t.after，结果先取出来再断言。
 	const before = new Runtime(databasePath, options);

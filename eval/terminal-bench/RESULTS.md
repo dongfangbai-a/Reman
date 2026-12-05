@@ -2,7 +2,7 @@
 
 同一批任务、同一个模型，换不同 agent 脚手架，比**用时**和**花费**。
 
-数据来源：`eval/jobs/<agent>-<时间>/<题名>__<id>/result.json`（Harbor 记的 agent 执行区间与
+数据来源：`eval/evidence/terminal-bench/<agent>-<时间>/<题名>__<id>/result.json`（Harbor 记的 agent 执行区间与
 token 总量），reman 另外从试次数据目录的 `runtime.sqlite` 交叉核对用时。
 
 ## 要比什么

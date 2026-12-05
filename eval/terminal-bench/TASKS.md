@@ -1,6 +1,6 @@
 # Terminal-Bench 4.0 的 66 道题
 
-用来挑子集的清单。数据来源：`eval/datasets/terminal-bench` 里每道题的 `task.toml`（分类、专家时间、
+用来挑子集的清单。数据来源：`eval/.cache/datasets/terminal-bench` 里每道题的 `task.toml`（分类、专家时间、
 GPU、容器数量、MCP）和题面；「CC 用时 / CC 通过」来自 Opus 5 + Claude Code 的公开结果（5 次里通过几次）。
 
 - **专家**：题目给的人类专家完成时间估计，用来判断这题本身多大。
@@ -91,7 +91,7 @@ GPU、容器数量、MCP）和题面；「CC 用时 / CC 通过」来自 Opus 5 
 
 19 道 0/5 里有 1 道（`layout-config-recreation`）同时属于「太慢」，所以：66 − 3 − 20 − 19 + 1（重叠）= **25** 道进入候选池。
 
-## 三、候选池（25 道，都能在 90 分钟内跑完、不需要 GPU、至少有人做出来过）
+## 三、候选池（25 道，都能在 90 分钟内跑完、不需要 GPU、Opus5 至少有做出来过）
 
 | 题目 | 分类 | 考察什么 | 专家 | CC 用时 | CC 通过 |
 |---|---|---|---|---|---|
@@ -134,3 +134,36 @@ GPU、容器数量、MCP）和题面；「CC 用时 / CC 通过」来自 Opus 5 
    `kv-live-surgery`、`medical-claims-processing`(已剔)）。
 4. **总时长**：按 CC 口径，候选池合计约 17.6 小时；挑 12 道大约 7 小时，`-n 3` 并发约 2.5–3 小时。
 5. **成本**：每场 1–3 元（我们的实测：13 分钟约 1 元、27 分钟约 2.5 元），12 道一轮约 25–35 元。
+
+## 五、多容器题的出网白名单（必看）
+
+harbor 的 `network_mode = "allowlist"` 用 gost sidecar 做透明代理：**main 容器的所有出网都被重定向到 sidecar**，而 sidecar 按嗅探到的**主机名**匹配白名单。如果 `task.toml` 的 `allowed_hosts` 里只有 `host.docker.internal`，main 访问自己的服务（`odoo`、`compliance-hub` 等）也会被拦，一律返回 `HTTP/2 503`（空 body）——任务从一开始就做不了，看起来却像模型卡住。
+
+所以**多容器题必须把 compose 里的服务名写进 `allowed_hosts`**（连同 `host.docker.internal`）：
+
+| 题目 | 服务名 |
+|---|---|
+| `intrastat-meldung` | `odoo`、`compliance-hub`、`idev`、`services`、`dms` |
+| `heat-pump-warranty` | `warranty-portal`、`asset-ledger`、`document-vault`、`returns-ledger`、`compliance-ledger`、`warranty-inbox` |
+| `legacy-utility-triage` | `legacy-workstation`、`legacy-app` |
+| `kv-live-surgery` | `loadgen`（当时用 `KV_HOST=harbor-docker-egress-control-sidecar` 绕过，补上更稳） |
+
+另外：多容器题里**非 main 服务要显式写 `networks: [default]`**，否则 harbor 启动时 sidecar 会与它们的 `expose` 冲突，`docker compose up` 直接报 `conflicting options: port exposing and the container type network mode`（`medical-claims-processing` 就踩过）。
+
+两点实测结论：**加网段无效**（如 `172.20.0.0/16` 匹配不上，因为按主机名比对）；**`curl --http2-prior-knowledge` 会一直拿 503**（gost 嗅探不了 h2c），这些 mock 服务只支持 HTTP/1.1。
+
+## 六、短题备选（Opus5 用时 ≤ 30 分钟，候选池 25 道之外）
+
+按 Opus 5 + CC 的平均用时装筛选，**不看 5 次里是否做出来过**（0/5 的也列进来）。全部 `gpus=0`。
+
+| 题目 | 分类 | 考察什么 | 专家 | Opus5 用时 | Opus5 通过 | 原剔除原因 | 备注 |
+|---|---|---|---|---|---|---|---|
+| `foodstuff-beta-activity` | Science/Chemistry | 从液闪计数数据推算 β 放射性活度 | 1.5h | 17m | 0/5 | 0/5 | 2 核 / 4 GB，单容器 |
+| `protein-autointerp-disulfide` | Science/Biology | 从序列推断蛋白的二硫键特征 | 2h | 20m | 0/5 | 0/5 | 4 核 / 8 GB，单容器 |
+| `wal-recovery-ordering` | Software/Databases | 修 WAL 恢复顺序 | 6h | 20m | 0/5 | 0/5 | 2 核 / 4 GB；我们跑过：hy4flash 两场 0.00，v4.1-flash high 曾 1.00（5 分 03 秒） |
+| `session-window-debug` | Software/Systems | 修会话窗口与水位线处理 | 8h | 22m | 0/5 | 0/5 | 2 核 / 4 GB，单容器 |
+| `cargo-flight-dispatch` | Operations/Logistics | 修航空货运的配载、油量、侧风限制计算 | 2.5h | 27m | 0/5 | 0/5 | 2 核 / 4 GB，单容器 |
+| `freecad-platform-drawing` | Hardware/CAD | 从工程图用 FreeCAD 脚本建零件 | 1.5h | 27m | 5/5 | 重环境（可选） | 2 核 / 4 GB；镜像是重环境，但 Opus5 5/5 说明稳定可解 |
+| `medical-claims-processing` | Operations/Claims | GOÄ 医疗账单审核（多容器 + MCP 浏览器） | 2h | 29m | 0/5 | 0/5 | 2 核 / 16 GB；多容器，须先补 `allowed_hosts`，还要浏览器类工具 |
+
+挑的时候注意：`medical-claims-processing` 是这批里唯一的多容器 + 需要浏览器/视觉的，配置成本最高；`freecad-platform-drawing` 是唯一 Opus5 5/5 的，成功率最有保障，代价是镜像大。

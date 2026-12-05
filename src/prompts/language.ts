@@ -1,7 +1,7 @@
 /**
  * 提示词语言。模型可见的文案（系统提示词、上下文标签、工具描述、回喂给模型的错误）按语言取一份：
- * 中文是原来的文案，英文是逐条对应的翻译。开关放在数据目录的 prompt.json（`{"language":"en"}`），
- * 也可以用环境变量 REMAN_PROMPT_LANG 覆盖（评测时方便）。默认中文，读不出来或值不认识时用中文，
+ * 英文是默认文案，中文是逐条对应的翻译。开关放在数据目录的 prompt.json（`{"language":"zh"}`），
+ * 也可以用环境变量 REMAN_PROMPT_LANG 覆盖（评测时方便）。默认英文，读不出来或值不认识时用英文，
  * 并把原因记下来给网页端显示，不静默吞掉（和 terminals.json 一样）。
  */
 import { existsSync, readFileSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 export type PromptLanguage = 'zh' | 'en';
 
 export const PROMPT_LANGUAGES: readonly PromptLanguage[] = ['zh', 'en'];
-export const DEFAULT_PROMPT_LANGUAGE: PromptLanguage = 'zh';
+export const DEFAULT_PROMPT_LANGUAGE: PromptLanguage = 'en';
 
 /** 进程内当前语言。启动时按配置设一次；测试里可以随时改，改完要还原。 */
 let current: PromptLanguage = DEFAULT_PROMPT_LANGUAGE;

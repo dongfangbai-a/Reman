@@ -11,7 +11,9 @@ from pathlib import Path
 
 from harbor.agents.installed.claude_code import ClaudeCode
 
-BUNDLE = Path(__file__).resolve().parent / "build" / "claude-bundle.tar.gz"
+# 离线包的实际产物在 eval/.cache/build/（claude-bundle.mjs 写在这里），和 reman_agent 保持一致。
+BUNDLE = Path(__file__).resolve().parents[1] / ".cache" / "build" / "claude-bundle.tar.gz"
+LEGACY_BUNDLE = Path(__file__).resolve().parent / "build" / "claude-bundle.tar.gz"
 REMOTE_BUNDLE = "/tmp/claude-bundle.tar.gz"
 
 
@@ -22,12 +24,13 @@ class ClaudeCodeNpm(ClaudeCode):
     async def install(self, environment) -> None:
         if await self._installed_claude_satisfies_version(environment):
             return
-        if not BUNDLE.exists():
+        bundle = BUNDLE if BUNDLE.exists() else LEGACY_BUNDLE
+        if not bundle.exists():
             raise RuntimeError(
-                f"还没有 Claude Code 离线包：先跑 node eval/claude-bundle.mjs（缺 {BUNDLE}）"
+                f"还没有 Claude Code 离线包：先跑 node eval/terminal-bench/claude-bundle.mjs（缺 {BUNDLE}）"
             )
 
-        await environment.upload_file(BUNDLE, REMOTE_BUNDLE)
+        await environment.upload_file(bundle, REMOTE_BUNDLE)
         await self.exec_as_root(
             environment,
             command=(

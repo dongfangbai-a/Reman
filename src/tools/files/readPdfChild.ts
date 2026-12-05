@@ -2,12 +2,15 @@
  * read_pdf 的子进程：读 PDF、提取文字、需要时渲染页面。放在子进程里，超时或取消时直接结束进程，
  * 损坏或特意构造的 PDF 也不会卡住运行时。参数从命令行传入，结果通过 IPC 发回。
  */
-import { promptText } from '../../prompts/index.ts';
+import { promptText, readPromptLanguage, setPromptLanguage } from '../../prompts/index.ts';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { errorMessage } from '../../common/errors.ts';
+
+// 父进程用环境变量 REMAN_PROMPT_LANG 把当前语言传下来；子进程是新进程，要按它设一次。
+setPromptLanguage(readPromptLanguage(undefined).language);
 
 export interface IPdfRequest {
 	readonly path: string;

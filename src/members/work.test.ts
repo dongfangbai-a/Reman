@@ -6,7 +6,7 @@ import type { IModelClient, IModelRequest, IModelResponse } from '../models/clie
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
-import { addAi, temporaryDirectory, testModels } from '../testing.ts';
+import { chinesePrompts, addAi, temporaryDirectory, testModels } from '../testing.ts';
 import { DEFAULT_QUIET_MS, type IWorkSnapshot } from './work.ts';
 
 /** 假的模型：按脚本返回输出，第一次请求可以拦住不放（用来观察「正在跑」）。 */
@@ -42,8 +42,9 @@ function call(callId: string, name: string, args: unknown = {}): IModelOutputIte
 
 /** 测试用的运行时：真实时钟（静默窗口要看时间），内存数据库，目录放临时目录里。 */
 function setup(t: TestContext, model: FakeModel, options: Partial<IRuntimeOptions> = {}) {
-	const directories = runtimeDirectories(temporaryDirectory(t));
-	const runtime = new Runtime(':memory:', { ...directories, models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, ...options });
+	const directory = chinesePrompts(temporaryDirectory(t));
+	const directories = runtimeDirectories(directory);
+	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...directories, models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, ...options });
 	const human = runtime.members.createHuman('张三');
 	const ai = addAi(runtime, '沈安');
 	const send = (text: string) => runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, text);
