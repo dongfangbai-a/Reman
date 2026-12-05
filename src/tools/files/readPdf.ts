@@ -5,7 +5,6 @@ import { invalid } from '../../common/errors.ts';
 import { promptLanguage, promptText } from '../../prompts/index.ts';
 import type { IInputImage, IToolImage, Resources } from '../../resources/resources.ts';
 import { resolveToolPath } from '../paths.ts';
-import type { DataProtection } from '../protection.ts';
 import type { ITool, IToolText } from '../tools.ts';
 import type { IPdfRequest, PdfMessage } from './readPdfChild.ts';
 
@@ -25,7 +24,7 @@ export interface IPdfResult {
 }
 
 /** 读本地 PDF 的文字，需要时带上页面渲染图。 */
-export function createReadPdfTool(resources: Resources, protection: DataProtection): ITool<IPdfResult> {
+export function createReadPdfTool(resources: Resources): ITool<IPdfResult> {
 	return {
 		name: 'read_pdf',
 		label: '读取 PDF',
@@ -44,7 +43,6 @@ export function createReadPdfTool(resources: Resources, protection: DataProtecti
 		},
 		returns: '{ path: string; pageCount: number; pages: { page: number; text: string; image?: InputImage }[]; nextPage: number | null }',
 		defaultPolicy: 'allow',
-		protectedReasons: (context, args) => protection.readReasons([pdfPath(context.workingDirectory, args['path'])]),
 		async execute(context, args) {
 			const absolute = pdfPath(context.workingDirectory, args['path']);
 			const firstPage = args['first_page'] ?? 1;
