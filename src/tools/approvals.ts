@@ -133,6 +133,20 @@ export class Approvals {
 		});
 	}
 
+	/**
+	 * 无人值守（REMAN_AUTO_APPROVE=1）：需要审批的调用直接记一条「已允许」的记录，不等人、也不弹界面。
+	 * 审批原因和受保护的原因照常记下来，事后能看出哪些调用本来要审批；作用域一律按「只允许这一次」。
+	 */
+	approveUnattended(input: IApprovalRequest): void {
+		const { memberId, runId, callId, nestedIndex, toolName, args, reasons, protectedReasons } = input;
+		const now = Date.now();
+		const approvalId = this.db.run(`
+			INSERT INTO approvals (member_id, run_id, call_id, nested_index, tool_name, arguments_json, reasons_json, protected_reasons_json, status, reason, created_at, expires_at, decided_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?)
+		`, memberId, runId, callId, nestedIndex, toolName, JSON.stringify(args), JSON.stringify(reasons), JSON.stringify(protectedReasons), '无人值守自动放行', now, now, now).lastId;
+		this.events.emit({ type: 'approval.changed', memberId, approvalId });
+	}
+
 	approve(approvalId: number, scope: ApprovalScope = 'once'): void {
 		if (!SCOPES.includes(scope)) throw invalid('scope 只能是 once、code、run 或 terminal');
 		const waiter = this.waiters.get(approvalId);

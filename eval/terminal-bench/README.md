@@ -79,7 +79,8 @@ GET /v1/members/<id>/work/wait?quietMs=2000&timeoutMs=60000
   不能用 `POST /v1/messages`——那是成员私聊，成员看到的是一条带来源说明的成员消息，行为不同；
 - 工具：`shell files terminal view_image read_pdf search_history manage_reminders run_tool_script`
   （容器里没浏览器、没第二个成员，`browser` 和 `manage_group` 不装）；
-- 审批全设 `allow`：无人值守，没人点确认；
+- 审批：工具策略全设 `allow`，启动运行时再带 `REMAN_AUTO_APPROVE=1`——无人值守，没人点确认；
+  受保护的调用（改运行时数据、读令牌和密钥）也会因此直接执行，不再等人批；
 - 模型写进数据目录的 `models.json`，key 从环境变量 `DEEPSEEK_API_KEY` 来。
 
 ## 三个 agent 对跑（同模型、同窗口、同审批放行，比脚手架）

@@ -67,6 +67,7 @@ async function main(): Promise<void> {
 	runtime.reminders.start();
 	void runtime.tunnel.sync();
 	console.log(`Reman Runtime 已启动，数据目录 ${dataDirectory}`);
+	if ((process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1') console.log('REMAN_AUTO_APPROVE=1：所有工具调用自动通过审批（无人值守）');
 	console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
 
 	// 任何退出的路径都尽量把锁放开（进程被强杀时由系统放）。

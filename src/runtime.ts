@@ -110,6 +110,8 @@ export interface IRuntimeOptions {
 	readonly recentRatio?: number;
 	/** 成员默认工作目录的上级目录，每个成员一个子目录。 */
 	readonly workspacesDirectory: string;
+	/** 无人值守：所有工具调用都自动通过审批，不产生待审批的记录。不给时看环境变量 REMAN_AUTO_APPROVE=1；评测镜像用。 */
+	readonly autoApprove?: boolean;
 	/** 成员浏览器的浏览数据，每个成员一个子目录。 */
 	readonly browsersDirectory: string;
 	/** 用户加的成员浏览器禁止访问的网址；不给时只在内存里。 */
@@ -318,7 +320,7 @@ export class Runtime {
 		});
 		const executor = new ToolExecutor(this.tools, this.approvals, this.tasks, this.codeCalls, workspaces, this.liveOutputs, {
 			backgroundAfterMs, earlyBackgroundAfterMs: options.earlyBackgroundAfterMs ?? EARLY_BACKGROUND_AFTER_MS,
-		});
+		}, options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1');
 		const currentModel = (member: IMember) => {
 			try {
 				const resolved = this.models.resolve(member.model);
