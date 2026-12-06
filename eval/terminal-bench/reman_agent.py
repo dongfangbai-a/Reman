@@ -307,7 +307,7 @@ class RemanRuntimeAgent(BaseAgent):
         )
         await environment.exec(
             command=(
-                f"cd {APP_DIR} && nohup {NODE} --disable-warning=ExperimentalWarning "
+                f"cd {APP_DIR} && REMAN_AUTO_APPROVE=1 nohup {NODE} --disable-warning=ExperimentalWarning "
                 f"src/main.ts --data-dir {DATA_DIR} --port {PORT} > {LOG} 2>&1 & echo $!"
             ),
             timeout_sec=60,
@@ -379,6 +379,8 @@ class RemanRuntimeAgent(BaseAgent):
     async def _approve_pending(self, environment: BaseEnvironment) -> int:
         """无人值守：把待审批的调用自动放行，返回放行了几条。
 
+        启动运行时已经设了 REMAN_AUTO_APPROVE=1，正常不会产生待审批的记录；这里留着兜底：
+        万一运行时没读到这个变量（旧包、环境变量被覆盖），至少下一轮轮询还能放行。
         scope 先要 run（本次运行里同一工具的调用一起放行），改运行时数据的调用只接受 once，probe 会退回 once 再试。
         审批接口本身出错不中断这一场：下一轮还会再试。
         """

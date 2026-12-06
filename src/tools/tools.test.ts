@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { invalid } from '../common/errors.ts';
 import { formatLocalTime } from '../common/text.ts';
@@ -1186,6 +1186,27 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	assert.ok(existsSync(join(data, 'skills', 'notes', 'more.md')));
 	// 工具列表写明哪些工具的「不用审批」仍有例外。
 	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['files', 'send_message', 'shell', 'terminal']);
+	await runtime.close();
+});
+
+test('无人值守（autoApprove）：受保护的调用照样判定为需要审批，直接记一条已允许的记录后执行', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send, workspace } = setup(t, model, { autoApprove: true });
+	// 成员目录在数据目录下，读数据目录里的令牌本来要审批。
+	const dataDirectory = dirname(dirname(workspace));
+	writeFileSync(join(dataDirectory, 'secret-key'), '令牌');
+	model.script = [[call('c1', 'shell', { command: `cat "${join(dataDirectory, 'secret-key')}"` })], []];
+	runtime.runs.start();
+	send('读令牌');
+	await runtime.runs.idle();
+	// 按正常逻辑判定为需要审批（受保护的调用），然后自动放行：留一条已允许的记录，不等人。
+	const approvals = runtime.approvals.list();
+	assert.equal(approvals.length, 1);
+	assert.equal(approvals[0]!.status, 'approved');
+	assert.match(approvals[0]!.reason ?? '', /无人值守/);
+	assert.ok(approvals[0]!.protectedReasons.length > 0);
+	assert.equal(approvals[0]!.reasons.length, 0);
+	assert.equal(runtime.members.require(ai.memberId).type, 'ai');
 	await runtime.close();
 });
 

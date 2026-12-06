@@ -58,8 +58,10 @@ export class ToolExecutor {
 	private readonly workspaces: Workspaces;
 	private readonly liveOutputs: LiveOutputs;
 	private readonly timing: IBackgroundTiming;
+	/** 无人值守：所有调用都自动通过审批，不产生待审批的记录。 */
+	private readonly autoApprove: boolean;
 
-	constructor(tools: Tools, approvals: Approvals, tasks: Tasks, codeCalls: CodeCalls, workspaces: Workspaces, liveOutputs: LiveOutputs, timing: IBackgroundTiming) {
+	constructor(tools: Tools, approvals: Approvals, tasks: Tasks, codeCalls: CodeCalls, workspaces: Workspaces, liveOutputs: LiveOutputs, timing: IBackgroundTiming, autoApprove = false) {
 		this.tools = tools;
 		this.approvals = approvals;
 		this.tasks = tasks;
@@ -67,6 +69,7 @@ export class ToolExecutor {
 		this.workspaces = workspaces;
 		this.liveOutputs = liveOutputs;
 		this.timing = timing;
+		this.autoApprove = autoApprove;
 	}
 
 	/** 运行时启动时处理上次留下的审批、后台任务和脚本里的调用。 */
@@ -194,6 +197,15 @@ export class ToolExecutor {
 			// 受保护的调用也写上工具自己的原因，用户一次看全。
 			reasons = [...alwaysReasons, ...checked === undefined ? [] : typeof checked === 'string' ? [checked] : checked];
 			if (reasons.length === 0 && !isProtected) return context;
+		}
+		// 无人值守（REMAN_AUTO_APPROVE=1）：已经确定要审批了，但没人能批——照样留一条已允许的记录，然后直接放行。
+		// 放在「判定完、还没等人」之间：原因和受保护的原因照常记下，界面也不会弹待审批的卡片。
+		if (this.autoApprove) {
+			this.approvals.approveUnattended({
+				memberId: context.memberId, runId: context.call!.runId, callId: context.call!.callId, nestedIndex: nested?.index ?? null,
+				toolName: tool.name, args, reasons, protectedReasons, runKey,
+			});
+			return context;
 		}
 		const resume = context.clock?.pause();
 		const waited = context.waitingApproval?.();
