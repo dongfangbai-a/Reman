@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { addAi, pinChineseLanguage, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
-import { planNoteText, readPlanItems, type IPlanItem } from './plans.ts';
+import { MAX_PLAN_ITEM_LENGTH, planNoteText, readPlanItems, type IPlanItem } from './plans.ts';
 
 pinChineseLanguage();
 
@@ -33,8 +33,8 @@ test('检查计划：写明是第几项、哪里不对；去掉首尾空白后�
 	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, '乙']), /第 2 项必须是包含 text 和 status 的对象/);
 	assert.throws(() => readPlanItems([{ text: 1, status: 'pending' }]), /第 1 项的 text 必须是字符串/);
 	assert.throws(() => readPlanItems([{ text: '  ', status: 'pending' }]), /第 1 项的 text 不能为空/);
-	assert.doesNotThrow(() => readPlanItems([{ text: `${'甲'.repeat(60)} `, status: 'pending' }]));
-	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, { text: '乙'.repeat(61), status: 'pending' }]), /第 2 项有 61 字，每项最多 60 字/);
+	assert.doesNotThrow(() => readPlanItems([{ text: `${'甲'.repeat(MAX_PLAN_ITEM_LENGTH)} `, status: 'pending' }]));
+	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, { text: '乙'.repeat(MAX_PLAN_ITEM_LENGTH + 1), status: 'pending' }]), new RegExp(`第 2 项有 ${MAX_PLAN_ITEM_LENGTH + 1} 字，每项最多 ${MAX_PLAN_ITEM_LENGTH} 字`));
 	assert.throws(() => readPlanItems([{ text: '甲', status: 'done' }]), /第 1 项的 status 只能是 pending、in_progress、completed/);
 });
 
