@@ -21,7 +21,7 @@ export interface IPlan {
 
 /** 计划最多几项（包括已完成的），每项最多几个字：计划是提醒和概况，不是工作记录。 */
 export const MAX_PLAN_ITEMS = 20;
-export const MAX_PLAN_ITEM_LENGTH = 60;
+export const MAX_PLAN_ITEM_LENGTH = 120;
 
 /** 计划说明的开头：压缩后放回上下文时，下面接着计划原样的 JSON，和成员调用 update_plan 时写的一样。 */
 export const planNoteHead = () => promptText().tools.plans.noteHead;

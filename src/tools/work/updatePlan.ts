@@ -22,7 +22,7 @@ export function createUpdatePlanTool(plans: Plans): ITool {
 					items: {
 						type: 'object',
 						properties: {
-							text: { type: 'string', description: promptText().tools.updatePlan.text(MAX_PLAN_ITEM_LENGTH) },
+							text: { type: 'string', maxLength: MAX_PLAN_ITEM_LENGTH, description: promptText().tools.updatePlan.text(MAX_PLAN_ITEM_LENGTH) },
 							status: { type: 'string', enum: [...PLAN_STATUSES], description: promptText().tools.updatePlan.status },
 						},
 						required: ['text', 'status'],
