@@ -249,7 +249,7 @@ export class Runtime {
 			},
 		});
 		this.approvals = new Approvals(this.db, this.events, options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS);
-		this.tasks = new Tasks(this.db, this.events, this.timeline, options.cancelWaitMs);
+		this.tasks = new Tasks(this.db, this.events, this.timeline, options.cancelWaitMs, memberId => this.runs.isRunning(memberId));
 		this.liveOutputs = new LiveOutputs(this.events);
 		this.reminders = new Reminders(this.db, this.events, this.timeline);
 		this.codeCalls = new CodeCalls(this.db, this.events);
@@ -306,7 +306,7 @@ export class Runtime {
 			createViewImageTool(resources),
 			createReadPdfTool(resources),
 			createSearchHistoryTool(this.messages, this.timeline, describer),
-			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text) => this.timeline.appendChangeNotice(memberId, systemNotice(text))),
+			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
 			createTestEventRouteTool(this.external),
 			createManageRemindersTool(this.reminders),

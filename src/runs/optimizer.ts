@@ -274,7 +274,10 @@ export class Optimizer {
 					memory = next;
 					memoryOperations.push(operation);
 				} catch (error) {
-					problems.push(pr.operationFailed(label, errorMessage(error).split('。')[0] ?? ''));
+					// 只取原因那句：不带开头的「记忆更新失败」，也不带后面的全文说明和全文。
+					const t = promptText().tools.manageMemory;
+					const reason = errorMessage(error).split('\n')[0]!.replace(t.failed, '').replace(t.latestMemory, '').trim();
+					problems.push(pr.operationFailed(label, reason));
 				}
 			} else {
 				problems.push(pr.unknownOperation(snippet(JSON.stringify(op))));

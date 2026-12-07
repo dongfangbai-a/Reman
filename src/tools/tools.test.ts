@@ -376,6 +376,12 @@ function lastReceived(input: readonly object[]): string {
 	return (item['content'][0].text as string).replace(/B_[A-Z0-9]{5}/g, 'B_*');
 }
 
+/** 请求里最后一条收到的内容（跳过工具调用和结果）：系统提示常是多行的，lastReceived 取不到时用它。 */
+function lastReceivedText(input: readonly object[]): string {
+	const items = withoutNumbers(timelineOf(input)).filter(item => (item as Record<string, any>)['content']?.[0]?.text !== undefined);
+	return ((items.at(-1) as Record<string, any> | undefined)?.['content'][0].text as string | undefined) ?? '';
+}
+
 /** 被中止时交出做到一半的输出，最后一行写中止的原因，和 shell 一样。 */
 const halfDone: ITool = {
 	name: 'half_done', description: '做到一半的工具', background: true,
@@ -397,7 +403,7 @@ test('用户取消后台任务：取消前的输出照样交给成员，网页�
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.status}/${task.output}`), ['cancelled/做到一半\n[已取消]']);
-	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 half_done）已被用户取消，取消前的输出：\n做到一半\n[已取消]');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 half_done）已被用户取消（已没有任何后台任务，之后无法再唤醒你），取消前的输出：\n做到一半\n[已取消]');
 	await runtime.close();
 });
 
@@ -432,7 +438,7 @@ test('成员自己取消后台任务：等它结束，取消前的输出写在�
 	release('最后的输出');
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
-	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 stubborn）已被你取消，取消前的输出：\n最后的输出');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 stubborn）已被你取消（已没有任何后台任务，之后无法再唤醒你），取消前的输出：\n最后的输出');
 	await runtime.close();
 });
 
@@ -534,10 +540,10 @@ test('终端的等待超过转后台的时间转为后台任务：返回里有�
 	// 输出后面不再接别的话：接在终端画面后面会被当成终端里的内容。
 	assert.ok(!notice.includes('后台任务'));
 	const [told] = notices(runtime, ai.memberId);
-	assert.equal(told!.text, `系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 ${task!.taskId}）。终端 ${terminal!.terminalId} 的输出停止 2 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`);
-	// 网页端那一行不另写，就是这段文字的第一句。
-	assert.equal(told!.brief, `系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 ${task!.taskId}）。`);
-	assert.ok(describe(model.requests[1]!.input).at(-1)!.startsWith('收到:系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 B_*）。'));
+	assert.equal(told!.text, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。\n终端 ${terminal!.terminalId} 的输出停止 2 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`);
+	// 网页端那一行只取第一行（不靠标点猜）。
+	assert.equal(told!.brief, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。`);
+	assert.ok(lastReceived(model.requests[1]!.input).startsWith('系统提示：本次调用已转为后台任务 B_*；'));
 	// 查看后台任务：写等哪个终端、最晚还剩多久返回。
 	const listed = await runtime.tools.call({ memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal }, 'manage_background_tasks', JSON.stringify({ action: 'list' }));
 	assert.match(listed.output, new RegExp(`^- ${task!.taskId}：terminal，已等待 \\d+s，最晚 (\\d+s|1m0s) 后返回\\n  内容：等待终端 ${terminal!.terminalId}：出现新输出后停止 2 秒或程序退出时结束$`));
@@ -577,11 +583,10 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	await runtime.runs.idle();
 	// 输出一直不会停够，但这次最多等到转后台的时间就返回，不产生第二个任务。
 	assert.ok(Date.now() - calledAt < 3000);
-	// 结果的第一行多一项状态；要说的话是单独的一条系统提示，这次运行里针对这个任务只有一条。
+	// 结果的第一行多一项状态；再读不追加「仍在后台执行」的提示：转后台时那条已经说过，状态里也有任务号。
 	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，后台任务 B_* 结束时自动推送结果]\n`));
 	const told = notices(runtime, ai.memberId);
-	assert.equal(told.length, 2);
-	assert.equal(told[1]!.text, `系统提示：你此前对终端 ${terminalId()} 的 terminal 调用仍在后台执行（后台任务 ${task!.taskId}）。终端 ${terminalId()} 的输出停止 20 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`);
+	assert.equal(told.length, 1);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(item => `${item.taskId}/${item.status}`), [`${task!.taskId}/running`]);
 
 	await runtime.tasks.idle();
@@ -590,10 +595,35 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	const ended = runtime.tasks.list(ai.memberId)[0]!;
 	assert.ok(ended.endedAt! >= calledAt + 4000);
 	const [result] = taskResults(runtime, ai.memberId);
-	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[终端 ${terminalId()}，运行中，已等待 [5-9] 秒\\]$`));
+	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[终端 ${terminalId()}，运行中，已等待 [5-9] 秒，等待已到时结束，此后终端 ${terminalId()} 的新输出不会再自动推送\\]$`));
 	assert.equal(result!.wakes, true);
 	// 中途读过的输出，结束时不再给一遍。
 	assert.equal(result!.output.includes('a2'), false);
+});
+
+test('已经有后台任务在等这个终端时，再带 background 调用也不产生第二个任务：搭上现有的等待', { skip: !isBash }, async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 400, terminalWaitMs: 4000 });
+	useTerminal(t, runtime, ai.memberId);
+	const terminalId = () => runtime.terminals.list()[0]!.terminalId;
+	model.script = [
+		[call('c1', 'terminal', { input: `bash -c 'echo a$((1+1)); read'\n`, idle_ms: 20_000 })],
+		[],
+		() => [call('c2', 'terminal', { terminal_id: terminalId(), background: true, idle_ms: 20_000 })],
+	];
+	runtime.runs.start();
+	send('跑个慢的');
+	await runtime.runs.idle();
+	const [first] = runtime.tasks.list(ai.memberId);
+
+	await new Promise(resolve => setTimeout(resolve, 1000));
+	send('再等一次');
+	await runtime.runs.idle();
+	// 带 background 也没用：这个成员在这个终端上已经有等待，这次调用搭上它，不再转成新任务。
+	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.taskId}/${task.status}`), [`${first!.taskId}/running`]);
+	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，后台任务 B_* 结束时自动推送结果]\n`));
+	await runtime.tasks.idle();
+	await runtime.runs.idle();
 });
 
 test('终端的等待任务：用户接管时结束，结果不唤醒成员，交还时才唤醒；成员自己关闭终端时结束，不另发结果', { skip: !isBash }, async t => {
@@ -764,9 +794,64 @@ test('同一次运行里连续只读终端 3 次、程序还在运行时，结�
 	// 又读满 3 次（c8）时不再追加：同一次运行里对同一个终端最多一条。
 	const told = notices(runtime, ai.memberId);
 	assert.equal(told.length, 1);
-	assert.equal(told[0]!.text, `系统提示：你已连续 3 次读取终端 ${runtime.terminals.list()[0]!.terminalId}，程序仍在运行。如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`);
-	assert.deepEqual(model.requests.map(request => describe(request.input).filter(item => item.startsWith('收到:系统提示：你已连续 3 次读取终端')).length), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
-	assert.ok(describe(model.requests[4]!.input).at(-1)!.startsWith('收到:系统提示：你已连续 3 次读取终端'));
+	assert.equal(told[0]!.text, `系统提示：已连续 3 次读取终端 ${runtime.terminals.list()[0]!.terminalId}，程序仍在运行。\n如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`);
+	assert.deepEqual(model.requests.map(request => lastReceivedText(request.input).includes('系统提示：已连续 3 次读取终端') ? 1 : 0), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+	assert.ok(lastReceivedText(model.requests[4]!.input).startsWith('系统提示：已连续 3 次读取终端'));
+});
+
+test('终端上已经有自己的后台任务时，连续只读同样提示一次；转后台那条只说这个成员自己的任务', { skip: !isBash }, async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 1_500, terminalWaitMs: 60_000 });
+	useTerminal(t, runtime, ai.memberId);
+	const read = (callId: string) => () => [call(callId, 'terminal', { terminal_id: runtime.terminals.list()[0]!.terminalId, idle_ms: 1_000 })];
+	// 程序一直没有新输出：转后台的等待不会再结束，后面几次读都搭着它。
+	model.script = [
+		[call('c1', 'terminal', { input: `bash -c 'echo a$((1+1)); read'\n`, background: true, idle_ms: 1_000 })],
+		read('c2'), read('c3'), read('c4'), read('c5'),
+	];
+	runtime.runs.start();
+	send('跑个慢的');
+	await runtime.runs.idle();
+	const told = notices(runtime, ai.memberId);
+	assert.ok(told.some(item => /已转为后台任务 B_/.test(item.text)));
+	// 没有自己的等待时也能提示：以前这一条被「已经有后台任务」挡住了。
+	assert.ok(told.some(item => /已连续 3 次读取终端/.test(item.text)));
+	// 同一次运行里只提示一次。
+	assert.equal(told.filter(item => /已连续 3 次读取终端/.test(item.text)).length, 1);
+	// 不再按运行反复发「仍在后台执行」。
+	assert.ok(!told.some(item => item.text.includes('仍在后台执行')));
+	await runtime.tasks.idle();
+});
+
+test('连续只读的计数和提示按成员分开：别的成员读写同一个终端不算进来', { skip: !isBash }, async t => {
+	const model = new FakeModel();
+	const { runtime, ai } = setup(t, model, {});
+	const terminalId = runtime.terminals.create(ai.memberId, process.cwd()).terminalId;
+	const other = addAi(runtime, '别的成员');
+	assert.deepEqual([1, 2, 3].map(() => runtime.terminals.countRead(terminalId, other.memberId, 1, true)), [1, 2, 3]);
+	assert.equal(runtime.terminals.claimReadsHint(terminalId, other.memberId, 1), true);
+	// 这个成员从头数，提示也没被别的成员用掉。
+	assert.equal(runtime.terminals.countRead(terminalId, ai.memberId, 1, true), 1);
+	// claimReadsHint 只看「这次运行提示过没有」，所以这个成员第一次问还是 true；别的成员那次不影响它。
+	assert.equal(runtime.terminals.claimReadsHint(terminalId, ai.memberId, 1), true);
+	assert.equal(runtime.terminals.claimReadsHint(terminalId, ai.memberId, 1), false);
+	runtime.terminals.close(terminalId, { memberId: ai.memberId });
+});
+
+test('转后台的等待到时结束：结果里写明此后这个终端的新输出不会再自动推送', { skip: !isBash }, async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 400, terminalWaitMs: 800 });
+	useTerminal(t, runtime, ai.memberId);
+	model.script = [[call('c1', 'terminal', { input: `bash -c 'sleep 5'\n`, background: true, idle_ms: 1_000 })]];
+	runtime.runs.start();
+	send('跑个慢的');
+	await runtime.runs.idle();
+	await runtime.tasks.idle();
+	await runtime.runs.idle();
+	const [result] = taskResults(runtime, ai.memberId);
+	const lines = result!.output.split('\n');
+	assert.match(lines[0]!, /，运行中，已等待 \d/);
+	assert.ok(lines[0]!.includes('不会再自动推送'));
 });
 
 test('终端里一直没有新输出：等满 idle_ms 就返回、写明等了多久，不转后台；输入漏了回车时结果第一行写明', { skip: !isBash }, async t => {
@@ -895,7 +980,7 @@ test('run_tool_script 里的 terminal 调用也能转后台：脚本拿到说明
 	assert.match(result, /up6/);
 });
 
-test('后台任务的结果里带上还在跑的其它任务：写在第一行、全部列出；一条都不剩时不写', async t => {
+test('后台任务的结果里带上还在跑的其它任务：写在第一行、全部列出；一条都不剩时说明已无法再唤醒', async t => {
 	let releaseFirst: (output: string) => void = () => undefined;
 	let releaseSecond: (output: string) => void = () => undefined;
 	const makeSlow = (name: string, release: (resolve: (output: string) => void) => void): ITool => ({
@@ -930,8 +1015,9 @@ test('后台任务的结果里带上还在跑的其它任务：写在第一行�
 
 	releaseSecond('二做完');
 	await until(() => lastText().includes('二做完'));
-	// 都结束了：不再写这一段。
+	// 都结束了：不再写「仍有」，改说这是最后一次叫醒。
 	assert.ok(!lastText().includes('仍有'));
+	assert.ok(lastText().includes('已没有任何后台任务'));
 });
 
 test('后台任务恰好在转后台时结束：任务的结果仍然排在那次调用的结果后面', async t => {

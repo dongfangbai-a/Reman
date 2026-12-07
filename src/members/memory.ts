@@ -2,6 +2,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
 import { invalid } from '../common/errors.ts';
+import { promptText } from '../prompts/index.ts';
 import { MEMORY_FILE } from './definition.ts';
 import type { Members } from './members.ts';
 
@@ -102,18 +103,21 @@ export class Memories {
 	}
 }
 
-/** 对记忆执行一个修改，返回新内容。原文找不到或不止一处时报错，找不到时附上当前全文。 */
+/** 对记忆执行一个修改，返回新内容。原文找不到或不止一处时报错，并在报错里附上当前全文。 */
 export function applyMemoryOperation(current: string, operation: MemoryOperation): string {
+	const t = promptText().tools.manageMemory;
+	// 工具结果第一句先说结论，再接原因；有记忆时接一行「这是最新记忆全文：」再换行写全文，模型照着全文就能直接重做。
+	const failure = (reason: string) => invalid(`${t.failed}${reason}${current ? `${t.latestMemory}\n${current}` : ''}`);
 	if (operation.op === 'add') {
 		const text = operation.text.trim();
-		if (!text) throw invalid('text 不能为空');
+		if (!text) throw invalid(t.textEmpty());
 		return current ? `${current}\n${text}` : text;
 	}
 	const { oldText, newText } = operation;
-	if (!oldText.trim()) throw invalid('old_text 不能为空');
+	if (!oldText.trim()) throw invalid(t.oldTextEmpty());
 	const index = current.indexOf(oldText);
-	if (index < 0) throw invalid(current ? `记忆中未找到 old_text 的原文。记忆的当前内容：\n${current}` : '记忆当前为空，没有可替换的内容');
-	if (current.indexOf(oldText, index + 1) >= 0) throw invalid('old_text 在记忆中出现了多处，请提供更多原文，使其只匹配一处');
+	if (index < 0) throw failure(current ? t.notFound() : t.emptyMemory());
+	if (current.indexOf(oldText, index + 1) >= 0) throw failure(t.ambiguous());
 	let end = index + oldText.length;
 	// 删掉整行时连同换行一起删，不留空行。
 	if (!newText && (index === 0 || current[index - 1] === '\n') && current[end] === '\n') end++;
@@ -123,7 +127,10 @@ export function applyMemoryOperation(current: string, operation: MemoryOperation
 /** 用工具修改时的上限检查：改完超过上限并且比原来长才拒绝，超限后缩短的修改仍然可以做。 */
 export function checkMemoryLimit(current: string, next: string): void {
 	if (next.length > MEMORY_LIMIT && next.length > current.length) {
-		throw invalid(`修改后记忆将有 ${next.length} 字，超过上限 ${MEMORY_LIMIT} 字，未做修改。记忆当前 ${current.length} 字，可先删减或合并已有的内容。`);
+		const t = promptText().tools.manageMemory;
+		// 当前就已经超了（压缩后出现的）和改完才超，是两种情况，说法不同。
+		const reason = current.length > MEMORY_LIMIT ? t.overLimit(current.length, MEMORY_LIMIT) : t.wouldExceed(next.length, MEMORY_LIMIT, current.length);
+		throw invalid(`${t.failed}${reason}${current ? `${t.latestMemory}\n${current}` : ''}`);
 	}
 }
 

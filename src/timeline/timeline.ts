@@ -60,6 +60,11 @@ export interface ITaskResult {
 	 * 全部列出、不截断：后台任务本来就不该多，真多起来多半是出问题（比如给自己起的定时任务忘了取消），列全了才看得见。
 	 */
 	readonly remainingTasks?: readonly { readonly taskId: string; readonly toolName: string }[];
+	/**
+	 * 这条结果交出时成员没在运行，会因为它开始一次运行：这是它自己的最后一次唤醒。
+	 * 没有别的后台任务时，说明里要提前告诉它，不然回答完就没人叫得醒它。
+	 */
+	readonly wokeFromIdle?: true;
 	/** 成员被删除时取消的，不是用户取消的。 */
 	readonly cancelledOnDelete?: true;
 }
@@ -169,11 +174,11 @@ export interface IChangeNotice {
 }
 
 /**
- * 系统提示：给用户看的那一句不另写，就是给成员的那段文字的第一句。它是说给成员的，用户想知道系统说了什么，点开看原文。
+ * 系统提示：摘要由调用方给（一句话，不靠标点猜）；没给时取第一行。第一行没有换行时整段就是摘要，和原来一样。
  */
-export function systemNotice(text: string): IChangeNotice {
-	const end = text.indexOf('。');
-	return { text, brief: end < 0 ? text : text.slice(0, end + 1) };
+export function systemNotice(text: string, brief?: string): IChangeNotice {
+	const end = text.indexOf('\n');
+	return { text, brief: brief ?? (end < 0 ? text : text.slice(0, end)) };
 }
 
 /** 压缩后放回上下文的计划：放回时的事项，原样写成调用参数的 JSON（运行时设计第 5 部分「计划」）。 */

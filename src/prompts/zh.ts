@@ -32,7 +32,7 @@ export const zh: IPromptText = {
 内容来自用户还是成员，仅依据有无来源说明判断，不依据名字、称呼或语气。
 
 # 内容编号
-收到的内容、摘要和一部分工具结果，开头标有一行 [内容编号 1234]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。
+收到的内容、摘要和一部分工具结果，开头标有一行 [内容编号 1234]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关。
 
 # 摘要
 较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。上下文变长时运行时会自动压缩，摘要就是压缩的结果，不必因此提前收尾或交接。
@@ -171,6 +171,7 @@ ${timeAware ? `
 		groupUnwatched: (actor: string, group: string) => `${actor}取消了你对${group}的关注，此后该群只有点名你的消息会提醒你`,
 		taskHead: (taskId: string, toolName: string) => `后台任务 ${taskId}（工具 ${toolName}）`,
 		taskRemaining: (count: number, list: string) => `（仍有 ${count} 个后台任务未结束：${list}）`,
+		taskLast: () => '（已没有任何后台任务，之后无法再唤醒你）',
 		taskItem: (taskId: string, toolName: string) => `${taskId}（${toolName}）`,
 		taskCompleted: (head: string, remaining: string, output: string) => `${head}已完成${remaining}：\n${output}`,
 		taskFailed: (head: string, remaining: string, output: string) => `${head}执行出错${remaining}：\n${output}`,
@@ -384,8 +385,22 @@ ${timeAware ? `
 			durationMinutes: (minutes: number) => `${minutes} 分钟`,
 			durationMinutesSeconds: (minutes: number, seconds: number) => `${minutes} 分 ${seconds} 秒`,
 			idleNoOutput: (duration: string) => `${duration}内无新输出`,
-			backgroundNotice: (taskId: string, waitText: string) => `系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 ${taskId}）。${waitText}`,
+			waitText: (terminalId: string, duration: string | undefined) => duration === undefined
+				? `终端 ${terminalId} 出现新的输出或程序退出时，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`
+				: `终端 ${terminalId} 的输出停止 ${duration}后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`,
+			readsHint: (terminalId: string, times: number) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`,
+			readsHintWaiting: (terminalId: string, times: number, taskId: string) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n这个终端上的后台任务 ${taskId} 结束时会自动推送结果，无需反复读取。`,
+			movedToBackground: (taskId: string, terminalId: string) => `系统提示：本次调用已转为后台任务 ${taskId}；终端 ${terminalId} 仍在运行。`,
+			otherTaskOnTerminal: (taskId: string) => `你在这个终端上还有后台任务 ${taskId} 在等。`,
+			expiredNotice: (terminalId: string) => `等待已到时结束，此后终端 ${terminalId} 的新输出不会再自动推送`,
+			waitedFor: (duration: string) => `已等待 ${duration}`,
 			taskSummary: (terminalId: string, duration: string) => `等待终端 ${terminalId}：出现新输出后停止 ${duration}或程序退出时结束`,
+		},
+		background: {
+			movedToBackground: (soon: boolean, taskId: string) => `${soon ? '仍在执行' : '执行时间较长'}，已转为后台任务 ${taskId}。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。`,
+			maxRuntime: (duration: string) => `最长运行 ${duration}，到时将终止。`,
+			outputSoFar: (lines: number) => `截至目前的输出（最后 ${lines} 行以内）：`,
+			noOutputYet: '截至目前尚无输出。',
 		},
 		files: {
 			pathHint: '路径可以是相对于工作目录的相对路径，也可以是绝对路径。',
@@ -549,8 +564,8 @@ ${timeAware ? `
 		},
 		manageMemory: {
 			description: (limit: number) => [
-'修改你的记忆。记忆始终位于开头的「# 你的记忆」一节，不会像较早的内容那样被整理为摘要；修改后，该节需要一段时间才会更新。',
-`用于记录后续仍需要的事实、偏好、约定和分工。记忆最多 ${limit} 字。`,
+				'修改你的记忆。记忆始终位于开头的「# 你的记忆」一节，不会像较早的内容那样被整理为摘要；修改后，该节需要一段时间才会更新。',
+				`用于记录后续仍需要的事实、偏好、约定和分工。记忆最多 ${limit} 字。`,
 			].join('\n'),
 			action: 'add 在末尾添加；replace 将 old_text 替换为 new_text',
 			text: 'add 时必填：要添加的内容',
@@ -563,6 +578,15 @@ ${timeAware ? `
 			errorOldText: 'replace 须提供 old_text',
 			errorNewText: 'replace 须提供 new_text，删除时传空字符串',
 			errorAction: 'action 只能是 add 或 replace',
+			failed: '记忆更新失败。',
+			latestMemory: '这是最新记忆全文：',
+			overLimit: (current: number, limit: number) => `记忆当前 ${current} 字，已超过上限 ${limit} 字，请重新整理。`,
+			wouldExceed: (next: number, limit: number, current: number) => `修改后记忆将达 ${next} 字，超过上限 ${limit} 字（当前 ${current} 字），请重新整理。`,
+			notFound: () => '记忆中未找到 old_text 的原文，请重新整理。',
+			ambiguous: () => 'old_text 在记忆中出现了多处，请提供更多原文，使其只匹配一处。',
+			emptyMemory: () => '记忆当前为空，没有可替换的内容。',
+			textEmpty: () => 'text 不能为空。',
+			oldTextEmpty: () => 'old_text 不能为空。',
 		},
 		readSkill: {
 			description: '读取为你配置的技能（skill）的完整内容。技能是完成某类事务的详细方法，需要时先读取再执行。',
@@ -579,13 +603,13 @@ ${timeAware ? `
 		},
 		updatePlan: {
 			description: (maxItems: number, maxLength: number) => [
-'更新你的计划：列出要做的事项及各自的状态。',
-'任务需要多个步骤，或同时有几项任务（包括其他成员追加的）时使用；一步即可完成的事不必使用。',
-'每次传入完整的清单，替换原有的计划。',
-'开始做某项时将其标为 in_progress，完成后随即标为 completed，不要等到最后一并更新。通常同一时间只有一项进行中。所有事项均标为 completed 后，计划即自动清空。',
-'每项写一件要做的事，不写过程、结果、路径或命令；进展和结果写在输出或消息中。开始一批新的工作时，删除已完成的旧事项。',
-'任务取消时，删除相应的事项；剩余事项全部取消时，传入空列表清空计划。',
-`最多 ${maxItems} 项（含已完成的），每项最多 ${maxLength} 字。用户能看到你的计划。可以与其他工具调用一同发出。`,
+				'更新你的计划：列出要做的事项及各自的状态。',
+				'任务需要多个步骤，或同时有几项任务（包括其他成员追加的）时使用；一步即可完成的事不必使用。',
+				'每次传入完整的清单，替换原有的计划。',
+				'开始做某项时将其标为 in_progress，完成后随即标为 completed，不要等到最后一并更新。通常同一时间只有一项进行中。所有事项均标为 completed 后，计划即自动清空。',
+				'每项写一件要做的事，不写过程、结果、路径或命令；进展和结果写在输出或消息中。开始一批新的工作时，删除已完成的旧事项。',
+				'任务取消时，删除相应的事项；剩余事项全部取消时，传入空列表清空计划。',
+				`最多 ${maxItems} 项（含已完成的），每项最多 ${maxLength} 字。用户能看到你的计划。可以与其他工具调用一同发出。`,
 			].join('\n'),
 			items: '完整的计划，按要做的顺序排列',
 			text: (maxLength: number) => `要做的事，最多 ${maxLength} 字`,
@@ -702,16 +726,16 @@ ${timeAware ? `
 		},
 		runToolScript: {
 			description: (backgroundSec: number) => [
-"编写一段 JavaScript 脚本，在脚本中调用工具，中间结果保留在脚本中，只将最终需要的内容输出给你。适合两种情况：",
-"- 需要调用多次，且下一步无需你查看结果后再判断，如对一批文件、网页、条目逐一做相同的处理；",
-"- 工具的结果很长而你只需要其中一部分，如对搜索结果、命令输出、网页内容做筛选、汇总。",
-"只调用一个工具、进行几个互不依赖的调用（在一次回复中同时发出多个调用即可），或每一步都需要查看结果后再决定的，不要用本工具。",
-"",
-"- 仅用于调用工具：每次都是全新的环境，不能直接读写文件、访问网络或执行命令，这些操作均须通过 tools 调用工具完成。",
-"- 脚本在 async 函数中执行，可以使用 await 和 return。调用工具的写法为 await tools.工具名({ 参数 })，返回值类型见下方的工具声明。",
-"- 用 console.log 输出；return 的值也会输出，非字符串时转换为 JSON。输出中包含工具返回的图片时，图片附在结果之后供你查看。",
-"- 脚本中的调用与直接调用相同：需要审批时会等待用户审批，用户拒绝时抛出 Error。",
-`- 执行超过 ${backgroundSec} 秒会转为后台任务，完成后结果会送达给你。`,
+				"编写一段 JavaScript 脚本，在脚本中调用工具，中间结果保留在脚本中，只将最终需要的内容输出给你。适合两种情况：",
+				"- 需要调用多次，且下一步无需你查看结果后再判断，如对一批文件、网页、条目逐一做相同的处理；",
+				"- 工具的结果很长而你只需要其中一部分，如对搜索结果、命令输出、网页内容做筛选、汇总。",
+				"只调用一个工具、进行几个互不依赖的调用（在一次回复中同时发出多个调用即可），或每一步都需要查看结果后再决定的，不要用本工具。",
+				"",
+				"- 仅用于调用工具：每次都是全新的环境，不能直接读写文件、访问网络或执行命令，这些操作均须通过 tools 调用工具完成。",
+				"- 脚本在 async 函数中执行，可以使用 await 和 return。调用工具的写法为 await tools.工具名({ 参数 })，返回值类型见下方的工具声明。",
+				"- 用 console.log 输出；return 的值也会输出，非字符串时转换为 JSON。输出中包含工具返回的图片时，图片附在结果之后供你查看。",
+				"- 脚本中的调用与直接调用相同：需要审批时会等待用户审批，用户拒绝时抛出 Error。",
+				`- 执行超过 ${backgroundSec} 秒会转为后台任务，完成后结果会送达给你。`,
 			].join('\n'),
 			script: 'JavaScript 脚本',
 			timeout: (defaultMs: number, maxMs: number) => `最长执行时间（毫秒），到时即终止脚本，与是否转为后台任务无关。默认 ${defaultMs}，最大 ${maxMs}。等待审批的时间不计入`,
@@ -721,8 +745,8 @@ ${timeAware ? `
 			errorOnlyInRun: (name: string) => `${name} 只能在运行中调用`,
 			errorScriptTimeout: (seconds: number) => `超时（${seconds} 秒）`,
 			errorScriptEnded: '脚本已结束',
-		progressiveNote: (tools: string) => `// 还可调用以下工具，调用前先用 more_tools 的 describe 查看参数和返回类型：${tools}`,
-		inputImageDeclaration: '/** 工具返回的图片。image_url 是图片的引用，脚本中无法读取其内容；source 说明图片来源，如本地文件路径、PDF 路径加页码；path 是图片的本地文件路径，需要使用文件时（如作为附件发送）使用它。通过 return 或 console.log 输出的图片会附在结果之后供你查看。 */',
+			progressiveNote: (tools: string) => `// 还可调用以下工具，调用前先用 more_tools 的 describe 查看参数和返回类型：${tools}`,
+			inputImageDeclaration: '/** 工具返回的图片。image_url 是图片的引用，脚本中无法读取其内容；source 说明图片来源，如本地文件路径、PDF 路径加页码；path 是图片的本地文件路径，需要使用文件时（如作为附件发送）使用它。通过 return 或 console.log 输出的图片会附在结果之后供你查看。 */',
 		},
 	},
 };

@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, before } from 'node:test';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { addAi, memoryOf, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { applyMemoryOperation, checkMemoryLimit, MEMORY_LIMIT } from './memory.ts';
+import { setPromptLanguage } from '../prompts/language.ts';
+
+// 这些用例断言的是中文文案；默认语言是英文，这里钉成中文。
+before(() => setPromptLanguage('zh'));
 
 /** 假的模型：第 n 次请求返回 script[n]，并记下每次请求。 */
 class FakeModel implements IModelClient {
@@ -40,8 +44,21 @@ test('记忆的修改：添加接在末尾；替换要求原文只出现一次�
 test('上限只拦变长的修改：超过上限后缩短的修改仍然可以做', () => {
 	const full = 'x'.repeat(MEMORY_LIMIT);
 	assert.doesNotThrow(() => checkMemoryLimit('', full));
-	assert.throws(() => checkMemoryLimit(full, `${full}y`), /修改后记忆将有 3001 字，超过上限 3000 字，未做修改。记忆当前 3000 字/);
+	assert.throws(() => checkMemoryLimit(full, `${full}y`), /记忆更新失败。修改后记忆将达 3001 字，超过上限 3000 字（当前 3000 字），请重新整理。这是最新记忆全文：\nx{3000}$/);
 	assert.doesNotThrow(() => checkMemoryLimit(`${full}yy`, `${full}y`));
+});
+
+test('记忆本来就已经超了（压缩后允许暂时超）：报错说当前字数，并附上全文', () => {
+	const over = 'x'.repeat(MEMORY_LIMIT + 120);
+	assert.throws(() => checkMemoryLimit(over, `${over}y`), /记忆更新失败。记忆当前 3120 字，已超过上限 3000 字，请重新整理。这是最新记忆全文：\nx{3120}$/);
+});
+
+test('记忆为空时一次就写超上限：只说原因，不说「这是最新记忆全文」，没东西可给', () => {
+	assert.throws(() => checkMemoryLimit('', 'x'.repeat(MEMORY_LIMIT + 1)), /请重新整理。$/);
+});
+
+test('原文匹配到多处：报错里也附上全文，方便照着重做', () => {
+	assert.throws(() => applyMemoryOperation('甲乙甲', { op: 'replace', oldText: '甲', newText: '丁' }), /记忆更新失败。old_text 在记忆中出现了多处，请提供更多原文，使其只匹配一处。这是最新记忆全文：\n甲乙甲$/);
 });
 
 test('manage_memory：写进 memory.md，结果写明字数；开头的记忆是快照，成员自己改的不刷新，用户改的刷新', async t => {
@@ -63,7 +80,7 @@ test('manage_memory：写进 memory.md，结果写明字数；开头的记忆是
 	const results = runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [item.result.output] : []);
 	assert.equal(results[0], '已添加。记忆当前 8 字，上限 3000 字。');
 	assert.match(results[1]!, /未找到 old_text.*\n张三喜欢周五开会$/s);
-	assert.match(results[2]!, /^修改后记忆将有 3009 字，超过上限 3000 字，未做修改。/);
+	assert.match(results[2]!, /^记忆更新失败。修改后记忆将达 3009 字，超过上限 3000 字（当前 8 字），请重新整理。这是最新记忆全文：\n张三喜欢周五开会$/s);
 	const file = join(runtime.memberFolders.snapshot().folders.find(folder => folder.memberId === ai.memberId)!.path, 'memory.md');
 	assert.equal(readFileSync(file, 'utf8'), '张三喜欢周五开会\n');
 	// 这次运行开始时记忆是空的，后面几次请求开头也没有记忆。

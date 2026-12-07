@@ -73,7 +73,11 @@ export class Tasks {
 	private readonly cancelWaitMs: number;
 	private closing = false;
 
-	constructor(db: Database, events: EventHub, timeline: Timeline, cancelWaitMs = CANCEL_WAIT_MS) {
+	/** 成员现在有没有在跑：交结果时用，决定要不要说「这是最后一次叫醒你」。 */
+	private readonly isRunning: (memberId: string) => boolean;
+
+	constructor(db: Database, events: EventHub, timeline: Timeline, cancelWaitMs = CANCEL_WAIT_MS, isRunning: (memberId: string) => boolean = () => false) {
+		this.isRunning = isRunning;
 		this.db = db;
 		this.events = events;
 		this.timeline = timeline;
@@ -219,9 +223,12 @@ export class Tasks {
 				"SELECT task_id, tool_name FROM tasks WHERE member_id = ? AND status = 'running' AND task_id <> ? ORDER BY started_at",
 				row.member_id, taskId,
 			).map(other => ({ taskId: other.task_id, toolName: other.tool_name }));
+			// 交结果时成员没在跑：这次结果会叫它起来，也是它仅剩的那次。
+			const wokeFromIdle = delivery === 'wake' && !this.isRunning(row.member_id);
 			if (!awaited && delivery !== 'none') {
 				this.timeline.appendTaskResult(row.member_id, {
 					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks,
+					...wokeFromIdle && { wokeFromIdle: true as const },
 					...task.cancelledBy && { stoppedOutput: stoppedOutput(output) },
 					...task.cancelledBy === 'member' && { cancelledByMember: true },
 					...task.cancelledBy === 'deletion' && { cancelledOnDelete: true },

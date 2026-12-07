@@ -47,6 +47,8 @@ interface ITerminalResult {
 	readonly output: string;
 	/** 等待为什么结束：转为后台任务的写输出停了多久、等了多久，一直没有新输出的写等了多久；别的情况没有。 */
 	readonly ended?: string;
+	/** 转为后台任务的这次等待到时结束了：之后这个终端的新输出不会再自动推送。 */
+	readonly expired?: boolean;
 	/** 这个成员正在等这个终端的后台任务的编号；没有时不写。 */
 	readonly waitingTask?: string;
 	/** 这次输入的内容没有以回车结尾（见 endsWithoutEnter）；别的情况不写。 */
@@ -55,6 +57,7 @@ interface ITerminalResult {
 
 /** 一次可能转为后台任务的等待：一个成员对一个终端最多一个。 */
 interface IWait {
+	readonly memberId: string;
 	readonly terminalId: string;
 	readonly idleMs: number;
 	readonly mode: 'new' | 'screen';
@@ -68,8 +71,6 @@ interface IWait {
 	taskId: string | undefined;
 	/** 任务结束时结果怎么交给成员，等待结束时定下。 */
 	delivery: TaskDelivery;
-	/** 最近一次就这个等待给成员追加系统提示是在哪次运行里：同一次运行里最多一条。 */
-	noticedRunId: number | undefined;
 }
 
 /**
@@ -80,7 +81,7 @@ interface IWait {
  */
 export function createTerminalTool(
 	terminals: Terminals, shells: ShellLocator, parser: CommandParser, protection: DataProtection, backgroundAfterMs: number, maxWaitMs: number,
-	notify: (memberId: string, text: string) => void,
+	notify: (memberId: string, text: string, brief?: string) => void,
 ): ITool<ITerminalResult | string> {
 	/** 输入执行时的当前目录：新建的终端是工作目录，已有的终端是它报出的当前目录。 */
 	const directory = async (workingDirectory: string, args: Record<string, unknown>) => {
@@ -91,6 +92,8 @@ export function createTerminalTool(
 	const waits = new Map<string, IWait>();
 	/** 按调用的参数找到它的等待：转后台、任务结束时执行器只带着参数来问。 */
 	const waitsByArgs = new WeakMap<Record<string, unknown>, IWait>();
+	/** 每次调用用的是哪个终端：没有自己的等待（搭着别人的等）时，转后台的提示也要写得出终端号。 */
+	const callTerminals = new WeakMap<Record<string, unknown>, string>();
 	const waitKey = (memberId: string, terminalId: string) => `${memberId}\n${terminalId}`;
 	const afterText = durationText(backgroundAfterMs);
 	const description = promptText().tools.terminal.description(afterText);
@@ -102,12 +105,9 @@ export function createTerminalTool(
 	 * 不写「请结束本轮回复」：成员可能还有别的事要做。不写最晚什么时候结束、收到结果后该做什么、怎样取消，
 	 * 见设计文档「终端」的「长时间的等待」里的「系统提示」。
 	 */
-	const waitText = (wait: IWait) => `终端 ${wait.terminalId} 的输出停止 ${durationText(wait.idleMs)}后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。`
-		+ '在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。';
-	// 连着读了几次都很快返回，是 idle_ms 比程序中途的停顿短。这时还没有后台任务在等，要告诉它怎样得到一个：
-	// 再调用一次并设 background，一句话说清之后什么时候会收到结果。不教它调 idle_ms（那是「等多久」，会变成轮询）。
-	const readsText = (terminalId: string) => `系统提示：你已连续 ${READS_BEFORE_HINT} 次读取终端 ${terminalId}，程序仍在运行。如果是在等它完成，无需反复读取：`
-		+ '再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。';
+	const waitText = (wait: IWait) => promptText().tools.terminal.waitText(wait.terminalId, durationText(wait.idleMs));
+	// 连着读了几次都很快返回，是 idle_ms 比程序中途的停顿短。这时要告诉它怎样得到一次真正的等待。
+	const readsText = (terminalId: string) => promptText().tools.terminal.readsHint(terminalId, READS_BEFORE_HINT);
 
 	const t = promptText().tools.terminal;
 	return {
@@ -127,7 +127,7 @@ export function createTerminalTool(
 			},
 			additionalProperties: false,
 		},
-		returns: '{ terminalId: string; running: boolean; exitCode: number | null; userControlling: boolean; askedUser: boolean; closedBy: string | null; interrupted: boolean; output: string; ended?: string; waitingTask?: string; noEnter?: boolean } | string',
+		returns: '{ terminalId: string; running: boolean; exitCode: number | null; userControlling: boolean; askedUser: boolean; closedBy: string | null; interrupted: boolean; output: string; ended?: string; expired?: boolean; waitingTask?: string; noEnter?: boolean } | string',
 		defaultPolicy: 'auto',
 		enabledByDefault: false,
 		autoPolicy: { label: '安全命令免审批', description: '新建终端时输入的查看类命令直接执行，向已有终端输入须审批；审批时可选择允许该终端中的所有输入' },
@@ -136,11 +136,13 @@ export function createTerminalTool(
 		// 只关闭或只请用户接管的，照普通调用执行。这个成员已经有一个在等这个终端的，也不再转：
 		// 一个成员对一个终端最多一个等待任务。
 		staysForeground: (context, args) => {
+			const terminalId = args['terminal_id'];
+			// 这个成员已经有等待在这个终端上的：带不带 background 都搭上现有的等待，不产生第二个任务。
+			if (typeof terminalId === 'string' && waits.has(waitKey(context.memberId, terminalId))) return true;
 			// 要等它输出（background）的调用走转后台那条路：执行器要给它「现在就转」的机会，不能当成普通调用一次性跑完。
 			if (args['background'] === true) return false;
 			if (args['close'] === true || (typeof args['ask_user'] === 'string' && !args['input'])) return true;
-			const terminalId = args['terminal_id'];
-			return typeof terminalId === 'string' && waits.has(waitKey(context.memberId, terminalId));
+			return false;
 		},
 		// 新建、读取和关闭不用审批。输入内容时，只有新建终端的第一条完整命令能按规则自动判断：
 		// 往已有终端里输入，无法知道终端里正在运行什么，输入可能是在回答程序的提问，都要审批；
@@ -198,6 +200,7 @@ export function createTerminalTool(
 			}
 			// 从这里到开始等待之间不让出：登记等待要赶在同时发出的另一个调用之前，见 ITool.staysForeground。
 			const id = terminalId ?? terminals.create(memberId, context.workingDirectory).terminalId;
+			callTerminals.set(args, id);
 			if (context.trustTerminal) terminals.trust(id, memberId);
 			if (input) terminals.input(id, input, { memberId });
 			// 输入表示成员把终端拿回来自己用了，不再等用户接管；只读是边等边看，请求留着。
@@ -211,7 +214,7 @@ export function createTerminalTool(
 			const existing = waits.get(key);
 			if (existing) existing.deadline = startedAt + maxWaitMs;
 			const own: IWait | undefined = !existing && context.mayBackground
-				? { terminalId: id, idleMs, mode, noEnter, deadline: startedAt + maxWaitMs, taskId: undefined, delivery: 'wake', noticedRunId: undefined }
+				? { memberId, terminalId: id, idleMs, mode, noEnter, deadline: startedAt + maxWaitMs, taskId: undefined, delivery: 'wake' }
 				: undefined;
 			if (own) {
 				waits.set(key, own);
@@ -253,15 +256,10 @@ export function createTerminalTool(
 			// 这次调用等的时候那个任务可能已经结束了，还在才算。
 			const waitingTask = existing?.taskId && running && waits.get(key) === existing ? existing.taskId : undefined;
 			const runId = context.call?.runId;
-			if (existing && waitingTask) {
-				// 结果的第一行只写状态；要说的话追加一条系统提示，同一次运行里针对这个任务最多一条（转后台的那次运行里已经有了）。
-				if (runId !== undefined && existing.noticedRunId !== runId) {
-					existing.noticedRunId = runId;
-					notify(memberId, `系统提示：你此前对终端 ${id} 的 terminal 调用仍在后台执行（后台任务 ${waitingTask}）。${waitText(existing)}`);
-				}
-			} else if (!existing && reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
-				// 只靠工具说明，较弱的模型往往还是一遍遍地看；连着只读了几次程序还在跑，就提示一次。
-				notify(memberId, readsText(id));
+			// 只靠工具说明，较弱的模型往往还是一遍遍地看；连着只读了几次程序还在跑，就提示一次（同一次运行里对同一个终端最多一次）。
+			if (reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
+				// 已经有后台任务在等这个终端的：只说结果会在它结束时推送，不再叫它去设 background（那会搭上现有的等待）。
+				notify(memberId, waitingTask ? t.readsHintWaiting(id, READS_BEFORE_HINT, waitingTask) : readsText(id));
 			}
 			return {
 				terminalId: id, running, exitCode: info.exitCode, userControlling: info.controller === 'user',
@@ -269,7 +267,7 @@ export function createTerminalTool(
 				closedBy, interrupted: reading.interrupted, output: reading.output,
 				...backgrounded && reading.ended === 'idle' && { ended: `输出已停止 ${durationText(idleMs)}` },
 				...reading.ended === 'silent' && { ended: t.idleNoOutput(durationText(idleMs)) },
-				...backgrounded && reading.ended === 'deadline' && { ended: `已等待 ${durationText(Date.now() - startedAt)}` },
+				...backgrounded && reading.ended === 'deadline' && { ended: t.waitedFor(durationText(Date.now() - startedAt)), expired: true },
 				...waitingTask && { waitingTask },
 				...noEnter && running && { noEnter },
 			};
@@ -279,22 +277,39 @@ export function createTerminalTool(
 		// 输出后面不再接任何话：接在终端画面后面会被模型当成终端里的内容。之后会怎样追加一条系统提示。
 		backgroundNotice: async (context, args, taskId) => {
 			const wait = waitsByArgs.get(args);
-			if (!wait) return undefined;
-			wait.taskId = taskId;
-			let status = '运行中';
+			// 没有自己的等待（搭着同一个成员另一个调用的等待）：终端号从调用时记下的里取，照样写 terminal 自己的说明。
+			const terminalId = wait?.terminalId ?? callTerminals.get(args);
+			if (terminalId === undefined) return undefined;
+			if (wait) wait.taskId = taskId;
+			let status = t.running;
 			let output = '';
-			try {
-				const reading = await terminals.readNow(wait.terminalId, context.memberId, wait.mode);
-				status = reading.info.status === 'running' ? '运行中' : `已退出，退出码 ${reading.info.exitCode}`;
-				// 转后台之前读到的（输入后那一段）和之后又出来的，都算这次调用的输出。
-				output = (wait.pendingOutput ?? '') + reading.output;
-			} catch (error) {
-				// 终端恰好在这时被关闭了：任务马上结束，结果里会写明。
-				if (!(error instanceof RuntimeError)) throw error;
+			if (wait) {
+				try {
+					const reading = await terminals.readNow(terminalId, context.memberId, wait.mode);
+					status = reading.info.status === 'running' ? t.running : t.exited(Number(reading.info.exitCode));
+					// 转后台之前读到的（输入后那一段）和之后又出来的，都算这次调用的输出。
+					output = (wait.pendingOutput ?? '') + reading.output;
+				} catch (error) {
+					// 终端恰好在这时被关闭了：任务马上结束，结果里会写明。
+					if (!(error instanceof RuntimeError)) throw error;
+				}
+			} else {
+				// 没有自己的等待（理论上不会走到，staysForeground 先拦住了）：只取状态，不推进读游标。
+				// 别人的等待还没交付的输出不能在这里读掉。
+				try {
+					const info = terminals.get(terminalId);
+					status = info.status === 'running' ? t.running : t.exited(Number(info.exitCode));
+				} catch (error) {
+					if (!(error instanceof RuntimeError)) throw error;
+				}
 			}
-			wait.noticedRunId = context.call?.runId;
-			notify(context.memberId, t.backgroundNotice(taskId, waitText(wait)));
-			return `${t.backgroundBracket(wait.terminalId, status, wait.noEnter ? `${t.separator}${noEnterText()}` : '')}\n${output || t.noOutput}`;
+			// 这个成员在这个终端上还有别的后台任务在等：一并说明，免得以为只有刚转的这个。别的成员的看不到。
+			const others = [...waits.values()]
+				.filter(other => other !== wait && other.memberId === context.memberId && other.terminalId === terminalId && other.taskId !== undefined)
+				.map(other => other.taskId!);
+			const first = t.movedToBackground(taskId, terminalId);
+			notify(context.memberId, [first, ...others.map(other => t.otherTaskOnTerminal(other)), wait ? waitText(wait) : t.waitText(terminalId, undefined)].join('\n'), first);
+			return `${t.backgroundBracket(terminalId, status, wait?.noEnter ? `${t.separator}${noEnterText()}` : '')}\n${output || t.noOutput}`;
 		},
 		taskDelivery: args => waitsByArgs.get(args)?.delivery ?? 'wake',
 		taskStatus: taskId => {
@@ -311,6 +326,7 @@ export function createTerminalTool(
 					result.running ? t.running : t.exited(Number(result.exitCode)),
 					...result.noEnter ? [noEnterText()] : [],
 					...result.ended ? [result.ended] : [],
+					...result.expired ? [t.expiredNotice(result.terminalId)] : [],
 					...result.waitingTask ? [t.waitingTask(result.waitingTask)] : [],
 					...result.userControlling ? [t.userOperating] : result.askedUser ? [t.askedUser] : [],
 					...result.interrupted && result.running ? [t.waitAborted] : [],
