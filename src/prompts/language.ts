@@ -162,6 +162,8 @@ export interface IPromptText {
 		groupUnwatched(actor: string, group: string): string;
 		taskHead(taskId: string, toolName: string): string;
 		taskRemaining(count: number, list: string): string;
+		/** 没有任何后台任务了：此后无法再唤醒它，第一行末尾的括号说明。 */
+		taskLast(): string;
 		taskItem(taskId: string, toolName: string): string;
 		taskCompleted(head: string, remaining: string, output: string): string;
 		taskFailed(head: string, remaining: string, output: string): string;
@@ -321,8 +323,28 @@ export interface IPromptText {
 			durationMinutes(minutes: number): string;
 			durationMinutesSeconds(minutes: number, seconds: number): string;
 			idleNoOutput(duration: string): string;
-			backgroundNotice(taskId: string, waitText: string): string;
+			/** 等后台任务时的那段说明：输出停止多久、程序退出时结束、结果会推送。duration 未给（没有自己的等待）时只说之后推送。 */
+			waitText(terminalId: string, duration: string | undefined): string;
+			/** 连续只读几次的提醒：程序还在跑，要等就设 background。 */
+			readsHint(terminalId: string, times: number): string;
+			/** 同上，但终端上已经有自己的后台任务在等：只说结果会推送，不叫它再设 background。 */
+			readsHintWaiting(terminalId: string, times: number, taskId: string): string;
+			/** 转为后台任务的第一句：任务号、终端号、还在运行。 */
+			movedToBackground(taskId: string, terminalId: string): string;
+			/** 这个终端上还有自己的另一个后台任务在等。 */
+			otherTaskOnTerminal(taskId: string): string;
+			/** 等待到时结束：此后新输出不再自动推送。 */
+			expiredNotice(terminalId: string): string;
+			/** 结果状态里的已等待时长。 */
+			waitedFor(duration: string): string;
 			taskSummary(terminalId: string, duration: string): string;
+		};
+		/** 工具自己没写转后台说明时的通用文案（shell、浏览器等）。 */
+		background: {
+			movedToBackground(soon: boolean, taskId: string): string;
+			maxRuntime(duration: string): string;
+			outputSoFar(lines: number): string;
+			noOutputYet: string;
 		};
 		files: {
 			pathHint: string;

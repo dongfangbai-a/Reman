@@ -171,6 +171,7 @@ ${timeAware ? `
 		groupUnwatched: (actor: string, group: string) => `${actor}取消了你对${group}的关注，此后该群只有点名你的消息会提醒你`,
 		taskHead: (taskId: string, toolName: string) => `后台任务 ${taskId}（工具 ${toolName}）`,
 		taskRemaining: (count: number, list: string) => `（仍有 ${count} 个后台任务未结束：${list}）`,
+		taskLast: () => '（已没有任何后台任务，之后无法再唤醒你）',
 		taskItem: (taskId: string, toolName: string) => `${taskId}（${toolName}）`,
 		taskCompleted: (head: string, remaining: string, output: string) => `${head}已完成${remaining}：\n${output}`,
 		taskFailed: (head: string, remaining: string, output: string) => `${head}执行出错${remaining}：\n${output}`,
@@ -384,8 +385,22 @@ ${timeAware ? `
 			durationMinutes: (minutes: number) => `${minutes} 分钟`,
 			durationMinutesSeconds: (minutes: number, seconds: number) => `${minutes} 分 ${seconds} 秒`,
 			idleNoOutput: (duration: string) => `${duration}内无新输出`,
-			backgroundNotice: (taskId: string, waitText: string) => `系统提示：本次 terminal 调用尚未结束，已转到后台继续执行（后台任务 ${taskId}）。${waitText}`,
+			waitText: (terminalId: string, duration: string | undefined) => duration === undefined
+				? `终端 ${terminalId} 出现新的输出或程序退出时，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`
+				: `终端 ${terminalId} 的输出停止 ${duration}后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`,
+			readsHint: (terminalId: string, times: number) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`,
+			readsHintWaiting: (terminalId: string, times: number, taskId: string) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n这个终端上的后台任务 ${taskId} 结束时会自动推送结果，无需反复读取。`,
+			movedToBackground: (taskId: string, terminalId: string) => `系统提示：本次调用已转为后台任务 ${taskId}；终端 ${terminalId} 仍在运行。`,
+			otherTaskOnTerminal: (taskId: string) => `你在这个终端上还有后台任务 ${taskId} 在等。`,
+			expiredNotice: (terminalId: string) => `等待已到时结束，此后终端 ${terminalId} 的新输出不会再自动推送`,
+			waitedFor: (duration: string) => `已等待 ${duration}`,
 			taskSummary: (terminalId: string, duration: string) => `等待终端 ${terminalId}：出现新输出后停止 ${duration}或程序退出时结束`,
+		},
+		background: {
+			movedToBackground: (soon: boolean, taskId: string) => `${soon ? '仍在执行' : '执行时间较长'}，已转为后台任务 ${taskId}。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。`,
+			maxRuntime: (duration: string) => `最长运行 ${duration}，到时将终止。`,
+			outputSoFar: (lines: number) => `截至目前的输出（最后 ${lines} 行以内）：`,
+			noOutputYet: '截至目前尚无输出。',
 		},
 		files: {
 			pathHint: '路径可以是相对于工作目录的相对路径，也可以是绝对路径。',

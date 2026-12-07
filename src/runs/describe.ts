@@ -84,7 +84,8 @@ export class Describer {
 		// 还在跑的任务写在第一行、不接在输出后面：接在后面会被当成这个任务的输出。全部列出，不截断。
 		const remaining = task.remainingTasks?.length
 			? t.taskRemaining(task.remainingTasks.length, task.remainingTasks.map(other => t.taskItem(other.taskId, other.toolName)).join(promptText().directory.listSeparator))
-			: '';
+			// 成员被删除时没法再起任务，这句对它没意义；其余没别的任务时说明此后无法再唤醒。
+			: task.wokeFromIdle && !task.cancelledOnDelete ? t.taskLast() : '';
 		switch (task.status) {
 			case 'completed': return t.taskCompleted(head, remaining, task.output);
 			case 'failed': return t.taskFailed(head, remaining, task.output);

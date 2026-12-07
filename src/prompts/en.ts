@@ -162,6 +162,7 @@ The runtime provides the time from time to time: it is written after the content
 		groupUnwatched: (actor: string, group: string) => `${actor} stopped you following ${group}; from now on only messages that mention you remind you`,
 		taskHead: (taskId: string, toolName: string) => `Background task ${taskId} (tool ${toolName})`,
 		taskRemaining: (count: number, list: string) => ` (${count} other background tasks still running: ${list})`,
+		taskLast: () => ' (no background tasks remain: the runtime cannot wake you again)',
 		taskItem: (taskId: string, toolName: string) => `${taskId} (${toolName})`,
 		taskCompleted: (head: string, remaining: string, output: string) => `${head} finished${remaining}:\n${output}`,
 		taskFailed: (head: string, remaining: string, output: string) => `${head} failed${remaining}:\n${output}`,
@@ -368,8 +369,22 @@ Goals:
 			durationMinutes: (minutes: number) => `${minutes} min`,
 			durationMinutesSeconds: (minutes: number, seconds: number) => `${minutes} min ${seconds} s`,
 			idleNoOutput: (duration: string) => `no new output for ${duration}`,
-			backgroundNotice: (taskId: string, waitText: string) => `System notice: this terminal call has not finished and continues in the background (background task ${taskId}). ${waitText}`,
+			waitText: (terminalId: string, duration: string | undefined) => duration === undefined
+				? `Terminal ${terminalId} pushes its next output or exit to you automatically. Until then there is no need to call terminal on it: end this run or do other work; the result arrives as a new message, and ending this run does not affect the background task.`
+				: `Terminal ${terminalId} pushes its next output or exit to you automatically, which ends this call: ${duration} of quiet after new output, or the program exiting (errors included). Until then there is no need to call terminal on it: end this run or do other work; the result arrives as a new message, and ending this run does not affect the background task.`,
+			readsHint: (terminalId: string, times: number) => `System notice: you have read terminal ${terminalId} ${times} times in a row and the program is still running.\nIf you are waiting for it to finish, do not keep reading: call once more with background set to true, and that call moves to a background task after idle_ms; its result is pushed to you when new output appears or the program exits.`,
+			readsHintWaiting: (terminalId: string, times: number, taskId: string) => `System notice: you have read terminal ${terminalId} ${times} times in a row and the program is still running.\nBackground task ${taskId} on this terminal pushes its result when it finishes; there is no need to keep reading.`,
+			movedToBackground: (taskId: string, terminalId: string) => `System notice: this call has been moved to background task ${taskId}; terminal ${terminalId} is still running.`,
+			otherTaskOnTerminal: (taskId: string) => `You also have background task ${taskId} waiting on this terminal.`,
+			expiredNotice: (terminalId: string) => `The wait ended at its limit; new output from terminal ${terminalId} is no longer pushed to you automatically.`,
+			waitedFor: (duration: string) => `waited ${duration}`,
 			taskSummary: (terminalId: string, duration: string) => `Waiting on terminal ${terminalId}: ends after new output and ${duration} of quiet, or when the program exits`,
+		},
+		background: {
+			movedToBackground: (soon: boolean, taskId: string) => `${soon ? 'Still running' : 'Taking a while'}: moved to background task ${taskId}. The result will arrive as new content when it finishes; use manage_background_tasks to list or cancel tasks.`,
+			maxRuntime: (duration: string) => `Longest runtime ${duration}; the task is stopped then.`,
+			outputSoFar: (lines: number) => `Output so far (last ${lines} lines at most):`,
+			noOutputYet: 'No output so far.',
 		},
 		files: {
 			pathHint: 'The path may be relative to the working directory, or absolute.',

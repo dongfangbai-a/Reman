@@ -1,5 +1,6 @@
 import { errorMessage, RuntimeError } from '../common/errors.ts';
 import type { Workspaces } from '../members/workspaces.ts';
+import { promptText } from '../prompts/index.ts';
 import type { Approvals } from './approvals.ts';
 import { compactDuration, RECENT_LINES, recentOutput } from './backgroundText.ts';
 import { ExecutionClock } from './clock.ts';
@@ -303,11 +304,12 @@ export class ToolExecutor {
 			console.error(error);
 		}
 		// 写明最多运行多久（免得以为转后台就能一直跑）和到这时的输出（看得出启动成功没有）。
-		const lines = [`${soon ? '仍在执行' : '执行时间较长'}，已转为后台任务 ${taskId}。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。`];
+		const text = promptText().tools.background;
+		const lines = [text.movedToBackground(soon, taskId)];
 		const timeoutMs = tool.timeoutMs?.(args);
-		if (timeoutMs !== undefined) lines.push(`最长运行 ${compactDuration(Math.round(timeoutMs / 1000))}，到时将终止。`);
+		if (timeoutMs !== undefined) lines.push(text.maxRuntime(compactDuration(Math.round(timeoutMs / 1000))));
 		const recent = recentOutput(this.liveOutputs.read(call.runId, call.callId)?.output);
-		if (recent !== null) lines.push(recent ? `截至目前的输出（最后 ${RECENT_LINES} 行以内）：\n${recent}` : '截至目前尚无输出。');
+		if (recent !== null) lines.push(recent ? `${text.outputSoFar(RECENT_LINES)}\n${recent}` : text.noOutputYet);
 		return lines.join('\n');
 	}
 }
