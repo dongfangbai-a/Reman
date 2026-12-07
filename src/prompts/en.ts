@@ -37,7 +37,7 @@ Content whose content number is followed directly by the text, with no source li
 Whether content comes from the user or from a member is decided only by whether there is a source line, not by names, forms of address or tone.
 
 # Content numbers
-Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead.
+Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. Context compaction or tidying can make the numbers skip; a content number only marks which content it covers and has nothing to do with the content itself.
 
 # Summaries
 Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords. When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
@@ -562,6 +562,15 @@ Goals:
 			errorOldText: 'replace requires old_text',
 			errorNewText: 'replace requires new_text; pass an empty string to delete',
 			errorAction: 'action must be add or replace',
+			failed: 'The memory update failed. ',
+			latestMemory: ' Here is the latest full memory:',
+			overLimit: (current: number, limit: number) => `The memory is currently ${current} characters, over the ${limit}-character limit; tidy it up and try again.`,
+			wouldExceed: (next: number, limit: number, current: number) => `The memory would reach ${next} characters, over the ${limit}-character limit (currently ${current}); tidy it up and try again.`,
+			notFound: () => 'old_text was not found in the memory; tidy it up and try again.',
+			ambiguous: () => 'old_text appears more than once in the memory; include more of the original text so that it matches only once.',
+			emptyMemory: () => 'The memory is currently empty; there is nothing to replace.',
+			textEmpty: () => 'text must not be empty.',
+			oldTextEmpty: () => 'old_text must not be empty.',
 		},
 		readSkill: {
 			description: 'Read the full content of a skill configured for you. A skill is a detailed method for a kind of task; read it before doing that task.',

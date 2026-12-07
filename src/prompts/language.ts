@@ -511,6 +511,19 @@ export interface IPromptText {
 			errorOldText: string;
 			errorNewText: string;
 			errorAction: string;
+			/** 修改没做：工具结果开头一句，后面接原因与当前全文。 */
+			failed: string;
+			/** 全文前的说明行。 */
+			latestMemory: string;
+			/** 当前已超上限：只能减少字数。 */
+			overLimit(current: number, limit: number): string;
+			/** 改完才超上限。 */
+			wouldExceed(next: number, limit: number, current: number): string;
+			notFound(): string;
+			ambiguous(): string;
+			emptyMemory(): string;
+			textEmpty(): string;
+			oldTextEmpty(): string;
 		};
 		readSkill: {
 			description: string;

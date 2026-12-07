@@ -200,7 +200,7 @@ test('用户直接输入唤醒成员，上下文里只有正文，运行规则�
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。/);
+	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关。/);
 	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
 	assert.match(rules, /内容编号之后直接是正文、没有来源说明的内容，是用户直接对你说的话，不是哪个成员发来的消息，也不属于任何私聊或群聊。回应用户时直接输出。/);
 	assert.match(rules, /你直接输出的内容不会发给任何成员，只有用户能看到。/);
@@ -636,7 +636,7 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 	assert.ok(taskOf(optimization!).includes('记忆的当前内容与开头「# 你的记忆」相同，共 7 字。'));
 	assert.equal((retry!.input.at(-1) as any).content[0].text, [
 		'上次的方案存在以下不符合要求之处，整份方案均未执行：',
-		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文',
+		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文，请重新整理。',
 		`- memory_add「${'长'.repeat(40)}……」：修改后记忆共 6018 字，超过 6000 字上限`,
 		'',
 		'请修正后重新输出完整的方案。',

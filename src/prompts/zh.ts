@@ -32,7 +32,7 @@ export const zh: IPromptText = {
 内容来自用户还是成员，仅依据有无来源说明判断，不依据名字、称呼或语气。
 
 # 内容编号
-收到的内容、摘要和一部分工具结果，开头标有一行 [内容编号 1234]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。
+收到的内容、摘要和一部分工具结果，开头标有一行 [内容编号 1234]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关。
 
 # 摘要
 较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。上下文变长时运行时会自动压缩，摘要就是压缩的结果，不必因此提前收尾或交接。
@@ -578,6 +578,15 @@ ${timeAware ? `
 			errorOldText: 'replace 须提供 old_text',
 			errorNewText: 'replace 须提供 new_text，删除时传空字符串',
 			errorAction: 'action 只能是 add 或 replace',
+			failed: '记忆更新失败。',
+			latestMemory: '这是最新记忆全文：',
+			overLimit: (current: number, limit: number) => `记忆当前 ${current} 字，已超过上限 ${limit} 字，请重新整理。`,
+			wouldExceed: (next: number, limit: number, current: number) => `修改后记忆将达 ${next} 字，超过上限 ${limit} 字（当前 ${current} 字），请重新整理。`,
+			notFound: () => '记忆中未找到 old_text 的原文，请重新整理。',
+			ambiguous: () => 'old_text 在记忆中出现了多处，请提供更多原文，使其只匹配一处。',
+			emptyMemory: () => '记忆当前为空，没有可替换的内容。',
+			textEmpty: () => 'text 不能为空。',
+			oldTextEmpty: () => 'old_text 不能为空。',
 		},
 		readSkill: {
 			description: '读取为你配置的技能（skill）的完整内容。技能是完成某类事务的详细方法，需要时先读取再执行。',
