@@ -32,7 +32,7 @@ const EMPTY_ATTACHMENTS: readonly IDraftAttachment[] = [];
 /** 输入框最多这么高，再多就在里面滚。 */
 const MAX_HEIGHT = 200;
 /** 输入框的样式；量高度用的副本和它一模一样，量出来才准。里面那个 200px 和 MAX_HEIGHT 是一个数。 */
-const TEXTAREA_CLASS = 'block max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3';
+const TEXTAREA_CLASS = 'composer-scroll block max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3';
 
 /**
  * 输入框：Enter 发送，Shift+Enter 换行；群聊里输入 @ 选人点名（点名是参数，不进正文）；附件加入时就上传。
@@ -311,7 +311,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 					))}
 				</div>
 			)}
-			<div className="rounded-xl border border-line-strong bg-raised focus-within:border-accent">
+			{/* 圆角要裁：输入框内容多到出现滚动条时，滚动条是矩形、贴着右边一直顶到上下两头，不裁就会跑出圆角。 */}
+			<div className="overflow-hidden rounded-xl border border-line-strong bg-raised focus-within:border-accent">
 				{(mentionNames.length > 0 || attachments.length > 0) && (
 					<div className="flex flex-wrap items-start gap-2 px-3 pt-2.5">
 						{mentionNames.map(item => (
