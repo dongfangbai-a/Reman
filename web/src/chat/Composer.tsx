@@ -29,6 +29,10 @@ export interface IComposerHandle {
 
 const ALL = 'all';
 const EMPTY_ATTACHMENTS: readonly IDraftAttachment[] = [];
+/** 输入框最多这么高，再多就在里面滚。 */
+const MAX_HEIGHT = 200;
+/** 输入框的样式；量高度用的副本和它一模一样，量出来才准。里面那个 200px 和 MAX_HEIGHT 是一个数。 */
+const TEXTAREA_CLASS = 'block max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3';
 
 /**
  * 输入框：Enter 发送，Shift+Enter 换行；群聊里输入 @ 选人点名（点名是参数，不进正文）；附件加入时就上传。
@@ -62,6 +66,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	// 发送历史按 draftKey 分开，每个对话、每个成员的时间线各是各的。
 	const history = useSentHistory(state => state.history[draftKey] ?? EMPTY_SENT_ENTRIES);
 	const textarea = useRef<HTMLTextAreaElement>(null);
+	/** 量输入框该多高用的隐藏副本：直接改真输入框的高度，它会先变矮一行，下面的内容会跟着跳一下。 */
+	const ruler = useRef<HTMLTextAreaElement>(null);
 	const uploads = useRef(new Map<string, AbortController>());
 	/** 输入法正在拼音选字。这时输入框里可能一个字都没有，上下键是给它选字的。 */
 	const composing = useRef(false);
@@ -78,11 +84,22 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	useEffect(() => setDraft(draftKey, { text, mentions }), [draftKey, text, mentions, setDraft]);
 
 	// 输入框随内容长高，最多 200px。
+	//
+	// 以前是先把它设成 height:auto 再量 scrollHeight，这一步会让输入框瞬着变矮一行：上面的消息区随之长高一行，
+	// 浏览器把滚动位置卡在长高那一瞬的上限上，输入框长回来以后位置就少了一行——看起来就是自己往上滚了一行。
+	// 所以改成在隐藏的副本里量，真输入框的高度从头到尾只变一次。
 	useLayoutEffect(() => {
 		const element = textarea.current;
+		const measure = ruler.current;
 		if (!element) return;
-		element.style.height = 'auto';
-		element.style.height = `${Math.min(element.scrollHeight, 200)}px`;
+		if (!measure || element.clientWidth === 0) {
+			element.style.height = 'auto';
+			element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT)}px`;
+			return;
+		}
+		measure.style.width = `${element.clientWidth}px`;
+		measure.value = element.value;
+		element.style.height = `${Math.min(measure.scrollHeight, MAX_HEIGHT)}px`;
 	}, [text]);
 
 	// 翻出来的文字把光标放到末尾，多行的也能接着往下写。
@@ -337,7 +354,15 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 							addFiles(files);
 						}
 					}}
-					className="block max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3"
+					className={TEXTAREA_CLASS}
+				/>
+				{/* 量高度用的：样式和上面一样，宽高都为 0、不可见、不接鼠标，只用来量内容该多高。 */}
+				<textarea
+					ref={ruler}
+					aria-hidden
+					readOnly
+					tabIndex={-1}
+					className={clsx(TEXTAREA_CLASS, 'pointer-events-none invisible absolute left-0 top-0 h-0 overflow-hidden')}
 				/>
 				<div className="flex items-center gap-1 px-2 pb-2">
 					<label className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-fg-2 hover:bg-hover hover:text-fg" title="添加附件" aria-label="添加附件">
