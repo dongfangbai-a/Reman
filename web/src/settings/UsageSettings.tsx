@@ -1,4 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
+import clsx from 'clsx';
+import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react';
 import { Link } from 'react-router';
 import { useMembers } from '../api/queries.ts';
 import { useUsage } from '../api/usage.ts';
@@ -9,6 +11,21 @@ import { Choice } from '../ui/Choice.tsx';
 import { SettingsPage } from './SettingsPage.tsx';
 
 type UsageRange = '7d' | '30d' | 'all';
+type UsageSortKey = 'requests' | 'inputTokens' | 'cachedTokens' | 'outputTokens';
+type UsageSortDirection = 'asc' | 'desc';
+
+interface UsageSort {
+	readonly key: UsageSortKey;
+	readonly direction: UsageSortDirection;
+}
+
+/** 数值列和表头共用宽度，保证两处对齐；缓存列还要放命中率。 */
+const SORT_COLUMNS: readonly { readonly key: UsageSortKey; readonly label: string; readonly width: string; readonly hint: string }[] = [
+	{ key: 'requests', label: '请求', width: 'w-16', hint: '按请求次数排序' },
+	{ key: 'inputTokens', label: '输入', width: 'w-16', hint: '按输入 token 数排序' },
+	{ key: 'cachedTokens', label: '缓存', width: 'w-28', hint: '按命中缓存的 token 数排序' },
+	{ key: 'outputTokens', label: '输出', width: 'w-16', hint: '按输出 token 数排序' },
+];
 
 const RANGES: readonly { readonly key: UsageRange; readonly label: string; readonly days: number }[] = [
 	{ key: '7d', label: '近 7 天', days: 7 },
@@ -56,9 +73,10 @@ export function UsageSettings() {
 					{usage.isError && <div className="text-[13px] text-danger">加载失败：{usage.error.message}</div>}
 					{totals && <Totals usage={totals} />}
 				</section>
-				<GroupSection title="按模型" usage={totals} error={usage.isError ? usage.error.message : undefined} empty="这段时间还没有请求。" render={group => <ModelName group={group} />} />
+				<GroupSection title="按模型" firstLabel="模型" usage={totals} error={usage.isError ? usage.error.message : undefined} empty="这段时间还没有请求。" render={group => <ModelName group={group} />} />
 				<GroupSection
 					title="按成员"
+					firstLabel="成员"
 					usage={byMember.data}
 					error={byMember.isError ? byMember.error.message : undefined}
 					empty="这段时间还没有请求。"
@@ -95,24 +113,41 @@ function Stat({ label, value, detail }: { label: string; value: string; detail?:
 }
 
 /** 一张表：标题、每项一行、空和出错的样子。 */
-function GroupSection({ title, usage, error, empty, render }: {
+function GroupSection({ title, firstLabel, usage, error, empty, render }: {
 	readonly title: string;
+	readonly firstLabel: string;
 	readonly usage: (IUsageTotals & { readonly groups: readonly IUsageGroup[] }) | undefined;
 	readonly error: string | undefined;
 	readonly empty: string;
 	readonly render: (group: IUsageGroup) => ReactNode;
 }) {
+	// 默认按输入降序，和后端现在的返回顺序一致。
+	const [sort, setSort] = useState<UsageSort>({ key: 'inputTokens', direction: 'desc' });
+	const sorted = useMemo(() => [...(usage?.groups ?? [])].sort((left, right) => {
+		const difference = left[sort.key] - right[sort.key];
+		return sort.direction === 'asc' ? difference : -difference;
+	}), [usage?.groups, sort.key, sort.direction]);
+	const sortBy = (key: UsageSortKey) => setSort(current => current.key === key
+		? { key, direction: current.direction === 'desc' ? 'asc' : 'desc' }
+		: { key, direction: 'desc' });
 	return (
 		<section className="@container rounded-xl border border-line bg-raised">
-			<div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
-				<h2 className="flex-1 font-semibold">{title}</h2>
-				<span className="shrink-0 text-xs text-fg-3">请求 · 输入 · 缓存（命中率）· 输出</span>
+			<div className="flex min-h-10 items-center px-4 py-3">
+				<h2 className="font-semibold">{title}</h2>
 			</div>
 			{error && <div className="border-t border-line px-4 py-3 text-[13px] text-danger">加载失败：{error}</div>}
 			{!usage && !error && <div className="border-t border-line px-4 py-6 text-center text-[13px] text-fg-3">正在加载…</div>}
 			{usage && usage.groups.length === 0 && !error && <div className="border-t border-line px-4 py-6 text-center text-[13px] text-fg-3">{empty}</div>}
+			{usage && usage.groups.length > 0 && !error && (
+				<div className="flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 border-t border-line bg-pane px-4 py-1.5 text-xs text-fg-3 @max-[32rem]:h-auto">
+					<div className="min-w-0 flex-1">{firstLabel}</div>
+					<div className="flex shrink-0 items-center gap-3 @max-[32rem]:w-full @max-[32rem]:justify-end">
+						{SORT_COLUMNS.map(column => <SortHeader key={column.key} column={column} sort={sort} onSort={sortBy} />)}
+					</div>
+				</div>
+			)}
 			{/* 窄的时候数字换到下一行、靠右，和列表行、设置行的排法一致。 */}
-			{usage?.groups.map(group => (
+			{!error && sorted.map(group => (
 				<div key={group.key} className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-4 py-1.5 text-[13px] @max-[32rem]:h-auto">
 					<div className="flex min-w-0 flex-1 items-center gap-2">{render(group)}</div>
 					<div className="flex shrink-0 items-center gap-3 tabular-nums text-fg-2 @max-[32rem]:w-full @max-[32rem]:justify-end">
@@ -128,6 +163,29 @@ function GroupSection({ title, usage, error, empty, render }: {
 				</div>
 			))}
 		</section>
+	);
+}
+
+/** 一个可排序的表头：当前列显示方向箭头，其他列显示上下箭头。 */
+function SortHeader({ column, sort, onSort }: {
+	readonly column: (typeof SORT_COLUMNS)[number];
+	readonly sort: UsageSort;
+	readonly onSort: (key: UsageSortKey) => void;
+}) {
+	const active = sort.key === column.key;
+	const Icon = active ? sort.direction === 'desc' ? ArrowDown : ArrowUp : ArrowUpDown;
+	const direction = active ? sort.direction === 'desc' ? '降序' : '升序' : '未排序';
+	return (
+		<button
+			type="button"
+			title={column.hint}
+			aria-label={`${column.hint}，当前${direction}`}
+			onClick={() => onSort(column.key)}
+			className={clsx('flex cursor-pointer items-center justify-end gap-1', column.width, active ? 'text-fg' : 'text-fg-3 hover:text-fg-2')}
+		>
+			<span>{column.label}</span>
+			<Icon size={12} className={active ? 'text-accent' : undefined} />
+		</button>
 	);
 }
 

@@ -21,7 +21,7 @@ import { usePreferences, type OverviewSection } from '../stores.ts';
 import { ApprovalCard } from '../timeline/ApprovalCard.tsx';
 import { Avatar } from '../ui/Avatar.tsx';
 import { Button } from '../ui/Button.tsx';
-import { ConfirmDialog } from '../ui/Dialog.tsx';
+import { ConfirmDialog, Dialog } from '../ui/Dialog.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
 import { PlanItems, planProgress } from './PlanItems.tsx';
 
@@ -124,7 +124,7 @@ export function OverviewColumn({ page }: { page: Page }) {
 /** 待处理的小标题；children 写在标题后面（数字）。 */
 function SectionTitle({ title, children }: { title: string; children?: ReactNode }) {
 	return (
-		<div className="flex h-9 shrink-0 items-center gap-2 pl-4 pr-3 text-[13px]">
+		<div className="flex h-9 shrink-0 items-center gap-2 pl-5 pr-3 text-[13px]">
 			<span className="min-w-0 truncate font-semibold">{title}</span>
 			{children}
 		</div>
@@ -154,20 +154,20 @@ function FoldSection({ section, title, summary, action, children }: {
 	return (
 		<section className={clsx('flex flex-col border-t border-line', collapsed ? 'shrink-0' : 'min-h-0 flex-[0_1_auto]')}>
 			{/* 箭头放在左边的空白里，标题和待处理的小标题左对齐。 */}
-			<div className="group flex h-9 shrink-0 items-center gap-2 pl-1 pr-3 text-[13px]">
+			<div className="group flex h-9 shrink-0 items-center gap-2 pl-0.5 pr-3 text-[13px] transition-colors hover:bg-hover">
 				<button
 					type="button"
 					aria-expanded={!collapsed}
 					onClick={toggle}
-					className="flex h-full min-w-0 flex-1 items-center rounded-sm text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent"
+					className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1 text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent"
 				>
-					<ChevronRight size={12} className={clsx('shrink-0 text-fg-3 transition-transform', !collapsed && 'rotate-90')} />
+					<ChevronRight size={14} className={clsx('shrink-0 text-fg-3 transition-transform group-hover:text-fg-2', !collapsed && 'rotate-90')} />
 					<span className="min-w-0 truncate font-semibold">{title}</span>
 					{summary && <span className="ml-auto shrink-0 pl-2 text-xs text-fg-3">{summary}</span>}
 				</button>
 				{action}
 			</div>
-			{!collapsed && <div className="min-h-0 overflow-y-auto px-4 pb-3">{children}</div>}
+			{!collapsed && <div className="min-h-0 overflow-y-auto px-5 pb-3">{children}</div>}
 		</section>
 	);
 }
@@ -238,6 +238,7 @@ function PlanSection({ member }: { member: IMember }) {
 function RemindersSection({ member }: { member: IMember }) {
 	const reminders = useReminders(member.memberId);
 	const [cancelling, setCancelling] = useState<IReminder>();
+	const [viewing, setViewing] = useState<IReminder>();
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string>();
 	const list = reminders.data?.reminders ?? [];
@@ -266,7 +267,12 @@ function RemindersSection({ member }: { member: IMember }) {
 						{list.map(reminder => (
 							<li key={reminder.reminderId} className="group/reminder text-[13px] leading-5">
 								<div className="flex items-baseline gap-2">
-									<span className="min-w-0 flex-1 truncate" title={reminder.note}>{reminder.note}</span>
+									<button
+										type="button"
+										aria-haspopup="dialog"
+										className="min-w-0 flex-1 cursor-pointer truncate border-0 bg-transparent p-0 text-left hover:underline underline-offset-2 focus-visible:underline focus-visible:outline-none"
+										onClick={() => setViewing(reminder)}
+									>{reminder.note}</button>
 									<button type="button" className={clsx(REVEAL_LINK, 'group-hover/reminder:opacity-100')} onClick={() => setCancelling(reminder)}>取消</button>
 								</div>
 								<div className="truncate text-xs text-fg-3">{reminderTime(reminder, reminders.data!.timeZone)}</div>
@@ -275,6 +281,17 @@ function RemindersSection({ member }: { member: IMember }) {
 					</ul>
 				)}
 			</Loaded>
+			<Dialog
+				open={viewing !== undefined}
+				onOpenChange={open => { if (!open) setViewing(undefined); }}
+				title="定时详情"
+				focusInput={false}
+			>
+				{viewing && <>
+					<div className="whitespace-pre-wrap break-words text-[13px] leading-5 text-fg-2">{viewing.note}</div>
+					<div className="mt-4 text-xs text-fg-3">{reminderTime(viewing, reminders.data!.timeZone)}</div>
+				</>}
+			</Dialog>
 			<ConfirmDialog
 				open={cancelling !== undefined}
 				onOpenChange={open => {

@@ -150,8 +150,8 @@ test('执行太久的工具转为后台任务，运行照常结束；任务完�
 	await runtime.runs.idle();
 	assert.deepEqual(model.requests.map(request => describe(request.input).join(' | ')), [
 		'收到:做个慢活',
-		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。',
-		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。 | 收到:慢活的结果',
+		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。',
+		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。 | 收到:慢活的结果',
 	]);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.status}/${task.output}`), ['completed/慢活的结果']);
 	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.requestCount}`), ['completed/1', 'completed/2']);
@@ -540,7 +540,7 @@ test('终端的等待超过转后台的时间转为后台任务：返回里有�
 	// 输出后面不再接别的话：接在终端画面后面会被当成终端里的内容。
 	assert.ok(!notice.includes('后台任务'));
 	const [told] = notices(runtime, ai.memberId);
-	assert.equal(told!.text, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。\n终端 ${terminal!.terminalId} 的输出停止 2 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`);
+	assert.equal(told!.text, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。\n终端 ${terminal!.terminalId} 的输出停止 2 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。无需再调用 terminal 工具；可继续其他工作，或结束本轮等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。`);
 	// 网页端那一行只取第一行（不靠标点猜）。
 	assert.equal(told!.brief, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。`);
 	assert.ok(lastReceived(model.requests[1]!.input).startsWith('系统提示：本次调用已转为后台任务 B_*；'));
@@ -1041,7 +1041,7 @@ test('后台任务恰好在转后台时结束：任务的结果仍然排在那�
 	await runtime.runs.idle();
 
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
-		'收到:开始', '调用:quick', '结果:执行时间较长，已转为后台任务 B_*。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。', '收到:做完了',
+		'收到:开始', '调用:quick', '结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。', '收到:做完了',
 	]);
 	await runtime.close();
 });
@@ -1749,7 +1749,7 @@ test('有正在运行的后台任务时连续查看 3 次：提示写明任务�
 
 	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
 	assert.equal(told.length, 1);
-	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可以处理其他工作，本轮回复结束不影响后台任务。要取消任务时仍可调用 cancel。');
+	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可继续其他工作或结束本轮等待推送；本轮结束不影响后台任务。要取消任务时仍可调用 cancel。');
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	await runtime.close();
