@@ -158,24 +158,26 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 	const label = info.status === 'running' ? '发送中' : info.status === 'skipped' ? '未发送' : meta?.label;
 	return (
 		<Dim state={info.contextState} copyable>
-			<Heading time={step.call.createdAt} state={info.contextState} copy={text || undefined}>
-				{info.status === 'success' && target
-					? (
-						<Link
-							to={conversationPath(context.memberId, target.startsWith('G_') ? { kind: 'group', groupId: target } : { kind: 'direct', memberId: target })}
-							title="在对话中查看"
-							className="hover:text-accent hover:underline"
-						>
-							{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} />
-						</Link>
-					)
-					: <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} /></>}
-				{meta && <span className={clsx('ml-1.5', meta.className)}>{label}</span>}
-			</Heading>
-			<div className="mt-0.5 space-y-1">
-				{text && <LongText><Markdown text={text} /></LongText>}
-				<MessageExtras args={args} />
-				{info.result?.isError && <div className="whitespace-pre-wrap break-words text-xs text-danger">{info.result.output}</div>}
+			<div className="border-l-2 border-source-out pl-3">
+				<Heading time={step.call.createdAt} state={info.contextState} copy={text || undefined}>
+					{info.status === 'success' && target
+						? (
+							<Link
+								to={conversationPath(context.memberId, target.startsWith('G_') ? { kind: 'group', groupId: target } : { kind: 'direct', memberId: target })}
+								title="在对话中查看"
+								className="hover:text-accent hover:underline"
+							>
+								{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} />
+							</Link>
+						)
+						: <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} /></>}
+					{meta && <span className={clsx('ml-1.5', meta.className)}>{label}</span>}
+				</Heading>
+				<div className="mt-0.5 space-y-1">
+					{text && <LongText><Markdown text={text} /></LongText>}
+					<MessageExtras args={args} />
+					{info.result?.isError && <div className="whitespace-pre-wrap break-words text-xs text-danger">{info.result.output}</div>}
+				</div>
 			</div>
 		</Dim>
 	);

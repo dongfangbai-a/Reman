@@ -61,6 +61,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const [mention, setMention] = useState<{ query: string; index: number } | undefined>();
 	/** 光标在输入框里。只在里面有光标时提示可以翻历史：没光标时按上下键不翻。 */
 	const [focused, setFocused] = useState(false);
+	/** 输入法正在组合文字。组合期间先不显示提示层，免得压在候选字下面。 */
+	const [composingText, setComposingText] = useState(false);
 	/** 正在翻第几条发送历史；没在翻时是 undefined。 */
 	const [historyIndex, setHistoryIndex] = useState<number>();
 	// 发送历史按 draftKey 分开，每个对话、每个成员的时间线各是各的。
@@ -359,37 +361,44 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 						{attachments.map(item => <AttachmentChip key={item.localId} item={item} onRemove={() => remove(item)} onRetry={() => retry(item)} />)}
 					</div>
 				)}
-				<textarea
-					ref={textarea}
-					rows={1}
-					value={text}
-					placeholder={placeholderText}
-					onChange={event => {
-						setText(event.target.value);
-						setNotice('');
-						// 自己改了字就不翻历史了，后面的上下键还给光标。
-						setHistoryIndex(undefined);
-						detectMention(event.target.value, event.target.selectionStart);
-					}}
-					onKeyDown={onKeyDown}
-					onFocus={() => setFocused(true)}
-					onCompositionStart={() => { composing.current = true; }}
-					onCompositionEnd={() => { composing.current = false; }}
-					onBlur={() => {
-						setFocused(false);
-						// 输入法没正常结束（切窗口、删了输入法）时，别让输入框一直当成在拼音。
-						composing.current = false;
-						setMention(undefined);
-					}}
-					onPaste={event => {
-						const files = [...event.clipboardData.files];
-						if (files.length > 0) {
-							event.preventDefault();
-							addFiles(files);
-						}
-					}}
-					className={TEXTAREA_CLASS}
-				/>
+				<div className="relative">
+					<textarea
+						ref={textarea}
+						rows={1}
+						value={text}
+						aria-label={placeholderText}
+						onChange={event => {
+							setText(event.target.value);
+							setNotice('');
+							// 自己改了字就不翻历史了，后面的上下键还给光标。
+							setHistoryIndex(undefined);
+							detectMention(event.target.value, event.target.selectionStart);
+						}}
+						onKeyDown={onKeyDown}
+						onFocus={() => setFocused(true)}
+						onCompositionStart={() => { composing.current = true; setComposingText(true); }}
+						onCompositionEnd={() => { composing.current = false; setComposingText(false); }}
+						onBlur={() => {
+							setFocused(false);
+							// 输入法没正常结束（切窗口、删了输入法）时，别让输入框一直当成在拼音。
+							composing.current = false;
+							setComposingText(false);
+							setMention(undefined);
+						}}
+						onPaste={event => {
+							const files = [...event.clipboardData.files];
+							if (files.length > 0) {
+								event.preventDefault();
+								addFiles(files);
+							}
+						}}
+						className={TEXTAREA_CLASS}
+					/>
+					{/* 提示不用原生 placeholder：原生提示文字能被拖选。这一层只负责显示，点不到也选不中。 */}
+					{text === '' && !composingText && (
+						<div aria-hidden className="pointer-events-none absolute inset-0 select-none truncate px-3.5 py-2.5 text-fg-3">{placeholderText}</div>
+					)}
+				</div>
 				{/* 量高度用的：样式和上面一样，宽高都为 0、不可见、不接鼠标，只用来量内容该多高。 */}
 				<textarea
 					ref={ruler}
@@ -398,7 +407,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 					tabIndex={-1}
 					className={clsx(TEXTAREA_CLASS, 'pointer-events-none invisible absolute left-0 top-0 h-0 overflow-hidden')}
 				/>
-				<div className="flex items-center gap-1 px-2 pb-2">
+				<div className="flex select-none items-center gap-1 px-2 pb-2">
 					<label className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-fg-2 hover:bg-hover hover:text-fg" title="添加附件" aria-label="添加附件">
 						<Paperclip size={17} />
 						<input type="file" multiple className="hidden" onChange={event => {

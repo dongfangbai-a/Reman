@@ -73,16 +73,18 @@ export function MessageRow({ entry, owner, memberById }: { entry: Entry<'message
 
 	return (
 		<Dim state={entry.contextState} copyable>
-			<Heading time={entry.createdAt} state={entry.contextState} copy={message.text}>
-				<Link to={link} title="在对话中查看该消息" className="hover:text-accent hover:underline">
-					{source} · {sender?.name ?? '未知成员'}{mentioned && <> · 点名了 <SelfName name={owner.name} /></>}{message.external && ` · 外部事件 ${message.external.source}`}
-				</Link>
-			</Heading>
-			<div className="mt-0.5">
-				<Mentions message={message} memberById={memberById} selfId={owner.memberId} />
-				{message.text && <LongText>{sender?.type === 'ai' ? <Markdown text={message.text} /> : <div className="whitespace-pre-wrap break-words">{message.text}</div>}</LongText>}
-				{message.attachments.length > 0 && <FoldedAttachments attachments={attachmentViews(message)} />}
-				{message.external && <MetaDetails meta={message.external.meta} />}
+			<div className="border-l-2 border-source-in pl-3">
+				<Heading time={entry.createdAt} state={entry.contextState} copy={message.text}>
+					<Link to={link} title="在对话中查看该消息" className="hover:text-accent hover:underline">
+						{source} · {sender?.name ?? '未知成员'}{mentioned && <> · 点名了 <SelfName name={owner.name} /></>}{message.external && ` · 外部事件 ${message.external.source}`}
+					</Link>
+				</Heading>
+				<div className="mt-0.5">
+					<Mentions message={message} memberById={memberById} selfId={owner.memberId} />
+					{message.text && <LongText>{sender?.type === 'ai' ? <Markdown text={message.text} /> : <div className="whitespace-pre-wrap break-words">{message.text}</div>}</LongText>}
+					{message.attachments.length > 0 && <FoldedAttachments attachments={attachmentViews(message)} />}
+					{message.external && <MetaDetails meta={message.external.meta} />}
+				</div>
 			</div>
 		</Dim>
 	);
