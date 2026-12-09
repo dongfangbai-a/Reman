@@ -40,3 +40,15 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	assert.equal(await read('missing'), '技能 missing 不存在，可能已被删除');
 	await runtime.close();
 });
+
+test('技能正文里的脚本路径和事件路由目录换成实际路径', async t => {
+	const runtime = testRuntime(t);
+	const host = addAi(runtime, '沈安', { skills: ['write-event-routes'] });
+	const context = { memberId: host.memberId, workingDirectory: runtime.skills.directory, signal: new AbortController().signal };
+	const text = (await runtime.tools.call(context, 'read_skill', JSON.stringify({ name: 'write-event-routes' }))).output;
+	assert.match(text, /技能目录：.*write-event-routes/);
+	assert.ok(text.includes('scripts/test-event-route.mjs'));
+	assert.ok(text.includes(`--event-routes-dir "${runtime.external.routes.directory}"`));
+	assert.doesNotMatch(text, /\{\{skill_directory\}\}/);
+	await runtime.close();
+});

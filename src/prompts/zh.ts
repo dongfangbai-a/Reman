@@ -643,22 +643,6 @@ ${timeAware ? `
 			timesOutAfter: (duration: string) => `，${duration} 后超时`,
 			timingOut: '，即将超时',
 		},
-		testEventRoute: {
-			description: ['用事件日志中最近的外部事件试运行一条事件路由，返回每个事件将产生的投递，不实际投递。', '只使用该路由 sources 中所列来源的事件，按从新到旧排列。route 和 code 二者提供一个。'].join('\n'),
-			route: '已有的路由名：event-routes 中的文件名，不含 .js',
-			code: '尚未保存的路由全文',
-			source: '仅使用该来源的事件',
-			limit: (defaultLimit: number) => `使用最近的事件数量，默认 ${defaultLimit}`,
-			errorOneOf: 'route 和 code 须提供其中一个',
-			errorRoute: 'route 须为路由名',
-			errorCode: 'code 须为路由全文',
-			errorSource: 'source 须为来源名',
-			errorLimit: (max: number) => `limit 须为 1 到 ${max} 的整数`,
-			empty: '事件日志中尚无该路由所处理来源的事件',
-			errorLine: (error: string) => `执行出错：${error}`,
-			noDeliveries: '不投递',
-			logsHead: 'console 输出：',
-		},
 		browser: {
 			description: `操作你自己的浏览器：打开网页、读取页面、点击、输入、截图、查看页面日志。用于验证网页、查找资料。浏览器没有窗口，用户无法看到。
 - 点击、输入、打开等会改变页面的操作完成后，直接返回新的页面内容，无需再调用 snapshot。

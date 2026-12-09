@@ -1,5 +1,5 @@
-import { timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
@@ -16,6 +16,7 @@ import { MAX_FILE_BYTES } from '../messages/attachments.ts';
 import { checkWorkingDirectory, type MemberType } from '../members/members.ts';
 import { MEMORY_LIMIT } from '../members/memory.ts';
 import type { ConversationTarget } from '../messages/messages.ts';
+import { parseTrialRequest } from '../external/trial.ts';
 import { pingModel } from '../models/ping.ts';
 import { fetchUpstreamModels } from '../models/upstream.ts';
 import type { Runtime } from '../runtime.ts';
@@ -85,7 +86,7 @@ function sameOrigin(origin: string | undefined, host: string | undefined): boole
 /**
  * HTTP 加 SSE：命令和查询走 HTTP（JSON），通知走 GET /v1/events 的 SSE 流。
  * 只监听本机。/v1 下的请求要带 Authorization: Bearer <token>，或者网页端用令牌换来的 Cookie；
- * 其他 GET 请求返回网页端的静态文件，不需要认证。
+ * POST /v1/external/trial 也可以用事件路由目录里的试运行令牌。其他 GET 请求返回网页端的静态文件，不需要认证。
  */
 export class RuntimeServer {
 	private readonly runtime: Runtime;
@@ -96,6 +97,8 @@ export class RuntimeServer {
 	private readonly server: Server;
 	/** 一条事件流积压的、还没发出去的数据超过这么多就断开。 */
 	private readonly maxPendingEventBytes: number;
+	/** 试运行事件路由的独立令牌：不给完整的访问令牌，只允许 POST /v1/external/trial。 */
+	private readonly trialToken = randomBytes(32).toString('base64url');
 
 	constructor(runtime: Runtime, token: string, webDirectory?: string, maxPendingEventBytes = MAX_PENDING_EVENT_BYTES) {
 		this.runtime = runtime;
@@ -119,12 +122,24 @@ export class RuntimeServer {
 		});
 		const actual = (this.server.address() as AddressInfo).port;
 		this.runtime.serverPort = actual;
+		this.writeTrialConnection(actual);
 		return actual;
 	}
 
 	async close(): Promise<void> {
 		this.server.closeAllConnections();
 		await new Promise<void>(resolve => this.server.close(() => resolve()));
+	}
+
+	/** 给 write-event-routes 技能的脚本用：端口和只用于试运行路由的令牌，放在事件路由目录里。 */
+	private writeTrialConnection(port: number): void {
+		const directory = this.runtime.external.routes.directory;
+		try {
+			mkdirSync(directory, { recursive: true });
+			writeFileSync(join(directory, '.trial.json'), JSON.stringify({ port, token: this.trialToken }), { mode: 0o600 });
+		} catch (error) {
+			console.error(`无法写入试运行连接文件：${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	private registerRoutes(): void {
@@ -286,6 +301,13 @@ export class RuntimeServer {
 		this.route('DELETE', '/v1/custom-tools/:name', ({ name }) => (customTools.remove(name!), customTools.snapshot()));
 		// 外部事件：来源和路由，事件日志按天分页。路由只由成员（要审批）或用户自己改文件。
 		this.route('GET', '/v1/external', () => external.overview(mcp.snapshot().servers));
+		// 只给 write-event-routes 技能里的脚本用：用事件日志试跑一条路由，不实际投递。
+		this.route('POST', '/v1/external/trial', async (_, body) => {
+			const request = parseTrialRequest(body);
+			const name = request.route ?? 'route';
+			const code = request.route === undefined ? request.code! : external.routes.read(request.route);
+			return { results: await external.trial(name, code, request.source, request.limit) };
+		});
 		this.route('GET', '/v1/external/log', (_, __, url) => {
 			const date = url.searchParams.get('date') ?? undefined;
 			if (date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw invalid('date 的格式须为 YYYY-MM-DD');
@@ -559,7 +581,11 @@ export class RuntimeServer {
 			if (request.method === 'GET' && url.pathname !== '/v1' && !url.pathname.startsWith('/v1/')) {
 				return this.serveWeb(response, url.pathname);
 			}
-			const auth = this.authorize(request);
+			// 试运行路由的技能脚本用事件路由目录里的独立令牌，不把完整访问令牌给成员。
+			const trialHeader = request.headers['x-reman-trial-token'];
+			const trial = request.method === 'POST' && url.pathname === '/v1/external/trial'
+				&& typeof trialHeader === 'string' && sameSecret(trialHeader, this.trialToken);
+			const auth = trial ? 'bearer' : this.authorize(request);
 			if (auth === 'none') {
 				return send(response, 401, { error: { code: 'unauthorized', message: '访问令牌无效' } });
 			}

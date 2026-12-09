@@ -82,6 +82,16 @@ AI 成员和群聊的 ID 见 `{{members_directory}}/INDEX.md`，真人成员的 
 
 ## 试运行和保存
 
-`test_event_route` 用事件日志中最近的事件试运行路由，不实际投递。新路由先用 `code` 试运行，结果正确后再保存；排查某个事件未投递的原因时也使用它。
+技能自带脚本 `scripts/test-event-route.mjs`，用事件日志中最近的事件试运行路由，不实际投递。它调用运行中的本机接口，需要 shell 工具，并能读 `{{event_routes_directory}}` 里的连接文件；事件日志由运行时读取。运行时会在 `{{event_routes_directory}}/.trial.json` 写入端口和一个只用于试运行的令牌。
+
+```bash
+# 试运行已有的路由
+node "{{skill_directory}}/scripts/test-event-route.mjs" --event-routes-dir "{{event_routes_directory}}" --route ci
+
+# 试运行还没保存的路由，只看 github 来源最近 2 个事件
+node "{{skill_directory}}/scripts/test-event-route.mjs" --event-routes-dir "{{event_routes_directory}}" --code draft.js --source github --limit 2
+```
+
+`--route` 是 `event-routes/` 里的文件名（不含 `.js`）；`--code` 是尚未保存的路由文件路径，二者只提供一个。试运行只使用路由 `sources` 中所列来源的事件，按从新到旧排列；`--source` 再限定只看这个来源，`--limit` 默认 20，最多 100。新路由先用 `--code` 试运行，结果正确后再保存；排查某个事件未投递的原因时也使用它。
 
 新建、修改、删除路由文件均须用户审批。

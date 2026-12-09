@@ -214,7 +214,11 @@ export class ExternalEvents implements IChannelListener {
 	watch(): void {
 		if (this.watcher) return;
 		mkdirSync(this.routes.directory, { recursive: true });
-		this.watcher = watch(this.routes.directory, () => this.changed());
+		this.watcher = watch(this.routes.directory, (_event, filename) => {
+			// 试运行连接文件不是路由，运行时启动时写入它，不要当成路由变化。
+			if (filename === '.trial.json') return;
+			this.changed();
+		});
 		this.watcher.on('error', error => console.error('监听事件路由目录失败：', error));
 	}
 

@@ -330,6 +330,8 @@ export class Skills {
 		if (!existsSync(path)) throw new Error(`缺少 ${SKILL_FILE}`);
 		let content = readSkillFile(path);
 		for (const [name, value] of Object.entries(this.paths)) content = content.split(`{{${name}}}`).join(value);
+		// 技能自己的文件夹：正文里的脚本、模板路径可以写成 {{skill_directory}}/...
+		content = content.split('{{skill_directory}}').join(directory);
 		if (content.includes(AVAILABLE_MODELS)) content = content.split(AVAILABLE_MODELS).join(this.availableModels());
 		if (content.length > CONTENT_MAX_CHARS) throw new Error(`${SKILL_FILE} 过长，最多 ${CONTENT_MAX_CHARS} 个字符`);
 		const frontMatter = parseFrontMatter(content);

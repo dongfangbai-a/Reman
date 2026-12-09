@@ -627,22 +627,6 @@ Goals:
 			timesOutAfter: (duration: string) => `, times out in ${duration}`,
 			timingOut: ', timing out soon',
 		},
-		testEventRoute: {
-			description: ['Run an event route against the most recent external events in the event log, and return the deliveries each event would produce, without delivering anything.', 'Only events from the sources listed in the route sources are used, newest first. Provide either route or code.'].join('\n'),
-			route: 'Name of an existing route: a file name in event-routes, without .js',
-			code: 'Full text of a route that is not saved yet',
-			source: 'Use only events from this source',
-			limit: (defaultLimit: number) => `How many recent events to use; default ${defaultLimit}`,
-			errorOneOf: 'provide either route or code',
-			errorRoute: 'route must be a route name',
-			errorCode: 'code must be the full text of a route',
-			errorSource: 'source must be a source name',
-			errorLimit: (max: number) => `limit must be an integer between 1 and ${max}`,
-			empty: 'The event log has no events yet from the sources this route handles',
-			errorLine: (error: string) => `Execution failed: ${error}`,
-			noDeliveries: 'no deliveries',
-			logsHead: 'console output:',
-		},
 		browser: {
 			description: `Operate your own browser: open pages, read them, click, type, take screenshots, read page logs. Use it to verify web pages and look things up. The browser has no window, so the user cannot see it.
 - After an action that changes the page (click, type, open), the new page content is returned directly, so there is no need to call snapshot again.
