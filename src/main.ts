@@ -59,6 +59,7 @@ async function main(): Promise<void> {
 	} catch (error) {
 		// 端口被占这类：已经启动的 MCP 服务器、事件来源要关掉再退出。
 		await runtime.close();
+		lock.release();
 		throw error;
 	}
 	const connectionFile = join(dataDirectory, CONNECTION_FILE);
@@ -78,6 +79,7 @@ async function main(): Promise<void> {
 		if (stopping) return;
 		stopping = true;
 		rmSync(connectionFile, { force: true });
+		lock.markStopping();
 		await server.close();
 		await runtime.close();
 		lock.release();
