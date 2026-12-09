@@ -79,10 +79,14 @@ test('翻出来的附件是可以直接发出去的草稿附件：不重新上�
 		const drafts = toDraftAttachments(history('timeline|M_a')[0]!.attachments);
 		assert.deepEqual(drafts.map(item => item.status), ['done', 'done']);
 		assert.deepEqual(drafts.map(item => item.attachmentId), ['A_1', 'A_2']);
-		assert.deepEqual(drafts.map(item => item.localId), ['A_1', 'A_2']);
+		assert.deepEqual(drafts.map(item => item.localId), ['A_1#0', 'A_2#1']);
 		assert.equal(drafts[0]!.previewUrl, '/v1/resources?id=R_A_1');
 		// 不是图片的没有预览地址。
 		assert.equal(drafts[1]!.previewUrl, undefined);
+		// 同一条消息里同一张附件出现两次时，localId 也不能重名：重名的 React key 和按 id 改状态都会乱。
+		const sent = history('timeline|M_a')[0]!.attachments;
+		const twice = toDraftAttachments([sent[0]!, sent[0]!]);
+		assert.deepEqual(twice.map(item => item.localId), ['A_1#0', 'A_1#1']);
 	} finally {
 		reset();
 	}

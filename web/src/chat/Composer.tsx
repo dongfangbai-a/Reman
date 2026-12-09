@@ -117,7 +117,11 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	/** 不再翻历史：用户自己改了输入框，改动不能被下一次上下键吞掉。 */
 	const leaveHistory = () => setHistoryIndex(undefined);
 
-	/** 翻历史：翻出来的是那条的文字和附件，附件已经在运行时里了，不用重新上传。 */
+	/**
+	 * 翻历史：翻出来的是那条的文字和附件，附件已经在运行时里了，不用重新上传。
+	 * 框里已经选的点名也清掉：点名是对当前这句话说的，换成一条旧消息后原来的点名不适用，
+	 * 留着的话发出去就发给错的人了。
+	 */
 	const applyHistory = (command: HistoryCommand, entries: readonly ISentEntry[]) => {
 		switch (command.kind) {
 			case 'show': {
@@ -125,6 +129,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 				if (!entry) return;
 				setText(entry.text);
 				setAttachments(toDraftAttachments(entry.attachments));
+				setMentions([]);
 				setMention(undefined);
 				setNotice('');
 				setHistoryIndex(command.index);
@@ -134,6 +139,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 			case 'clear': {
 				setText('');
 				setAttachments([]);
+				setMentions([]);
 				setMention(undefined);
 				setNotice('');
 				setHistoryIndex(undefined);

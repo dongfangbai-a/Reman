@@ -84,8 +84,10 @@ export function recordSent(key: string, outgoing: { readonly text: string; reado
 
 /** 翻出来的附件已经在运行时里了，直接当草稿附件用：状态是已完成，发送时带上同一个附件 ID。 */
 export function toDraftAttachments(attachments: readonly ISentAttachment[]): readonly IDraftAttachment[] {
-	return attachments.map(item => ({
-		localId: item.attachmentId,
+	return attachments.map((item, index) => ({
+		// localId 只是这个列表里的局部名字（React key、按 id 改状态都靠它）：同一张附件在同一条消息里出现两次时，
+		// 只用 attachmentId 会重名，带上序号才唯一。
+		localId: `${item.attachmentId}#${index}`,
 		name: item.name,
 		size: item.size,
 		image: item.image,
