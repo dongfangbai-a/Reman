@@ -87,7 +87,7 @@ The runtime provides the time from time to time: it is written after the content
 		osLine: (name: string) => `- Operating system: ${name}`,
 		shellLine: (label: string, syntax: string) => `- The shell tool and terminals use ${label}; commands are written in ${syntax} syntax.`,
 		hintLine: (hint: string) => `- ${hint}`,
-		workingDirectoryLine: (directory: string) => `- Working directory: ${directory}. Shell commands run in this directory, and relative paths passed to write_file and edit_file are resolved from it.`,
+		workingDirectoryLine: (directory: string) => `- Working directory: ${directory}. Shell commands run directly in this directory; a new terminal also starts in the working directory, and there is no need to cd to the working directory first. Relative paths passed to write_file and edit_file are resolved from it.`,
 		terminalsHeading: '- Terminals you created:',
 		terminalLine: (terminalId: string, title: string) => `  - ${terminalId} (${title})`,
 		bashPathHint: 'In bash, a Windows path such as E:\\a\\b is written /e/a/b.',
@@ -296,7 +296,7 @@ Goals:
 
 		shell: {
 			description: (backgroundSec: number, earlySec: number) => [
-				'Run a shell command in the working directory and return the output (stdout and stderr merged) and the exit code.',
+				'Run a shell command in the working directory and return the output (stdout and stderr merged) and the exit code. The command runs in the working directory; there is no need to cd to the working directory first.',
 				'The command runs non-interactively with no stdin: do not run commands that wait for input; add flags such as -y to commands that ask for confirmation.',
 				`A command that runs longer than ${backgroundSec} seconds becomes a background task automatically, and its result reaches you when it finishes.`,
 				`For commands you know need no waiting (starting a dev server, long builds or tests), set background to true: after ${earlySec} seconds the call becomes a background task.`,
