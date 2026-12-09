@@ -60,10 +60,10 @@ export function LongText({ children, defaultExpanded = false, heading, bodyClass
 						type="button"
 						aria-expanded={expanded}
 						onClick={toggle}
-						className="mt-1 flex w-fit items-center gap-1 rounded text-[13px] text-accent hover:text-accent-hover"
+						className="mt-1 flex w-fit items-center gap-1 rounded text-[13px] text-accent-quiet hover:text-accent hover:underline"
 					>
 						{expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-						{expanded ? '收起' : '展开全文'}
+						{expanded ? '收起全文' : '展开全文'}
 					</button>
 				)}
 			</div>

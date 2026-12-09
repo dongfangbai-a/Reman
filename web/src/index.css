@@ -17,6 +17,7 @@
 	--c-text-3: #8e9098;
 	--c-accent: #2f6fe4;
 	--c-accent-hover: #1f52b5;
+	--c-accent-quiet: #4f7fd9;
 	--c-accent-soft: rgb(47 111 228 / 0.1);
 	--c-on-accent: #ffffff;
 	--c-danger: #d93a3a;
@@ -26,6 +27,7 @@
 	--c-attention: #6e56cf;
 	--c-attention-soft: rgb(110 86 207 / 0.1);
 	--c-success: #1f9254;
+	--c-success-sweep: #2ba36a;
 	--c-code: #f4f4f6;
 	/* 分类图表的颜色，按顺序用，相邻两色色弱也能分清。 */
 	--c-series-1: #2a78d6;
@@ -52,6 +54,7 @@
 	--c-text-3: #74767e;
 	--c-accent: #5b8ff0;
 	--c-accent-hover: #8fb5f7;
+	--c-accent-quiet: #7f9fdf;
 	--c-accent-soft: rgb(91 143 240 / 0.16);
 	--c-on-accent: #ffffff;
 	--c-danger: #ef6464;
@@ -60,6 +63,7 @@
 	--c-attention: #a594f9;
 	--c-attention-soft: rgb(165 148 249 / 0.16);
 	--c-success: #4cbb7f;
+	--c-success-sweep: #5fbf85;
 	--c-code: #232428;
 	--c-series-1: #3987e5;
 	--c-series-2: #d95926;
@@ -85,6 +89,7 @@
 	--color-fg-3: var(--c-text-3);
 	--color-accent: var(--c-accent);
 	--color-accent-hover: var(--c-accent-hover);
+	--color-accent-quiet: var(--c-accent-quiet);
 	--color-accent-soft: var(--c-accent-soft);
 	--color-on-accent: var(--c-on-accent);
 	--color-danger: var(--c-danger);
@@ -250,11 +255,11 @@ body.resizing * {
 }
 
 /*
- * 还在进行中的文字（时间线最后那行「运行中」）：灰字上一道亮一些的高光从左往右扫过，扫一眼就知道还在工作。
- * 系统设置了减少动态效果时不扫，就是普通灰字。
+ * 还在进行中的文字（时间线最后那行「运行中」）：灰字上一道绿色的高光从左往右扫过，扫一眼就知道还在工作。
+ * 高光用单独的绿色，不把整行字改成绿色；系统设置了减少动态效果时不扫，就是普通灰字。
  */
 .shimmer-text {
-	background: linear-gradient(90deg, var(--c-text-3) 0%, var(--c-text-3) 40%, var(--c-text) 50%, var(--c-text-3) 60%, var(--c-text-3) 100%);
+	background: linear-gradient(90deg, var(--c-text-3) 0%, var(--c-text-3) 40%, var(--c-success-sweep) 50%, var(--c-text-3) 60%, var(--c-text-3) 100%);
 	background-size: 250% 100%;
 	-webkit-background-clip: text;
 	background-clip: text;

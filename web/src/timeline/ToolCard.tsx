@@ -1,22 +1,20 @@
 import clsx from 'clsx';
-import { Ban, ChevronRight, CircleAlert, CircleDashed, CircleStop, Clock, Hourglass, LoaderCircle, SquareTerminal } from 'lucide-react';
+import { Ban, ChevronRight, CircleAlert, CircleDashed, CircleStop, Clock, Hourglass, SquareTerminal } from 'lucide-react';
 import { Fragment, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { api } from '../api/client.ts';
 import { useCallOutput, useCodeCalls } from '../api/member.ts';
 import { useGroup, useMembers } from '../api/queries.ts';
 import { useTerminals } from '../api/system.ts';
 import type { ContextState, ICodeCall, ITask, IToolResult } from '../api/types.ts';
 import { CodeBlock } from '../chat/Markdown.tsx';
 import { attachmentLabel } from '../chat/MessageItem.tsx';
-import { errorMessage } from '../lib/errors.ts';
 import { firstLine } from '../lib/format.ts';
 import { PlanItems, planItemsOf, planProgress } from '../overview/PlanItems.tsx';
 import { delayText, reminderWhen } from '../lib/reminder.ts';
 import { CodeScroll, CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { FollowOutput } from '../ui/FollowOutput.tsx';
-import { TextButton } from '../ui/TextButton.tsx';
 import { ToolFileLink } from '../workbench/FileLink.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
+import { taskStatusMeta } from '../tasks/status.tsx';
 import { FADED } from './faded.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 
@@ -34,14 +32,6 @@ export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; ico
 	unknown: { label: '无结果', icon: <CircleDashed size={12} />, className: 'text-fg-3' },
 };
 
-const TASK_STATUS: Record<ITask['status'], string> = {
-	running: '运行中',
-	completed: '已完成',
-	failed: '出错',
-	cancelled: '已取消',
-	interrupted: '已中断',
-};
-
 /** 按扩展名猜是不是图片，只用来写附件数量。 */
 const IMAGE_PATH = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
@@ -57,7 +47,7 @@ export function unwrapCall(name: string, args: unknown): { name: string; args: u
 	return { name, args, describe: false };
 }
 
-/** 过程里的一次工具调用：一行灰字说清做了什么，只有没完成时标状态；点击展开看第一行没有的内容。 */
+/** 过程里的一次工具调用：一行灰字说清做了什么，需要时标状态；点击展开看第一行没有的内容。 */
 export function CallStep({ memberId, name: rawName, args: rawArgs, result, status, task, place, contextState }: {
 	memberId: string;
 	name: string;
@@ -76,7 +66,7 @@ export function CallStep({ memberId, name: rawName, args: rawArgs, result, statu
 	return (
 		<div className={clsx(contextState && contextState !== 'visible' && FADED)}>
 			<StepLine
-				open={open} onToggle={() => setOpen(value => !value)} status={status} contextState={contextState} copy={mainText(call)}
+				open={open} onToggle={() => setOpen(value => !value)} status={status} task={task} contextState={contextState} copy={mainText(call)}
 				after={created && <TerminalOpen id={created} className="flex shrink-0 items-center gap-1"><SquareTerminal size={12} />打开终端</TerminalOpen>}
 			>
 				<Summary memberId={memberId} {...call} />
@@ -88,26 +78,27 @@ export function CallStep({ memberId, name: rawName, args: rawArgs, result, statu
 					<RawData args={rawArgs} result={result} />
 				</StepDetails>
 			)}
-			{task && <TaskBar task={task} />}
 		</div>
 	);
 }
 
 /**
- * 过程里一步的那一行：展开箭头、一句话、没完成时的状态。展开时最右边复制 copy（这一步最主要的内容），跟着这一行停在顶部。
+ * 过程里一步的那一行：展开箭头、一句话、状态。展开时最右边复制 copy（这一步最主要的内容），跟着这一行停在顶部。
  * after 紧跟在那句话后面，不参与截断：话太长时截断的是话，它一直在。
  */
-export function StepLine({ open, onToggle, status, contextState, copy, after, children }: {
+export function StepLine({ open, onToggle, status, task, contextState, copy, after, children }: {
 	open: boolean;
 	/** 没有时不能展开。 */
 	onToggle: (() => void) | undefined;
 	status?: CallStatus;
+	/** 这次调用关联的后台任务：状态按任务现在的样子写，不固定写「转为后台」。 */
+	task?: ITask;
 	contextState?: ContextState;
 	copy?: string;
 	after?: ReactNode;
 	children: ReactNode;
 }) {
-	const meta = status && status !== 'success' ? STATUS[status] : undefined;
+	const meta = status === 'background' && task ? taskStatusMeta(task.status) : status && status !== 'success' ? STATUS[status] : undefined;
 	const sticky = useStickyHeader<HTMLDivElement>(open, onToggle);
 	return (
 		<div ref={sticky.ref} style={sticky.style} className={clsx('group/copy flex items-center gap-1', sticky.className)}>
@@ -122,8 +113,8 @@ export function StepLine({ open, onToggle, status, contextState, copy, after, ch
 				<span className={clsx('min-w-0 truncate', !after && 'flex-1')}>{children}</span>
 				{after}
 				{after && <span className="flex-1" />}
-				<ContextTag state={contextState} />
 				{meta && <span className={clsx('flex shrink-0 items-center gap-1', meta.className)}>{meta.icon}{meta.label}</span>}
+				<ContextTag state={contextState} />
 			</button>
 			{open && copy && <CopyButton text={copy} />}
 		</div>
@@ -604,30 +595,6 @@ function CodeCallStep({ memberId, call }: { memberId: string; call: ICodeCall })
 /** 后台任务「取消」的悬停提示。终端的等待任务取消了只是不再等，写明，免得以为会把终端里的程序停掉；别的任务不写。 */
 export function cancelTitle(task: ITask): string | undefined {
 	return task.toolName === 'terminal' ? '仅结束等待，不影响终端中的程序' : undefined;
-}
-
-function TaskBar({ task }: { task: ITask }) {
-	const [error, setError] = useState<string>();
-	const [busy, setBusy] = useState(false);
-	const cancel = async () => {
-		setBusy(true);
-		setError(undefined);
-		try {
-			await api('POST', `/v1/tasks/${task.taskId}/cancel`);
-		} catch (caught) {
-			setError(errorMessage(caught));
-		} finally {
-			setBusy(false);
-		}
-	};
-	return (
-		<div className="ml-[18px] flex flex-wrap items-center gap-2 py-0.5 text-xs text-fg-2">
-			{task.status === 'running' && <LoaderCircle size={12} className="animate-spin text-accent" />}
-			<span>后台任务 {TASK_STATUS[task.status]}</span>
-			{task.status === 'running' && <TextButton problem={busy && '正在取消'} title={cancelTitle(task)} onClick={() => void cancel()}>取消</TextButton>}
-			{error && <span className="text-danger">取消失败：{error}</span>}
-		</div>
-	);
 }
 
 /** write_file 的内容：按文件的扩展名高亮，太长时在框里滚动。 */

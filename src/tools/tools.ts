@@ -53,6 +53,8 @@ export interface IToolContext {
 	 * 调用之后工具的 promise 继续跑，它结束时的结果就是任务的结果；这次调用拿到的是一句说明。转不了后台的调用没有这个。
 	 */
 	readonly backgroundNow?: () => void;
+	/** 审批前建立、执行前复核的调用快照；直接调用、脚本内调用和转后台任务都保留各自这一次的。 */
+	readonly executionCheck?: IToolExecutionCheck;
 	/** 让执行中的输出看得到：read 读到目前为止的输出。只有模型直接发起的调用有，脚本里的调用没有。 */
 	readonly liveOutput?: (read: () => string) => ILiveOutput;
 }
@@ -127,6 +129,11 @@ export interface ITool<T = unknown> {
 	 * 有原因时不管审批方式都要审批，也不算在「这段脚本里都允许」「本次运行中允许此工具」里，每次单独审批。
 	 */
 	protectedReasons?(context: IToolContext, args: Record<string, unknown>): readonly string[] | Promise<readonly string[]>;
+	/**
+	 * 审批之前为本次调用建立执行快照；执行前复核 verify，失败则本次调用不执行。
+	 * 需要防止审批期间文件目标变化时提供，返回的 protectedReasons 替代 protectedReasons 的本次检查。
+	 */
+	captureExecution?(context: IToolContext, args: Record<string, unknown>): Promise<IToolExecutionCheck | undefined>;
 	/** 审批之前检查：这次调用不能做时返回原因，直接报错，不请求审批。例如成员的浏览器禁止打开的网址。 */
 	refuseReason?(context: IToolContext, args: Record<string, unknown>): string | undefined | Promise<string | undefined>;
 	/** 脚本里调用时返回值的 TypeScript 类型；不写就是 string。图片写成 InputImage。 */
@@ -139,10 +146,19 @@ export interface ITool<T = unknown> {
 /** 后台任务结束时结果怎么交给成员，见 ITool.taskDelivery。 */
 export type TaskDelivery = 'wake' | 'noWake' | 'none';
 
+/** 审批前建立、执行前验证的调用检查；verify 必须幂等，且只检查本次调用的目标。 */
+export interface IToolExecutionCheck {
+	/** 建立快照时确认的受保护原因；提供时替代 protectedReasons 的本次检查。 */
+	readonly protectedReasons: readonly string[];
+	verify(): Promise<void>;
+}
+
 /** 交给模型的工具结果：文字，以及跟在后面的图片。 */
 export interface IToolText {
 	readonly text: string;
 	readonly images: readonly IInputImage[];
+	/** 运行时内部：这条结果之后追加的系统提示；不写进结果正文。 */
+	readonly notices?: readonly string[];
 }
 
 export interface IToolCallResult {
@@ -152,6 +168,8 @@ export interface IToolCallResult {
 	readonly images?: readonly string[];
 	/** 运行停止时这次调用没做完：before 是还没开始执行（排队中、等审批时），during 是执行到一半。 */
 	readonly stopped?: 'before' | 'during';
+	/** 运行时内部：这条结果之后追加的系统提示；不写进结果本身。 */
+	readonly notices?: readonly string[];
 }
 
 /** auto 这种审批方式在这个工具上的名字和规则说明，给用户看。规则写在 needsApproval 里，用户不能改。 */
@@ -382,11 +400,11 @@ export class Tools {
 			enabled: this.groupEnabled(memberId, group.name),
 			builtinEnabled: false,
 			progressive: group.tools.every(tool => tool.progressive === true),
-			policy: (memberId === undefined ? undefined : this.storedPolicy(memberId, group.name)) ?? this.groupDefaultPolicy(group),
+			policy: memberId === undefined ? this.groupDefaultPolicy(group) : this.groupPolicy(memberId, group),
 			builtinPolicy: group.defaultPolicy,
 			policies: group.policies,
 			autoPolicy: group.autoPolicy,
-			protectsData: false,
+			protectsData: group.tools.some(tool => tool.protectedReasons !== undefined),
 			mcpServer: group.mcpServer,
 			customTool: group.customTool,
 			// MCP 服务器的工具在连上时取到，断开后沿用。
@@ -428,8 +446,11 @@ export class Tools {
 	}
 
 	policy(memberId: string, tool: ITool): ToolPolicy {
-		if (policiesOf(tool).length === 0) return 'allow';
-		return this.storedPolicy(memberId, tool.group ?? tool.name) ?? this.defaultPolicy(tool);
+		const policies = policiesOf(tool);
+		if (policies.length === 0) return 'allow';
+		const stored = this.storedPolicy(memberId, tool.group ?? tool.name);
+		if (stored !== undefined && policies.includes(stored)) return stored;
+		return this.defaultPolicy(tool);
 	}
 
 	/** 用户给这个成员设过的审批方式。 */
@@ -453,8 +474,10 @@ export class Tools {
 
 	/** 新成员默认的审批方式。内置工具组里的按组；MCP 工具和自定义工具按所在的工具组，内置默认是工具组自己的默认值。 */
 	defaultPolicy(tool: ITool): ToolPolicy {
-		if (policiesOf(tool).length === 0) return 'allow';
-		return this.defaults.get(tool.group ?? tool.name)?.policy ?? tool.defaultPolicy!;
+		const policies = policiesOf(tool);
+		if (policies.length === 0) return 'allow';
+		const candidate = this.defaults.get(tool.group ?? tool.name)?.policy ?? tool.defaultPolicy!;
+		return policies.includes(candidate) ? candidate : policies[0]!;
 	}
 
 	/** 成员有没有打开这个工具组；不给成员，或者成员文件没写 tools 时，是新成员的默认设置。 */
@@ -465,7 +488,15 @@ export class Tools {
 
 	/** 工具组给新成员的默认审批方式。 */
 	private groupDefaultPolicy(group: IToolGroup): ToolPolicy {
-		return this.defaults.get(group.name)?.policy ?? group.defaultPolicy;
+		if (group.policies.length === 0) return 'allow';
+		const candidate = this.defaults.get(group.name)?.policy ?? group.defaultPolicy;
+		return group.policies.includes(candidate) ? candidate : group.policies[0]!;
+	}
+
+	/** 成员实际用的工具组审批方式；旧设置里的值已经不可选时回到默认值。 */
+	private groupPolicy(memberId: string, group: IToolGroup): ToolPolicy {
+		const stored = this.storedPolicy(memberId, group.name);
+		return stored !== undefined && group.policies.includes(stored) ? stored : this.groupDefaultPolicy(group);
 	}
 
 	/** MCP 工具和自定义工具：属于动态提供的工具组。 */
@@ -586,6 +617,8 @@ export class Tools {
 		if (unknown) return { result: { output: this.clipOutput(tool, unknown), isError: true } };
 		let value: unknown;
 		try {
+			// 快照在审批前建立，这里紧挨着工具执行复核；直接调用没有快照时由工具自己现场检查。
+			if (context.executionCheck) await context.executionCheck.verify();
 			value = await tool.execute(context, args);
 		} catch (error) {
 			if (error instanceof RuntimeError) return { result: { output: this.clipOutput(tool, error.message), isError: true } };
@@ -593,9 +626,9 @@ export class Tools {
 		}
 		const content = tool.format ? tool.format(value) : value;
 		if (typeof content === 'string') return { result: { output: this.clipOutput(tool, content), isError: false }, value };
-		const { text, images } = content as IToolText;
+		const { text, images, notices } = content as IToolText;
 		const ids = images.map(image => imageResourceId(image)).filter(id => id !== undefined);
-		return { result: { output: this.clipOutput(tool, text), isError: false, ...ids.length > 0 && { images: ids } }, value };
+		return { result: { output: this.clipOutput(tool, text), isError: false, ...ids.length > 0 && { images: ids }, ...notices?.length && { notices } }, value };
 	}
 
 	/** 保底上限：完整内容存在 builtin/<工具名>/，自定义工具和 MCP 工具存在它们自己存过长结果的目录。 */

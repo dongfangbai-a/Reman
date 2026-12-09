@@ -180,9 +180,14 @@ export class ToolExecutor {
 		if (typeof refused === 'object') return refused;
 		if (refused !== undefined) return { output: refused, isError: true };
 		const policy = this.tools.policy(context.memberId, tool);
+		// 审批前记录文件目标的真实路径；等待用户期间文件系统仍可能变化，执行前还要复核。
+		const captured = await this.check(() => tool.captureExecution?.(context, args));
+		if (isFailure(captured)) return captured;
+		if (captured) context = { ...context, executionCheck: captured };
 		// 改运行时的数据、读令牌和密钥：不管审批方式和用户选过的「都允许」，每次单独审批。
-		const protectedReasons = await this.check(async () => await tool.protectedReasons?.(context, args) ?? []);
-		if (isFailure(protectedReasons)) return protectedReasons;
+		const checkedReasons = await this.check(async () => captured ? captured.protectedReasons : await tool.protectedReasons?.(context, args) ?? []);
+		if (isFailure(checkedReasons)) return checkedReasons;
+		const protectedReasons = checkedReasons;
 		const isProtected = protectedReasons.length > 0;
 		const runKey = this.tools.approvalKey(tool);
 		if (!isProtected && (context.runAllowed?.has(runKey) || nested?.scope.allowedTools.has(tool.name))) return context;

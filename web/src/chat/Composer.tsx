@@ -8,7 +8,8 @@ import { usePreferences } from '../stores.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { IconButton } from '../ui/Button.tsx';
 import { AiTag, MemberNote } from '../ui/MemberNote.tsx';
-import { checkFile, draftAttachment, uploadAttachment, type IDraftAttachment } from './attachments.ts';
+import { attachmentResourceUrl, checkFile, draftAttachment, uploadAttachment, type IDraftAttachment } from './attachments.ts';
+import { useDraftAttachments } from './draftAttachments.ts';
 import { FileName, ImageViewer } from './MessageItem.tsx';
 
 /** 发出去的内容。附件都是已经上传完成的。 */
@@ -25,10 +26,11 @@ export interface IComposerHandle {
 }
 
 const ALL = 'all';
+const EMPTY_ATTACHMENTS: readonly IDraftAttachment[] = [];
 
 /**
  * 输入框：Enter 发送，Shift+Enter 换行；群聊里输入 @ 选人点名（点名是参数，不进正文）；附件加入时就上传。
- * 文字和点名按 draftKey 存成草稿。换对话时要换 key，重新载入草稿。对话和时间线底部都用它。
+ * 文字、点子和附件按 draftKey 存成草稿；完成的附件刷新页面后也能恢复。对话和时间线底部都用它。
  */
 export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFocus = true, className = 'px-5 pb-4 pt-1', onSend }: {
 	ref: Ref<IComposerHandle>;
@@ -46,7 +48,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	// 每个对话一个输入框（用 key 区分），打开时载入这个对话的草稿。
 	const [text, setText] = useState(() => usePreferences.getState().drafts[draftKey]?.text ?? '');
 	const [mentions, setMentions] = useState<readonly string[] | 'all'>(() => usePreferences.getState().drafts[draftKey]?.mentions ?? []);
-	const [attachments, setAttachments] = useState<readonly IDraftAttachment[]>([]);
+	const attachments = useDraftAttachments(state => state.attachments[draftKey] ?? EMPTY_ATTACHMENTS);
+	const setAttachments = useCallback((list: readonly IDraftAttachment[]) => useDraftAttachments.getState().set(draftKey, list), [draftKey]);
 	const [notice, setNotice] = useState('');
 	const [mention, setMention] = useState<{ query: string; index: number } | undefined>();
 	const textarea = useRef<HTMLTextAreaElement>(null);
@@ -56,7 +59,6 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		if (autoFocus) textarea.current?.focus();
 	}, [autoFocus]);
 	useEffect(() => setDraft(draftKey, { text, mentions }), [draftKey, text, mentions, setDraft]);
-	useEffect(() => () => uploads.current.forEach(controller => controller.abort()), []);
 
 	// 输入框随内容长高，最多 200px。
 	useLayoutEffect(() => {
@@ -67,33 +69,44 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	}, [text]);
 
 	const update = (id: string, change: Partial<IDraftAttachment>) =>
-		setAttachments(list => list.map(item => item.localId === id ? { ...item, ...change } : item));
+		useDraftAttachments.getState().update(draftKey, id, change);
 
 	const addFiles = (files: readonly File[]) => {
-		let count = attachments.length;
-		const added: IDraftAttachment[] = [];
+		// 连续拖入或粘贴时组件还没重渲染，按 store 里的最新列表追加，不能用这次渲染捕获的 attachments。
+		const current = useDraftAttachments.getState().attachments[draftKey] ?? EMPTY_ATTACHMENTS;
+		let count = current.length;
+		const added: { item: IDraftAttachment; file: File }[] = [];
 		for (const file of files) {
 			const problem = checkFile(file, count);
 			if (problem) {
 				setNotice(problem);
 				continue;
 			}
-			const item = draftAttachment(file);
-			added.push(item);
+			added.push({ item: draftAttachment(file), file });
 			count++;
+		}
+		if (added.length > 0) setAttachments([...current, ...added.map(({ item }) => item)]);
+		for (const { item, file } of added) {
 			const controller = new AbortController();
 			uploads.current.set(item.localId, controller);
 			uploadAttachment(file, item.name, progress => update(item.localId, { progress }), controller.signal)
-				.then(attachment => update(item.localId, { status: 'done', progress: 1, attachmentId: attachment.attachmentId }))
+				.then(attachment => {
+					if (item.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+					update(item.localId, {
+						status: 'done', progress: 1, attachmentId: attachment.attachmentId, resourceId: attachment.resourceId,
+						image: attachment.kind === 'image',
+						previewUrl: attachment.kind === 'image' ? attachmentResourceUrl(attachment.resourceId) : undefined,
+					});
+				})
 				.catch(error => !controller.signal.aborted && update(item.localId, { status: 'failed', error: errorMessage(error) }))
 				.finally(() => uploads.current.delete(item.localId));
 		}
-		if (added.length > 0) setAttachments(list => [...list, ...added]);
 	};
 
 	const remove = (item: IDraftAttachment) => {
 		uploads.current.get(item.localId)?.abort();
-		setAttachments(list => list.filter(other => other.localId !== item.localId));
+		const current = useDraftAttachments.getState().attachments[draftKey] ?? EMPTY_ATTACHMENTS;
+		setAttachments(current.filter(other => other.localId !== item.localId));
 	};
 
 	useImperativeHandle(ref, () => ({

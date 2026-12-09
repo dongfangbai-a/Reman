@@ -78,7 +78,9 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 							<Highlighted text={member.name} words={words} />
 						</span>
 						{folder && folder.status !== 'ok' && (
-							<CircleAlert size={13} className={clsx('shrink-0 self-center', folder.status === 'error' ? 'text-danger' : 'text-warning')} aria-label={folder.status === 'error' ? '配置有误' : '配置存在警告'} />
+							<span title={folder.issues.join('；')} className="shrink-0 self-center">
+								<CircleAlert size={13} className={clsx(folder.status === 'error' ? 'text-danger' : 'text-warning')} aria-label={folder.status === 'error' ? '配置有误' : '配置存在警告'} />
+							</span>
 						)}
 						{noteInFirstLine && member.description && (
 							<>

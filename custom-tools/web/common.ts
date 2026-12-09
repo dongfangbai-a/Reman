@@ -5,8 +5,8 @@ export interface IInput<A> {
 	readonly arguments: A;
 	readonly config: { readonly service: IService };
 	readonly workingDirectory: string;
-	/** 存放文件的目录，调用前已建好。 */
-	readonly outputDirectory: string;
+	/** 需要跨调用保留的文件目录；用到时由工具创建。 */
+	readonly persistentDirectory: string;
 }
 
 /** 配置里选的供应商：地址不带 /v1。 */

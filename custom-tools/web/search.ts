@@ -22,15 +22,20 @@ try {
 	const count = input.arguments.count ?? DEFAULT_COUNT;
 	if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MAX_COUNT) throw new Error(`count 须为 1 至 ${MAX_COUNT} 的整数`);
 	const body = await post(input.config.service, 'search', { query, count }, TIMEOUT_MS, '搜索', '该供应商可能未提供搜索接口');
+	if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('搜索供应商返回的内容格式不对');
 	const items = (body as { results?: unknown }).results;
 	if (!Array.isArray(items)) throw new Error('搜索供应商返回的内容缺少 results');
-	const results = items.map((item: Record<string, unknown>): IResult => ({
-		title: typeof item['title'] === 'string' ? item['title'] : '',
-		url: typeof item['url'] === 'string' ? item['url'] : '',
-		siteName: typeof item['site_name'] === 'string' && item['site_name'] ? item['site_name'] : null,
-		date: typeof item['date'] === 'string' && item['date'] ? item['date'] : null,
-		summary: typeof item['summary'] === 'string' && item['summary'] ? item['summary'] : typeof item['snippet'] === 'string' ? item['snippet'] : '',
-	}));
+	const results = items.map((item: unknown): IResult => {
+		if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('搜索供应商返回的结果项格式不对');
+		const record = item as Record<string, unknown>;
+		return {
+			title: typeof record['title'] === 'string' ? record['title'] : '',
+			url: typeof record['url'] === 'string' ? record['url'] : '',
+			siteName: typeof record['site_name'] === 'string' && record['site_name'] ? record['site_name'] : null,
+			date: typeof record['date'] === 'string' && record['date'] ? record['date'] : null,
+			summary: typeof record['summary'] === 'string' && record['summary'] ? record['summary'] : typeof record['snippet'] === 'string' ? record['snippet'] : '',
+		};
+	});
 	reply(results.length === 0 ? '未找到相关结果' : results.map(format).join('\n\n'), results);
 } catch (error) {
 	fail(error instanceof Error ? error.message : String(error));

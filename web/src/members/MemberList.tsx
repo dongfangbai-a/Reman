@@ -25,6 +25,7 @@ import { MENU_ITEM_CLASS, MenuContent, MenuItem, MenuSeparator } from '../ui/Men
 import { PointMenu, useMenuTrigger, type IPoint } from '../ui/PointMenu.tsx';
 import { keywords, matchesAll, SearchBox } from '../ui/SearchBox.tsx';
 import { DELETE_DETAIL, PURGE_DETAIL } from './aiForm.ts';
+import { issueHint } from './folderIssues.ts';
 import { DeletedMemberRow, MemberRow } from './MemberRow.tsx';
 import { SectionNameDialog } from './NewDialogs.tsx';
 
@@ -477,15 +478,22 @@ function BrokenFolders({ folders }: { folders: readonly IMemberFolderState[] }) 
 		<div className="mx-3 mb-1 mt-1 rounded-lg bg-danger-soft px-2.5 py-1.5 text-[13px] text-danger">
 			<button type="button" onClick={() => setOpen(value => !value)} className="flex w-full items-center gap-1.5 text-left">
 				<CircleAlert size={14} />
-				<span className="flex-1">{folders.length} 个成员文件夹配置有误</span>
+				<span className="flex-1">{folders.length} 个成员配置有误</span>
 				<ChevronRight size={14} className={clsx('transition-transform', open && 'rotate-90')} />
 			</button>
 			{open && (
 				<div className="mt-1.5 space-y-1.5">
 					{folders.map(folder => (
 						<div key={folder.name}>
-							<div className="font-medium">{folder.name}</div>
-							{folder.issues.map((issue, index) => <div key={index} className="text-xs">{issue}</div>)}
+							<div className="font-medium">
+								{folder.memberId
+									? <button type="button" className="hover:underline" title="打开成员设置" onClick={() => openMemberDialog({ kind: 'settings', memberId: folder.memberId! })}>{folder.name}</button>
+									: folder.name}
+							</div>
+							{folder.issues.map((issue, index) => {
+								const hint = issueHint(issue);
+								return <div key={index} className="text-xs">{issue}{hint && <div className="mt-0.5 text-fg-3">{hint}</div>}</div>;
+							})}
 						</div>
 					))}
 				</div>

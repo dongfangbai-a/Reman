@@ -31,7 +31,8 @@ Linux 的 `~/.local/share/reman`（设了 `XDG_DATA_HOME` 时在它下面），`
 | `sandbox.json` | 沙箱开关和沙箱里的网络设置，在网页端的设置里改。`network`：`"all"`（默认）、`"none"`、`{ "allow": [主机名] }` 或 `{ "deny": [主机名] }`，主机名可以带端口；本机地址总是能连 |
 | `workspaces/<成员 ID>/` | AI 成员的默认工作目录，第一次用到时创建 |
 | `resources/` | 工具结果里的图片；`resources/attachments/` 是消息和直接对成员说话带的附件 |
-| `tool-outputs/` | 过长的工具结果，完整内容存成文件，结果里写明路径；`builtin/<工具名>/`、`custom/<文件夹名>/`、`mcp/<服务器名>/` 分开放，不清理 |
+| `tool-outputs/` | 过长的工具结果及自定义工具主动保留的数据，结果里写明路径；`builtin/<工具名>/`、`custom/<文件夹名>/`、`mcp/<服务器名>/` 分开放，不清理。自定义工具的普通文件产物由工具参数指定，不放在这里 |
+| `tool-temp/custom/<文件夹名>/` | 自定义工具单次调用的临时目录；只有工具声明 `processDirectory: temporary` 时创建，调用结束后清理，运行时启动时清理遗留目录 |
 | `browsers/<成员 ID>/` | 成员浏览器的浏览数据（登录状态、Cookie）；`browsers/<成员 ID>.json` 记着上次开着的标签页 |
 | `runtime.sqlite` | 数据库：成员、群聊、消息、时间线、运行、审批、后台任务、定时 |
 | `access-token`、`runtime.json` | 访问令牌；`runtime.json` 记录当前运行时的端口、令牌和进程 |
@@ -113,12 +114,17 @@ AI 成员由 `members/<成员名>/` 文件夹定义：
 
 ## 自定义工具
 
-一个文件夹是一项工具：`custom-tools/<文件夹名>/` 里放 `tool.json`（工具的说明、参数、要用户填的配置）和脚本。每次调用起一个进程，标准输入给参数和配置，脚本把结果写到标准输出。格式见内置技能 `create-custom-tool`，配给成员后它就能自己写；仓库里 `custom-tools/` 下是内置的网络搜索（`web`，DeepSeek 的搜索接口）和生图（`generate_image`，OpenAI 的生图接口），数据目录里同名的覆盖它们。
+`read_pdf` 已从内置工具迁入 `custom:pdf`。旧的裸 `read_pdf` 配置会在同步成员文件夹时自动清理；需要 PDF 能力的成员请在成员设置中启用 `custom:pdf`。
+
+一个文件夹是一项工具：`custom-tools/<文件夹名>/` 里放 `tool.json`（工具的说明、参数、要用户填的配置）和脚本。每次调用起一个进程，标准输入给参数和配置，脚本把结果写到标准输出。格式见内置技能 `create-custom-tool`，配给成员后它就能自己写；仓库里 `custom-tools/` 下是内置的网络搜索（`web`，DeepSeek 的搜索接口）、生图（`generate_image`，OpenAI 的生图接口）和 PDF 工具（`pdf`），数据目录里同名的覆盖它们。
 
 - 配置在网页端「设置 → 自定义工具」里填，存在 `custom-tools.json`。供应商类的配置可以选模型设置里的供应商，不用再填一遍 key。必填的没填时这项工具不能用；设置里也可以停用一项。不能用、停用时成员照常有这些工具，调用时返回原因，就像上游服务出了问题。
 - 一个文件夹里的工具作为一项管理：一起启用和停用，审批方式相同，共用一份配置。只有需要这样统一管理的工具才放进同一个文件夹（如 `web`），仅是经常配合使用的各建一个。只有一个工具的，文件夹名就用工具名（如 `generate_image`），网页端和模型看到的是同一个名字。
 - 成员按项启用：`member.json` 的 `tools` 里写 `custom:<文件夹名>`，新成员默认不启用；写了没有的只给警告。
 - `tool.json` 里写了 `"progressive": true` 的工具是渐进式工具，不直接给模型，用 `more_tools` 查看和调用。
+- 审批方式支持 `ask`、`auto`、`allow`。文件夹声明 `autoPolicy`、每个工具声明 `accesses` 路径访问清单后才能选 `auto`：普通读取直接允许，工作目录外写入须审批，敏感数据仍按运行时保护规则审批。
+- 工具文件夹只保存实现，不保存临时数据或本机运行结果。单次临时目录由 `processDirectory: temporary` 启用；需要跨调用保留的数据写入 `persistentDirectory`，按需创建。
+- 内置的 `custom:pdf`（`auto`）默认不启用，组内包含 `read_pdf` 和 `pdf_edit`。Word/Excel 没有内置自定义工具：成员通过 `shell` 使用用户自行安装的 OfficeCLI，OfficeCLI 不是运行时依赖。
 - 在沙箱外运行，改文件马上生效。
 
 ## MCP 服务器

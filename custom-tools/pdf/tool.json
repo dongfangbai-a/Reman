@@ -1,0 +1,97 @@
+{
+	"label": "PDF 文档",
+	"description": "读取 PDF 文字和页面图片，以及合并、拆分、编辑和查看 PDF。",
+	"defaultPolicy": "auto",
+	"autoPolicy": {
+		"label": "工作目录外写入须审批",
+		"description": "普通 PDF 读取直接执行，写入工作目录外的文件须审批"
+	},
+	"tools": [
+		{
+			"name": "read_pdf",
+			"label": "读取 PDF",
+			"description": "读取本地 PDF 的文字，每次最多读取 5 页；需要时同时查看每页的渲染图。",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": { "type": "string", "description": "PDF 路径，相对路径以工作目录为基准" },
+					"first_page": { "type": "integer", "minimum": 1, "description": "起始页码，默认 1" },
+					"last_page": { "type": "integer", "minimum": 1, "description": "结束页码，默认为从 first_page 起共 5 页" },
+					"include_images": { "type": "boolean", "description": "是否同时返回每页的渲染图，默认 false" }
+				},
+				"required": ["path"],
+				"additionalProperties": false
+			},
+			"returns": "{ path: string; pageCount: number; pages: { page: number; text: string; image?: InputImage }[]; nextPage: number | null }",
+			"accesses": [{ "paths": ["/path"], "mode": "read" }],
+			"script": "read.ts",
+			"timeoutSeconds": 180,
+			"progressive": true
+		},
+		{
+			"name": "pdf_edit",
+			"label": "编辑 PDF",
+			"description": "合并、拆分、提取、旋转 PDF，添加水印、图片章、元数据，填写表单，或查看表单字段。",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"operation": {
+						"type": "string",
+						"enum": ["merge", "split", "extract", "rotate", "watermark", "stamp_image", "set_metadata", "fill_form", "list_fields"],
+						"description": "要执行的操作。merge：按 input_paths 的顺序合并，至少 2 个；split：把每页拆成单独的 PDF，output_path 是目录；extract：提取 pages 指定的页合成一个 PDF；rotate：旋转 pages 指定的页；watermark：在 pages 上加水印；stamp_image：在 pages 上添加图片章；set_metadata：修改元数据；fill_form：填写表单；list_fields：只读取表单字段，不写文件，可以省略 output_path。"
+					},
+					"input_paths": {
+						"type": "array",
+						"items": { "type": "string" },
+						"minItems": 1,
+						"maxItems": 20,
+						"description": "输入 PDF 路径，相对路径以工作目录为基准。merge 按数组顺序合并，至少 2 个；其他操作使用第一个；list_fields 恰好 1 个。"
+					},
+					"output_path": {
+						"type": "string",
+						"description": "除 list_fields 外必填。split 时是输出目录，其他操作是 PDF 文件路径；相对路径以工作目录为基准。"
+					},
+					"options": {
+						"type": "object",
+						"description": "各字段仅在其说明的操作中使用；只填写当前操作需要的项。",
+						"properties": {
+							"pages": { "type": "string", "description": "仅 extract、rotate、watermark、stamp_image 使用；extract 必填，其余可选，不写时处理全部页。页码从 1 开始，格式如 \"1,3-5\"。" },
+							"degrees": { "type": "integer", "enum": [90, 180, 270], "description": "仅 rotate 使用，必填。旋转角度 90、180 或 270；在现有旋转基础上增加该角度。" },
+							"text": { "type": "string", "description": "仅 watermark 使用，必填。水印文字；中文需要系统有可嵌入的中文字体。" },
+							"opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "仅 watermark 使用，可选，默认 0.2。水印透明度，0 到 1。" },
+							"fontSize": { "type": "number", "minimum": 1, "maximum": 144, "description": "仅 watermark 使用，可选，默认 36。字号（点）。" },
+							"color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$", "description": "仅 watermark 使用，可选，默认 #BFBFBF。水印颜色，格式 #RRGGBB。" },
+							"imagePath": { "type": "string", "description": "仅 stamp_image 使用，必填。PNG 或 JPEG 图片路径；相对路径以工作目录为基准。" },
+							"x": { "type": "number", "description": "仅 stamp_image 使用，可选，默认 0。图片左下角横坐标（点），原点在页面左下角。" },
+							"y": { "type": "number", "description": "仅 stamp_image 使用，可选，默认 0。图片左下角纵坐标（点），原点在页面左下角。" },
+							"width": { "type": "number", "description": "仅 stamp_image 使用，可选，默认 120。图片宽度（点）；高度按图片比例缩放。" },
+							"title": { "type": "string", "description": "仅 set_metadata 使用，可选。标题。" },
+							"author": { "type": "string", "description": "仅 set_metadata 使用，可选。作者。" },
+							"subject": { "type": "string", "description": "仅 set_metadata 使用，可选。主题。" },
+							"keywords": { "type": "array", "items": { "type": "string" }, "description": "仅 set_metadata 使用，可选。关键词数组，例如 [\"合同\", \"2026\"]。" },
+							"fields": {
+								"type": "object",
+								"description": "仅 fill_form 使用，必填。字段名到值的映射；先用 operation=list_fields 查看字段名和可选项。文本字段传字符串；复选框传 true/false；单选、下拉传选项字符串；多选传字符串数组。",
+								"additionalProperties": { "type": ["string", "boolean", "array"], "items": { "type": "string" } }
+							},
+							"flatten": { "type": "boolean", "description": "仅 fill_form 使用，可选，默认 false。填写后是否扁平化表单；扁平化后字段不可再编辑。" }
+						},
+						"additionalProperties": false
+					},
+					"overwrite": { "type": "boolean", "description": "list_fields 不使用；其他操作可选，默认 false。输出已存在时是否覆盖；split 时对同名输出文件生效。" }
+				},
+				"required": ["operation", "input_paths"],
+				"additionalProperties": false
+			},
+			"returns": "{ ok: boolean; operation: string; inputCount: number; pageCount?: number; outputCount?: number; fieldsFilled?: number; fieldCount?: number; fields?: { name: string; type: string; value?: string | boolean | string[] | null; options?: string[] }[]; flattened?: boolean; outputs: { kind: string; path: string; name: string; bytes: number; sha256: string }[]; warnings: string[]; details: Record<string, unknown> }",
+			"accesses": [
+				{ "paths": ["/input_paths", "/options/imagePath"], "mode": "read" },
+				{ "paths": ["/output_path"], "mode": "write" }
+			],
+			"processDirectory": "temporary",
+			"script": "edit.ts",
+			"timeoutSeconds": 300,
+			"progressive": true
+		}
+	]
+}

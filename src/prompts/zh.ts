@@ -628,6 +628,9 @@ ${timeAware ? `
 			cancelledNoOutput: (taskId: string) => `已取消后台任务 ${taskId}，取消前无输出。`,
 			errorAction: 'action 只能是 list 或 cancel',
 			none: '没有正在运行的后台任务',
+			repeatedList: (times, running) => running
+				? `系统提示：已连续 ${times} 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可以处理其他工作，本轮回复结束不影响后台任务。要取消任务时仍可调用 cancel。`
+				: `系统提示：已连续 ${times} 次查看后台任务，当前没有正在运行的任务，无需反复查看。`,
 			item: (taskId: string, toolName: string, phase: string, duration: string, rest: string) => `- ${taskId}：${toolName}，${phase} ${duration}${rest}`,
 			phaseWaiting: '已等待',
 			phaseRunning: '已运行',

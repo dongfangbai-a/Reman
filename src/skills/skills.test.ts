@@ -18,6 +18,7 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	assert.deepEqual(snapshot.skills.map(skill => `${skill.name}/${skill.source}/${skill.description}`), [
 		'create-custom-tool/builtin/新建、修改或删除自定义工具。',
 		'manage-members/builtin/新建、修改或删除 AI 成员，查看现有成员和群聊。需要创建一批成员（例如组织一场游戏、组建一个团队）时使用。',
+		'office-documents/builtin/创建、读取和编辑 Word / Excel 文档，检查版式，并读取、编辑或处理 PDF。用户要求处理本地文档、生成交付物或检查文档时使用。',
 		'write-event-routes/builtin/新建、修改或删除外部事件的路由，决定飞书消息、GitHub 通知等外部事件投递给哪个 AI 成员或哪个群聊。用户要求安排外部事件的处理人，或询问某个事件为何未送达时使用。',
 		'write-skill/data/自己改过的写技能规则',
 		'notes/data/记笔记的方法， 分两行写',

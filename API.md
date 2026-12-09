@@ -83,7 +83,7 @@
 - `autoPolicy`：能由工具自己判断要不要审批（审批方式 `auto`）的工具，写这种方式的名字和规则说明（`{ "label": "...", "description": "..." }`）；其他工具是 `null`。
 - `run_tool_script` 只能开关、不用审批：它的 `policies` 是空的，`policy` 总是 `allow`，不能给它设审批方式。
 - 每个 MCP 服务器是一项，`mcpServer` 是服务器名（其他工具是 `null`），单个 MCP 工具不列出。新成员的默认设置不能改 MCP，MCP 的审批方式默认 `ask`。
-- 每项自定义工具是一项，名字是 `custom:<文件夹名>`，`customTool` 是 `{ "folder": "...", "origin": "builtin" 或 "own", "disabled": 停用了没有, "problem": 未配置的原因或 null }`（其他工具是 `null`；停用和未配置只影响调用的结果，成员照常有这些工具），`groupTools` 列出它的工具。审批方式只有 `ask`、`allow`，内置默认按 `tool.json` 的 `defaultPolicy`。新成员的默认设置能改自定义工具（`PUT /v1/tool-defaults/custom:<文件夹名>`），内置默认不启用。
+- 每项自定义工具是一项，名字是 `custom:<文件夹名>`，`customTool` 是 `{ "folder": "...", "origin": "builtin" 或 "own", "disabled": 停用了没有, "problem": 未配置的原因或 null }`（其他工具是 `null`；停用和未配置只影响调用的结果，成员照常有这些工具），`groupTools` 列出它的工具。审批方式按能力提供 `ask`、`auto`、`allow`：`tool.json` 声明文件夹级 `autoPolicy` 且每个工具都声明 `accesses` 时提供 `auto`，`autoPolicy` 返回审批方式的名称和规则说明；否则只有 `ask`、`allow`。内置默认按 `tool.json` 的 `defaultPolicy`。新成员的默认设置能改自定义工具（`PUT /v1/tool-defaults/custom:<文件夹名>`），内置默认不启用。
 
 ## 审批和后台任务
 

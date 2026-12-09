@@ -168,15 +168,35 @@ test('彻底删除：删掉只属于成员的数据，对话里的消息保留�
 	await runtime.close();
 });
 
-test('通过接口改成员文件：有误时报错，文件和成员都不变', async t => {
+test('通过接口改成员文件：始终可用的工具自动清理，文件和成员一起更新', async t => {
 	const runtime = testRuntime(t);
 	runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { description: '主持人' });
-	assert.throws(() => runtime.memberFolders.update(host.memberId, { definition: { tools: ['send_message'] } }), /始终可用/);
-	assert.equal(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'), '{\n  "description": "主持人"\n}\n');
-	assert.equal(runtime.members.get(host.memberId)!.tools, null);
+	const updated = runtime.memberFolders.update(host.memberId, { definition: { description: '主持人', tools: ['send_message'] } });
+	assert.deepEqual(updated.tools, []);
+	assert.equal(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'), '{\n  "description": "主持人",\n  "tools": []\n}\n');
 	assert.throws(() => addAi(runtime, '张三'), /已被使用/);
 	assert.equal(existsSync(join(runtime.memberFolders.directory, '张三')), false);
+	await runtime.close();
+});
+
+test('过期的裸工具自动从配置里清理，命名的自定义工具缺失只保留警告', async t => {
+	const runtime = testRuntime(t);
+	const folders = runtime.memberFolders;
+	const member = folders.create('宁安', { definition: { description: '文档规范守卫', tools: ['shell', 'read_pdf', 'send_message', 'custom:missing'] } });
+	assert.deepEqual(member.tools, ['shell', 'custom:missing']);
+	assert.deepEqual(JSON.parse(readFileSync(join(folders.directory, '宁安', 'member.json'), 'utf8')), {
+		description: '文档规范守卫', tools: ['shell', 'custom:missing'],
+	});
+	const state = folders.snapshot().folders.find(item => item.name === '宁安')!;
+	assert.equal(state.status, 'warning');
+	assert.deepEqual(state.issues, ['自定义工具「missing」不存在，无法使用其工具']);
+
+	// 全是过期工具时留下空数组：成员仍然是「只使用列出的工具」，不会退回新成员的默认工具。
+	const empty = folders.create('顾宁', { definition: { tools: ['read_pdf'] } });
+	assert.deepEqual(empty.tools, []);
+	assert.deepEqual(JSON.parse(readFileSync(join(folders.directory, '顾宁', 'member.json'), 'utf8')), { tools: [] });
+	assert.equal(folders.snapshot().folders.find(item => item.name === '顾宁')!.status, 'ok');
 	await runtime.close();
 });
 

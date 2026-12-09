@@ -2,7 +2,7 @@ import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid, notFound } from '../common/errors.ts';
 import { newId, wrongKind } from '../common/ids.ts';
 import type { Database } from '../database/database.ts';
-import type { ITaskResult, Timeline } from '../timeline/timeline.ts';
+import { systemNotice, type ITaskResult, type Timeline } from '../timeline/timeline.ts';
 import type { IToolCallResult, TaskDelivery } from './tools.ts';
 
 export type TaskStatus = 'running' | ITaskResult['status'];
@@ -119,7 +119,7 @@ export class Tasks {
 		const settled = running.then(result => ({ result }), (error: unknown) => ({ error }));
 		task.done = Promise.all([settled, options.recorded]).then(([outcome]) => {
 			if ('result' in outcome) {
-				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output);
+				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output, outcome.result.notices);
 				return;
 			}
 			const stopped = task.cancelledBy !== undefined || this.closing;
@@ -203,7 +203,7 @@ export class Tasks {
 		task.controller.abort(new Error('已取消'));
 	}
 
-	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string): void {
+	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string, notices: readonly string[] = []): void {
 		this.active.delete(taskId);
 		if (this.closing) {
 			// 状态留着「运行中」，下次启动时改成中断、告诉成员。
@@ -233,6 +233,8 @@ export class Tasks {
 					...task.cancelledBy === 'member' && { cancelledByMember: true },
 					...task.cancelledBy === 'deletion' && { cancelledOnDelete: true },
 				}, delivery === 'wake');
+				// 任务结果之后单独注入系统提示；提示不写进任务结果正文。
+				for (const text of notices) this.timeline.appendChangeNotice(row.member_id, systemNotice(text));
 			}
 			this.events.emit({ type: 'task.changed', memberId: row.member_id, taskId });
 		});

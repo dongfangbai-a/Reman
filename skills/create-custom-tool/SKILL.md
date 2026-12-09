@@ -8,7 +8,7 @@ description: 新建、修改或删除自定义工具。
 自定义工具是一个文件夹，包含 `tool.json` 和脚本。`tool.json` 声明工具的名称、说明、参数和需要用户填写的配置；工具被调用时，运行时启动一个进程执行脚本，通过标准输入传入参数和配置，脚本把结果写到标准输出。
 
 - 自定义工具目录：`{{custom_tools_directory}}`。在其中新建、修改、删除文件均须用户批准。
-- 内置自定义工具目录：`{{builtin_custom_tools_directory}}`。其中的网络搜索 `web` 和图片生成 `generate_image` 可作参考，不要修改。
+- 内置自定义工具目录：`{{builtin_custom_tools_directory}}`。其中的网络搜索 `web`、图片生成 `generate_image` 和 PDF 工具 `pdf` 可作参考，不要修改。
 
 ## 文件夹
 
@@ -57,7 +57,8 @@ description: 新建、修改或删除自定义工具。
 
 - `label`：网页端显示的名称。
 - `description`：选填，网页端显示的说明，写明调用的接口及工具的用途。
-- `defaultPolicy`：审批方式，`ask`（每次调用都需用户审批）或 `allow`（无需审批），默认 `ask`。只读取数据且不产生费用的工具可以用 `allow`；会修改数据、发送消息或产生费用的工具用 `ask`。
+- `defaultPolicy`：审批方式，`ask`（每次调用都需用户审批）、`auto`（按工具声明的规则判断）或 `allow`（无需审批），默认 `ask`。会修改数据、发送消息或产生费用的工具不要用 `allow`；需要访问本地文件并提供自动判断规则时用 `auto`。
+- `autoPolicy`：选填，`{ "label": "审批方式的名字", "description": "规则说明" }`，给用户在成员设置中选择 `auto` 时显示。只有提供它、且每个工具都显式声明 `accesses` 时才能用 `auto`。
 - `config`：选填，需要用户填写的配置项，见「配置」。
 - `tools`：工具列表，至少一个。
 
@@ -71,6 +72,48 @@ description: 新建、修改或删除自定义工具。
 - `script`：执行的脚本，文件夹中的 `.js`、`.mjs` 或 `.ts` 文件，由运行时自带的 Node 执行。使用其他语言时不写 `script`，改写 `command`，如 `["python", "query.py"]`，命令须在 PATH 中；Windows 上 `npx`、`pnpm` 这类 `.cmd` 命令也能执行。两者须写且只能写一个。
 - `timeoutSeconds`：选填，最长运行时间（秒），默认 300，最大 7200。超过 30 秒的调用会转为后台任务。
 - `progressive`：选填，为 `true` 时是渐进式工具：不直接提供给模型，只在 `more_tools` 中列出，需通过 `more_tools` 查看和调用。适用于不常用或说明很长的工具。
+- `accesses`：选填，文件访问清单。每项为 `{ "paths": ["参数路径"], "mode": "read" | "write" }`，让运行时检查敏感数据并判断工作目录外写入。路径用 JSON Pointer 指向 `parameters`，如 `/input_path`、`/options/imagePath`、`/operations/*/sourcePath`；`*` 只遍历数组元素。每条引用必须在参数 Schema 中存在，值必须是字符串或字符串数组。未提供的参数跳过；提供了但类型不对直接报错，必填项由工具脚本检查。
+  - `read`：在 `auto` 下，普通文件在工作目录内外都可直接读取，敏感数据仍须审批。
+  - `write`：在 `auto` 下，写入工作目录内直接执行；写入工作目录外须审批。受保护数据无论审批方式都须审批。
+  - 运行时无法检查未声明的访问，所以不要漏掉实际会读写的参数。要使用 `auto` 时，即使没有文件访问也要写 `"accesses": []`，不能靠省略字段获得自动放行。
+- `processDirectory`：进程启动目录，`tool`（默认）或 `temporary`。不在启动目录写临时文件的工具用 `tool`；会在当前目录产生临时文件或要求调用间隔离的工具用 `temporary`，运行时会在数据目录中创建本次调用独占的临时目录。用 `command` 的工具启用 `temporary` 时，命令参数里的相对路径不再以工具文件夹为基准；需要时写绝对路径，或从 `toolDirectory` 解析。
+
+### 本地文件工具的 `auto` 示例
+
+```json
+{
+  "label": "文本文件处理",
+  "defaultPolicy": "auto",
+  "autoPolicy": {
+    "label": "工作目录外写入须审批",
+    "description": "普通读取直接执行，写入工作目录外文件须审批"
+  },
+  "tools": [
+    {
+      "name": "process_text",
+      "label": "处理文本文件",
+      "description": "读取文本并写入新文件。",
+      "accesses": [
+        { "paths": ["/input_path"], "mode": "read" },
+        { "paths": ["/output_path"], "mode": "write" }
+      ],
+      "processDirectory": "temporary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input_path": { "type": "string", "description": "输入文件路径" },
+          "output_path": { "type": "string", "description": "输出文件路径" }
+        },
+        "required": ["input_path", "output_path"],
+        "additionalProperties": false
+      },
+      "script": "process.ts"
+    }
+  ]
+}
+```
+
+审批按文件夹设置，路径清单按工具设置。声明式清单只覆盖已声明的参数，不能审计脚本随后发生的所有文件访问；自定义工具仍在沙箱外运行。
 
 `tool.json` 中出现无法识别的字段时报错。
 
@@ -102,13 +145,22 @@ description: 新建、修改或删除自定义工具。
 标准输入是一段 JSON：
 
 ```json
-{ "arguments": { "city": "杭州" }, "config": { "apiKey": "..." }, "workingDirectory": "<成员的工作目录>", "outputDirectory": "<存放文件的目录>" }
+{
+  "arguments": { "city": "杭州" },
+  "config": { "apiKey": "..." },
+  "workingDirectory": "<成员的工作目录>",
+  "toolDirectory": "<工具实现目录>",
+  "temporaryDirectory": "<本次调用的临时目录，未启用时为 null>",
+  "persistentDirectory": "<工具主动保留数据时的目录>"
+}
 ```
 
 - `arguments`：模型调用工具时传入的参数。
 - `config`：配置值，见「配置」。
-- `workingDirectory`：调用工具的成员的工作目录。
-- `outputDirectory`：这个工具存放文件的目录，在数据目录的 `tool-outputs/custom/<文件夹名>/`，调用前已建好。需要把内容存成文件时（如过长结果的完整内容）写在这里，并在结果中写明路径。
+- `workingDirectory`：调用工具的成员的工作目录。工具参数里的相对路径以它为基准。
+- `toolDirectory`：工具实现所在目录，只用于读取实现，不要往里写运行数据。
+- `temporaryDirectory`：`processDirectory: temporary` 时，这是进程的启动目录，路径在数据目录的 `tool-temp/custom/<文件夹名>/<唯一ID>/`。中间文件、临时副本和子进程缓存写在这里；调用结束后会被清理。未启用时为 `null`。
+- `persistentDirectory`：工具确实需要跨调用保留数据时的目录，在数据目录的 `tool-outputs/custom/<文件夹名>/`。按需创建和使用，没有需求时不产生文件。普通文件产物由工具参数指定输出位置，不要求额外复制到这里。
 
 结果写到标准输出，格式与 MCP 工具的结果相同：
 
@@ -117,15 +169,15 @@ description: 新建、修改或删除自定义工具。
 ```
 
 - `content` 中只能包含文字 `{ "type": "text", "text": "..." }` 和图片 `{ "type": "image", "data": "<base64>", "mimeType": "image/png" }`。图片由运行时保存为文件，结果中写明文件路径。
-- 写了 `returns` 时，另加 `"structuredContent"`，值符合 `returns` 的类型。
-- 结果的文字超过 2 万字时，运行时只保留开头 1.5 万字和结尾 5 千字，完整内容存成 `outputDirectory` 下的文件；图片最多附上 10 张。结果可能很长时（如网页、文档），由脚本自行截取到 2 万字以内，把完整内容存到 `outputDirectory`，在结果中写明路径，参考内置的 `web_fetch`。
+- 写了 `returns` 时，另加 `"structuredContent"`，值符合 `returns` 的类型。若返回值包含 `InputImage`，标准输出中不能直接放资源引用或 base64，要写图片描述 `{ imageIndex: number; source: string }`：`imageIndex` 对应本次结果 `content` 图片块的顺序，从 1 开始；`source` 说明来源。运行时检查索引唯一、不越界且覆盖全部图片块，保存图片时用 `source` 覆盖默认来源，再把描述替换成资源引用。缺少图片、索引重复、越界或遗漏都会报错。
+- 结果的文字超过 2 万字时，运行时只保留开头 1.5 万字和结尾 5 千字，完整内容存成 `persistentDirectory` 下的文件；图片最多附上 10 张。结果可能很长时（如网页、文档），由脚本自行截取到 2 万字以内，把完整内容存到 `persistentDirectory`，在结果中写明路径，参考内置的 `web_fetch`。
 - 出错时加 `"isError": true`，文字即提供给模型的错误原因。把接口返回的错误转换为明确的说明，使模型能判断是否应重试，如「返回 401：API key 无效」「返回 429：请求过于频繁，请稍后重试」。
 - 退出码不为 0，或标准输出不是上述格式时，运行时按出错处理，并附上标准错误输出的最后几行。调试信息写到标准错误，不要写到标准输出。
 
 运行环境：
 
-- 工具在沙箱外运行，进程的工作目录是工具文件夹。读写成员的文件时使用 `workingDirectory`。
-- 环境变量只有系统基本的几个，如 `PATH`、`HOME`、`TEMP`。密钥从 `config` 读取。
+- 工具在沙箱外运行，进程启动目录由 `processDirectory` 决定，不是成员的工作目录。临时数据使用 `temporaryDirectory`。
+- `processDirectory: temporary` 时，环境变量 `HOME`、`USERPROFILE`、`TEMP`、`TMP`、`TMPDIR` 都指向本次临时目录中的隔离位置；`tool` 模式保持系统默认环境。
 - 访问网络使用 Node 自带的 `fetch`。运行时自带的 npm 包（如 `openai`）通过 `createRequire` 取得：
 
   ```ts
@@ -141,10 +193,10 @@ description: 新建、修改或删除自定义工具。
 编写完成后，通过管道将一段输入传给脚本，检查输出：
 
 ```bash
-echo '{"arguments":{"city":"杭州"},"config":{"apiKey":"test"},"workingDirectory":".","outputDirectory":"."}' | node weather.ts
+echo '{"arguments":{"city":"杭州"},"config":{"apiKey":"test"},"workingDirectory":".","toolDirectory":".","temporaryDirectory":null,"persistentDirectory":"./test-data"}' | node weather.ts
 ```
 
-使用虚构的 key 可检查参数校验和出错时的输出。命令在沙箱中运行时可能无法访问外网；实际调用接口需等用户填写配置。
+使用虚构的 key 可检查参数校验和出错时的输出。`tool` 模式的试跑可把 `toolDirectory` 设为当前目录；声明 `processDirectory: temporary` 时，先建一个专用临时目录，把 `temporaryDirectory` 和进程启动目录都设为它，试跑结束后自行清理。命令在沙箱中运行时可能无法访问外网；实际调用接口需等用户填写配置。
 
 完成后告知用户：在「设置 → 自定义工具」中填写配置，并在成员设置中为需要的成员启用这个工具。`tool.json` 有误、脚本不存在或工具名重复时，该页面会显示原因。
 

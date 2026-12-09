@@ -13,11 +13,12 @@ export interface IDraftAttachment {
 	readonly name: string;
 	readonly size: number;
 	readonly image: boolean;
-	/** 图片的本地预览地址。 */
+	/** 图片预览地址：上传前是本地 blob，上传完成后换成服务端资源地址。 */
 	readonly previewUrl: string | undefined;
 	readonly status: 'uploading' | 'done' | 'failed';
 	readonly progress: number;
 	readonly attachmentId: string | undefined;
+	readonly resourceId: string | undefined;
 	readonly error: string | undefined;
 }
 
@@ -35,10 +36,15 @@ export function draftAttachment(file: File): IDraftAttachment {
 	const image = file.type.startsWith('image/');
 	return {
 		localId: crypto.randomUUID(), name: file.name || '未命名', size: file.size, image,
-		previewUrl: image ? URL.createObjectURL(file) : undefined, status: 'uploading', progress: 0, attachmentId: undefined, error: undefined,
+		previewUrl: image ? URL.createObjectURL(file) : undefined, status: 'uploading', progress: 0, attachmentId: undefined, resourceId: undefined, error: undefined,
 	};
 }
 
 export function uploadAttachment(file: File, name: string, onProgress: (ratio: number) => void, signal: AbortSignal): Promise<IAttachment> {
 	return upload<{ attachment: IAttachment }>(`/v1/attachments?name=${encodeURIComponent(name)}`, file, onProgress, signal).then(result => result.attachment);
+}
+
+/** 上传完成后用资源地址显示图片，刷新页面后仍然有效。 */
+export function attachmentResourceUrl(resourceId: string): string {
+	return `/v1/resources?id=${encodeURIComponent(resourceId)}`;
 }

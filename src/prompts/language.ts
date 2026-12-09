@@ -557,6 +557,8 @@ export interface IPromptText {
 			cancelledNoOutput(taskId: string): string;
 			errorAction: string;
 			none: string;
+			/** 连续查看几次后台任务后的系统提示；running 表示还有正在运行的任务。 */
+			repeatedList(times: number, running: boolean): string;
 			item(taskId: string, toolName: string, phase: string, duration: string, rest: string): string;
 			phaseWaiting: string;
 			phaseRunning: string;

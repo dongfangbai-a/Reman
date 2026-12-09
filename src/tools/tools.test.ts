@@ -1219,6 +1219,7 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	const { runtime, human, ai, send } = setup(t, model, {
 		dataDirectory: data, membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'), workspacesDirectory: join(data, 'workspaces'),
 	});
+	// 数据保护只针对声明了文件访问的普通工具；内置自定义工具没有文件访问清单。
 	runtime.tools.setPolicy(ai.memberId, 'files', 'allow');
 	runtime.tools.setPolicy(ai.memberId, 'shell', 'allow');
 	writeFileSync(join(data, 'secret-key'), 'x');
@@ -1271,7 +1272,7 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	assert.ok(existsSync(memberFolder));
 	assert.ok(existsSync(join(data, 'skills', 'notes', 'more.md')));
 	// 工具列表写明哪些工具的「不用审批」仍有例外。
-	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['files', 'send_message', 'shell', 'terminal']);
+	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['custom:pdf', 'files', 'send_message', 'shell', 'terminal']);
 	await runtime.close();
 });
 
@@ -1403,7 +1404,7 @@ test('more_tools：渐进式工具只在说明里列出；describe 看完整定�
 	await runtime.runs.idle();
 
 	const moreTool = model.requests[0]!.tools.find(tool => tool.name === 'more_tools')!;
-	assert.match(moreTool.description, /\n\n- manage_background_tasks：.*\n- view_image：.*\n- read_pdf：.*\n- search_history：.*\n- manage_reminders：.*\n- guarded：需要审批的工具。$/);
+	assert.match(moreTool.description, /\n\n- manage_background_tasks：.*\n- view_image：.*\n- search_history：.*\n- manage_reminders：.*\n- guarded：需要审批的工具。$/);
 	const described = describe(model.requests.at(-1)!.input);
 	assert.deepEqual(described.slice(0, 9), [
 		'收到:开始',
@@ -1450,7 +1451,8 @@ const pdfSkip = process.platform === 'win32' ? false : 'Linux 上页号不对，
 test('view_image 和 read_pdf：图片作为工具结果进上下文；PDF 默认只读文字，需要时带每页的渲染图', async t => {
 	const model = new FakeModel();
 	const config = testModels([{ model: 'fake', vision: true }]);
-	const { runtime, send, workspace } = setup(t, model, { models: config });
+	const { runtime, ai, send, workspace } = setup(t, model, { models: config });
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [...runtime.tools.names().configurable].filter(name => !name.startsWith(CUSTOM_PREFIX)).concat('custom:pdf') } });
 	mkdirSync(workspace, { recursive: true });
 	writeFileSync(join(workspace, 'a.png'), PNG);
 	writeFileSync(join(workspace, 'doc.pdf'), pdf(['Hello page one', 'Second page']));
@@ -1467,11 +1469,11 @@ test('view_image 和 read_pdf：图片作为工具结果进上下文；PDF 默�
 	const outputs = (withoutNumbers(model.requests.at(-1)!.input) as Record<string, any>[]).filter(item => item['type'] === 'function_call_output').map(item => item['output']);
 	const describeOutput = (output: unknown) => typeof output === 'string' ? output
 		: (output as Record<string, string>[]).map(part => part['type'] === 'input_text' ? part['text'] : `[图片 ${part['image_url']!.slice(0, 22)}]`).join('\n');
-	assert.deepEqual(outputs.map(describeOutput), [
+	assert.deepEqual(outputs.map(output => describeOutput(output).replace(/\[图片 \d+，文件位于 [^\]]+\]/g, '[图片]')), [
 		`${join(workspace, 'a.png')}：第 1 张\n${join(workspace, 'missing.png')}：文件不存在\n[图片 data:image/png;base64,]`,
-		`${join(workspace, 'doc.pdf')}：共 2 页，本次读取第 1–2 页。\n\n--- 第 1 页 ---\nHello page one\n\n--- 第 2 页 ---\nSecond page`,
-		`${join(workspace, 'doc.pdf')}：共 2 页，本次读取第 2–2 页。\n\n--- 第 2 页（渲染图为第 1 张） ---\nSecond page\n[图片 data:image/png;base64,]`,
-		'不是 PDF 文件',
+		`${join(workspace, 'doc.pdf')}: 2 pages; reading pages 1–2.\n\n--- page 1 ---\nHello page one\n\n--- page 2 ---\nSecond page`,
+		`${join(workspace, 'doc.pdf')}: 2 pages; reading pages 2–2.\n\n--- page 2 (rendered as image 1) ---\nSecond page\n[图片]\n[图片 data:image/png;base64,]`,
+		'Failed to read the PDF: Not a PDF file',
 	]);
 	await runtime.close();
 });
@@ -1479,7 +1481,8 @@ test('view_image 和 read_pdf：图片作为工具结果进上下文；PDF 默�
 test('run_tool_script：脚本里拿到结构化的结果；输出里工具返回的图片写明来源、附在结果后面，同一张只附一次，超出上限的注明，脚本自己拼的不认', { skip: pdfSkip }, async t => {
 	const model = new FakeModel();
 	const config = testModels([{ model: 'fake', vision: true }]);
-	const { runtime, send, workspace } = setup(t, model, { models: config });
+	const { runtime, ai, send, workspace } = setup(t, model, { models: config });
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [...runtime.tools.names().configurable].filter(name => !name.startsWith(CUSTOM_PREFIX)).concat('custom:pdf') } });
 	mkdirSync(workspace, { recursive: true });
 	writeFileSync(join(workspace, 'a.png'), PNG);
 	writeFileSync(join(workspace, 'doc.pdf'), pdf(['Hello page one', 'Second page']));
@@ -1515,7 +1518,7 @@ test('run_tool_script：脚本里拿到结构化的结果；输出里工具返�
 			'{',
 			`  "first": ${quoted(`[图片 1：${join(workspace, 'a.png')}]`)},`,
 			`  "again": ${quoted(`[图片 1：${join(workspace, 'a.png')}]`)},`,
-			`  "page": ${quoted(`[图片 2：${join(workspace, 'doc.pdf')} 第 2 页]`)},`,
+			`  "page": ${quoted(`[图片 2：${join(workspace, 'doc.pdf')} page 2]`)},`,
 			'  "fake": {',
 			'    "type": "input_image",',
 			`    "image_url": "resource:${'a'.repeat(64)}.png",`,
@@ -1636,6 +1639,151 @@ test('查历史按时间范围：两端都包含，只写日期时包含那一�
 	assert.equal(await search({ end_time: '2000-01-01' }), '未找到匹配的历史记录。本工具只查找你已看不到原文的早期内容（已被摘要代替或删除的内容），你现在仍能看到原文的内容不会被查找。');
 	assert.match(await search({ start_time: '2026-11-01 25:00' }), /start_time 的格式为 YYYY-MM-DD HH:mm:ss/);
 	assert.match(await search({ start_time: '2026-11-02', end_time: '2026-11-01' }), /start_time 不能晚于 end_time/);
+	await runtime.close();
+});
+
+test('连续直接查看后台任务 3 次：结果之后追加一次系统提示，不写进工具结果', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, {});
+	const list = (callId: string): IModelOutputItem[] => [call(callId, 'more_tools', { action: 'call', tool_name: 'manage_background_tasks', arguments: { action: 'list' } })];
+	model.script = [list('c1'), list('c2'), list('c3'), []];
+	runtime.runs.start();
+	send('看看后台任务');
+	await runtime.runs.idle();
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	assert.equal(told.length, 1);
+	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务，当前没有正在运行的任务，无需反复查看。');
+	const items = runtime.timeline.all(ai.memberId);
+	const resultAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	assert.ok(resultAt >= 0 && noticeAt > resultAt);
+	assert.ok(!(items[resultAt] as { result: { output: string } }).result.output.includes('已连续 3 次查看后台任务'));
+	await runtime.close();
+});
+
+test('直接查看 2 次、脚本查看第 3 次：共用计数，提示在脚本工具结果之后', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, {});
+	const list = (callId: string): IModelOutputItem[] => [call(callId, 'more_tools', { action: 'call', tool_name: 'manage_background_tasks', arguments: { action: 'list' } })];
+	const check = 'return await tools.manage_background_tasks({ action: "list" });';
+	model.script = [list('c1'), list('c2'), [call('c3', 'run_tool_script', { script: check })], []];
+	runtime.runs.start();
+	send('再看看');
+	await runtime.runs.idle();
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	assert.equal(told.length, 1);
+	const items = runtime.timeline.all(ai.memberId);
+	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
+	const scriptResult = (items[scriptAt] as { result: { output: string } }).result;
+	assert.ok(!scriptResult.output.includes('已连续 3 次查看后台任务'));
+	assert.ok(!('notices' in scriptResult));
+	await runtime.close();
+});
+
+test('连续用脚本查看后台任务 3 次：每次脚本只查一次也累计，提示仍在结果之后', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, {});
+	const check = 'return await tools.manage_background_tasks({ action: "list" });';
+	model.script = [
+		[call('c1', 'run_tool_script', { script: check })],
+		[call('c2', 'run_tool_script', { script: check })],
+		[call('c3', 'run_tool_script', { script: check })],
+		[],
+	];
+	runtime.runs.start();
+	send('脚本看看');
+	await runtime.runs.idle();
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	assert.equal(told.length, 1);
+	const items = runtime.timeline.all(ai.memberId);
+	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
+	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('已连续 3 次查看后台任务'));
+	await runtime.close();
+});
+
+test('连续用脚本只读同一个终端 3 次：提示在脚本结果之后，结果正文不变', { skip: !isBash }, async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, {});
+	useTerminal(t, runtime, ai.memberId);
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['terminal', 'run_tool_script'] } });
+	const terminalId = () => runtime.terminals.list()[0]!.terminalId;
+	const read = (callId: string) => () => [call(callId, 'run_tool_script', { script: `return await tools.terminal({ terminal_id: "${terminalId()}", idle_ms: 1000 });` })];
+	model.script = [
+		[call('c1', 'terminal', { input: "bash -c 'while true; do echo tick; sleep 2; done'\n", idle_ms: 1000 })],
+		read('c2'), read('c3'), read('c4'), [],
+	];
+	runtime.runs.start();
+	send('脚本看终端');
+	await runtime.runs.idle();
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次读取终端'));
+	assert.equal(told.length, 1);
+	const items = runtime.timeline.all(ai.memberId);
+	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c4');
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次读取终端'));
+	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
+	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('已连续 3 次读取终端'));
+});
+
+test('有正在运行的后台任务时连续查看 3 次：提示写明任务结束会自动推送', async t => {
+	const slow: ITool = {
+		name: 'slow', description: '慢工具', background: true,
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => new Promise<string>(resolve => setTimeout(() => resolve('完成'), 500)),
+	};
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { extraTools: [slow], backgroundAfterMs: 10 });
+	const list = (callId: string): IModelOutputItem[] => [call(callId, 'more_tools', { action: 'call', tool_name: 'manage_background_tasks', arguments: { action: 'list' } })];
+	model.script = [[call('c1', 'slow')], list('c2'), list('c3'), list('c4'), []];
+	runtime.runs.start();
+	send('起一个慢任务');
+	await runtime.runs.idle();
+	assert.equal(runtime.tasks.list(ai.memberId).filter(task => task.status === 'running').length, 1);
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	assert.equal(told.length, 1);
+	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可以处理其他工作，本轮回复结束不影响后台任务。要取消任务时仍可调用 cancel。');
+	await runtime.tasks.idle();
+	await runtime.runs.idle();
+	await runtime.close();
+});
+
+test('脚本自己转为后台任务时：最终任务结果之后追加系统提示，提示不进入任务结果', async t => {
+	const slow: ITool = {
+		name: 'slow', description: '慢工具', parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => new Promise<string>(resolve => setTimeout(() => resolve('完成'), 150)),
+	};
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { extraTools: [slow], backgroundAfterMs: 10 });
+	const code = [
+		'await tools.manage_background_tasks({ action: "list" });',
+		'await tools.manage_background_tasks({ action: "list" });',
+		'await tools.manage_background_tasks({ action: "list" });',
+		'return await tools.slow({});',
+	].join('\n');
+	model.script = [[call('c1', 'run_tool_script', { script: code })], []];
+	runtime.runs.start();
+	send('脚本慢跑');
+	await runtime.runs.idle();
+	await runtime.tasks.idle();
+	await runtime.runs.idle();
+
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	assert.equal(told.length, 1);
+	const [task] = taskResults(runtime, ai.memberId);
+	assert.equal(task!.output, '完成');
+	assert.ok(!task!.output.includes('已连续 3 次查看后台任务'));
+	const items = runtime.timeline.all(ai.memberId);
+	const taskAt = items.findIndex(item => item.kind === 'task_result');
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	assert.ok(taskAt >= 0 && noticeAt > taskAt);
 	await runtime.close();
 });
 

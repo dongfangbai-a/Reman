@@ -7,7 +7,7 @@ import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
 import type { IResolvedModel, ModelConfig } from '../models/config.ts';
-import type { IModelOutputItem, IOptimization, IOptimizationRequestRecord, Timeline, TimelineItem } from '../timeline/timeline.ts';
+import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
 import { ApprovalWaits } from './approvalWaits.ts';
@@ -513,9 +513,13 @@ export class Runs {
 				const callId = String(call['call_id']);
 				const rawArguments = typeof call['arguments'] === 'string' ? call['arguments'] : '';
 				const tracked = approvalWaits.start();
-				const result = await this.executor.call({ memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed })
+				const { notices, ...result } = await this.executor.call({ memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed })
 					.finally(tracked.end);
-				this.db.transaction(() => this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result }));
+				this.db.transaction(() => {
+					this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result });
+					// 工具结果之后单独注入系统提示；notices 只是内部元数据，不写进工具结果。
+					for (const text of notices ?? []) this.timeline.appendChangeNotice(memberId, systemNotice(text));
+				});
 				this.removeActivityCall(memberId, callId);
 			});
 			signal.throwIfAborted();

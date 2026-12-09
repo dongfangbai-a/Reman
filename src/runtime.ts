@@ -46,7 +46,6 @@ import { createUpdatePlanTool } from './tools/work/updatePlan.ts';
 import { createManageRemindersTool } from './tools/work/manageReminders.ts';
 import { createManageBackgroundTasksTool } from './tools/work/manageBackgroundTasks.ts';
 import { createMoreTools } from './tools/moreTools.ts';
-import { createReadPdfTool } from './tools/files/readPdf.ts';
 import { createViewImageTool } from './tools/files/viewImage.ts';
 import { createReadSkillTool } from './tools/work/readSkill.ts';
 import { createTestEventRouteTool } from './tools/work/testEventRoute.ts';
@@ -243,6 +242,8 @@ export class Runtime {
 			directory: customToolsDirectory, builtinDirectory: builtinCustomToolsDirectory,
 			configPath: options.customToolsConfigPath, secrets: options.secrets ?? Secrets.temporary(), models: () => this.models, resources,
 			outputsDirectory: join(options.toolOutputsDirectory, 'custom'),
+			temporaryDirectory: options.dataDirectory ? join(options.dataDirectory, 'tool-temp', 'custom') : join(options.toolOutputsDirectory, '.temporary'),
+			protection: () => protection,
 			reservedNames: () => this.tools.builtinNames(), onChange: () => {
 				this.events.emit({ type: 'customTools.changed' });
 				this.memberFolders?.sync();
@@ -304,7 +305,6 @@ export class Runtime {
 			createFileTools(protection),
 			createBrowserTool(this.browsers, resources, protection),
 			createViewImageTool(resources),
-			createReadPdfTool(resources),
 			createSearchHistoryTool(this.messages, this.timeline, describer),
 			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
@@ -350,6 +350,7 @@ export class Runtime {
 			() => this.memories.checkExternalChanges(),
 		);
 		this.memberFolders.sync();
+		this.customTools.cleanTemporaryDirectories();
 	}
 
 	/** 恢复已删除的 AI 成员：生成成员文件夹、还原群聊；定时继续，删除期间错过的补触发一次；有要处理的内容就开始运行。 */
