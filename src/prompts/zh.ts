@@ -386,8 +386,8 @@ ${timeAware ? `
 			durationMinutesSeconds: (minutes: number, seconds: number) => `${minutes} 分 ${seconds} 秒`,
 			idleNoOutput: (duration: string) => `${duration}内无新输出`,
 			waitText: (terminalId: string, duration: string | undefined) => duration === undefined
-				? `终端 ${terminalId} 出现新的输出或程序退出时，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`
-				: `终端 ${terminalId} 的输出停止 ${duration}后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。在此期间无需为此终端调用 terminal 工具。你可以继续处理其他工作；若无其他工作，等待结果推送即可，本轮回复结束不影响后台任务。`,
+				? `终端 ${terminalId} 出现新的输出或程序退出时，结果会自动推送给你。无需再调用 terminal 工具；可继续其他工作，或结束本轮等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。`
+				: `终端 ${terminalId} 的输出停止 ${duration}后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。无需再调用 terminal 工具；可继续其他工作，或结束本轮等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。`,
 			readsHint: (terminalId: string, times: number) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`,
 			readsHintWaiting: (terminalId: string, times: number, taskId: string) => `系统提示：已连续 ${times} 次读取终端 ${terminalId}，程序仍在运行。\n这个终端上的后台任务 ${taskId} 结束时会自动推送结果，无需反复读取。`,
 			movedToBackground: (taskId: string, terminalId: string) => `系统提示：本次调用已转为后台任务 ${taskId}；终端 ${terminalId} 仍在运行。`,
@@ -397,7 +397,7 @@ ${timeAware ? `
 			taskSummary: (terminalId: string, duration: string) => `等待终端 ${terminalId}：出现新输出后停止 ${duration}或程序退出时结束`,
 		},
 		background: {
-			movedToBackground: (soon: boolean, taskId: string) => `${soon ? '仍在执行' : '执行时间较长'}，已转为后台任务 ${taskId}。完成后结果会作为新内容送达给你；可用 manage_background_tasks 查看或取消。`,
+			movedToBackground: (soon: boolean, taskId: string) => `${soon ? '仍在执行' : '执行时间较长'}，已转为后台任务 ${taskId}。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。`,
 			maxRuntime: (duration: string) => `最长运行 ${duration}，到时将终止。`,
 			outputSoFar: (lines: number) => `截至目前的输出（最后 ${lines} 行以内）：`,
 			noOutputYet: '截至目前尚无输出。',
@@ -629,7 +629,7 @@ ${timeAware ? `
 			errorAction: 'action 只能是 list 或 cancel',
 			none: '没有正在运行的后台任务',
 			repeatedList: (times, running) => running
-				? `系统提示：已连续 ${times} 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可以处理其他工作，本轮回复结束不影响后台任务。要取消任务时仍可调用 cancel。`
+				? `系统提示：已连续 ${times} 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可继续其他工作或结束本轮等待推送；本轮结束不影响后台任务。要取消任务时仍可调用 cancel。`
 				: `系统提示：已连续 ${times} 次查看后台任务，当前没有正在运行的任务，无需反复查看。`,
 			item: (taskId: string, toolName: string, phase: string, duration: string, rest: string) => `- ${taskId}：${toolName}，${phase} ${duration}${rest}`,
 			phaseWaiting: '已等待',

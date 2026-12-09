@@ -457,10 +457,10 @@ function Section({ title, count, open, onToggle, onMenu, drag, children }: {
 				onDrop={drag?.onDrop}
 				onDragEnd={drag?.onDragEnd}
 				{...(onMenu ? trigger : {})}
-				className="relative px-3"
+				className="group relative px-3 transition-colors hover:bg-hover"
 			>
 				{drag?.dropMark && <span className={clsx('absolute inset-x-3 h-0.5 rounded bg-accent', drag.dropMark === 'before' ? 'top-0' : 'bottom-0')} />}
-				<button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full items-center gap-1 rounded px-1 pb-1 pt-1.5 text-left text-xs text-fg-3 hover:text-fg-2">
+				<button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full cursor-pointer items-center gap-1 px-1 pb-1 pt-1.5 text-left text-xs text-fg-3 transition-colors group-hover:text-fg-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent">
 					<ChevronRight size={12} className={clsx('shrink-0 transition-transform', open && 'rotate-90')} />
 					<span className="truncate">{title}</span>
 					<span className="shrink-0">{count}</span>

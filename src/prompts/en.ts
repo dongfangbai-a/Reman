@@ -370,8 +370,8 @@ Goals:
 			durationMinutesSeconds: (minutes: number, seconds: number) => `${minutes} min ${seconds} s`,
 			idleNoOutput: (duration: string) => `no new output for ${duration}`,
 			waitText: (terminalId: string, duration: string | undefined) => duration === undefined
-				? `Terminal ${terminalId} pushes its next output or exit to you automatically. Until then there is no need to call terminal on it: end this run or do other work; the result arrives as a new message, and ending this run does not affect the background task.`
-				: `Terminal ${terminalId} pushes its next output or exit to you automatically, which ends this call: ${duration} of quiet after new output, or the program exiting (errors included). Until then there is no need to call terminal on it: end this run or do other work; the result arrives as a new message, and ending this run does not affect the background task.`,
+				? `Terminal ${terminalId} pushes its next output or exit to you automatically. There is no need to call terminal on it again; do other work, or end this reply and wait. Ending this reply does not affect the background task. No need to run sleep or poll the task status repeatedly.`
+				: `Terminal ${terminalId} pushes its next output or exit to you automatically, which ends this call: ${duration} of quiet after new output, or the program exiting (errors included). There is no need to call terminal on it again; do other work, or end this reply and wait. Ending this reply does not affect the background task. No need to run sleep or poll the task status repeatedly.`,
 			readsHint: (terminalId: string, times: number) => `System notice: you have read terminal ${terminalId} ${times} times in a row and the program is still running.\nIf you are waiting for it to finish, do not keep reading: call once more with background set to true, and that call moves to a background task after idle_ms; its result is pushed to you when new output appears or the program exits.`,
 			readsHintWaiting: (terminalId: string, times: number, taskId: string) => `System notice: you have read terminal ${terminalId} ${times} times in a row and the program is still running.\nBackground task ${taskId} on this terminal pushes its result when it finishes; there is no need to keep reading.`,
 			movedToBackground: (taskId: string, terminalId: string) => `System notice: this call has been moved to background task ${taskId}; terminal ${terminalId} is still running.`,
@@ -381,7 +381,7 @@ Goals:
 			taskSummary: (terminalId: string, duration: string) => `Waiting on terminal ${terminalId}: ends after new output and ${duration} of quiet, or when the program exits`,
 		},
 		background: {
-			movedToBackground: (soon: boolean, taskId: string) => `${soon ? 'Still running' : 'Taking a while'}: moved to background task ${taskId}. The result will arrive as new content when it finishes; use manage_background_tasks to list or cancel tasks.`,
+			movedToBackground: (soon: boolean, taskId: string) => `${soon ? 'Still running' : 'Taking a while'}: moved to background task ${taskId}. The result will be pushed when it finishes. Do other work or end this reply and wait; ending it does not affect the task. No need to run sleep or poll the task status repeatedly.`,
 			maxRuntime: (duration: string) => `Longest runtime ${duration}; the task is stopped then.`,
 			outputSoFar: (lines: number) => `Output so far (last ${lines} lines at most):`,
 			noOutputYet: 'No output so far.',
@@ -613,7 +613,7 @@ Goals:
 			errorAction: 'action must be list or cancel',
 			none: 'No background tasks are running',
 			repeatedList: (times, running) => running
-				? `System notice: you have checked background tasks ${times} times in a row. Their results are pushed to you automatically when they finish; there is no need to keep checking. You can do other work or end this run; ending it does not affect the background tasks. To cancel a task, call cancel.`
+				? `System notice: you have checked background tasks ${times} times in a row. Their results are pushed to you automatically when they finish; there is no need to keep checking. Do other work or end this reply and wait; ending it does not affect the background tasks. To cancel a task, call cancel.`
 				: `System notice: you have checked background tasks ${times} times in a row, and none are running; there is no need to keep checking.`,
 			item: (taskId: string, toolName: string, phase: string, duration: string, rest: string) => `- ${taskId}: ${toolName}, ${phase} ${duration}${rest}`,
 			phaseWaiting: 'waiting for',
