@@ -25,6 +25,7 @@ import { DirectoryPill } from './DirectoryPill.tsx';
 import { GroupSettingsDialog } from './GroupSettingsDialog.tsx';
 import { MessageList, type IPendingMessage } from './MessageList.tsx';
 import { ModelPill } from './ModelPill.tsx';
+import { recordSent } from './sentHistory.ts';
 
 /** 视角页中间的私聊或群聊：顶部、消息列表、输入框。 */
 export function ConversationPage() {
@@ -50,6 +51,8 @@ function Conversation({ target }: { target: ConversationTarget }) {
 	// 成员表和打开时间线的回调不跟着渲染变：消息列表里的每条消息据此跳过重画。
 	const memberById = useMemo(() => new Map((members.data ?? []).map(member => [member.memberId, member])), [members.data]);
 	const key = conversationKey(perspective.memberId, target);
+	// 草稿和发送历史都记在这个 key 上：翻历史时翻不到别的对话的内容。
+	const composerKey = draftKey(perspective.memberId, key);
 	const summary = conversations.data?.find(item => sameTarget(item.target, target));
 	const peer = target.kind === 'direct' ? memberById.get(target.memberId) : undefined;
 	const readonlyReason = perspective.type !== 'human'
@@ -66,6 +69,8 @@ function Conversation({ target }: { target: ConversationTarget }) {
 				mentions: message.outgoing.mentions,
 				attachments: message.outgoing.attachments.map(item => item.attachmentId),
 			});
+			// 送到了才记进发送历史，发送失败的不会翻出来。重试成功的也记。
+			recordSent(composerKey, message.outgoing);
 			await queryClient.invalidateQueries({ queryKey: queryKeys.messages(perspective.memberId, key) });
 			setPending(list => list.filter(item => item.localId !== message.localId));
 		} catch (error) {
@@ -146,7 +151,7 @@ function Conversation({ target }: { target: ConversationTarget }) {
 					<Composer
 						key={key}
 						ref={composer}
-						draftKey={draftKey(perspective.memberId, key)}
+						draftKey={composerKey}
 						placeholder={`发送给 ${title}`}
 						mentionCandidates={mentionCandidates}
 						className="center-column px-5 pb-4 pt-1"

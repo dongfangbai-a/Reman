@@ -3,14 +3,16 @@ import { CircleAlert, FileText, Paperclip, SendHorizontal, X } from 'lucide-reac
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from 'react';
 import type { IMember } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
-import { formatSize } from '../lib/format.ts';
+import { formatSize, listTime } from '../lib/format.ts';
 import { usePreferences } from '../stores.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { IconButton } from '../ui/Button.tsx';
 import { AiTag, MemberNote } from '../ui/MemberNote.tsx';
 import { attachmentResourceUrl, checkFile, draftAttachment, uploadAttachment, type IDraftAttachment } from './attachments.ts';
 import { useDraftAttachments } from './draftAttachments.ts';
+import { historyCommand, type HistoryCommand } from './history.ts';
 import { FileName, ImageViewer } from './MessageItem.tsx';
+import { EMPTY_SENT_ENTRIES, toDraftAttachments, useSentHistory, type ISentEntry } from './sentHistory.ts';
 
 /** 发出去的内容。附件都是已经上传完成的。 */
 export interface IOutgoing {
@@ -31,6 +33,7 @@ const EMPTY_ATTACHMENTS: readonly IDraftAttachment[] = [];
 /**
  * 输入框：Enter 发送，Shift+Enter 换行；群聊里输入 @ 选人点名（点名是参数，不进正文）；附件加入时就上传。
  * 文字、点子和附件按 draftKey 存成草稿；完成的附件刷新页面后也能恢复。对话和时间线底部都用它。
+ * 输入框空着时上下键翻这个输入框里最近发过的几条（见 history.ts、sentHistory.ts），连着发同一句不用重打。
  */
 export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFocus = true, className = 'px-5 pb-4 pt-1', onSend }: {
 	ref: Ref<IComposerHandle>;
@@ -52,12 +55,26 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const setAttachments = useCallback((list: readonly IDraftAttachment[]) => useDraftAttachments.getState().set(draftKey, list), [draftKey]);
 	const [notice, setNotice] = useState('');
 	const [mention, setMention] = useState<{ query: string; index: number } | undefined>();
+	/** 光标在输入框里。只在里面有光标时提示可以翻历史：没光标时按上下键不翻。 */
+	const [focused, setFocused] = useState(false);
+	/** 正在翻第几条发送历史；没在翻时是 undefined。 */
+	const [historyIndex, setHistoryIndex] = useState<number>();
+	// 发送历史按 draftKey 分开，每个对话、每个成员的时间线各是各的。
+	const history = useSentHistory(state => state.history[draftKey] ?? EMPTY_SENT_ENTRIES);
 	const textarea = useRef<HTMLTextAreaElement>(null);
 	const uploads = useRef(new Map<string, AbortController>());
+	/** 输入法正在拼音选字。这时输入框里可能一个字都没有，上下键是给它选字的。 */
+	const composing = useRef(false);
+	/** 翻出来的文字要把光标放到末尾。 */
+	const caretAtEnd = useRef(false);
 
 	useEffect(() => {
 		if (autoFocus) textarea.current?.focus();
 	}, [autoFocus]);
+	// 换了输入框（另一个对话、另一个成员）就不再翻上一个的：翻出来的条数跟着 key 走，别让下标指到别处。
+	useEffect(() => {
+		setHistoryIndex(undefined);
+	}, [draftKey]);
 	useEffect(() => setDraft(draftKey, { text, mentions }), [draftKey, text, mentions, setDraft]);
 
 	// 输入框随内容长高，最多 200px。
@@ -68,8 +85,51 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		element.style.height = `${Math.min(element.scrollHeight, 200)}px`;
 	}, [text]);
 
+	// 翻出来的文字把光标放到末尾，多行的也能接着往下写。
+	useLayoutEffect(() => {
+		if (!caretAtEnd.current) return;
+		caretAtEnd.current = false;
+		const element = textarea.current;
+		if (element) element.setSelectionRange(element.value.length, element.value.length);
+	}, [text]);
+
 	const update = (id: string, change: Partial<IDraftAttachment>) =>
 		useDraftAttachments.getState().update(draftKey, id, change);
+
+	/** 不再翻历史：用户自己改了输入框，改动不能被下一次上下键吞掉。 */
+	const leaveHistory = () => setHistoryIndex(undefined);
+
+	/** 翻历史：翻出来的是那条的文字和附件，附件已经在运行时里了，不用重新上传。 */
+	const applyHistory = (command: HistoryCommand, entries: readonly ISentEntry[]) => {
+		switch (command.kind) {
+			case 'show': {
+				const entry = entries[command.index];
+				if (!entry) return;
+				setText(entry.text);
+				setAttachments(toDraftAttachments(entry.attachments));
+				setMention(undefined);
+				setNotice('');
+				setHistoryIndex(command.index);
+				caretAtEnd.current = true;
+				return;
+			}
+			case 'clear': {
+				setText('');
+				setAttachments([]);
+				setMention(undefined);
+				setNotice('');
+				setHistoryIndex(undefined);
+				return;
+			}
+			case 'exit': {
+				setHistoryIndex(undefined);
+				return;
+			}
+			case 'consume': {
+				return;
+			}
+		}
+	};
 
 	const addFiles = (files: readonly File[]) => {
 		// 连续拖入或粘贴时组件还没重渲染，按 store 里的最新列表追加，不能用这次渲染捕获的 attachments。
@@ -85,7 +145,10 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 			added.push({ item: draftAttachment(file), file });
 			count++;
 		}
-		if (added.length > 0) setAttachments([...current, ...added.map(({ item }) => item)]);
+		if (added.length > 0) {
+			leaveHistory();
+			setAttachments([...current, ...added.map(({ item }) => item)]);
+		}
 		for (const { item, file } of added) {
 			const controller = new AbortController();
 			uploads.current.set(item.localId, controller);
@@ -106,12 +169,14 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const remove = (item: IDraftAttachment) => {
 		uploads.current.get(item.localId)?.abort();
 		const current = useDraftAttachments.getState().attachments[draftKey] ?? EMPTY_ATTACHMENTS;
+		leaveHistory();
 		setAttachments(current.filter(other => other.localId !== item.localId));
 	};
 
 	useImperativeHandle(ref, () => ({
 		addFiles,
 		restore: outgoing => {
+			leaveHistory();
 			setText(outgoing.text);
 			setMentions(outgoing.mentions);
 			setAttachments(outgoing.attachments);
@@ -132,6 +197,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		setAttachments([]);
 		setNotice('');
 		setMention(undefined);
+		leaveHistory();
 	};
 
 	// 光标前是「@关键字」时弹出选人列表。
@@ -145,6 +211,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		const element = textarea.current!;
 		const caret = element.selectionStart;
 		const before = text.slice(0, caret).replace(/@[^\s@]*$/, '');
+		leaveHistory();
 		setText(before + text.slice(caret));
 		setMentions(current => memberId === ALL ? ALL : current === ALL ? current : current.includes(memberId) ? current : [...current, memberId]);
 		setMention(undefined);
@@ -177,10 +244,31 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		if (event.key === 'Enter' && !event.shiftKey) {
 			event.preventDefault();
 			send();
+			return;
 		}
+		// 空输入框里按上下键翻刚发过的几条。要读 DOM 里的文字：组合输入时 React 的 state 可能还没跟上。
+		const entries = useSentHistory.getState().history[draftKey] ?? EMPTY_SENT_ENTRIES;
+		const command = historyCommand({
+			key: event.key,
+			value: event.currentTarget.value,
+			composing: composing.current,
+			modifier: event.ctrlKey || event.altKey || event.metaKey || event.shiftKey,
+			hasAttachments: attachments.length > 0,
+			count: entries.length,
+			index: historyIndex,
+		});
+		if (!command) return;
+		// 要退出翻历史、把光标交还的键（左右键、带 Ctrl 之类的组合键）不拦默认行为；真翻动、或者到头了不让光标跳的才拦。
+		if (command.kind !== 'exit') event.preventDefault();
+		applyHistory(command, entries);
 	};
 
 	const mentionNames = mentions === ALL ? [{ id: ALL, name: '所有人' }] : mentions.map(id => ({ id, name: mentionCandidates?.find(member => member.memberId === id)?.name ?? '未知成员' }));
+	const shown = historyIndex === undefined ? undefined : { index: historyIndex, entry: history[historyIndex] };
+	// 翻历史时告诉用户翻到了第几条、什么时候发的：翻出来的文字和刚打的看不出区别。
+	const historyHint = shown?.entry ? `第 ${shown.index + 1}/${history.length} 条 · ${listTime(shown.entry.sentAt)}` : '';
+	// 光标进来、框里空着、又有历史可翻时，在提示后面接一句：光看界面不知道上下键能翻出以前发过的。带附件时翻不动，就照旧。
+	const placeholderText = focused && history.length > 0 && attachments.length === 0 ? `${placeholder} · ↑↓ 翻看发送历史` : placeholder;
 
 	return (
 		<div className={clsx('relative', className)}>
@@ -224,14 +312,24 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 					ref={textarea}
 					rows={1}
 					value={text}
-					placeholder={placeholder}
+					placeholder={placeholderText}
 					onChange={event => {
 						setText(event.target.value);
 						setNotice('');
+						// 自己改了字就不翻历史了，后面的上下键还给光标。
+						setHistoryIndex(undefined);
 						detectMention(event.target.value, event.target.selectionStart);
 					}}
 					onKeyDown={onKeyDown}
-					onBlur={() => setMention(undefined)}
+					onFocus={() => setFocused(true)}
+					onCompositionStart={() => { composing.current = true; }}
+					onCompositionEnd={() => { composing.current = false; }}
+					onBlur={() => {
+						setFocused(false);
+						// 输入法没正常结束（切窗口、删了输入法）时，别让输入框一直当成在拼音。
+						composing.current = false;
+						setMention(undefined);
+					}}
 					onPaste={event => {
 						const files = [...event.clipboardData.files];
 						if (files.length > 0) {
@@ -249,7 +347,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 							event.target.value = '';
 						}} />
 					</label>
-					<span className="flex-1 truncate text-xs text-danger">{notice}</span>
+					<span className={clsx('flex-1 truncate text-xs', notice ? 'text-danger' : 'text-fg-3')}>{notice || historyHint}</span>
 					<span className="hidden text-xs text-fg-3 sm:inline">{mentionCandidates ? '@ 点名，' : ''}Shift+Enter 换行</span>
 					{/* 可以发送时悬停稍微放大：按钮平时小一点，放大了也不显得笨重。 */}
 					<IconButton
