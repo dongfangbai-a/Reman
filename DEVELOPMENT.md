@@ -20,6 +20,12 @@ npm test
 
 本地单跑某个用例时不要加 `--test-force-exit`：2026-11-18 查到它在 Windows 上和退出时还在关闭的句柄撞车，起服务的用例（`src/server/server.test.ts`）单跑时稳定报 `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94`，整文件跑、以及不带这个参数时都正常。`npm test` 本来就没带这个参数，CI 是整文件跑，两边都不受影响。
 
+## 测试上传中断
+
+不要用浏览器开发者工具的 Network → Offline 测试上传中途断网。2026-12-09 在 Chrome 158 上实测：上传到 3% 时切 Offline，已经建立的 XHR 上传没有失败，浏览器把缓冲的数据放行，服务端在 49ms 内收到剩余约 18MB 并返回 200；网页端表现为 3% → 100% → 完成。Offline 只可靠阻断新请求，不能可靠截断正在上传的请求。
+
+要测真实中断，用非 loopback 地址打开网页端，在上传中禁用网卡、拔网线或断开代理；或者临时在服务端读到指定字节数后主动 `request.destroy()`。确认服务端没有保存附件、数据库里没有新记录，网页端显示上传失败和「重新上传」，才算测到。
+
 ## 网页端开发服务器
 
 开发时先启动运行时（第一次先 `npm run web:install` 装网页端的依赖），再运行 `npm run web:dev`，打开 Vite 给出的地址，改代码后页面自动更新。运行时用了 `--data-dir` 时，用 `REMAN_DATA_DIR` 指定同一个目录（环境变量或 `web/.env.local`）；不在默认端口时用 `REMAN_RUNTIME_PORT` 指定。

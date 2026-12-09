@@ -32,6 +32,8 @@ export function upload<T>(path: string, file: Blob, onProgress: (ratio: number) 
 		const request = new XMLHttpRequest();
 		request.open('POST', path);
 		request.upload.onprogress = event => event.lengthComputable && onProgress(event.loaded / event.total);
+		// 请求体发完时先显示 100%，但仍是上传中；收到服务端响应后才算完成。
+		request.upload.onload = () => onProgress(1);
 		request.onload = () => {
 			try {
 				resolve(readResponse<T>(request.status, request.responseText));
