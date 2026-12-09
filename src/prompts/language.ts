@@ -571,22 +571,6 @@ export interface IPromptText {
 			timesOutAfter(duration: string): string;
 			timingOut: string;
 		};
-		testEventRoute: {
-			description: string;
-			route: string;
-			code: string;
-			source: string;
-			limit(defaultLimit: number): string;
-			errorOneOf: string;
-			errorRoute: string;
-			errorCode: string;
-			errorSource: string;
-			errorLimit(max: number): string;
-			empty: string;
-			errorLine(error: string): string;
-			noDeliveries: string;
-			logsHead: string;
-		};
 		browser: {
 			description: string;
 			actionDescription: string;

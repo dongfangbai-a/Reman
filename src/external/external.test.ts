@@ -181,9 +181,9 @@ export default (event) => event.meta.group
 	assert.deepEqual(last.kind === 'external_event' && last.external, { source: 'github', meta: { repo: 'a/b' }, text: '改写过的文字' });
 });
 
-test('test_event_route：用日志里最近的、路由处理的来源的事件试跑，新的在前，不真的投递', async t => {
-	const { runtime, route, call } = setup(t);
-	const ai = addAi(runtime, '沈安', { tools: ['test_event_route'] });
+test('试运行事件路由：用日志里最近的、路由处理的来源的事件试跑，新的在前，不真的投递', async t => {
+	const { runtime, route } = setup(t);
+	const ai = addAi(runtime, '沈安');
 	const bot = runtime.members.createHuman('GitHub');
 	const group = runtime.groups.create(bot.memberId, 'CI通知', [ai.memberId]);
 	runtime.external.event('github', { content: 'CI 失败', meta: { type: 'CheckSuite', conclusion: 'failure' } });
@@ -196,28 +196,54 @@ export default function (event) {
 	return event.meta.conclusion === 'failure' ? { to: '${ai.memberId}' } : null;
 }`);
 
-	const saved = await call(ai.memberId, 'test_event_route', { route: 'ci' });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => server.close());
+	const connection = JSON.parse(readFileSync(join(runtime.external.routes.directory, '.trial.json'), 'utf8')) as { token: string };
+	const trialToken = async (body: object) => {
+		const response = await fetch(`${base}/v1/external/trial`, {
+			method: 'POST', headers: { 'X-Reman-Trial-Token': connection.token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+		});
+		return response.status;
+	};
+	const trial = async (body: object) => {
+		const response = await fetch(`${base}/v1/external/trial`, {
+			method: 'POST', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+		});
+		return { status: response.status, body: await response.json() as any };
+	};
+
 	const times = logEntries(runtime).filter(entry => entry.type === 'event').map(entry => entry.time);
-	assert.equal(saved.output, [
-		`[${times[2]}] github：新评论\n不投递\nconsole 输出：\nIssue`,
-		`[${times[0]}] github：CI 失败\n- 投递给 沈安(${ai.memberId})，唤醒\nconsole 输出：\nCheckSuite`,
-	].join('\n\n'));
+	assert.equal(await trialToken({ route: 'ci' }), 200);
+	const wrongToken = await fetch(`${base}/v1/external/trial`, {
+		method: 'POST', headers: { 'X-Reman-Trial-Token': 'wrong', 'Content-Type': 'application/json' }, body: JSON.stringify({ route: 'ci' }),
+	});
+	assert.equal(wrongToken.status, 401);
+	assert.equal((await fetch(`${base}/v1/state`, { headers: { 'X-Reman-Trial-Token': connection.token } })).status, 401);
+	const saved = await trial({ route: 'ci' });
+	assert.equal(saved.status, 200);
+	assert.deepEqual(saved.body.results, [
+		{ time: times[2], source: 'github', content: '新评论', deliveries: [], error: null, logs: ['Issue'] },
+		{ time: times[0], source: 'github', content: 'CI 失败', deliveries: [`投递给 沈安(${ai.memberId})，唤醒`], error: null, logs: ['CheckSuite'] },
+	]);
 	assert.equal(runtime.timeline.all(ai.memberId).some(item => item.kind === 'external_event'), false);
 
 	const draft = `export const sources = ['github', 'feishu'];
 export default (event) => event.source === 'feishu' ? { to: '${group.groupId}', from: '${ai.memberId}', text: '转发：' + event.content, mentions: 'all' } : null;`;
-	assert.equal((await call(ai.memberId, 'test_event_route', { code: draft, limit: 2 })).output, [
-		`[${times[2]}] github：新评论\n不投递`,
-		`[${times[1]}] feishu：群消息\n- 由 沈安(${ai.memberId}) 转发到群聊「CI通知」(${group.groupId})，点名所有人，文字：转发：群消息；无法投递：代发的 沈安(${ai.memberId}) 不是真人成员`,
-	].join('\n\n'));
-	assert.equal((await call(ai.memberId, 'test_event_route', { code: draft, source: 'gitlab' })).output, '事件日志中尚无该路由所处理来源的事件');
+	const draftResult = await trial({ code: draft, limit: 2 });
+	assert.equal(draftResult.status, 200);
+	assert.deepEqual(draftResult.body.results.map((result: any) => ({ time: result.time, source: result.source, deliveries: result.deliveries })), [
+		{ time: times[2], source: 'github', deliveries: [] },
+		{ time: times[1], source: 'feishu', deliveries: [`由 沈安(${ai.memberId}) 转发到群聊「CI通知」(${group.groupId})，点名所有人，文字：转发：群消息；无法投递：代发的 沈安(${ai.memberId}) 不是真人成员`] },
+	]);
+	assert.deepEqual((await trial({ code: draft, source: 'gitlab' })).body.results, []);
 
-	const failed = await call(ai.memberId, 'test_event_route', { code: 'export default () => null;' });
-	assert.deepEqual([failed.isError, failed.output], [true, "路由有误：须导出 sources，写明要处理的事件来源，如 export const sources = ['github']"]);
-	assert.match((await call(ai.memberId, 'test_event_route', { route: 'ci', code: draft })).output, /route 和 code 须提供其中一个/);
-	assert.match((await call(ai.memberId, 'test_event_route', { route: 'missing' })).output, /不存在路由 missing/);
-	const thrown = await call(ai.memberId, 'test_event_route', { code: "export const sources = ['github'];\nexport default (event) => event.meta.x.y;", limit: 1 });
-	assert.equal(thrown.output, `[${times[2]}] github：新评论\n执行出错：TypeError: cannot read property 'y' of undefined\n  at default (route.js:2:39)`);
+	const failed = await trial({ code: 'export default () => null;' });
+	assert.deepEqual([failed.status, failed.body.error.message], [400, "路由有误：须导出 sources，写明要处理的事件来源，如 export const sources = ['github']"]);
+	assert.match((await trial({ route: 'ci', code: draft })).body.error.message, /route 和 code 须提供其中一个/);
+	assert.match((await trial({ route: 'missing' })).body.error.message, /不存在路由 missing/);
+	const thrown = await trial({ code: "export const sources = ['github'];\nexport default (event) => event.meta.x.y;", limit: 1 });
+	assert.deepEqual(thrown.body.results.map((result: any) => [result.time, result.error]), [[times[2], "TypeError: cannot read property 'y' of undefined\n  at default (route.js:2:39)"]]);
 });
 
 test('MCP 服务器停用：不启动、不收事件，工具用不了；启用后连上', async t => {

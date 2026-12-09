@@ -48,7 +48,6 @@ import { createManageBackgroundTasksTool } from './tools/work/manageBackgroundTa
 import { createMoreTools } from './tools/moreTools.ts';
 import { createViewImageTool } from './tools/files/viewImage.ts';
 import { createReadSkillTool } from './tools/work/readSkill.ts';
-import { createTestEventRouteTool } from './tools/work/testEventRoute.ts';
 import { createRunToolScriptTool } from './tools/runToolScript.ts';
 import { createSearchHistoryTool } from './tools/chat/searchHistory.ts';
 import { createSendMessageTool } from './tools/chat/sendMessage.ts';
@@ -308,7 +307,6 @@ export class Runtime {
 			createSearchHistoryTool(this.messages, this.timeline, describer),
 			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
-			createTestEventRouteTool(this.external),
 			createManageRemindersTool(this.reminders),
 			createRunToolScriptTool(() => ({ tools: this.tools, executor })),
 			createMoreTools(() => this.tools),
