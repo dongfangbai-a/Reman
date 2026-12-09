@@ -71,7 +71,7 @@
 							"keywords": { "type": "array", "items": { "type": "string" }, "description": "仅 set_metadata 使用，可选。关键词数组，例如 [\"合同\", \"2026\"]。" },
 							"fields": {
 								"type": "object",
-								"description": "仅 fill_form 使用，必填。字段名到值的映射；先用 operation=list_fields 查看字段名和可选项。文本字段传字符串；复选框传 true/false；单选、下拉传选项字符串；多选传字符串数组。",
+								"description": "仅 fill_form 使用，必填。字段名到值的映射；先用 operation=list_fields 查看字段名和可选项。文本字段传字符串；复选框传 true/false；单选、下拉传选项字符串；多选传字符串数组。单选、下拉和多选的值必须来自可选项，不在可选项里会报错。",
 								"additionalProperties": { "type": ["string", "boolean", "array"], "items": { "type": "string" } }
 							},
 							"flatten": { "type": "boolean", "description": "仅 fill_form 使用，可选，默认 false。填写后是否扁平化表单；扁平化后字段不可再编辑。" }
