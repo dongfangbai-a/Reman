@@ -241,6 +241,24 @@ body.resizing * {
 }
 
 /*
+ * 输入框内容多到要自己滚动时出现的那条。
+ * 原生滚动条是矩形、贴着右边一直顶到上下两头，会跑出输入框的圆角；改成细的胶囊，两头往里缩，看着是圆角框里的一条。
+ * 和终端那条一样用 ::-webkit-scrollbar：Chromium 里设了 scrollbar-color 也还是会画箭头。
+ */
+.composer-scroll::-webkit-scrollbar { width: 12px; }
+.composer-scroll::-webkit-scrollbar-track { background: transparent; }
+.composer-scroll::-webkit-scrollbar-thumb {
+	border: 3px solid transparent;
+	border-radius: 999px;
+	background-clip: padding-box;
+	background-color: var(--c-text-3);
+}
+.composer-scroll::-webkit-scrollbar-thumb:hover { background-color: var(--c-text-2); }
+@supports not selector(::-webkit-scrollbar) {
+	.composer-scroll { scrollbar-width: thin; scrollbar-color: var(--c-text-3) transparent; }
+}
+
+/*
  * 时间线、对话里居中的内容列，最宽 900px。左边距向下取整到设备像素：
  * 居中时边距是 (宽度 - 900) / 2，拖宽度时会落在半个像素上；浏览器画灰底块的边和画里面的字对齐像素的方式不同，
  * 字会相对灰底块左右来回跳 1 像素。只取整到 CSS 像素不够：150% 缩放时 1 个 CSS 像素是 1.5 个设备像素。

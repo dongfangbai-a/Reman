@@ -2,7 +2,9 @@ import { useState, type RefObject } from 'react';
 import { api } from '../api/client.ts';
 import type { IMember } from '../api/types.ts';
 import { Composer, type IComposerHandle, type IOutgoing } from '../chat/Composer.tsx';
+import { recordSent } from '../chat/sentHistory.ts';
 import { errorMessage } from '../lib/errors.ts';
+import { timelineDraftKey } from '../stores.ts';
 
 /**
  * 直接对成员说话：不属于任何对话，进它的时间线并唤醒它。输入框和对话里的一样，可以带附件，没有点名。
@@ -10,6 +12,8 @@ import { errorMessage } from '../lib/errors.ts';
  */
 export function TimelineInput({ member, composer }: { member: IMember; composer: RefObject<IComposerHandle | null> }) {
 	const [error, setError] = useState<string>();
+	// 草稿和发送历史都记在这个 key 上：同一个成员的时间线，从哪一面打开都是同一个输入框。
+	const key = timelineDraftKey(member.memberId);
 
 	const send = async (outgoing: IOutgoing) => {
 		setError(undefined);
@@ -18,6 +22,8 @@ export function TimelineInput({ member, composer }: { member: IMember; composer:
 				text: outgoing.text,
 				attachments: outgoing.attachments.map(item => item.attachmentId),
 			});
+			// 送到了才记进发送历史，发送失败的不会翻出来。
+			recordSent(key, outgoing);
 		} catch (caught) {
 			setError(errorMessage(caught));
 			composer.current?.restore(outgoing);
@@ -29,7 +35,7 @@ export function TimelineInput({ member, composer }: { member: IMember; composer:
 			{error && <div className="center-column px-4 pb-1 text-xs text-danger">发送失败：{error}</div>}
 			<Composer
 				ref={composer}
-				draftKey={`timeline|${member.memberId}`}
+				draftKey={key}
 				placeholder={`对 ${member.name} 说…`}
 				mentionCandidates={undefined}
 				autoFocus={false}

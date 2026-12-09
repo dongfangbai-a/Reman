@@ -25,6 +25,19 @@ export function listTime(time: number, now = Date.now()): string {
 	return date.getFullYear() === today.getFullYear() ? day : `${date.getFullYear()}-${day}`;
 }
 
+/** 翻发送历史时底栏的时间：今天时:分，昨天写「昨天」，再早加月-日，跨年带年份。 */
+export function historyTime(time: number, now = Date.now()): string {
+	const date = new Date(time);
+	const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+	const today = new Date(now);
+	if (date.toDateString() === today.toDateString()) return clock;
+	const yesterday = new Date(now);
+	yesterday.setDate(yesterday.getDate() - 1);
+	if (date.toDateString() === yesterday.toDateString()) return `昨天 ${clock}`;
+	const day = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+	return date.getFullYear() === today.getFullYear() ? `${day} ${clock}` : `${date.getFullYear()}-${day} ${clock}`;
+}
+
 export function fullTime(time: number): string {
 	const date = new Date(time);
 	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;

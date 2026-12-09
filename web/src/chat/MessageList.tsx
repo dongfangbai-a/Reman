@@ -198,12 +198,18 @@ export function MessageList({ target, memberById, pending, onRetry, onRestore, o
 	}, [pending.length > 0 && hasNewer]);
 
 	// 图片加载完会撑高内容，在底部时跟着滚到底。
+	// 输入框变高时消息区会变矮：在底部时也贴回去，消息跟着输入框一起抬上去，不会在下面留出一截看不见的滚动位置。
 	const hasNewerRef = useRef(hasNewer);
 	hasNewerRef.current = hasNewer;
 	useEffect(() => {
-		if (!content.current) return;
-		const observer = new ResizeObserver(() => atBottom.current && !hasNewerRef.current && scrollToBottom());
+		const element = scroller.current;
+		if (!content.current || !element) return;
+		const observer = new ResizeObserver(() => {
+			if (restoring.current || anchor.current !== undefined) return;
+			if (atBottom.current && !hasNewerRef.current) scrollToBottom();
+		});
 		observer.observe(content.current);
+		observer.observe(element);
 		return () => observer.disconnect();
 	}, []);
 

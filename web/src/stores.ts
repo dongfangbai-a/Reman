@@ -134,3 +134,8 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 export function draftKey(perspectiveId: string, conversationKey: string): string {
 	return `${perspectiveId}|${conversationKey}`;
 }
+
+/** 时间线底部的输入框：按成员记，成员页和视角页里同一个成员是同一个输入框。 */
+export function timelineDraftKey(memberId: string): string {
+	return `timeline|${memberId}`;
+}

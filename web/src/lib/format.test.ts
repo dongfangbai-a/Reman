@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clockTime, compactDuration, dayTime, elapsedText, formatPercent, formatSize, formatTokens, fullTime, listTime, shortTime } from './format.ts';
+import { clockTime, compactDuration, dayTime, elapsedText, formatPercent, formatSize, formatTokens, fullTime, historyTime, listTime, shortTime } from './format.ts';
 
 // 都按本地时间造，和显示时一样。
 const now = new Date(2026, 10, 7, 12, 0, 0).getTime();
@@ -29,6 +29,14 @@ test('对话列表的时间：今天时:分，其他只有日期，月日不补�
 	assert.equal(listTime(today, now), '08:05');
 	assert.equal(listTime(thisYear, now), '11-2');
 	assert.equal(listTime(lastYear, now), '2025-11-2');
+});
+
+test('翻发送历史的时间：今天时:分，昨天写「昨天」，再早加月-日，跨年带年份', () => {
+	const yesterday = new Date(2026, 10, 6, 8, 5, 3).getTime();
+	assert.equal(historyTime(today, now), '08:05');
+	assert.equal(historyTime(yesterday, now), '昨天 08:05');
+	assert.equal(historyTime(thisYear, now), '11-02 08:05');
+	assert.equal(historyTime(lastYear, now), '2025-11-02 08:05');
 });
 
 test('「11 月 2 日 08:05」，不是今年的带年份', () => {
