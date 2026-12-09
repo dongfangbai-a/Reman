@@ -11,6 +11,7 @@
 			"name": "generate_image",
 			"label": "生成图片",
 			"description": "根据提示词生成图片。",
+			"returns": "{ created?: number; output_format?: string; data: { image?: InputImage; svg?: string; revised_prompt?: string; [key: string]: unknown }[]; [key: string]: unknown }",
 			"parameters": {
 				"type": "object",
 				"properties": {

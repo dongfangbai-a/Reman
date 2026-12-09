@@ -116,7 +116,7 @@ export class MemberFolders {
 
 	/** 读取全部成员文件夹，同步进数据库，再更新 INDEX.md。 */
 	sync(): void {
-		const scans = this.scan();
+		const scans = this.scan().map(scan => this.cleanTools(scan));
 		const deleted: string[] = [];
 		this.db.transaction(() => {
 			const states = this.apply(scans, deleted);
@@ -286,6 +286,27 @@ export class MemberFolders {
 		return this.members.require(state.memberId);
 	}
 
+	/**
+	 * 清理已经不可能生效的裸工具名：不在可设置工具里的（包括已经删掉的内置工具），以及始终可用、不用写进
+	 * tools 的内置工具。带 mcp:、custom: 前缀的工具可能只是暂时没连上或没安装，保留配置，由下面的警告提示。
+	 * 只改 tools 数组，其他字段原样保留；没写 tools 或文件本身有错时不动。
+	 */
+	private cleanTools(scan: IFolderScan): IFolderScan {
+		if (!scan.definition?.tools || scan.errors.length > 0) return scan;
+		const names = this.checks.toolNames();
+		const tools = scan.definition.tools.filter(tool =>
+			names.configurable.has(tool) || tool.startsWith(MCP_PREFIX) || tool.startsWith(CUSTOM_PREFIX));
+		if (tools.length === scan.definition.tools.length) return scan;
+		const definition = { ...scan.definition, tools };
+		try {
+			writeFileSync(join(scan.path, DEFINITION_FILE), serializeDefinition(definition), 'utf8');
+		} catch (error) {
+			console.warn(`清理成员「${scan.name}」的过期工具失败：`, error);
+			return scan;
+		}
+		return { ...scan, definition };
+	}
+
 	/** 以点开头的文件夹不算成员。 */
 	private scan(): IFolderScan[] {
 		return readdirSync(this.directory, { withFileTypes: true })
@@ -318,11 +339,6 @@ export class MemberFolders {
 			else if (member?.deleted) issues.push(DELETED_NAME_ISSUE);
 			else if (member && member.name !== scan.name) issues.push(`名字与成员「${member.name}」仅大小写不同；成员名创建后不能修改，请更换名字`);
 			else if (member) existing.set(scan.name, member);
-			for (const tool of scan.definition?.tools ?? []) {
-				// MCP 服务器、自定义工具可能以后才有，下面只给警告。
-				if (tools.configurable.has(tool) || tool.startsWith(MCP_PREFIX) || tool.startsWith(CUSTOM_PREFIX)) continue;
-				issues.push(tools.all.has(tool) ? `工具「${tool}」始终可用，无需写入 tools` : `不存在名为「${tool}」的工具`);
-			}
 			for (const skill of scan.definition?.skills ?? []) {
 				const problem = skillNameProblem(skill);
 				if (problem) issues.push(problem);

@@ -8,6 +8,8 @@ import type { ITool } from '../tools.ts';
 
 /** 「做什么」最多写多少字。 */
 const CALL_CHARS = 200;
+/** 同一次运行里连续看几次正在运行的任务、任务集合没有变，就提示不必反复查看。 */
+const LIST_READS_BEFORE_HINT = 3;
 
 /** 正在运行的后台任务。 */
 export interface IRunningTask {
@@ -35,6 +37,10 @@ export function createManageBackgroundTasksTool(
 	tasks: Tasks, liveOutputs: LiveOutputs, timeoutOf: (toolName: string, args: Record<string, unknown>) => number | undefined,
 	statusOf: (toolName: string, taskId: string) => { readonly summary: string; readonly returnsAt: number } | undefined = () => undefined,
 ): ITool<IRunningTask[] | string> {
+	/** 每个成员在当前运行里连续 list 了几次、这次运行提示过没有；任务集合变了就重新数。 */
+	const listReads = new Map<string, { runId: number; fingerprint: string; count: number; hinted: boolean }>();
+	/** 本次 list 结果之后要追加的系统提示；只作为内部元数据，不写进列表正文。 */
+	const noticesByResult = new WeakMap<IRunningTask[], readonly string[]>();
 	return {
 		name: 'manage_background_tasks',
 		label: '管理后台任务',
@@ -53,7 +59,30 @@ export function createManageBackgroundTasksTool(
 		execute(context, args) {
 			if (args['action'] === 'list') {
 				const now = Date.now();
-				return tasks.list(context.memberId, { runningOnly: true }).map(task => {
+				const running = tasks.list(context.memberId, { runningOnly: true });
+				let notice: string | undefined;
+				const runId = context.call?.runId;
+				if (runId !== undefined) {
+					const fingerprint = running.map(task => task.taskId).sort().join('\n');
+					const last = listReads.get(context.memberId);
+					let state: { runId: number; fingerprint: string; count: number; hinted: boolean };
+					if (!last || last.runId !== runId) {
+						state = { runId, fingerprint, count: 1, hinted: false };
+						listReads.set(context.memberId, state);
+					} else if (last.fingerprint !== fingerprint) {
+						last.fingerprint = fingerprint;
+						last.count = 1;
+						state = last;
+					} else {
+						last.count++;
+						state = last;
+					}
+					if (state.count >= LIST_READS_BEFORE_HINT && !state.hinted) {
+						state.hinted = true;
+						notice = promptText().tools.manageBackgroundTasks.repeatedList(LIST_READS_BEFORE_HINT, running.length > 0);
+					}
+				}
+				const result = running.map(task => {
 					const status = statusOf(task.toolName, task.taskId);
 					const timeoutMs = status ? undefined : timeoutOf(task.toolName, (task.arguments ?? {}) as Record<string, unknown>);
 					const endsAt = status ? status.returnsAt : timeoutMs === undefined ? undefined : task.startedAt + timeoutMs;
@@ -67,8 +96,11 @@ export function createManageBackgroundTasksTool(
 						recentOutput: recentOutput(liveOutputs.read(task.runId, task.callId)?.output),
 					};
 				});
+				if (notice) noticesByResult.set(result, [notice]);
+				return result;
 			}
 			if (args['action'] === 'cancel') {
+				listReads.delete(context.memberId);
 				const taskId = args['task_id'];
 				if (typeof taskId !== 'string' || !taskId) throw invalid(promptText().tools.manageBackgroundTasks.errorTaskId);
 				const t = promptText().tools.manageBackgroundTasks;
@@ -81,14 +113,15 @@ export function createManageBackgroundTasksTool(
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
-			if (result.length === 0) return promptText().tools.manageBackgroundTasks.none;
-			return result.map(task => [
+			const text = result.length === 0 ? promptText().tools.manageBackgroundTasks.none : result.map(task => [
 				(() => { const b = promptText().tools.manageBackgroundTasks; return b.item(task.taskId, task.toolName, task.returnsOnTimeout ? b.phaseWaiting : b.phaseRunning, compactDuration(task.runningSeconds), timeLeft(task)); })(),
 				promptText().tools.manageBackgroundTasks.content(task.call),
 				...task.recentOutput === null ? []
 					: task.recentOutput ? [promptText().tools.manageBackgroundTasks.recentHead(RECENT_LINES), ...task.recentOutput.split('\n').map(line => promptText().tools.manageBackgroundTasks.recentLine(line))]
 						: [promptText().tools.manageBackgroundTasks.recentEmpty],
 			].join('\n')).join('\n');
+			const notices = noticesByResult.get(result);
+			return notices?.length ? { text, images: [], notices } : text;
 		},
 	};
 }

@@ -6,7 +6,7 @@ import type { IShell } from '../../shells/shells.ts';
 import { temporaryDirectory } from '../../testing.ts';
 import { DataProtection } from '../protection.ts';
 import { checkCommand } from './commandApproval.ts';
-import { CommandParser } from './commandParser.ts';
+import { CommandParser, wildcardBase } from './commandParser.ts';
 import { isSimpleSedScript } from './commandRules.ts';
 
 const parser = new CommandParser();
@@ -88,6 +88,8 @@ const CASES: readonly (readonly [string, string])[] = [
 	['git diff --no-index a.txt ../../secret-key', '受保护：涉及运行时的令牌和密钥：secret-key'],
 	['echo x > ../../members/林舟/prompt.md', '写入工作目录以外：../../members/林舟/prompt.md | 受保护：修改成员配置：林舟'],
 	['node -e "x" ../../secret-key', '不在免审批范围内：node | 受保护：涉及运行时的令牌和密钥：secret-key'],
+	// 方括号是 OfficeCLI 的元素路径，不是文件通配符，不能当成访问整个磁盘根目录。
+	['O=tool && $O set file.docx /section[1] --prop pageWidth=21cm', '设置环境变量：O | 无法解析的命令：$O'],
 	['echo x > .git/config', '受保护：修改 git 的钩子和配置：M_1/.git/config'],
 	['cp hook.sh .git/hooks/pre-commit', '受保护：修改 git 的钩子和配置：M_1/.git/hooks/pre-commit'],
 ];
@@ -106,6 +108,15 @@ test('命令的自动判断：一行一条命令和预期结果', async t => {
 		return [...result.reasons, ...result.protectedReasons.map(reason => `受保护：${reason}`)].join(' | ');
 	}));
 	assert.deepEqual(CASES.map(([command], index) => [command, results[index]]), CASES);
+});
+
+test('通配符的基路径保留同一段里的字面前缀', () => {
+	assert.equal(wildcardBase('/section[1]'), '/section');
+	assert.equal(wildcardBase('a/b[1]/c'), 'a/b');
+	assert.equal(wildcardBase('a/b?/c'), 'a/');
+	assert.equal(wildcardBase('/U[s]ers'), '/');
+	assert.equal(wildcardBase('/*'), '/');
+	assert.equal(wildcardBase('C:\\*'), 'C:/');
 });
 
 test('当前目录看不清时，相对路径的读写都看不清；PowerShell 的命令都要审批', async t => {

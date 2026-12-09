@@ -94,6 +94,8 @@ export function createTerminalTool(
 	const waitsByArgs = new WeakMap<Record<string, unknown>, IWait>();
 	/** 每次调用用的是哪个终端：没有自己的等待（搭着别人的等）时，转后台的提示也要写得出终端号。 */
 	const callTerminals = new WeakMap<Record<string, unknown>, string>();
+	/** 这次调用的结果之后要追加的系统提示；只作为内部元数据，不写进终端画面。 */
+	const noticesByResult = new WeakMap<ITerminalResult, readonly string[]>();
 	const waitKey = (memberId: string, terminalId: string) => `${memberId}\n${terminalId}`;
 	const afterText = durationText(backgroundAfterMs);
 	const description = promptText().tools.terminal.description(afterText);
@@ -252,16 +254,18 @@ export function createTerminalTool(
 			// 它已经记为在等这个终端，交还时会唤醒；接管时就唤醒，它只能得知用户在操作，交还时还要再唤醒一次。
 			if (own) own.delivery = closedBy === memberId ? 'none' : reading.ended === 'user' ? 'noWake' : 'wake';
 			// 连着只读了几次：输入过、这次等待转成了后台任务（正是要它这样做），都从头数。
-			const reads = context.call && !context.inScript ? terminals.countRead(id, memberId, context.call.runId, !input && !backgrounded) : 0;
+			const reads = context.call ? terminals.countRead(id, memberId, context.call.runId, !input && !backgrounded) : 0;
 			// 这次调用等的时候那个任务可能已经结束了，还在才算。
 			const waitingTask = existing?.taskId && running && waits.get(key) === existing ? existing.taskId : undefined;
 			const runId = context.call?.runId;
 			// 只靠工具说明，较弱的模型往往还是一遍遍地看；连着只读了几次程序还在跑，就提示一次（同一次运行里对同一个终端最多一次）。
+			// 提示不直接写时间线：由外层在结果之后追加系统提示，脚本里的调用由 run_tool_script 收集后交回外层。
+			const notices: string[] = [];
 			if (reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
 				// 已经有后台任务在等这个终端的：只说结果会在它结束时推送，不再叫它去设 background（那会搭上现有的等待）。
-				notify(memberId, waitingTask ? t.readsHintWaiting(id, READS_BEFORE_HINT, waitingTask) : readsText(id));
+				notices.push(waitingTask ? t.readsHintWaiting(id, READS_BEFORE_HINT, waitingTask) : readsText(id));
 			}
-			return {
+			const result: ITerminalResult = {
 				terminalId: id, running, exitCode: info.exitCode, userControlling: info.controller === 'user',
 				askedUser: !!askUser && running,
 				closedBy, interrupted: reading.interrupted, output: reading.output,
@@ -271,6 +275,8 @@ export function createTerminalTool(
 				...waitingTask && { waitingTask },
 				...noEnter && running && { noEnter },
 			};
+			if (notices.length > 0) noticesByResult.set(result, notices);
+			return result;
 		},
 		// 转后台时就要给终端 ID（新建的终端，等待结束前成员要靠它找到这个终端）和到这时的输出；之后结束时只给这以后的。
 		// 第一行和平常的结果一样，网页端从里面认终端 ID，状态里多一项「本次调用已转到后台」：不写的话这条结果单看和正常返回没有区别。
@@ -331,7 +337,9 @@ export function createTerminalTool(
 					...result.userControlling ? [t.userOperating] : result.askedUser ? [t.askedUser] : [],
 					...result.interrupted && result.running ? [t.waitAborted] : [],
 				];
-			return `${t.bracket(result.terminalId, status.join(t.separator))}\n${result.output || t.noOutput}`;
+			const text = `${t.bracket(result.terminalId, status.join(t.separator))}\n${result.output || t.noOutput}`;
+			const notices = noticesByResult.get(result);
+			return notices?.length ? { text, images: [], notices } : text;
 		},
 	};
 }

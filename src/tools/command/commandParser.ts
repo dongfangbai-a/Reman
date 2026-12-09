@@ -565,12 +565,19 @@ export function isShellCommandOption(text: string): boolean {
 
 /**
  * 带通配符的路径取通配符前面的目录（可能匹配到它下面的任何文件）：a/b?/c 是 a/，/* 是 /，开头就是通配符时是当前目录。
+ * 方括号前的字面前缀要保留：/section[1] 只可能匹配 /section1，不能当成整个根目录。
  * 没有通配符时原样返回。
  */
 export function wildcardBase(text: string): string {
 	const segments = text.split(/[\\/]/);
 	const wildcard = segments.findIndex(segment => /[*?[{]/.test(segment));
-	return wildcard < 0 ? text : wildcard === 0 ? '.' : `${segments.slice(0, wildcard).join('/')}/`;
+	if (wildcard < 0) return text;
+	const segment = segments[wildcard]!;
+	const bracket = segment.search(/[\[{]/);
+	const closed = (segment[bracket] === '[' && segment.endsWith(']')) || (segment[bracket] === '{' && segment.endsWith('}'));
+	// 只处理结尾是方括号、花括号的写法，如 OfficeCLI 的 /section[1]；/U[s]ers 这类可能命中用户目录的仍按整个目录算。
+	if (bracket > 0 && closed && !/[*?]/.test(segment)) return [...segments.slice(0, wildcard), segment.slice(0, bracket)].join('/');
+	return wildcard === 0 ? '.' : `${segments.slice(0, wildcard).join('/')}/`;
 }
 
 interface IWrapper {

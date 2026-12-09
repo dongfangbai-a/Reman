@@ -2,14 +2,15 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArchiveRestore, ArrowDown, ChevronsDownUp, ChevronsUpDown, Ellipsis, FoldVertical, ListTodo, LoaderCircle, Pause, Play, Settings } from 'lucide-react';
+import { ArchiveRestore, ArrowDown, ChevronsDownUp, ChevronsUpDown, CircleAlert, Ellipsis, FoldVertical, ListTodo, LoaderCircle, Pause, Play, Settings, TriangleAlert } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type TouchEvent, type WheelEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client.ts';
+import { useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { setTimelineFollowing, useContextUsage, useMemberStates, usePendingApprovals, useRuns, useStreams, useStreamText, useTasks, useTimeline } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
-import type { IMember, IMemberState } from '../api/types.ts';
+import type { IMember, IMemberFolderState, IMemberState } from '../api/types.ts';
 import { OPTIMIZING, useStep, type IStep } from '../chat/activity.tsx';
 import { DropHint, useFileDrop, type IComposerHandle } from '../chat/Composer.tsx';
 import { DirectoryPill } from '../chat/DirectoryPill.tsx';
@@ -17,6 +18,7 @@ import { Markdown } from '../chat/Markdown.tsx';
 import { ModelPill } from '../chat/ModelPill.tsx';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog } from '../layout/uiState.ts';
+import { issueHint } from '../members/folderIssues.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { forgetScroll, recallScroll, rememberScroll, restoreScroll, type IScrollPosition } from '../lib/scrollMemory.ts';
 import { usePreferences } from '../stores.ts';
@@ -54,6 +56,8 @@ export function TimelineView({ memberId, mode }: { memberId: string; mode: 'cent
 	const member = memberById.get(memberId);
 	const states = useMemberStates();
 	const state = states.data?.get(memberId);
+	const folders = useMemberFolders();
+	const folder = folders.data?.folders.find(item => item.memberId === memberId);
 	const composer = useRef<IComposerHandle>(null);
 	// 文件拖到面板任意位置都加进底部的输入框。
 	const drop = useFileDrop(files => composer.current?.addFiles(files), member?.type === 'ai' && !member.deleted);
@@ -64,9 +68,38 @@ export function TimelineView({ memberId, mode }: { memberId: string; mode: 'cent
 	return (
 		<div className="relative flex h-full min-h-0 flex-col bg-page" {...drop.handlers}>
 			<Header member={member} state={state} mode={mode} />
+			{!member.deleted && folder && folder.status !== 'ok' && <FolderNotice folder={folder} />}
 			<Body member={member} state={state} memberById={memberById} />
 			{!member.deleted && <TimelineInput key={memberId} member={member} composer={composer} />}
 			{drop.dragging && <DropHint />}
+		</div>
+	);
+}
+
+/** 成员配置里的问题：时间线里直接显示原因，并给出打开成员设置的入口。 */
+function FolderNotice({ folder }: { folder: IMemberFolderState }) {
+	const error = folder.status === 'error';
+	const Icon = error ? CircleAlert : TriangleAlert;
+	const openSettings = () => {
+		if (folder.memberId) openMemberDialog({ kind: 'settings', memberId: folder.memberId });
+	};
+	return (
+		<div className={clsx('shrink-0 border-b px-4 py-2 text-[13px]', error ? 'border-danger/30 bg-danger-soft text-danger' : 'border-warning/30 bg-warning/10 text-warning')}>
+			<div className="flex flex-wrap items-start justify-between gap-2">
+				<div className="min-w-0 flex-1">
+					<div className="flex items-center gap-1.5 font-medium">
+						<Icon size={14} className="shrink-0" />
+						{error ? '成员配置有误，当前使用上次正确的配置' : '成员配置有警告'}
+					</div>
+					<ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-fg-2">
+						{folder.issues.map((issue, index) => {
+							const hint = issueHint(issue);
+							return <li key={index} className="break-words">{issue}{hint && <span className="mt-0.5 block text-fg-3">{hint}</span>}</li>;
+						})}
+					</ul>
+				</div>
+				{folder.memberId && <TextButton className="text-xs" onClick={openSettings}>打开成员设置</TextButton>}
+			</div>
 		</div>
 	);
 }
@@ -218,7 +251,7 @@ function TasksButton({ memberId }: { memberId: string }) {
 					<div className="max-h-80 overflow-y-auto">
 						{tasks.data?.length === 0 && <div className="px-2 py-3 text-center text-[13px] text-fg-3">暂无后台任务</div>}
 						{/* 卡片里的行不展开：地方小，输出看不清；点一行在工作台打开并展开这一个。悬停看完整命令。 */}
-						{shown.map(task => <TaskRow key={task.taskId} task={task} fullCommand onOpen={() => show(task.taskId)} />)}
+						{shown.map(task => <TaskRow key={task.taskId} task={task} fullCommand showCancel={false} onOpen={() => show(task.taskId)} />)}
 						{hidden > 0 && <button type="button" onClick={() => show()} className="w-full px-2 py-1.5 text-left text-xs text-fg-3 hover:text-fg-2">另外 {hidden} 个已结束的任务</button>}
 					</div>
 				</Popover.Content>

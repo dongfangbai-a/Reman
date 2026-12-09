@@ -103,18 +103,18 @@ test('自定义工具：新成员默认不启用，审批方式按 tool.json；�
 	assert.deepEqual(JSON.parse(readFileSync(toolDefaultsPath, 'utf8')), {});
 });
 
-// 先写收到的存文件目录建好没有，再写 3 万字和 12 张图片。
+// 先写持久化目录是否已建好，再写 3 万字和 12 张图片。
 const BIG_SCRIPT = `
 import { existsSync } from 'node:fs';
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
-const { outputDirectory } = JSON.parse(input);
-const text = '目录：' + outputDirectory + (existsSync(outputDirectory) ? '，已建好' : '，不存在') + '\\n' + '头'.repeat(15000) + '中'.repeat(10000) + '尾'.repeat(5000);
+const { persistentDirectory } = JSON.parse(input);
+const text = '目录：' + persistentDirectory + (existsSync(persistentDirectory) ? '，已建好' : '，不存在') + '\\n' + '头'.repeat(15000) + '中'.repeat(10000) + '尾'.repeat(5000);
 const image = { type: 'image', data: '${PNG}', mimeType: 'image/png' };
 process.stdout.write(JSON.stringify({ content: [{ type: 'text', text }, ...Array(12).fill(image)] }));
 `;
 
-test('自定义工具：脚本收到建好的存文件目录；直接调用时文字超过 2 万字保留开头和结尾，完整内容存成文件；图片最多附 10 张', async t => {
+test('自定义工具：持久化目录按需创建；直接调用时文字超过 2 万字保留开头和结尾，完整内容存成文件；图片最多附 10 张', async t => {
 	const builtin = temporaryDirectory(t);
 	const big = { label: '大结果', tools: [{ name: 'big_result', label: '返回大结果', description: '返回大结果', script: 'big.mjs', parameters: { type: 'object' } }] };
 	writeTool(builtin, 'big_result', big, { 'big.mjs': BIG_SCRIPT });
@@ -125,7 +125,7 @@ test('自定义工具：脚本收到建好的存文件目录；直接调用时�
 	assert.equal(result.isError, false);
 	assert.equal(result.images?.length, 10);
 	const directory = join(outputs, 'custom', 'big_result');
-	assert.ok(result.output.startsWith(`目录：${directory}，已建好\n${'头'.repeat(100)}`));
+	assert.ok(result.output.startsWith(`目录：${directory}，不存在\n${'头'.repeat(100)}`));
 	assert.match(result.output, /\[图片 11，文件位于 .+\.png，未附上\]/);
 	assert.match(result.output, /\[最多附上 10 张图片，另有 2 张未附上，需要时可用 view_image 查看\]$/);
 	const path = /……（中间省略 \d+ 字，完整内容已保存到 (.+)）……/.exec(result.output)?.[1] ?? '';

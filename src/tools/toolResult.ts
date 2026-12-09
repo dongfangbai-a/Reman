@@ -3,6 +3,7 @@ import { invalid } from '../common/errors.ts';
 import type { IToolImage, Resources } from '../resources/resources.ts';
 import { clipToFile } from './toolOutputs.ts';
 import type { IToolText } from './tools.ts';
+import { linkStructuredImages } from './structuredImages.ts';
 
 /** 没写结构化结果的工具，脚本里拿到的返回类型。 */
 export const NO_STRUCTURED_RETURNS = '{ text: string; images: InputImage[] }';
@@ -24,8 +25,9 @@ export interface IToolResultHandler {
 /**
  * structured：工具声明了结构化结果，有 structuredContent 时脚本里拿到它。图片存进资源目录，来源写「工具名 返回的第 N 张图片」。
  * outputDirectory：文字过长时完整内容存在这里，用到时才建。
+ * linkImages：把自定义工具 structuredContent 里的图片描述换成资源引用；MCP 工具保持原样。
  */
-export function toolResultHandler(resources: Resources, toolName: string, structured: boolean, outputDirectory: string): IToolResultHandler {
+export function toolResultHandler(resources: Resources, toolName: string, structured: boolean, outputDirectory: string, linkImages = false): IToolResultHandler {
 	// 脚本里拿到工具写的文字或结构化结果；直接调用时给模型看的内容记在这里，截取到 format 时再做，脚本里用的结果不存文件。
 	const shown = new WeakMap<object, IToolText>();
 	const limit = (text: string) => clipToFile(text, HEAD_CHARS, TAIL_CHARS, outputDirectory, toolName);
@@ -38,7 +40,8 @@ export function toolResultHandler(resources: Resources, toolName: string, struct
 				shown.set(content, { text: annotated, images });
 				return content;
 			}
-			const value: unknown = result.structuredContent;
+			let value: unknown = result.structuredContent;
+			if (linkImages) value = linkStructuredImages(value, images);
 			// 工具没写文字时，直接调用看结构化结果的 JSON。
 			if (typeof value === 'object' && value !== null) {
 				shown.set(value, { text: text ? annotated : [JSON.stringify(value, null, 2), annotated].filter(Boolean).join('\n'), images });

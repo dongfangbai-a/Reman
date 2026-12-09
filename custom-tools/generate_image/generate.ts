@@ -27,7 +27,7 @@ const chunks: Buffer[] = [];
 for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
 const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as IInput;
 const { service, model } = input.config;
-const name = `图片生成供应商（${new URL(service.baseUrl).host}）`;
+const name = supplierName(service.baseUrl);
 try {
 	const params = Object.fromEntries(PARAMETERS.filter(key => input.arguments[key] !== undefined).map(key => [key, input.arguments[key]])) as Omit<ImageGenerateParamsNonStreaming, 'model'>;
 	if (typeof params.prompt !== 'string' || !params.prompt.trim()) throw new Error('prompt 不能为空');
@@ -37,15 +37,28 @@ try {
 	const images = response.data ?? [];
 	if (images.length === 0 || images.some(image => !image.b64_json)) throw new Error(`${name}未返回图片数据：模型须为 gpt-image 系列，其他模型可能只返回网址`);
 	const format = response.output_format ?? params.output_format ?? 'png';
-	// b64_json 换成第几张图片，图片附在后面；SVG 不是图片，解码成源码。
-	const data = images.map(({ b64_json, ...rest }, index) => format === 'svg' ? { ...rest, svg: Buffer.from(b64_json!, 'base64').toString('utf8') } : { ...rest, image: index + 1 });
+	// SDK 的 data 里有完整 base64，不能原样放进结构化结果；图片只留序号和来源。
+	// SVG 不是图片，解码成源码；其他格式用 imageIndex 关联后面的 content 图片。
+	const structuredData = images.map(({ b64_json, ...rest }, index) => format === 'svg'
+		? { ...rest, svg: Buffer.from(b64_json!, 'base64').toString('utf8') }
+		: { ...rest, image: { imageIndex: index + 1, source: `${name} 返回的第 ${index + 1} 张图片` } });
+	// 直接调用的文字保持原样：data 里写第几张图片，脚本也能按原格式解析。
+	const data = structuredData.map((item, index) => format === 'svg' ? item : { ...item, image: index + 1 });
 	const content: object[] = [{ type: 'text', text: JSON.stringify({ ...response, data }, null, 2) }];
 	if (format !== 'svg') {
 		for (const image of images) content.push({ type: 'image', data: image.b64_json, mimeType: MIME_TYPES[format] ?? 'image/png' });
 	}
-	process.stdout.write(JSON.stringify({ content }));
+	process.stdout.write(JSON.stringify({ content, structuredContent: { ...response, data: structuredData } }));
 } catch (error) {
 	process.stdout.write(JSON.stringify({ content: [{ type: 'text', text: describe(error) }], isError: true }));
+}
+
+function supplierName(baseUrl: string): string {
+	try {
+		return `图片生成供应商（${new URL(baseUrl).host}）`;
+	} catch {
+		return `图片生成供应商（${baseUrl}）`;
+	}
 }
 
 function describe(error: unknown): string {

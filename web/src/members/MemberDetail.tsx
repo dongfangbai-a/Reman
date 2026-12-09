@@ -17,6 +17,7 @@ import { MenuContent, MenuItem, MenuSeparator } from '../ui/Menu.tsx';
 import { STATUS_LABELS } from '../ui/StatusDot.tsx';
 import { AiEditor, NOTE_INPUT_CLASS } from './AiEditor.tsx';
 import { DELETE_DETAIL, PURGE_DETAIL } from './aiForm.ts';
+import { issueHint } from './folderIssues.ts';
 
 /** 成员设置的内容。onDone：删除、彻底删除后关掉弹窗。 */
 export function MemberDetail({ member, onDirtyChange, saveBarTarget, onDone }: {
@@ -125,9 +126,9 @@ function AiPage({ member, onDirtyChange, saveBarTarget, onDone }: {
 			notices={(
 				<>
 					{folder?.status === 'error' && (
-						<Issues tone="danger" title="成员文件夹有误，当前使用上次正确的配置；保存将覆盖文件。" issues={folder.issues} />
+						<Issues tone="danger" title="成员配置有误，当前使用上次正确的配置；保存将覆盖文件。" issues={folder.issues} />
 					)}
-					{folder?.status === 'warning' && <Issues tone="warning" title="注意" issues={folder.issues} />}
+					{folder?.status === 'warning' && <Issues tone="warning" title="成员配置有警告" issues={folder.issues} />}
 				</>
 			)}
 		/>
@@ -304,7 +305,10 @@ function Issues({ tone, title, issues }: { tone: 'danger' | 'warning'; title: st
 		<div className={tone === 'danger' ? 'mt-4 rounded-xl bg-danger-soft px-4 py-3 text-[13px] text-danger' : 'mt-4 rounded-xl bg-warning/10 px-4 py-3 text-[13px] text-warning'}>
 			<div className="flex items-center gap-1.5 font-medium"><Icon size={14} />{title}</div>
 			<ul className="mt-1 list-disc pl-5">
-				{issues.map((issue, index) => <li key={index}>{issue}</li>)}
+				{issues.map((issue, index) => {
+					const hint = issueHint(issue);
+					return <li key={index}>{issue}{hint && <span className="mt-0.5 block text-fg-3">{hint}</span>}</li>;
+				})}
 			</ul>
 		</div>
 	);

@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -11,13 +11,16 @@ import { isRecord } from '../common/json.ts';
 import { killProcessTree } from '../common/process.ts';
 import type { Secrets } from '../common/secrets.ts';
 import type { ModelConfig } from '../models/config.ts';
+import { promptLanguage } from '../prompts/index.ts';
 import type { Resources } from '../resources/resources.ts';
 import { NO_STRUCTURED_RETURNS, toolResultHandler } from '../tools/toolResult.ts';
-import type { ITool, IToolContext, IToolGroup, ToolPolicy } from '../tools/tools.ts';
+import type { ITool, IToolContext, IToolExecutionCheck, IToolGroup, ToolPolicy } from '../tools/tools.ts';
+import { DataProtection } from '../tools/protection.ts';
 import { CustomToolConfig, type StoredConfig, type StoredValue } from './config.ts';
 import {
 	CUSTOM_POLICIES, CUSTOM_PREFIX, folderNameProblem, readFolder, type IConfigField, type ICustomToolDefinition, type ICustomToolFolder,
 } from './definition.ts';
+import { accessPaths, checkAccessPaths, outsideWriteReasons, protectedAccessReasons, verifyAccessPaths } from './accesses.ts';
 
 /** 标准输出最多收多少字节，超过时结束进程。 */
 const MAX_OUTPUT_BYTES = 50 * 1024 * 1024;
@@ -101,6 +104,10 @@ export interface ICustomToolsOptions {
 	readonly resources: Resources;
 	/** 存文件的目录，每个文件夹一个子目录：脚本过长结果的完整内容、运行时截断的结果都放在这里。 */
 	readonly outputsDirectory: string;
+	/** 单次调用的临时目录；每个文件夹一个子目录，调用结束后清理。 */
+	readonly temporaryDirectory?: string;
+	/** 用于审批和保护运行时数据的目录信息。 */
+	readonly protection?: () => DataProtection;
 	/** 内置工具的名字，自定义工具不能和它们重名。 */
 	readonly reservedNames: () => ReadonlySet<string>;
 	/** 文件夹或配置变了。 */
@@ -142,9 +149,9 @@ export class CustomTools {
 				name: `${CUSTOM_PREFIX}${item.name}`,
 				label: item.folder.label,
 				description: item.folder.description || item.folder.label,
-				policies: CUSTOM_POLICIES,
+				policies: item.folder.autoPolicy ? CUSTOM_POLICIES : ['ask', 'allow'],
 				defaultPolicy: item.folder.defaultPolicy,
-				autoPolicy: null,
+				autoPolicy: item.folder.autoPolicy,
 				tools: item.tools,
 				mcpServer: null,
 				customTool: {
@@ -307,7 +314,10 @@ export class CustomTools {
 	}
 
 	private toTool(name: string, directory: string, folder: ICustomToolFolder, tool: ICustomToolDefinition): ITool {
-		const results = toolResultHandler(this.options.resources, tool.name, tool.returns !== null, this.outputDirectory(name));
+		const results = toolResultHandler(this.options.resources, tool.name, tool.returns !== null, this.outputDirectory(name), true);
+		const paths = (context: IToolContext, args: Record<string, unknown>) => accessPaths(context.workingDirectory, tool, args);
+		const protection = () => this.options.protection?.() ?? new DataProtection();
+		const hasAccesses = (tool.accesses?.length ?? 0) > 0;
 		return {
 			name: tool.name,
 			label: tool.label,
@@ -315,17 +325,52 @@ export class CustomTools {
 			parameters: tool.parameters,
 			group: `${CUSTOM_PREFIX}${name}`,
 			defaultPolicy: folder.defaultPolicy,
+			autoPolicy: folder.autoPolicy ?? undefined,
+			needsApproval: folder.autoPolicy ? async (context, args) => {
+				const reasons = await outsideWriteReasons(context.workingDirectory, paths(context, args));
+				return reasons.length > 0 ? reasons : undefined;
+			} : undefined,
+			protectedReasons: hasAccesses ? async (context, args) => await protectedAccessReasons(protection(), paths(context, args)) : undefined,
+			captureExecution: hasAccesses ? async (context, args): Promise<IToolExecutionCheck> => {
+				const checked = await checkAccessPaths(protection(), paths(context, args));
+				return { protectedReasons: checked.protectedReasons, verify: async () => await verifyAccessPaths(protection(), checked) };
+			} : undefined,
 			progressive: tool.progressive,
 			background: true,
 			timeoutMs: () => tool.timeoutSeconds * 1000,
 			returns: tool.returns ?? NO_STRUCTURED_RETURNS,
-			execute: async (context, args) => results.value(await this.call(name, directory, tool, context, args), `自定义工具 ${tool.name} 返回错误`),
+			execute: async (context, args) => {
+				// 正常调用由 Tools 在执行前复核审批快照；内部直接调用没有快照时现场检查。
+				if (!context.executionCheck && hasAccesses) await verifyAccessPaths(protection(), await checkAccessPaths(protection(), paths(context, args)));
+				return results.value(await this.call(name, directory, tool, context, args), `自定义工具 ${tool.name} 返回错误`);
+			},
 			format: value => results.format(value),
 		};
 	}
 
 	private outputDirectory(name: string): string {
 		return join(this.options.outputsDirectory, name);
+	}
+
+	private taskDirectory(name: string): string {
+		const root = join(this.options.temporaryDirectory!, name);
+		mkdirSync(root, { recursive: true });
+		return mkdtempSync(join(root, 'run-'));
+	}
+
+	/** 清理上次运行时遗留的临时目录；持久化目录不在这里。 */
+	cleanTemporaryDirectories(): void {
+		if (!this.options.temporaryDirectory) return;
+		this.removeTemporaryDirectory(this.options.temporaryDirectory);
+	}
+
+	/** 清理失败只留下临时文件，不影响这次调用的结果，也不阻止运行时启动。 */
+	private removeTemporaryDirectory(path: string): void {
+		try {
+			rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		} catch (error) {
+			console.warn(`清理自定义工具临时目录失败：${path}`, error);
+		}
 	}
 
 	/** 执行一次调用：按现在的配置起一个进程，返回它写到标准输出的结果。 */
@@ -337,10 +382,15 @@ export class CustomTools {
 		if (isDisabled(name, config)) throw invalid(`自定义工具 ${name} 已停用`);
 		const resolved = this.resolve(item, config);
 		if (resolved.problem) throw invalid(`自定义工具 ${name} 不可用：${resolved.problem}`);
-		const outputDirectory = this.outputDirectory(name);
-		mkdirSync(outputDirectory, { recursive: true });
-		const input = JSON.stringify({ arguments: args, config: resolved.values, workingDirectory: context.workingDirectory, outputDirectory });
-		const run = await runProcess(tool.command, directory, input, tool.timeoutSeconds, context.signal);
+		const persistentDirectory = this.outputDirectory(name);
+		const temporaryDirectory = tool.processDirectory === 'temporary' && this.options.temporaryDirectory ? this.taskDirectory(name) : null;
+		const input = JSON.stringify({ arguments: args, config: resolved.values, workingDirectory: context.workingDirectory, toolDirectory: directory, temporaryDirectory, persistentDirectory });
+		let run: IProcessRun;
+		try {
+			run = await runProcess(tool.command, temporaryDirectory ?? directory, input, tool.timeoutSeconds, context.signal, temporaryDirectory);
+		} finally {
+			if (temporaryDirectory) this.removeTemporaryDirectory(temporaryDirectory);
+		}
 		const failed = (reason: string) => invalid(`自定义工具 ${tool.name} 出错：${reason}${run.stderr ? `\n标准错误的最后几行：\n${run.stderr}` : ''}`);
 		if (run.failure) throw failed(run.failure);
 		if (run.exitCode !== 0) throw failed(`退出码 ${run.exitCode ?? '无'}`);
@@ -466,6 +516,15 @@ function scan(root: string, origin: CustomToolOrigin): { folders: { name: string
 	return { folders, issues };
 }
 
+/** 隔离工具进程的 HOME 和临时目录，避免写用户配置。 */
+function temporaryEnvironment(directory: string): NodeJS.ProcessEnv {
+	const home = join(directory, 'home');
+	const temp = join(directory, 'temp');
+	mkdirSync(home, { recursive: true });
+	mkdirSync(temp, { recursive: true });
+	return { HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp };
+}
+
 interface IProcessRun {
 	readonly stdout: string;
 	/** 标准错误的最后几行。 */
@@ -476,7 +535,7 @@ interface IProcessRun {
 }
 
 /** 起一个进程，把 input 写进标准输入，收标准输出和标准错误。超时、取消、输出太多时结束整个进程树。 */
-function runProcess(command: readonly string[], cwd: string, input: string, timeoutSeconds: number, signal: AbortSignal): Promise<IProcessRun> {
+function runProcess(command: readonly string[], cwd: string, input: string, timeoutSeconds: number, signal: AbortSignal, temporaryDirectory: string | null): Promise<IProcessRun> {
 	return new Promise(resolve => {
 		if (signal.aborted) {
 			resolve({ stdout: '', stderr: '', exitCode: null, failure: '已取消' });
@@ -487,7 +546,7 @@ function runProcess(command: readonly string[], cwd: string, input: string, time
 			// 和 MCP 的 stdio 服务器一样用 cross-spawn 起进程：Windows 上 npx、pnpm 这类 .cmd 命令也能执行。三个标准流都是管道。
 			child = crossSpawn(command[0]!, command.slice(1), {
 				// Python 3.15 以前在 Windows 上按系统代码页读写标准输入输出，中文会乱码，改为 UTF-8。
-				cwd, env: { ...getDefaultEnvironment(), PYTHONUTF8: '1', ...command[0] === process.execPath && { NODE_PATH: RUNTIME_PACKAGES } },
+				cwd, env: { ...getDefaultEnvironment(), PYTHONUTF8: '1', REMAN_PROMPT_LANG: promptLanguage(), ...command[0] === process.execPath && { NODE_PATH: RUNTIME_PACKAGES }, ...temporaryDirectory && temporaryEnvironment(temporaryDirectory) },
 				stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
 			}) as ChildProcessWithoutNullStreams;
 		} catch (error) {

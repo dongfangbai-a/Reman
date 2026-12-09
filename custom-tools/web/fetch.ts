@@ -1,8 +1,8 @@
 // web_fetch：用 DeepSeek 的读取网页接口取网页的标题和 Markdown 正文。
-// 正文过长时只返回开头（网页的结尾多是页脚和推荐），完整内容存成 outputDirectory 下的文件，结果里写明路径。
+// 正文过长时只返回开头（网页的结尾多是页脚和推荐），完整内容存成 persistentDirectory 下的文件，结果里写明路径。
 
 import { randomBytes } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fail, post, readInput, reply } from './common.ts';
 
@@ -17,6 +17,7 @@ try {
 	const url = typeof input.arguments.url === 'string' ? input.arguments.url.trim() : '';
 	if (!/^https?:\/\/[^/]/i.test(url)) throw new Error('url 须为 http 或 https 地址');
 	const body = await post(input.config.service, 'fetch', { url }, TIMEOUT_MS, '读取网页', '无法获取该网页的内容：网页无法访问、被站点拦截，或页面没有正文');
+	if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('读取网页接口返回的内容格式不对');
 	const record = body as { title?: unknown; content?: unknown };
 	const title = typeof record.title === 'string' ? record.title : '';
 	const full = typeof record.content === 'string' ? record.content : '';
@@ -25,7 +26,8 @@ try {
 	let fullContentPath: string | null = null;
 	let note = '';
 	if (full.length > MAX_CHARS || prefix.length + full.length > RESULT_LIMIT) {
-		fullContentPath = join(input.outputDirectory, fileName(url));
+		mkdirSync(input.persistentDirectory, { recursive: true });
+		fullContentPath = join(input.persistentDirectory, fileName(url));
 		writeFileSync(fullContentPath, [...title ? [`# ${title}`, ''] : [], `网址：${url}`, '', full].join('\n'));
 		const describe = (chars: number) => `\n\n（正文共 ${full.length} 个字符，仅返回前 ${chars} 个字符；完整内容已保存到 ${fullContentPath}）`;
 		// 说明里的字符数不会比 MAX_CHARS 的位数多，按它留出说明的长度。

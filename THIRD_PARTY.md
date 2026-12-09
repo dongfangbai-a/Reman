@@ -10,3 +10,10 @@
 curl 的来源地址、压缩包和 `curl.exe` 的 SHA-256、升级步骤，写在 [vendor/curl/README.md](vendor/curl/README.md)。
 
 npm 依赖不随仓库分发，装依赖时由各包自己带来，许可在各自的 `node_modules` 里。
+
+| 组件 | 版本 | 在哪 | 许可 |
+|---|---|---|---|
+| pdf-lib | 1.17.1 | npm 依赖 | MIT |
+| @pdf-lib/fontkit | 1.1.1 | npm 依赖 | MIT |
+
+OfficeCLI 是用户自行安装的可选外部依赖，不随本仓库、npm 依赖或安装包分发，因此不列在本表。

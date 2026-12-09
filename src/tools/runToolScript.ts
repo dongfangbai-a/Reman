@@ -67,8 +67,11 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 			const nested: IToolContext = { ...context, signal: controller.signal, clock, inScript: true };
 			const scope = new CodeScope();
 			const images = new ScriptImages();
+			/** 脚本里的工具调用产生的系统提示；脚本结束后交给外层，在结果之后注入，不写进脚本正文。 */
+			const notices: string[] = [];
 			const functions = new Map(available.map(tool => [tool.name, async (toolArgs: Record<string, unknown>) => {
 				const result = await executor.callInCode(nested, scope, tool.name, toolArgs);
+				if (result.notices) notices.push(...result.notices);
 				if (result.isError) throw new Error(result.output);
 				const value = result.value ?? result.output;
 				images.collect(value);
@@ -81,7 +84,8 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 					code: script, functions, cpuLimitMs, memoryLimitBytes: MEMORY_LIMIT_BYTES, signal: controller.signal, replace: value => images.replace(value),
 				});
 				if (!result.ok) throw invalid(result.output);
-				return images.attach(result.output);
+				const content = images.attach(result.output);
+				return notices.length > 0 ? { ...content, notices } : content;
 			} finally {
 				stopTimer.abort();
 				context.signal.removeEventListener('abort', onAbort);

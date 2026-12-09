@@ -612,6 +612,9 @@ Goals:
 			cancelledNoOutput: (taskId: string) => `Cancelled background task ${taskId}; there was no output before the cancellation.`,
 			errorAction: 'action must be list or cancel',
 			none: 'No background tasks are running',
+			repeatedList: (times, running) => running
+				? `System notice: you have checked background tasks ${times} times in a row. Their results are pushed to you automatically when they finish; there is no need to keep checking. You can do other work or end this run; ending it does not affect the background tasks. To cancel a task, call cancel.`
+				: `System notice: you have checked background tasks ${times} times in a row, and none are running; there is no need to keep checking.`,
 			item: (taskId: string, toolName: string, phase: string, duration: string, rest: string) => `- ${taskId}: ${toolName}, ${phase} ${duration}${rest}`,
 			phaseWaiting: 'waiting for',
 			phaseRunning: 'running for',

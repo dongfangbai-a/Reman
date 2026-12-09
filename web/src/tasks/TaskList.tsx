@@ -1,5 +1,4 @@
 import clsx from 'clsx';
-import { Ban, Check, LoaderCircle, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { api } from '../api/client.ts';
 import { useCallOutput, useTasks } from '../api/member.ts';
@@ -15,31 +14,19 @@ import { FollowOutput } from '../ui/FollowOutput.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { useTaskFocus } from '../workbench/tabs.ts';
 import { groupTasks } from './sort.ts';
+import { TaskStatusIcon } from './status.tsx';
 
 /** 「已结束」默认列这么多个，其余的点了「显示全部」再列。 */
 const FINISHED_SHOWN = 5;
-
-/** 行首的状态图标。已结束的用次要颜色，和运行中的分得开。 */
-function StatusIcon({ task }: { task: ITask }) {
-	switch (task.status) {
-		case 'running':
-			return <LoaderCircle size={12} className="shrink-0 animate-spin text-accent" aria-label="运行中" />;
-		case 'failed':
-			return <TriangleAlert size={12} className="shrink-0 text-danger" aria-label="出错" />;
-		case 'completed':
-			return <Check size={12} className="shrink-0 text-fg-3" aria-label="已完成" />;
-		default:
-			return <Ban size={12} className="shrink-0 text-fg-3" aria-label={task.status === 'cancelled' ? '已取消' : '已中断'} />;
-	}
-}
 
 /**
  * 一个后台任务，一行：行首状态图标，接着是做什么，行尾是耗时，运行中的最右边是「取消」。
  * 做什么单行显示、放不下时截断，完整的在展开区里看；工作台里点开就能看，不再悬停提示。
  * 时间线顶部的卡片里的行不展开，fullCommand 打开，悬停看完整命令。已结束的整行用次要颜色。
  * 展开时头部这一行底色深一档（外面还有一条强调色竖线）：连着展开几个时，靠它分得清哪个头是哪个。
+ * 取消只放在工作台：时间线的小卡片里 showCancel 为 false，先看输出再决定是否干预。
  */
-export function TaskRow({ task, open, fullCommand, onOpen }: { task: ITask; open?: boolean; fullCommand?: boolean; onOpen: () => void }) {
+export function TaskRow({ task, open, fullCommand, showCancel = true, onOpen }: { task: ITask; open?: boolean; fullCommand?: boolean; showCancel?: boolean; onOpen: () => void }) {
 	const [error, setError] = useState<string>();
 	const [busy, setBusy] = useState(false);
 	const running = task.status === 'running';
@@ -64,13 +51,13 @@ export function TaskRow({ task, open, fullCommand, onOpen }: { task: ITask; open
 		<>
 			<div onClick={onRowClick} className={clsx('flex h-[30px] cursor-pointer items-center gap-2 px-2 text-[13px]', running ? 'text-fg' : 'text-fg-2', open ? 'bg-selected' : 'hover:bg-hover')}>
 				<button type="button" aria-expanded={open} title={fullCommand ? commandText(task) : undefined} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-					<StatusIcon task={task} />
+					<TaskStatusIcon status={task.status} />
 					<span className="min-w-0 flex-1 truncate"><CallSummary memberId={task.memberId} name={task.toolName} args={task.arguments} /></span>
 				</button>
 				{task.status === 'failed' && <span className="shrink-0 rounded bg-danger/10 px-1 text-[11px] leading-4 text-danger">出错</span>}
 				<span className="shrink-0"><Elapsed task={task} /></span>
 				{/* 放在最右边，离文字远：误点了就把还要跑的任务停了。点它（包括正在取消、点了没反应时）不展开这一行。 */}
-				{running && <span className="shrink-0 pl-2" onClick={event => event.stopPropagation()}><TextButton problem={busy && '正在取消'} title={cancelTitle(task)} onClick={() => void cancel()}>取消</TextButton></span>}
+				{running && showCancel && <span className="shrink-0 pl-2" onClick={event => event.stopPropagation()}><TextButton problem={busy && '正在取消'} title={cancelTitle(task)} onClick={() => void cancel()}>取消</TextButton></span>}
 			</div>
 			{/* 取消失败的原因单独一行，不常显，行高才一致；文字和上面那一行对齐（图标 12 + 间距 8）。 */}
 			{error && <div className="px-2 pb-1 pl-[28px] text-xs text-danger">取消失败：{error}</div>}
