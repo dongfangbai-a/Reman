@@ -19,6 +19,9 @@
 	--c-accent-hover: #1f52b5;
 	--c-accent-quiet: #4f7fd9;
 	--c-accent-soft: rgb(47 111 228 / 0.1);
+	/* 时间线里按消息方向分：收到的消息用绿，成员发出去的用橙；都不借用状态色。 */
+	--c-source-in: #2f8f3f;
+	--c-source-out: #c26900;
 	--c-on-accent: #ffffff;
 	--c-danger: #d93a3a;
 	--c-danger-soft: rgb(217 58 58 / 0.1);
@@ -56,6 +59,8 @@
 	--c-accent-hover: #8fb5f7;
 	--c-accent-quiet: #7f9fdf;
 	--c-accent-soft: rgb(91 143 240 / 0.16);
+	--c-source-in: #73c97a;
+	--c-source-out: #e8a34a;
 	--c-on-accent: #ffffff;
 	--c-danger: #ef6464;
 	--c-danger-soft: rgb(239 100 100 / 0.14);
@@ -91,6 +96,8 @@
 	--color-accent-hover: var(--c-accent-hover);
 	--color-accent-quiet: var(--c-accent-quiet);
 	--color-accent-soft: var(--c-accent-soft);
+	--color-source-in: var(--c-source-in);
+	--color-source-out: var(--c-source-out);
 	--color-on-accent: var(--c-on-accent);
 	--color-danger: var(--c-danger);
 	--color-danger-soft: var(--c-danger-soft);
