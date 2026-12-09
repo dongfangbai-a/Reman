@@ -3,7 +3,7 @@ import { CircleAlert, FileText, Paperclip, SendHorizontal, X } from 'lucide-reac
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from 'react';
 import type { IMember } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
-import { formatSize, listTime } from '../lib/format.ts';
+import { formatSize, historyTime } from '../lib/format.ts';
 import { usePreferences } from '../stores.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { IconButton } from '../ui/Button.tsx';
@@ -283,7 +283,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const mentionNames = mentions === ALL ? [{ id: ALL, name: '所有人' }] : mentions.map(id => ({ id, name: mentionCandidates?.find(member => member.memberId === id)?.name ?? '未知成员' }));
 	const shown = historyIndex === undefined ? undefined : { index: historyIndex, entry: history[historyIndex] };
 	// 翻历史时告诉用户翻到了第几条、什么时候发的：翻出来的文字和刚打的看不出区别。
-	const historyHint = shown?.entry ? `第 ${shown.index + 1}/${history.length} 条 · ${listTime(shown.entry.sentAt)}` : '';
+	const historyHint = shown?.entry ? `第 ${shown.index + 1}/${history.length} 条 · ${historyTime(shown.entry.sentAt)}` : '';
 	// 光标进来、框里空着、又有历史可翻时，在提示后面接一句：光看界面不知道上下键能翻出以前发过的。带附件时翻不动，就照旧。
 	const placeholderText = focused && history.length > 0 && attachments.length === 0 ? `${placeholder} · ↑↓ 翻看发送历史` : placeholder;
 
