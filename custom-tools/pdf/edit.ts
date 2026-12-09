@@ -1,13 +1,17 @@
 // PDF 页面编辑：所有修改都在临时目录完成，校验通过后再发布，失败恢复旧目标。
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep, basename } from 'node:path';
 import { PDFArray, PDFCheckBox, PDFDict, PDFDocument, PDFDropdown, PDFName, PDFOptionList, PDFRadioGroup, PDFSignature, PDFStream, PDFTextField, StandardFonts, degrees, rgb, type PDFFont } from 'pdf-lib';
 import { resolveToolPath as resolveToolPathFrom } from '../../src/tools/paths.ts';
 import fontkit from '@pdf-lib/fontkit';
 import { fail, readInput, reply } from './lib/common.ts';
 
 const MAX_BYTES = 50 * 1024 * 1024;
+const PREFERRED_FONTS = [
+	'msyh.ttf', 'simhei.ttf', 'deng.ttf', 'dengb.ttf', 'dengl.ttf', 'notosanssc-vf.ttf',
+	'simkai.ttf', 'simfang.ttf', 'simsunb.ttf', 'simsun.ttf', 'msjh.ttf', 'stxihei.ttf', 'stkaiti.ttf', 'stsong.ttf', 'stfangso.ttf',
+];
 const OPERATIONS = ['merge', 'split', 'extract', 'rotate', 'watermark', 'stamp_image', 'set_metadata', 'fill_form', 'list_fields'] as const;
 type Operation = typeof OPERATIONS[number];
 type EditOperation = Exclude<Operation, 'list_fields'>;
@@ -165,12 +169,13 @@ async function edit(operation: EditOperation, sources: readonly Buffer[], option
 		const image = bytes[0] === 0x89 ? await source.embedPng(bytes) : bytes[0] === 0xff && bytes[1] === 0xd8 ? await source.embedJpg(bytes) : undefined;
 		if (!image) throw new Error('图片章只支持 PNG 和 JPEG');
 		const width = numberOption(options, 'width', 120, 1, 10000);
+		const height = width * image.height / image.width;
 		for (const index of parsePages(options['pages'] === undefined ? undefined : text(options['pages'], 'pages 格式有误'), pageCount)) {
 			const page = source.getPage(index);
 			const x = numberOption(options, 'x', 0, -10000, 10000);
 			const y = numberOption(options, 'y', 0, -10000, 10000);
-			if (x < 0 || y < 0 || x + width > page.getWidth() || y + width * image.height / image.width > page.getHeight()) throw new Error('图片章超出页面');
-			page.drawImage(image, { x, y, width });
+			if (x < 0 || y < 0 || x + width > page.getWidth() || y + height > page.getHeight()) throw new Error('图片章超出页面');
+			page.drawImage(image, { x, y, width, height });
 		}
 	} else if (operation === 'set_metadata') {
 		for (const key of ['title', 'author', 'subject'] as const) {
@@ -193,16 +198,17 @@ async function edit(operation: EditOperation, sources: readonly Buffer[], option
 			if (!field) throw new Error(`表单字段不存在：${name}`);
 			if (field instanceof PDFTextField && typeof value === 'string') field.setText(value);
 			else if (field instanceof PDFCheckBox && typeof value === 'boolean') value ? field.check() : field.uncheck();
-			else if (field instanceof PDFRadioGroup && typeof value === 'string') field.select(value);
-			else if (field instanceof PDFDropdown && typeof value === 'string') field.select(value);
-			else if (field instanceof PDFOptionList && Array.isArray(value) && value.every(item => typeof item === 'string')) field.select(value as string[]);
+			else if (field instanceof PDFRadioGroup && typeof value === 'string') { assertChoice(name, field, value); field.select(value); }
+			else if (field instanceof PDFDropdown && typeof value === 'string') { assertChoice(name, field, value); field.select(value); }
+			else if (field instanceof PDFOptionList && Array.isArray(value) && value.every(item => typeof item === 'string')) { assertChoice(name, field, value as string[]); field.select(value as string[]); }
 			else throw new Error(`字段 ${name} 的类型或值不匹配`);
 		}
 		fieldsFilled = Object.keys(fields).length;
-		const needsUnicodeFont = Object.values(fields).some(value => typeof value === 'string'
-			? /[^\x00-\x7F]/.test(value)
-			: Array.isArray(value) && value.some(item => typeof item === 'string' && /[^\x00-\x7F]/.test(item)));
-		const font = needsUnicodeFont ? await watermarkFont(source, '中文') : await source.embedFont(StandardFonts.Helvetica);
+		const fieldValues = Object.values(fields).flatMap(value => typeof value === 'string'
+			? [value]
+			: Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
+		const needsUnicodeFont = fieldValues.some(value => /[^\x00-\x7F]/u.test(value));
+		const font = needsUnicodeFont ? await watermarkFont(source, fieldValues.join('')) : await source.embedFont(StandardFonts.Helvetica);
 		form.updateFieldAppearances(font);
 		const flatten = options['flatten'] ?? false;
 		if (typeof flatten !== 'boolean') throw new Error('flatten 必须是 true 或 false');
@@ -272,18 +278,71 @@ function samePath(a: string, b: string): boolean {
 	try { return statSync(a).dev === statSync(b).dev && statSync(a).ino === statSync(b).ino; } catch { return false; }
 }
 
+/** 单选、下拉和多选列表的值必须来自字段的选项，否则阅读器里会显示为空。 */
+function assertChoice(name: string, field: { getOptions(): string[] }, value: string | readonly string[]): void {
+	const options = field.getOptions();
+	const values = Array.isArray(value) ? value : [value];
+	const invalid = values.find(item => !options.includes(item));
+	if (invalid !== undefined) throw new Error(`字段 ${name} 的值不在可选项中：${invalid}（可选项：${options.join('、')}）`);
+}
+
 async function watermarkFont(document: PDFDocument, value: string): Promise<PDFFont> {
 	if (/^[\x00-\x7F]*$/.test(value)) return await document.embedFont(StandardFonts.Helvetica);
 	document.registerFontkit(fontkit);
-	const candidates = [
-		process.env['WINDIR'] ? join(process.env['WINDIR'], 'Fonts', 'msyh.ttc') : '', '/System/Library/Fonts/PingFang.ttc',
-		'/usr/share/fonts/truetype/wqy/wqy-microhei.ttc', '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-	];
-	for (const path of candidates.filter(Boolean)) {
+	const codePoints = [...new Set([...value].map(char => char.codePointAt(0)!))];
+	for (const path of [...fontCandidates(), ...legacyFontCandidates()]) {
 		if (!existsSync(path)) continue;
-		try { return await document.embedFont(readFileSync(path), { subset: true }); } catch { /* 尝试下一个字体 */ }
+		try {
+			const bytes = readFileSync(path);
+			if (/\.(ttf|otf)$/i.test(path)) {
+				const parsed = fontkit.create(bytes) as { hasGlyphForCodePoint?: (codePoint: number) => boolean };
+				if (typeof parsed.hasGlyphForCodePoint !== 'function' || !codePoints.every(codePoint => parsed.hasGlyphForCodePoint!(codePoint))) continue;
+			}
+			return await document.embedFont(bytes, { subset: true });
+		} catch { /* 尝试下一个字体 */ }
 	}
-	throw new Error('中文水印需要可嵌入的中文字体');
+	throw new Error('需要可嵌入的中文字体（TTF 或 OTF）');
+}
+
+/** 系统字体目录：Windows 同时看系统字体和当前用户安装的字体。 */
+function fontDirectories(): string[] {
+	if (process.platform === 'win32') {
+		const windows = process.env['WINDIR'] ?? process.env['SystemRoot'];
+		const localAppData = process.env['LOCALAPPDATA'];
+		return [
+			...(windows ? [join(windows, 'Fonts')] : []),
+			...(localAppData ? [join(localAppData, 'Microsoft', 'Windows', 'Fonts')] : []),
+		];
+	}
+	if (process.platform === 'darwin') {
+		return ['/System/Library/Fonts', '/Library/Fonts', ...(process.env['HOME'] ? [join(process.env['HOME'], 'Library', 'Fonts')] : [])];
+	}
+	return [
+		'/usr/share/fonts', '/usr/local/share/fonts',
+		...(process.env['HOME'] ? [join(process.env['HOME'], '.local', 'share', 'fonts'), join(process.env['HOME'], '.fonts')] : []),
+	];
+}
+
+/** 优先使用认识的中文 TTF/OTF；其余字体也会尝试，但先检查字形覆盖。 */
+function fontCandidates(): string[] {
+	const files = new Set<string>();
+	for (const directory of fontDirectories()) {
+		try {
+			for (const name of readdirSync(directory)) if (/\.(ttf|otf)$/i.test(name)) files.add(join(directory, name));
+		} catch { /* 目录不存在或无权读取 */ }
+	}
+	const rank = (path: string) => {
+		const index = PREFERRED_FONTS.indexOf(basename(path).toLowerCase());
+		return index < 0 ? PREFERRED_FONTS.length : index;
+	};
+	return [...files].sort((a, b) => rank(a) - rank(b) || basename(a).localeCompare(basename(b)));
+}
+
+function legacyFontCandidates(): string[] {
+	return [
+		process.env['WINDIR'] ? join(process.env['WINDIR'], 'Fonts', 'msyh.ttc') : '',
+		'/System/Library/Fonts/PingFang.ttc', '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc', '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+	].filter(Boolean);
 }
 
 function colorOption(value: unknown): ReturnType<typeof rgb> {
