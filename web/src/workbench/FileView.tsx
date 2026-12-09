@@ -1,10 +1,11 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Code, Download, Eye, FileText, RotateCw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Check, CircleAlert, Code, Download, Eye, FileText, LoaderCircle, RotateCw } from 'lucide-react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../api/client.ts';
 import type { ILocalFileInfo } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
+import { useAttachmentDownload } from '../chat/downloads.ts';
 import { formatSize, shortTime } from '../lib/format.ts';
 import { highlight } from '../lib/highlight.ts';
 import { IconButton } from '../ui/Button.tsx';
@@ -39,8 +40,17 @@ export function FileView({ path }: { path: string }) {
 		saveFileViewState(path, { source: !source });
 	};
 	const scroll = useRememberedScroll(path);
+	const [contentError, setContentError] = useState(false);
+	const markContentError = useCallback(() => setContentError(true), []);
+	useEffect(() => setContentError(false), [path, reloads]);
 	const file = info.data;
-	const renderable = file?.mime === 'text/markdown' || file?.mime === 'text/html';
+	const loading = !file && !info.isError;
+	const showLoading = useDelayedTrue(loading);
+	const failed = info.isError || contentError;
+	const downloadUrl = file?.kind === 'file' ? fileContentUrl(path, { download: true }) : undefined;
+	const download = useAttachmentDownload(downloadUrl, file?.name ?? '', path);
+	const downloadLabel = download.state === 'downloading' ? `正在下载 ${file?.name ?? ''}` : download.state === 'failed' ? '下载失败，点击重试' : download.state === 'downloaded' ? '已下载过，点击再次下载' : `下载 ${file?.name ?? ''}`;
+	const renderable = file?.mime === 'text/markdown' || file?.mime === 'text/html' || file?.mime === 'application/xhtml+xml';
 	const directory = directoryOf(path);
 	return (
 		<>
@@ -59,17 +69,39 @@ export function FileView({ path }: { path: string }) {
 						</IconButton>
 					)}
 					<IconButton label="刷新" className="size-6" onClick={() => reloadFile(path)}><RotateCw size={14} /></IconButton>
-					{file?.kind === 'file' && (
-						<a href={fileContentUrl(path, { download: true })} aria-label="下载" title="下载" className="flex size-6 items-center justify-center rounded-md text-fg-2 hover:bg-hover hover:text-fg">
-							<Download size={14} />
-						</a>
+					{showLoading && (
+						<span role="status" aria-label="正在读取文件" title="正在读取文件" className="flex size-6 items-center justify-center text-accent">
+							<LoaderCircle size={14} className="animate-spin" />
+						</span>
+					)}
+					{failed && (
+						<span role="img" aria-label="文件打开失败，点刷新重试" title="文件打开失败，点刷新重试" className="flex size-6 items-center justify-center text-danger">
+							<CircleAlert size={14} />
+						</span>
+					)}
+					{!showLoading && file?.kind === 'file' && (
+						<IconButton
+							label={downloadLabel}
+							className={clsx('size-6', download.state === 'failed' ? 'text-danger' : download.state === 'downloading' ? 'text-accent' : download.state === 'downloaded' ? 'text-success' : undefined)}
+							onClick={download.download}
+							disabled={download.state === 'downloading'}
+							aria-busy={download.state === 'downloading'}
+						>
+							{download.state === 'downloading'
+								? <LoaderCircle size={14} className="animate-spin" />
+								: download.state === 'failed'
+									? <CircleAlert size={14} />
+									: download.state === 'downloaded'
+										? <Check size={14} />
+										: <Download size={14} />}
+						</IconButton>
 					)}
 				</div>
 			</div>
 			<div ref={scroll.ref} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-auto">
-				{info.isError && <CenteredMessage title={info.error.message} />}
+				{info.isError && <CenteredMessage title="无法打开文件" detail={info.error.message} />}
 				{/* 文件变了也不换掉整块：读到新内容前先显示原来的，看到的位置不被挤回开头。 */}
-				{file && <FileContent file={file} source={source} />}
+				{file && <FileContent key={reloads} file={file} source={source} onError={markContentError} />}
 			</div>
 		</>
 	);
@@ -110,33 +142,33 @@ function useRememberedScroll(path: string) {
 	return { ref, onScroll };
 }
 
-function FileContent({ file, source }: { file: ILocalFileInfo; source: boolean }) {
+function FileContent({ file, source, onError }: { file: ILocalFileInfo; source: boolean; onError: () => void }) {
 	const [failedUrl, setFailedUrl] = useState<string>();
 	if (file.kind === 'directory') return <CenteredMessage title="该路径是文件夹" />;
 	const mime = file.mime!;
 	const url = fileContentUrl(file.path, { version: file.modifiedAt });
-	const setFailed = () => setFailedUrl(url);
+	const setFailed = () => { setFailedUrl(url); onError(); };
 	if (failedUrl === url) return <CenteredMessage title="浏览器无法播放该格式" detail="可下载后使用其他程序打开" />;
-	if (mime.startsWith('image/')) return <ImageView url={url} name={file.name} />;
-	if (mime === 'application/pdf') return <iframe src={url} title={file.name} className="size-full" />;
+	if (mime.startsWith('image/')) return <ImageView url={url} name={file.name} onError={setFailed} />;
+	if (mime === 'application/pdf') return <iframe src={url} title={file.name} className="size-full" onError={setFailed} />;
 	if (mime.startsWith('audio/')) return <div className="p-4"><audio controls src={url} onError={setFailed} className="w-full" /></div>;
 	if (mime.startsWith('video/')) return <div className="flex h-full items-center justify-center bg-black"><video controls src={url} onError={setFailed} className="max-h-full max-w-full" /></div>;
-	if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') return <TextFile file={file} source={source} />;
+	if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml' || mime === 'application/xhtml+xml') return <TextFile file={file} source={source} onError={onError} />;
 	return <CenteredMessage title={file.name} detail={`${formatSize(file.size!)} · ${mime} · 无法预览，可下载`} />;
 }
 
 /** 图片放不下时缩小到放得下，点击看原尺寸。 */
-function ImageView({ url, name }: { url: string; name: string }) {
+function ImageView({ url, name, onError }: { url: string; name: string; onError: () => void }) {
 	const [natural, setNatural] = useState(false);
 	return (
 		<div className={clsx('flex min-h-full p-3', !natural && 'items-center justify-center')}>
-			<img src={url} alt={name} onClick={() => setNatural(value => !value)} className={clsx(natural ? 'max-w-none cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in')} />
+			<img src={url} alt={name} onError={onError} onClick={() => setNatural(value => !value)} className={clsx(natural ? 'max-w-none cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in')} />
 		</div>
 	);
 }
 
 /** 文本类文件：只读开头 1 MB。Markdown 和 HTML 默认渲染，可以切到源码。 */
-function TextFile({ file, source }: { file: ILocalFileInfo; source: boolean }) {
+function TextFile({ file, source, onError }: { file: ILocalFileInfo; source: boolean; onError: () => void }) {
 	const truncated = file.size! > MAX_TEXT_BYTES;
 	const text = useQuery({
 		queryKey: ['fileText', file.path, file.modifiedAt, file.size],
@@ -150,12 +182,13 @@ function TextFile({ file, source }: { file: ILocalFileInfo; source: boolean }) {
 		// 文件变了重新读时先留着原来的内容，读到了再换上。
 		placeholderData: keepPreviousData,
 	});
+	useEffect(() => { if (text.isError) onError(); }, [text.isError, onError]);
 	if (text.isError) return <CenteredMessage title={text.error.message} />;
 	if (text.data === undefined) return null;
 	const note = truncated && <div className="border-b border-line bg-pane px-3 py-1 text-xs text-fg-3">文件过大，仅显示开头 1 MB</div>;
 	if (!source && file.mime === 'text/markdown') return <>{note}<div className="px-5 py-4 text-sm"><Markdown text={text.data} file={file.path} /></div></>;
 	// 放在不同源的沙箱里：页面的脚本照常执行，但拿不到网页端的登录状态。
-	if (!source && file.mime === 'text/html') return <iframe sandbox="allow-scripts" srcDoc={text.data} title={file.name} className="size-full bg-white" />;
+	if (!source && (file.mime === 'text/html' || file.mime === 'application/xhtml+xml')) return <iframe sandbox="allow-scripts" srcDoc={text.data} title={file.name} className="size-full bg-white" />;
 	return <>{note}<CodeLines code={text.data} language={/\.([^./\\]+)$/.exec(file.path)?.[1] ?? ''} /></>;
 }
 
@@ -190,4 +223,18 @@ function lineCount(text: string): number {
 	let count = 1;
 	for (let index = text.indexOf('\n'); index !== -1; index = text.indexOf('\n', index + 1)) count++;
 	return count;
+}
+
+/** 加载状态至少持续到超过 delay 才显示，本地很快的请求不会闪一下。 */
+function useDelayedTrue(value: boolean, delay = 180): boolean {
+	const [shown, setShown] = useState(false);
+	useEffect(() => {
+		if (!value) {
+			setShown(false);
+			return;
+		}
+		const timer = window.setTimeout(() => setShown(true), delay);
+		return () => window.clearTimeout(timer);
+	}, [value, delay]);
+	return shown;
 }

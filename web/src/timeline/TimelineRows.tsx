@@ -136,6 +136,7 @@ export function UserInputRow({ entry, member }: { entry: Entry<'user_input'>; me
 	const views = attachments.map((attachment, index): IAttachmentView => ({
 		name: attachment.name, kind: attachment.kind, size: attachment.size,
 		url: `/v1/members/${member.memberId}/timeline/${entry.itemId}/attachments/${index}`,
+		path: attachment.path, mimeType: attachment.mimeType,
 	}));
 	return (
 		<Dim state={entry.contextState} copyable>

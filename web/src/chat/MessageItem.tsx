@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
-import { FileText, X } from 'lucide-react';
+import { Check, CircleAlert, Download, FileText, LoaderCircle, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { IAttachment, IMessage, IMember } from '../api/types.ts';
 import { clockTime, formatSize, fullTime, shortTime } from '../lib/format.ts';
@@ -8,6 +8,9 @@ import { Avatar } from '../ui/Avatar.tsx';
 import { CopyButton } from '../ui/CopyButton.tsx';
 import { ExternalTag, MetaDetails } from '../ui/ExternalMeta.tsx';
 import { AiTag, MemberNote } from '../ui/MemberNote.tsx';
+import { openFile } from '../workbench/tabs.ts';
+import { canPreviewAttachment } from './attachmentPreview.ts';
+import { useAttachmentDownload } from './downloads.ts';
 import { Markdown } from './Markdown.tsx';
 
 type MessageView = Pick<IMessage, 'text' | 'mentionAll' | 'mentionedMemberIds' | 'sentAt'> & { messageId?: number; external?: IMessage['external']; attachments: readonly IAttachmentView[] };
@@ -126,11 +129,15 @@ export interface IAttachmentView {
 	readonly size: number;
 	/** 图片和下载的地址。 */
 	readonly url: string | undefined;
+	/** 已保存的附件在工作台里的本地路径。 */
+	readonly path?: string;
+	readonly mimeType?: string;
 }
 
 export function attachmentViews(message: IMessage): IAttachmentView[] {
 	return message.attachments.map((attachment, index) => ({
 		name: attachment.name, kind: attachment.kind, size: attachment.size, url: `/v1/messages/${message.messageId}/attachments/${index}`,
+		path: attachment.path, mimeType: attachment.mimeType,
 	}));
 }
 
@@ -141,33 +148,76 @@ export function attachmentLabel(kinds: readonly IAttachment['kind'][]): string {
 	return [images > 0 && `${images} 张图片`, files > 0 && `${files} 个文件`].filter(Boolean).join(' · ');
 }
 
-/** 附件：图片显示缩略图，点击看大图；其他文件是卡片，点击下载。small 时图片小一些（时间线里用）。 */
+/** 附件：图片显示缩略图，点击看大图；文件卡片可预览的打开工作台，右侧按钮下载。small 时图片小一些（时间线里用）。 */
 export function Attachments({ attachments, small = false, className }: { attachments: readonly IAttachmentView[]; small?: boolean; className?: string }) {
 	return (
 		<div className={clsx('mt-1 flex flex-wrap gap-2', className)}>
 			{attachments.map((attachment, index) => attachment.kind === 'image' && attachment.url
 				? <ImageAttachment key={index} attachment={attachment} small={small} />
-				: (
-					<a
-						key={index}
-						href={attachment.url}
-						download={attachment.name}
-						className="flex w-60 items-center gap-2.5 rounded-lg border border-line bg-raised px-3 py-2 hover:border-line-strong"
-					>
-						<FileText size={22} className="shrink-0 text-fg-2" />
-						<div className="min-w-0">
-							<FileName name={attachment.name} className="text-[13px]" />
-							<div className="text-xs text-fg-3">{formatSize(attachment.size)}</div>
-						</div>
-					</a>
-				))}
+				: <FileAttachment key={index} attachment={attachment} />)}
+		</div>
+	);
+}
+
+/** 文件附件：可预览的点击打开工作台，右侧下载；不能预览的点击仍然下载。 */
+function FileAttachment({ attachment }: { attachment: IAttachmentView }) {
+	const { state, download } = useAttachmentDownload(attachment.url, attachment.name, attachment.path);
+	const preview = attachment.path !== undefined && canPreviewAttachment(attachment.mimeType);
+	const downloadLabel = state === 'downloading' ? `正在下载 ${attachment.name}` : state === 'failed' ? `重新下载 ${attachment.name}` : state === 'downloaded' ? `再次下载 ${attachment.name}` : `下载 ${attachment.name}`;
+	const mainLabel = preview ? `在工作台打开 ${attachment.name}` : downloadLabel;
+	return (
+		<div className={clsx(
+			'group/file flex w-60 items-stretch rounded-lg border bg-raised transition-colors',
+			state === 'failed' ? 'border-danger/40 hover:border-danger/70' : state === 'downloading' ? 'border-accent/40' : 'border-line hover:border-line-strong',
+		)}>
+			<button
+				type="button"
+				onClick={() => preview ? openFile(attachment.path!) : download()}
+				aria-label={mainLabel}
+				title={mainLabel}
+				className="flex min-w-0 flex-1 items-center gap-2.5 rounded-l-lg px-3 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+			>
+				<span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-pane text-fg-2"><FileText size={18} aria-hidden /></span>
+				<span className="min-w-0 flex-1">
+					<FileName name={attachment.name} className="text-[13px]" />
+					<span className="mt-0.5 flex items-center gap-1 text-xs text-fg-3" aria-live="polite">
+						<span>{formatSize(attachment.size)}</span>
+						{state === 'downloading'
+							? <><span>·</span><span className="text-accent">下载中…</span></>
+							: state === 'failed'
+								? <><span>·</span><span className="text-danger">{preview ? '下载失败，点右侧重试' : '下载失败，点击重试'}</span></>
+								: state === 'downloaded' && <>
+									<span>·</span>
+									<span className="flex items-center gap-0.5 text-success"><Check size={12} aria-hidden />已下载过</span>
+								</>}
+					</span>
+				</span>
+			</button>
+			<button
+				type="button"
+				onClick={download}
+				disabled={state === 'downloading'}
+				aria-busy={state === 'downloading'}
+				aria-label={downloadLabel}
+				title={downloadLabel}
+				className={clsx(
+					'flex w-9 shrink-0 items-center justify-center rounded-r-lg border-l border-line transition-colors hover:bg-hover disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-accent',
+					state === 'failed' ? 'text-danger' : state === 'downloading' ? 'text-accent' : 'text-fg-3 hover:text-accent',
+				)}
+			>
+				{state === 'downloading'
+					? <LoaderCircle size={16} className="animate-spin" aria-hidden />
+					: state === 'failed'
+						? <CircleAlert size={16} aria-hidden />
+						: <Download size={16} aria-hidden />}
+			</button>
 		</div>
 	);
 }
 
 function ImageAttachment({ attachment, small }: { attachment: IAttachmentView; small: boolean }) {
 	return (
-		<ImageViewer url={attachment.url!} name={attachment.name}>
+		<ImageViewer url={attachment.url!} name={attachment.name} path={attachment.path}>
 			<button type="button" className="overflow-hidden rounded-lg border border-line" title={attachment.name}>
 				<img src={attachment.url} alt={attachment.name} className={clsx('block object-contain', small ? 'max-h-32 max-w-48' : 'max-h-60 max-w-80')} />
 			</button>
@@ -179,8 +229,9 @@ function ImageAttachment({ attachment, small }: { attachment: IAttachmentView; s
  * 看大图：点 children 打开，铺满屏幕的黑底上显示原图。点图片、点空白处、右上角的 ×、按 Esc 都能关闭。
  * download 时下面可以下载；自己刚加的附件本来就在本地，不用下载。
  */
-export function ImageViewer({ url, name, download = true, children }: { url: string; name: string; download?: boolean; children: ReactNode }) {
+export function ImageViewer({ url, name, download = true, path, children }: { url: string; name: string; download?: boolean; path?: string; children: ReactNode }) {
 	const [open, setOpen] = useState(false);
+	const link = useAttachmentDownload(download ? url : undefined, name, path);
 	return (
 		<Dialog.Root open={open} onOpenChange={setOpen}>
 			<Dialog.Trigger asChild>{children}</Dialog.Trigger>
@@ -196,7 +247,27 @@ export function ImageViewer({ url, name, download = true, children }: { url: str
 						<img src={url} alt={name} className="max-h-[85vh] max-w-[90vw] cursor-zoom-out rounded object-contain" />
 					</Dialog.Close>
 					{download
-						? <a href={url} download={name} className="text-[13px] text-white/80 hover:text-white">{name} · 下载</a>
+						? <div className="flex max-w-[90vw] items-center gap-2 text-[13px] text-white/80">
+							<span className="max-w-[60vw] truncate">{name}</span>
+							<span className="text-white/30">·</span>
+							<button
+								type="button"
+								onClick={link.download}
+								disabled={link.state === 'downloading'}
+								aria-busy={link.state === 'downloading'}
+								aria-label={link.state === 'downloaded' ? `再次下载 ${name}` : link.state === 'failed' ? `重新下载 ${name}` : `下载 ${name}`}
+								title={link.state === 'downloaded' ? '已下载过，点击再次下载' : link.state === 'failed' ? '下载失败，点击重试' : `下载 ${name}`}
+								className={clsx('inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-wait', link.state === 'failed' && 'text-danger')}
+							>
+								{link.state === 'downloading'
+									? <><LoaderCircle size={13} className="animate-spin" aria-hidden />下载中…</>
+									: link.state === 'downloaded'
+										? <><Check size={13} className="text-success" aria-hidden />已下载过</>
+										: link.state === 'failed'
+											? <><CircleAlert size={13} aria-hidden />下载失败，点击重试</>
+											: <><Download size={13} aria-hidden />下载</>}
+							</button>
+						</div>
 						: <span className="text-[13px] text-white/80">{name}</span>}
 					<Dialog.Close
 						aria-label="关闭"
