@@ -92,7 +92,7 @@ ${timeAware ? `
 		osLine: (name: string) => `- 操作系统：${name}`,
 		shellLine: (label: string, syntax: string) => `- shell 工具和终端使用 ${label}，命令采用 ${syntax} 语法。`,
 		hintLine: (hint: string) => `- ${hint}`,
-		workingDirectoryLine: (directory: string) => `- 工作目录：${directory}。shell 命令在此目录中执行，write_file、edit_file 的相对路径也以此目录为基准。`,
+		workingDirectoryLine: (directory: string) => `- 工作目录：${directory}。shell 命令直接在工作目录执行；新建 terminal 时，起始目录也是工作目录，不需要先 cd 到工作目录。write_file、edit_file 的相对路径也以此目录为基准。`,
 		terminalsHeading: '- 你创建的终端：',
 		terminalLine: (terminalId: string, title: string) => `  - ${terminalId}（${title}）`,
 		bashPathHint: '在 bash 中，Windows 路径 E:\\a\\b 应写作 /e/a/b。',
@@ -312,7 +312,7 @@ ${timeAware ? `
 
 		shell: {
 			description: (backgroundSec: number, earlySec: number) => [
-				'在工作目录中执行一条 shell 命令，返回输出（stdout 与 stderr 合并）和退出码。',
+				'在工作目录中执行一条 shell 命令，返回输出（stdout 与 stderr 合并）和退出码。命令会在工作目录中执行，不需要先 cd 到工作目录。',
 				'命令以非交互方式执行，没有标准输入：不要运行等待输入的命令；需要确认的命令，加上 -y 等参数。',
 				`执行超过 ${backgroundSec} 秒的命令会自动转为后台任务，完成后结果会送达给你。`,
 				`已知无需等待的命令（如启动开发服务器、耗时较长的构建和测试），将 background 设为 true，等待 ${earlySec} 秒后即转为后台任务。`,

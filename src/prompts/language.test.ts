@@ -119,6 +119,10 @@ test('运行环境和通讯录的标签也分语言，英文用逗号加空格�
 		en.directory.kindHuman, en.directory.kindAi, en.directory.selfNote,
 	];
 	for (const text of enStrings) assert.doesNotMatch(text, CJK);
+	assert.match(en.environment.workingDirectoryLine('/work'), /a new terminal also starts in the working directory/);
+	assert.match(en.environment.workingDirectoryLine('/work'), /no need to cd to the working directory first/);
+	assert.match(zh.environment.workingDirectoryLine('/work'), /新建 terminal/);
+	assert.match(zh.environment.workingDirectoryLine('/work'), /不需要先 cd 到工作目录/);
 	assert.equal(en.directory.listSeparator, ', ');
 	assert.equal(en.directory.memberLabel('Alice', 'M_1', ['human']), 'Alice (M_1, human)');
 	assert.equal(en.directory.groupSummaryLine('"team" (G_1)', 'Alice', false), '"team" (G_1), creator: Alice, not followed');
@@ -127,6 +131,14 @@ test('运行环境和通讯录的标签也分语言，英文用逗号加空格�
 	assert.equal(zh.directory.listSeparator, '、');
 	assert.equal(zh.directory.memberLabel('张三', 'M_2', ['真人']), '张三(M_2，真人)');
 	assert.equal(zh.directory.groupLabel('「组」', 'G_2'), '「组」(G_2)');
+});
+
+test('shell 工具说明：命令在工作目录执行，不需要先 cd', () => {
+	const zhDescription = zh.tools.shell.description(30, 3);
+	const enDescription = en.tools.shell.description(30, 3);
+	assert.match(zhDescription, /命令会在工作目录中执行，不需要先 cd 到工作目录/);
+	assert.match(enDescription, /there is no need to cd to the working directory first/);
+	assert.doesNotMatch(enDescription, CJK);
 });
 
 test('变动说明也只分语言：模型看到的是事实说明，英文里没有中文', () => {
