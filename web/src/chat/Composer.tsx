@@ -31,8 +31,9 @@ const ALL = 'all';
 const EMPTY_ATTACHMENTS: readonly IDraftAttachment[] = [];
 /** 输入框最多这么高，再多就在里面滚。 */
 const MAX_HEIGHT = 200;
-/** 输入框的样式；量高度用的副本和它一模一样，量出来才准。里面那个 200px 和 MAX_HEIGHT 是一个数。 */
-const TEXTAREA_CLASS = 'composer-scroll block max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3';
+/** 输入框的样式；量高度用的副本和它用一样的字体和行高，量出来才准。里面那个 200px 和 MAX_HEIGHT 是一个数。 */
+const TEXTAREA_CLASS = 'composer-scroll block min-h-[42px] max-h-[200px] w-full resize-none bg-transparent px-3.5 py-2.5 outline-none placeholder:text-fg-3';
+const RULER_CLASS = 'composer-scroll pointer-events-none invisible absolute left-0 top-0 w-full whitespace-pre-wrap break-words px-3.5 py-2.5';
 
 /**
  * 输入框：Enter 发送，Shift+Enter 换行；群聊里输入 @ 选人点名（点名是参数，不进正文）；附件加入时就上传。
@@ -69,7 +70,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const history = useSentHistory(state => state.history[draftKey] ?? EMPTY_SENT_ENTRIES);
 	const textarea = useRef<HTMLTextAreaElement>(null);
 	/** 量输入框该多高用的隐藏副本：直接改真输入框的高度，它会先变矮一行，下面的内容会跟着跳一下。 */
-	const ruler = useRef<HTMLTextAreaElement>(null);
+	const ruler = useRef<HTMLDivElement>(null);
 	const uploads = useRef(new Map<string, AbortController>());
 	const sourceFiles = useRef(new Map<string, File>());
 	/** 输入法正在拼音选字。这时输入框里可能一个字都没有，上下键是给它选字的。 */
@@ -97,12 +98,17 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 		if (!element) return;
 		if (!measure || element.clientWidth === 0) {
 			element.style.height = 'auto';
-			element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT)}px`;
+			element.style.height = `${Math.min(Math.max(element.scrollHeight, 42), MAX_HEIGHT)}px`;
 			return;
 		}
+		const style = getComputedStyle(element);
+		measure.style.font = style.font;
+		measure.style.lineHeight = style.lineHeight;
+		measure.style.letterSpacing = style.letterSpacing;
 		measure.style.width = `${element.clientWidth}px`;
-		measure.value = element.value;
-		element.style.height = `${Math.min(measure.scrollHeight, MAX_HEIGHT)}px`;
+		// 末尾补一个换行：textarea 末尾的空行也占一行，div 不计入时会把高度量少。
+		measure.textContent = `${element.value}\n`;
+		element.style.height = `${Math.min(Math.max(measure.scrollHeight, 42), MAX_HEIGHT)}px`;
 	}, [text]);
 
 	// 翻出来的文字把光标放到末尾，多行的也能接着往下写。
@@ -399,14 +405,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 						<div aria-hidden className="pointer-events-none absolute inset-0 select-none truncate px-3.5 py-2.5 text-fg-3">{placeholderText}</div>
 					)}
 				</div>
-				{/* 量高度用的：样式和上面一样，宽高都为 0、不可见、不接鼠标，只用来量内容该多高。 */}
-				<textarea
-					ref={ruler}
-					aria-hidden
-					readOnly
-					tabIndex={-1}
-					className={clsx(TEXTAREA_CLASS, 'pointer-events-none invisible absolute left-0 top-0 h-0 overflow-hidden')}
-				/>
+				{/* 量高度用的：和输入框同宽同字体，不可见、不接鼠标，只用来量内容该多高。 */}
+				<div ref={ruler} aria-hidden className={RULER_CLASS} />
 				<div className="flex select-none items-center gap-1 px-2 pb-2">
 					<label className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-fg-2 hover:bg-hover hover:text-fg" title="添加附件" aria-label="添加附件">
 						<Paperclip size={17} />
