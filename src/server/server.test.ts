@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
+import type { IModelClient, IModelResponse } from '../models/client.ts';
 import { addAi, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
@@ -162,6 +163,91 @@ test('「还有没有活」的接口：空闲的成员是 settled，成员不存
 	assert.equal(waited.body.work.settled, true);
 	assert.equal((await request('/v1/members/M_NOPE0/work')).status, 404);
 	assert.equal((await request(`/v1/members/${ai.memberId}/work?quietMs=abc`)).status, 400);
+});
+
+test('更新重启确认：列出正在请求模型的成员，屏障暂停新运行，取消后恢复，旧快照不能确认', async t => {
+	const releases: (() => void)[] = [];
+	const client: IModelClient = {
+		async respond(_request, signal) {
+			return await new Promise<IModelResponse>((resolve, reject) => {
+				releases.push(() => resolve({ output: [], usage: undefined }));
+				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+			});
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		for (const release of releases.splice(0)) release();
+		await server.close();
+		await runtime.close();
+	});
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安', { directMessage: 'all' });
+	const call = async (path: string, method = 'GET', body?: object) => {
+		const response = await fetch(`${base}${path}`, {
+			method,
+			headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' },
+			body: body === undefined ? undefined : JSON.stringify(body),
+		});
+		return { status: response.status, body: await response.json() as any };
+	};
+	const waitForRequest = async () => {
+		const deadline = Date.now() + 5000;
+		while (releases.length === 0) {
+			assert.ok(Date.now() < deadline, '5 秒内没有开始新的模型请求');
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+	};
+
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '第一条');
+	await waitForRequest();
+	const terminal = runtime.terminals.create(null, homedir());
+
+	const preview = await call('/v1/desktop/restart-intent', 'POST');
+	assert.equal(preview.status, 200);
+	assert.equal(preview.body.snapshot.busy, true);
+	assert.deepEqual(preview.body.snapshot.members.map((member: any) => [member.memberId, member.name, member.phase, member.waitingApproval]), [
+		[ai.memberId, '沈安', 'model', false],
+	]);
+	assert.deepEqual(preview.body.snapshot.tasks, []);
+	assert.deepEqual(preview.body.snapshot.terminals.map((terminal: any) => [terminal.terminalId, terminal.cwd, terminal.controller, terminal.createdBy]), [
+		[terminal.terminalId, homedir(), 'user', null],
+	]);
+	const snapshotId = preview.body.snapshot.snapshotId as string;
+
+	// 屏障期间收到的消息照常入队，但不开始新的运行。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '第二条');
+	releases.shift()!();
+	await runtime.runs.idle();
+	await new Promise(resolve => setTimeout(resolve, 20));
+	assert.equal(releases.length, 0);
+
+	// 选「稍后」：取消屏障，排队的工作重新开始。
+	assert.equal((await call('/v1/desktop/restart-intent', 'DELETE')).status, 200);
+	await waitForRequest();
+	releases.shift()!();
+	await runtime.runs.idle();
+
+	// 当前快照可以确认；重新打开后旧快照不能再用。
+	const first = await call('/v1/desktop/restart-intent', 'POST');
+	const firstId = first.body.snapshot.snapshotId as string;
+	assert.equal((await call('/v1/desktop/restart-intent/confirm', 'POST', { snapshotId: firstId })).status, 200);
+	const second = await call('/v1/desktop/restart-intent', 'POST');
+	assert.notEqual(second.body.snapshot.snapshotId, firstId);
+	const stale = await call('/v1/desktop/restart-intent/confirm', 'POST', { snapshotId: firstId });
+	assert.equal(stale.status, 400);
+	assert.match(stale.body.error.message, /重启确认已过期/);
+	// 旧快照的确认被拒，但不能把当前这次确认也取消掉。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '第三条');
+	await new Promise(resolve => setTimeout(resolve, 20));
+	assert.equal(releases.length, 0);
+	assert.equal((await call('/v1/desktop/restart-intent', 'DELETE')).status, 200);
+	await waitForRequest();
+	releases.shift()!();
+	await runtime.runs.idle();
 });
 
 test('事件流重连时从 Last-Event-ID 接着补发，地址里旧的 after 不算', async t => {

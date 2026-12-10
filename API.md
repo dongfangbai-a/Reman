@@ -112,6 +112,9 @@
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
 | `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件 |
 | `GET /v1/members/:memberId/context` | 上下文用量，见下 |
+| `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
+| `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
+| `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
 | `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（没成功的请求数，token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key` 和四项数字。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。上下文占用是估算，这里是模型服务报的真实数字，按它算钱 |
 | `POST /v1/members/:memberId/optimize` | 手动压缩一次：运行中、历史不满 48k（上下文长度的 60% 更小时按它算）、或者没有能处理的内容（全是最近的内容）时拒绝 |
 | `GET /v1/resources?id=<资源 ID>` | 取资源文件，比如工具结果里的图片 |
@@ -120,6 +123,13 @@
 
 - `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，都可以重试。
 - `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规、带着不合规的地方重新请求时是 `2`）。不在运行时是 `null`。
+
+桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
+
+- `members`：正在运行的成员，`phase` 是 `model`、`optimizing` 或 `tools`，`waitingApproval` 是否在等审批，`since` 是这一步开始的时间。
+- `tasks`：正在跑的后台任务，带成员、工具名和开始时间。
+- `terminals`：还在运行的终端，带标题、当前目录、谁在操作和创建者。
+- `busy`：三类里有没有一项；`expiresAt` 是这次确认的失效时间。终端也会随运行时一起关掉，所以只有终端时 `busy` 也是 `true`。
 
 时间线里的压缩记录（运行时设计第 5 部分「压缩」里的「压缩记录」）：`kind` 是 `optimization`，后面紧跟着这次压缩生效的对记忆的修改、摘要、删除记录和放回的计划说明（出错、停止时没有）。`optimization` 里：
 

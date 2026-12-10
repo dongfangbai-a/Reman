@@ -24,7 +24,7 @@ import type { ApprovalScope } from '../tools/approvals.ts';
 import type { ToolPolicy } from '../tools/tools.ts';
 import { listDirectories } from './directories.ts';
 import { checkLocalPath, checkNotSensitive, contentHeaders, localFileInfo, sendLocalFile, type ILocalFileInfo } from './files.ts';
-import type { IMemberState, TimelineEntry } from './protocol.ts';
+import type { IMemberState, IRestartSnapshot, TimelineEntry } from './protocol.ts';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const HEARTBEAT_MS = 15_000;
@@ -456,6 +456,27 @@ export class RuntimeServer {
 				return { memberId: member.memberId, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
 			}),
 		}));
+		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
+		// 只给桌面壳的确认弹窗用；不提供独立的重启运行时接口。
+		this.route('POST', '/v1/desktop/restart-intent', () => {
+			const snapshotId = randomBytes(8).toString('base64url');
+			const expiresAt = runs.beginRestartBarrier(snapshotId);
+			try {
+				return { snapshot: this.restartSnapshot(snapshotId, expiresAt) };
+			} catch (error) {
+				runs.cancelRestartBarrier();
+				throw error;
+			}
+		});
+		this.route('DELETE', '/v1/desktop/restart-intent', () => (runs.cancelRestartBarrier(), {}));
+		// 用户确认立即重启后调用；确认过期或不是当前这次快照时不继续。
+		this.route('POST', '/v1/desktop/restart-intent/confirm', (_, body) => {
+			if (!runs.confirmRestartBarrier(string(body, 'snapshotId'))) {
+				throw new RuntimeError('restart_intent_expired', '重启确认已过期，请重新打开');
+			}
+			return { confirmed: true };
+		});
+
 		// 一个成员还有没有活没干完。等成员真的停下来的人（基准测试、脚本）只看这一个接口，
 		// 不用自己拼「状态 + 后台任务 + 全局 revision 有没有变」。
 		this.route('GET', '/v1/members/:memberId/work', ({ memberId }, __, url) => ({
@@ -555,6 +576,50 @@ export class RuntimeServer {
 			const attachment = message.attachments[pathNumber(index!)] ?? throwNotFound(`附件不存在：${index}`);
 			return new FileReply(attachment.path, attachment.mimeType);
 		});
+	}
+
+	/** 更新重启确认用的快照。只在运行时这边取一次，避免网页端分别查成员、任务、终端时互相不一致。 */
+	private restartSnapshot(snapshotId: string, expiresAt: number): IRestartSnapshot {
+		const { members, runs, tasks, terminals, approvals } = this.runtime;
+		const allMembers = members.list();
+		const byId = new Map(allMembers.map(member => [member.memberId, member]));
+		const snapshotMembers = allMembers
+			.filter(member => member.type === 'ai' && !member.deleted && runs.isRunning(member.memberId))
+			.map(member => {
+				const activity = runs.activity(member.memberId);
+				return {
+					memberId: member.memberId,
+					name: member.name,
+					phase: activity?.phase ?? 'model' as const,
+					waitingApproval: approvals.hasPending(member.memberId),
+					since: activity?.since ?? Date.now(),
+				};
+			});
+		const snapshotTasks = allMembers.flatMap(member => tasks.list(member.memberId, { runningOnly: true }).map(task => ({
+			taskId: task.taskId,
+			memberId: member.memberId,
+			memberName: member.name,
+			toolName: task.toolName,
+			startedAt: task.startedAt,
+		}))).sort((left, right) => left.startedAt - right.startedAt);
+		const snapshotTerminals = terminals.list().filter(terminal => terminal.status === 'running').map(terminal => ({
+			terminalId: terminal.terminalId,
+			title: terminal.title,
+			cwd: terminal.cwd,
+			controller: terminal.controller,
+			createdBy: terminal.createdBy,
+			createdByName: terminal.createdBy === null ? null : byId.get(terminal.createdBy)?.name ?? null,
+			createdAt: terminal.createdAt,
+		})).sort((left, right) => left.createdAt - right.createdAt);
+		return {
+			snapshotId,
+			createdAt: Date.now(),
+			expiresAt,
+			busy: snapshotMembers.length > 0 || snapshotTasks.length > 0 || snapshotTerminals.length > 0,
+			members: snapshotMembers,
+			tasks: snapshotTasks,
+			terminals: snapshotTerminals,
+		};
 	}
 
 	private route(method: string, path: string, handler: Handler, raw = false): void {

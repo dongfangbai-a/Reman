@@ -42,7 +42,7 @@ npx tauri build
 
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
-- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、重启运行时、打开日志目录和退出。
+- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、打开日志目录和退出。要重启运行时，退出 Reman 后重新打开。
 - 运行时由桌面壳启动，使用系统分配的空闲端口。实际端口和 token 从数据目录的 `runtime.json` 读取。
 - 日志在数据目录的 `logs/desktop.log`。
 

@@ -18,3 +18,44 @@ export interface IMemberState {
 	readonly error: string | null;
 	readonly activity: IMemberActivity | null;
 }
+
+/** 更新重启确认时，一个正在运行、会被中断的成员。 */
+export interface IRestartMember {
+	readonly memberId: string;
+	readonly name: string;
+	/** model：请求模型；optimizing：整理上下文；tools：执行工具。 */
+	readonly phase: 'model' | 'optimizing' | 'tools';
+	readonly waitingApproval: boolean;
+	readonly since: number;
+}
+
+/** 更新重启确认时，一个正在跑的后台任务。 */
+export interface IRestartTask {
+	readonly taskId: string;
+	readonly memberId: string;
+	readonly memberName: string;
+	readonly toolName: string;
+	readonly startedAt: number;
+}
+
+/** 更新重启确认时，一个会被关掉的终端。 */
+export interface IRestartTerminal {
+	readonly terminalId: string;
+	readonly title: string;
+	readonly cwd: string;
+	readonly controller: 'ai' | 'user';
+	readonly createdBy: string | null;
+	readonly createdByName: string | null;
+	readonly createdAt: number;
+}
+
+/** 更新重启确认用的快照：只列会被中断的工作，不带工具输出、终端画面和消息正文。 */
+export interface IRestartSnapshot {
+	readonly snapshotId: string;
+	readonly createdAt: number;
+	readonly expiresAt: number;
+	readonly busy: boolean;
+	readonly members: readonly IRestartMember[];
+	readonly tasks: readonly IRestartTask[];
+	readonly terminals: readonly IRestartTerminal[];
+}

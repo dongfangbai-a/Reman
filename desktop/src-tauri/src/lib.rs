@@ -166,7 +166,7 @@ pub fn run() {
 	});
 
 	builder
-		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update])
+		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update, install_downloaded_update])
 		.build(tauri::generate_context!())
 		.expect("启动 Reman 桌面壳失败")
 		.run(|app, event| {
@@ -346,6 +346,37 @@ async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
 	Ok(status)
 }
 
+/// 用户确认立即重启后调用：先把运行时停下，再安装已经下载、校验过的更新。
+/// Windows 上 Update::install 启动安装器后会退出本进程，不会走到后面的成功返回。
+#[tauri::command]
+fn install_downloaded_update(app: AppHandle) -> Result<(), String> {
+	let (update, file) = {
+		let state = app.state::<UpdateState>();
+		let status = state.status.lock().map_err(|_| "更新状态锁已损坏".to_string())?;
+		if status.phase != "downloaded" {
+			return Err("还没有下载好的更新".to_string());
+		}
+		let file = status.file.clone().ok_or_else(|| "不知道更新包存在哪里".to_string())?;
+		let update = state.update.lock().map_err(|_| "更新状态锁已损坏".to_string())?
+			.clone().ok_or_else(|| "更新信息已经失效，请重新检查更新".to_string())?;
+		(update, PathBuf::from(file))
+	};
+	let bytes = fs::read(&file).map_err(|error| format!("读不到已下载的更新：{error}（{}）", file.display()))?;
+	update.verify(&bytes).map_err(|error| format!("更新包校验失败：{error}"))?;
+
+	let runtime_state = app.state::<RuntimeState>();
+	runtime_state.stopping.store(true, Ordering::SeqCst);
+	stop_runtime(&app);
+	if let Err(error) = update.install(&bytes) {
+		// 安装器没起来：把旧运行时重新拉起来，避免应用留在一个没有运行时的状态。
+		runtime_state.stopping.store(false, Ordering::SeqCst);
+		let app_handle = app.clone();
+		thread::spawn(move || launch_and_navigate(app_handle, Instant::now()));
+		return Err(format!("安装更新失败：{error}"));
+	}
+	Ok(())
+}
+
 fn update_file_path(version: &str) -> Result<PathBuf, String> {
 	let directory = data_directory().join("updates");
 	fs::create_dir_all(&directory).map_err(|error| format!("创建更新目录失败：{error}"))?;
@@ -394,17 +425,15 @@ fn setup_window(app: &tauri::App) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 	let open = MenuItem::with_id(app, "open", "打开 Reman", true, None::<&str>)?;
-	let restart = MenuItem::with_id(app, "restart", "重启运行时", true, None::<&str>)?;
 	let logs = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
-	let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-	let menu = Menu::with_items(app, &[&open, &restart, &logs, &quit_item])?;
+	let quit_item = MenuItem::with_id(app, "quit", "退出 Reman", true, None::<&str>)?;
+	let menu = Menu::with_items(app, &[&open, &logs, &quit_item])?;
 
 	let mut tray = TrayIconBuilder::with_id("reman-tray")
 		.menu(&menu)
 		.show_menu_on_left_click(false)
 		.on_menu_event(|app, event| match event.id().as_ref() {
 			"open" => reveal(app),
-			"restart" => restart_runtime(app),
 			"logs" => open_logs(),
 			"quit" => quit(app),
 			_ => {}
@@ -444,11 +473,6 @@ fn mark_stopping(app: &AppHandle) {
 	app.state::<RuntimeState>()
 		.stopping
 		.store(true, Ordering::SeqCst);
-}
-
-fn restart_runtime(app: &AppHandle) {
-	let app_handle = app.clone();
-	thread::spawn(move || launch_and_navigate(app_handle, Instant::now()));
 }
 
 fn launch_and_navigate(app: AppHandle, started: Instant) {
