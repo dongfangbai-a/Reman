@@ -144,13 +144,10 @@ async fn check_update(app: AppHandle) {
 		return;
 	}
 	let Ok(updater) = app.updater() else { return };
-	let Ok(Some(update)) = updater.check().await else { return };
-	if update
-		.download_and_install(|_chunk, _total| {}, || {})
-		.await
-		.is_ok()
-	{
-		app.restart();
+	match updater.check().await {
+		Ok(Some(update)) => log_startup(&format!("发现新版本 {}，等待用户确认更新", update.version)),
+		Ok(None) => log_startup("检查更新：已是最新版本"),
+		Err(error) => log_startup(&format!("检查更新失败：{error}")),
 	}
 }
 
