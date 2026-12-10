@@ -109,6 +109,7 @@ jobs:
           test -f desktop/dist/latest.json
           echo "EXE=$EXE" >> "$GITHUB_ENV"
           echo "SIG=$SIG" >> "$GITHUB_ENV"
+          export EXE SIG
           node -e '
             const fs = require("fs");
             const manifest = JSON.parse(fs.readFileSync("desktop/dist/latest.json", "utf8"));
