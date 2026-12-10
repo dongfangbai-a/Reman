@@ -159,6 +159,10 @@ export interface IToolText {
 	readonly images: readonly IInputImage[];
 	/** 运行时内部：这条结果之后追加的系统提示；不写进结果正文。 */
 	readonly notices?: readonly string[];
+	/** 工具自己把中止写成了结果时，标成出错。 */
+	readonly isError?: boolean;
+	/** 运行停止时这次调用没做完：before 是还没开始执行，during 是执行到一半。 */
+	readonly stopped?: 'before' | 'during';
 }
 
 export interface IToolCallResult {
@@ -626,9 +630,9 @@ export class Tools {
 		}
 		const content = tool.format ? tool.format(value) : value;
 		if (typeof content === 'string') return { result: { output: this.clipOutput(tool, content), isError: false }, value };
-		const { text, images, notices } = content as IToolText;
+		const { text, images, notices, isError, stopped } = content as IToolText;
 		const ids = images.map(image => imageResourceId(image)).filter(id => id !== undefined);
-		return { result: { output: this.clipOutput(tool, text), isError: false, ...ids.length > 0 && { images: ids }, ...notices?.length && { notices } }, value };
+		return { result: { output: this.clipOutput(tool, text), isError: isError ?? false, ...stopped !== undefined && { stopped }, ...ids.length > 0 && { images: ids }, ...notices?.length && { notices } }, value };
 	}
 
 	/** 保底上限：完整内容存在 builtin/<工具名>/，自定义工具和 MCP 工具存在它们自己存过长结果的目录。 */

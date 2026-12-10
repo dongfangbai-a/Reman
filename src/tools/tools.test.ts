@@ -320,7 +320,7 @@ test('运行停止时每个调用都记下停在哪一步：等审批的没有�
 		parameters: { type: 'object', properties: {}, additionalProperties: false },
 		execute: () => '做完了',
 	};
-	const extraTools = [blocking('slow', reason => reason), blocking('wrapped', reason => invalid(`做了一半；${(reason as Error).message}`)), guarded];
+	const extraTools = [blocking('slow', reason => reason), blocking('wrapped', () => invalid('做了一半')), guarded];
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { extraTools });
 	model.script = [[call('c1', 'slow'), call('c2', 'wrapped'), call('c3', 'guarded')]];
@@ -336,9 +336,9 @@ test('运行停止时每个调用都记下停在哪一步：等审批的没有�
 	const input = describe(model.requests.at(-1)!.input);
 	assert.deepEqual(input.filter(line => !line.startsWith('结果:')), ['收到:开始', '调用:slow', '调用:wrapped', '调用:guarded', '收到:进展如何']);
 	assert.deepEqual(input.filter(line => line.startsWith('结果:')).sort(), [
-		'结果:执行中被中止：运行已停止，可能已执行了一部分',
-		'结果:执行中被中止：运行已停止，可能已执行了一部分\n\n做了一半；运行已停止',
-		'结果:未执行：运行在执行前已停止',
+		'结果:[已中断]\n工具可能已执行了一部分。',
+		'结果:[已中断]\n工具可能已执行了一部分。\n\n做了一半',
+		'结果:[未执行]',
 	].sort());
 	const stopped = runtime.timeline.list(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [`${item.result.name}/${item.result.stopped}`] : []);
 	assert.deepEqual(stopped.sort(), ['guarded/before', 'slow/during', 'wrapped/during']);
@@ -1081,7 +1081,7 @@ test('shell 执行太久转为后台任务；取消任务会结束整个命令',
 	runtime.tasks.cancel(task.taskId);
 	await runtime.tasks.idle();
 	assert.equal(runtime.tasks.list(ai.memberId)[0]?.status, 'cancelled');
-	assert.match(runtime.tasks.list(ai.memberId)[0]!.output!, /\[已取消，命令已终止\]$/);
+	assert.match(runtime.tasks.list(ai.memberId)[0]!.output!, /\[已中断\]\n命令没有正常结束，输出可能不完整。$/);
 	assert.ok(Date.now() - started < 5000);
 	await runtime.close();
 });

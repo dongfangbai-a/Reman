@@ -197,7 +197,7 @@ export class Tasks {
 		return task;
 	}
 
-	/** 中止任务。原因写进 shell 结果的最后一行：「[已取消，命令已终止]」。 */
+	/** 中止任务；具体的中断结果由 shell 等工具自己写。 */
 	private stop(task: IActiveTask, by: 'member' | 'user' | 'deletion'): void {
 		task.cancelledBy = by;
 		task.controller.abort(new Error('已取消'));

@@ -195,6 +195,9 @@ export class Runs {
 			this.db.run(`UPDATE runs SET status = 'stopped', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now);
 		});
 		this.executor.recover();
+		// 上次运行的进程被强杀时，可能只写下了工具调用、没来得及写结果。补齐之后才唤醒成员，保证调用和结果一一对应。
+		this.timeline.repairUnseenToolResults();
+		this.timeline.wakeCompleteToolRounds();
 		this.started = true;
 		this.unsubscribe = this.events.subscribe(item => {
 			if (item.event.type === 'timeline.appended') this.reminder(item.event.memberId);
@@ -208,6 +211,8 @@ export class Runs {
 		this.unsubscribe?.();
 		for (const run of this.active.values()) this.abort(run, '运行时退出');
 		await this.idle();
+		// 正常退出前也补一次：不把缺结果留给下次启动。
+		this.timeline.repairUnseenToolResults();
 	}
 
 	/** 等到没有正在进行的运行（包括结束后接着开始的运行）。 */
@@ -508,20 +513,27 @@ export class Runs {
 				calls: calls.map(call => ({ callId: String(call['call_id']), name: String(call['name']), args: activityArgs(call['arguments']) })),
 			});
 			// 运行停止时每个调用也都记下结果（没执行、执行到一半），之后再结束运行。
-			await runConcurrently(calls, MAX_CONCURRENT_CALLS, async call => {
-				const name = String(call['name']);
-				const callId = String(call['call_id']);
-				const rawArguments = typeof call['arguments'] === 'string' ? call['arguments'] : '';
-				const tracked = approvalWaits.start();
-				const { notices, ...result } = await this.executor.call({ memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed })
-					.finally(tracked.end);
-				this.db.transaction(() => {
-					this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result });
-					// 工具结果之后单独注入系统提示；notices 只是内部元数据，不写进工具结果。
-					for (const text of notices ?? []) this.timeline.appendChangeNotice(memberId, systemNotice(text));
+			try {
+				await runConcurrently(calls, MAX_CONCURRENT_CALLS, async call => {
+					const name = String(call['name']);
+					const callId = String(call['call_id']);
+					const rawArguments = typeof call['arguments'] === 'string' ? call['arguments'] : '';
+					const tracked = approvalWaits.start();
+					const { notices, ...result } = await this.executor.call({ memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed })
+						.finally(tracked.end);
+					this.db.transaction(() => {
+						this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result });
+						// 工具结果之后单独注入系统提示；notices 只是内部元数据，不写进工具结果。
+						for (const text of notices ?? []) this.timeline.appendChangeNotice(memberId, systemNotice(text));
+					});
+					this.removeActivityCall(memberId, callId);
 				});
-				this.removeActivityCall(memberId, callId);
-			});
+			} finally {
+				// 无论正常、报错还是被中止，都让这一轮的调用和结果一一对应。
+				// 正常接着往下跑时不需要 wake；只有这次运行被中止、下次启动要接着处理时才放。
+				this.timeline.ensureToolResults(memberId, requestId);
+				if (signal.aborted) this.timeline.wakeToolRoundIfComplete(memberId, requestId);
+			}
 			signal.throwIfAborted();
 		}
 	}

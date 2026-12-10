@@ -79,7 +79,9 @@ The runtime provides the time from time to time: it is written after the content
 	summaryHead: (rangeText: string) => `Here is a summary you made earlier of older content, covering ${rangeText}:`,
 	keywordsLine: (keywords: readonly string[]) => keywords.length > 0 ? `\nKeywords: ${keywords.join(', ')}` : '',
 	omission: (rangeText: string, count: number) => `Because there was too much content, ${count} items received in ${rangeText} were left out of context; the original text is still kept.`,
-	toolNoResult: 'No result: this run stopped before the call finished, so whether it ran is unknown.',
+	toolNoResult: 'No result: whether the tool ran is unknown.',
+	stoppedBefore: '[not run]',
+	stoppedDuring: '[interrupted]\nThe tool may have run partially.',
 	foreignReasoning: 'This step was produced by another model, which left no reasoning to carry over.',
 
 	environment: {
@@ -319,13 +321,12 @@ Goals:
 			errorSandboxExec: (message: string) => `Could not run in the sandbox: ${message}`,
 			errorCommand: 'command must be a non-empty string',
 			noOutput: '(no output)',
-			cancelledTerminated: (reason: string) => `${reason}; the command was terminated`,
+			commandInterrupted: '[interrupted]\nThe command did not finish normally; output may be incomplete.',
 			timedOut: 'Timed out; terminated',
 			exitCode: (code: number) => `exit code ${code}`,
 			signalTerminated: (signal: string) => `terminated by signal ${signal}`,
 			violationLine: (list: string) => `Blocked commands: ${list}`,
 			violationSeparator: ', ',
-			cancelDefault: 'cancelled',
 		},
 
 		terminal: {

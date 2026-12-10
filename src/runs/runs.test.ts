@@ -1404,7 +1404,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	await runtime.close();
 });
 
-test('运行时退出时停在工具结果上：重启后不自动接着运行，状态是运行中断，点重试接着运行', async t => {
+test('运行时退出时停在工具结果上：重启后自动接着运行，工具不重复执行', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
 	const human = runtime.members.createHuman('张三');
@@ -1426,14 +1426,61 @@ test('运行时退出时停在工具结果上：重启后不自动接着运行�
 
 	runtime.runs.start();
 	await runtime.runs.idle();
-	assert.deepEqual(statuses(), ['stopped(运行时退出)']);
-	assert.deepEqual(runtime.runs.stopReason(host.memberId), { status: 'interrupted', error: '运行时退出' });
-
-	runtime.runs.retry(host.memberId);
-	await runtime.runs.idle();
 	assert.deepEqual(statuses(), ['stopped(运行时退出)', 'completed']);
 	assert.equal(runtime.runs.stopReason(host.memberId), undefined);
 	assert.equal(model.requests.length, 3);
+	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.kind === 'tool_result' && item.result.callId === 'c1').length, 1);
+	await runtime.close();
+});
+
+test('多个工具的结果全部到齐后才继续，正常运行时不会多起一次运行', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	model.script = (_, index) => index === 0
+		? [sendCall('c1', human.memberId, '一'), sendCall('c2', human.memberId, '二')]
+		: [say('都好了')];
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '做两件事');
+	await runtime.runs.idle();
+	const results = runtime.timeline.all(host.memberId).filter(item => item.kind === 'tool_result');
+	assert.deepEqual(results.map(item => item.result.callId).sort(), ['c1', 'c2']);
+	assert.equal(model.requests.length, 2);
+	assert.deepEqual(runtime.runs.list(host.memberId).map(run => run.status), ['completed']);
+	assert.equal(runtime.timeline.hasPendingWake(host.memberId), false);
+	await runtime.close();
+});
+
+test('缺少工具结果时补齐，补齐之后这一轮才完整并可唤醒', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	model.script = (_, index) => {
+		if (index === 0) return [sendCall('c1', human.memberId, '一'), sendCall('c2', human.memberId, '二')];
+		if (index === 1) throw new ModelError('server', '模型服务返回 500', false);
+		return [];
+	};
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '做两件事');
+	await runtime.runs.idle();
+	const results = () => runtime.timeline.all(host.memberId).filter(item => item.kind === 'tool_result');
+	assert.deepEqual(results().map(item => item.result.callId).sort(), ['c1', 'c2']);
+	assert.equal(runtime.timeline.hasPendingWake(host.memberId), false);
+
+	// 模拟进程在把结果写全之前被强杀：停掉调度后删掉一条结果，下次启动时必须补齐。
+	await runtime.runs.shutdown();
+	const missing = results()[0]!;
+	runtime.db.run('DELETE FROM timeline_items WHERE item_id = ?', missing.itemId);
+	assert.equal(runtime.timeline.wakeToolRoundIfComplete(host.memberId, missing.requestId), false);
+
+	runtime.runs.start();
+	assert.deepEqual(results().map(item => item.result.callId).sort(), ['c1', 'c2']);
+	assert.equal(results().find(item => item.result.callId === missing.result.callId)?.result.isError, true);
+	assert.equal(results().length, 2);
+	await runtime.runs.idle();
+	assert.deepEqual(runtime.runs.list(host.memberId).map(run => run.status).reverse(), ['failed', 'completed']);
 	await runtime.close();
 });
 
