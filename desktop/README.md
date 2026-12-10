@@ -39,7 +39,7 @@ npm run version:sync   # 把 version.json 写入 tauri.conf.json
 npm run version:check  # 只检查；CI 使用
 ```
 
-生成 NSIS 安装包：
+本地调试构建（正式发布由 CI 完成，见下面「发布」）：
 
 ```bash
 cd desktop
@@ -49,6 +49,24 @@ npx tauri build
 ```
 
 更新包签名私钥不要提交到仓库，发布时由发布者保管。`tauri.conf.json` 里的 `plugins.updater.pubkey` 是公钥，可以公开。
+
+## 发布
+
+正式发布不在本地构建。`.github/workflows/release.yml` 在推送 `v*` tag 或手动触发时构建 Windows 安装包，生成签名和 `latest.json`，然后创建 GitHub Release。
+
+发布步骤：
+
+1. 确认根目录 `version.json` 的版本，例如 `0.1.2`
+2. 把对应代码合并到 `main`
+3. 在 `main` 的对应提交上打 tag，例如 `v0.1.2`
+4. 推送 tag；也可以手动触发 workflow，填入已存在的 tag
+
+CI 需要仓库的 Actions secrets：
+
+- `TAURI_SIGNING_PRIVATE_KEY`：更新签名私钥的完整内容
+- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码
+
+workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安装包、`.sig` 和 `latest.json`。平时合并 PR 不触发发布，也不需要更新签名私钥。
 
 ## 安装和运行
 
