@@ -29,7 +29,11 @@
 		"test": "node --disable-warning=ExperimentalWarning --test \"src/**/*.test.ts\" \"web/src/**/*.test.ts\"",
 		"web:dev": "npm --prefix web run dev",
 		"web:install": "npm --prefix web install",
-		"web:build": "npm --prefix web run build"
+		"web:build": "npm --prefix web run build",
+		"desktop:install": "npm --prefix desktop install",
+		"desktop:stage": "cd desktop && npm run stage",
+		"desktop:dev": "cd desktop && npm run dev",
+		"desktop:build": "npm run web:build && cd desktop && npm run build"
 	},
 	"devDependencies": {
 		"@types/cross-spawn": "6.0.6",

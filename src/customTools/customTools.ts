@@ -2,7 +2,6 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fileURLToPath } from 'node:url';
 import type { CallToolResult } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
 import crossSpawn from 'cross-spawn';
@@ -16,6 +15,7 @@ import type { Resources } from '../resources/resources.ts';
 import { NO_STRUCTURED_RETURNS, toolResultHandler } from '../tools/toolResult.ts';
 import type { ITool, IToolContext, IToolExecutionCheck, IToolGroup, ToolPolicy } from '../tools/tools.ts';
 import { DataProtection } from '../tools/protection.ts';
+import { runtimePath } from '../runtimePaths.ts';
 import { CustomToolConfig, type StoredConfig, type StoredValue } from './config.ts';
 import {
 	CUSTOM_POLICIES, CUSTOM_PREFIX, folderNameProblem, readFolder, type IConfigField, type ICustomToolDefinition, type ICustomToolFolder,
@@ -29,7 +29,7 @@ const STDERR_LINES = 20;
 const STDERR_CHARS = 2000;
 const WATCH_DEBOUNCE_MS = 300;
 /** 运行时自带的 npm 包：Node 脚本用 require 能取到（如 openai），复制到数据目录的内置工具照样能用。 */
-const RUNTIME_PACKAGES = fileURLToPath(new URL('../../node_modules', import.meta.url));
+const RUNTIME_PACKAGES = runtimePath('node_modules');
 
 export type CustomToolOrigin = 'builtin' | 'own';
 

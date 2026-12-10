@@ -47,11 +47,6 @@ async function main(): Promise<void> {
 		cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
 		accessToken: token,
 	});
-	runtime.memberFolders.watch();
-	runtime.skills.watch();
-	runtime.mcp.watch();
-	runtime.customTools.watch();
-	runtime.external.watch();
 	const server = new RuntimeServer(runtime, token, WEB_DIRECTORY);
 	let port: number;
 	try {
@@ -64,6 +59,12 @@ async function main(): Promise<void> {
 	}
 	const connectionFile = join(dataDirectory, CONNECTION_FILE);
 	writeFileSync(connectionFile, JSON.stringify({ port, token, pid: process.pid, startedAt: Date.now() }, null, '\t'), { mode: 0o600 });
+	// 先把 runtime.json 写出来，桌面壳可以马上导航到网页端；文件监听随后开始。
+	runtime.memberFolders.watch();
+	runtime.skills.watch();
+	runtime.mcp.watch();
+	runtime.customTools.watch();
+	runtime.external.watch();
 	runtime.runs.start();
 	runtime.reminders.start();
 	void runtime.tunnel.sync();

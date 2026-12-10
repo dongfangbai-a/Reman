@@ -6,7 +6,7 @@
 :root {
 	--c-page: #ffffff;
 	--c-pane: #f7f7f8;
-	--c-rail: #efeff1;
+	--c-rail: #f7f7f8;
 	--c-raised: #ffffff;
 	--c-hover: rgb(0 0 0 / 0.045);
 	--c-selected: rgb(0 0 0 / 0.08);
@@ -46,7 +46,7 @@
 .dark {
 	--c-page: #1b1c1f;
 	--c-pane: #202125;
-	--c-rail: #17181a;
+	--c-rail: #202125;
 	--c-raised: #26272b;
 	--c-hover: rgb(255 255 255 / 0.05);
 	--c-selected: rgb(255 255 255 / 0.09);

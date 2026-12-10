@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Reman</title>
+	<style>
+		:root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+		body { display: grid; place-items: center; min-height: 100vh; margin: 0; background: #1d2025; color: #e7e9ee; }
+		main { max-width: 34rem; padding: 2rem; text-align: center; }
+		h1 { margin: 0 0 1rem; font-size: 1.35rem; font-weight: 600; }
+		#status { color: #aeb7c4; line-height: 1.7; white-space: pre-wrap; }
+		#status.error { color: #ffb4a8; text-align: left; }
+	</style>
+</head>
+<body>
+	<main>
+		<h1>Reman</h1>
+		<div id="status">正在启动运行时……</div>
+	</main>
+	<script>
+		window.__remanError = message => {
+			const status = document.getElementById('status');
+			status.className = 'error';
+			status.textContent = message;
+		};
+	</script>
+</body>
+</html>

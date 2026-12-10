@@ -1,0 +1,17 @@
+{
+  "name": "reman-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Reman Windows desktop shell",
+  "scripts": {
+    "stage": "node scripts/stage-runtime.mjs",
+    "dev": "npm run stage && tauri dev",
+    "build": "npm run stage && tauri build",
+    "latest-json": "node scripts/make-latest-json.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "esbuild": "^0.28.2"
+  }
+}

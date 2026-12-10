@@ -1,0 +1,528 @@
+use serde::Deserialize;
+use std::{
+	env,
+	fs::{self, OpenOptions},
+	io::Write,
+	path::{Path, PathBuf},
+	process::{Child, Command, Stdio},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Mutex,
+	},
+	thread,
+	time::{Duration, Instant},
+};
+use tauri::{
+	menu::{Menu, MenuItem},
+	tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+	webview::{PageLoadEvent, WebviewWindowBuilder},
+	AppHandle, Manager, RunEvent, Url, WebviewUrl,
+};
+use tauri_plugin_updater::UpdaterExt;
+
+#[cfg(windows)]
+mod job {
+	use std::ffi::c_void;
+	use windows_sys::Win32::{
+		Foundation::{CloseHandle, HANDLE},
+		System::{
+			JobObjects::{
+				AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+				SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+				JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			},
+			Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+		},
+	};
+
+	pub struct Job {
+		handle: HANDLE,
+	}
+
+	unsafe impl Send for Job {}
+	unsafe impl Sync for Job {}
+
+	impl Job {
+		pub fn new() -> Option<Self> {
+			let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+			if handle.is_null() {
+				return None;
+			}
+			let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+			info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			let ok = unsafe {
+				SetInformationJobObject(
+					handle,
+					JobObjectExtendedLimitInformation,
+					&info as *const _ as *const c_void,
+					std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+				)
+			};
+			if ok == 0 {
+				unsafe { CloseHandle(handle) };
+				return None;
+			}
+			Some(Self { handle })
+		}
+
+		pub fn assign(&self, pid: u32) -> bool {
+			let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+			if process.is_null() {
+				return false;
+			}
+			let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+			unsafe { CloseHandle(process) };
+			ok != 0
+		}
+
+		pub fn terminate(&self) {
+			unsafe {
+				TerminateJobObject(self.handle, 1);
+			}
+		}
+	}
+
+	impl Drop for Job {
+		fn drop(&mut self) {
+			unsafe { CloseHandle(self.handle) };
+		}
+	}
+}
+
+#[cfg(windows)]
+use job::Job;
+
+#[derive(Debug, Deserialize)]
+struct RuntimeInfo {
+	pid: u32,
+	port: u16,
+	token: String,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+	child: Mutex<Option<Child>>,
+	#[cfg(windows)]
+	job: Mutex<Option<Job>>,
+	stopping: AtomicBool,
+}
+
+pub fn run() {
+	let started = Instant::now();
+	let mut builder = tauri::Builder::default()
+		.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| reveal(app)))
+		.plugin(tauri_plugin_updater::Builder::new().build());
+
+	builder = builder.setup(move |app| {
+		log_startup(&format!("setup {}ms", started.elapsed().as_millis()));
+		app.manage(RuntimeState::default());
+		// 先启动运行时，和下面的托盘、WebView2 窗口创建重叠；窗口创建好之前
+		// open_runtime 会等它出现，不会丢掉导航。
+		let app_handle = app.handle().clone();
+		thread::spawn(move || launch_and_navigate(app_handle, started));
+		setup_tray(app)?;
+		create_main_window(app)?;
+		setup_window(app);
+		let update_handle = app.handle().clone();
+		tauri::async_runtime::spawn(check_update(update_handle));
+		Ok(())
+	});
+
+	builder
+		.build(tauri::generate_context!())
+		.expect("启动 Reman 桌面壳失败")
+		.run(|app, event| {
+			if matches!(event, RunEvent::Exit) {
+				mark_stopping(app);
+				stop_runtime(app);
+			}
+		});
+}
+
+async fn check_update(app: AppHandle) {
+	if cfg!(debug_assertions) || self_test_enabled() {
+		return;
+	}
+	let Ok(updater) = app.updater() else { return };
+	let Ok(Some(update)) = updater.check().await else { return };
+	if update
+		.download_and_install(|_chunk, _total| {}, || {})
+		.await
+		.is_ok()
+	{
+		app.restart();
+	}
+}
+
+fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+	WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+		.title("Reman")
+		.inner_size(1280.0, 860.0)
+		.min_inner_size(900.0, 600.0)
+		.center()
+		.decorations(false)
+		.visible(false)
+		.on_page_load(|window, payload| {
+			// 窗口先隐藏加载运行时页面，加载完成后再显示。避免用户看到启动占位页。
+			if payload.event() == PageLoadEvent::Finished
+				&& payload.url().scheme() == "http"
+				&& payload.url().host_str() == Some("127.0.0.1")
+			{
+				let _ = window.show();
+				let _ = window.set_focus();
+			}
+		})
+		.build()?;
+	Ok(())
+}
+
+fn setup_window(app: &tauri::App) {
+	let Some(window) = app.get_webview_window("main") else { return };
+	let window_handle = window.clone();
+	window.on_window_event(move |event| {
+		if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+			api.prevent_close();
+			let _ = window_handle.hide();
+		}
+	});
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+	let open = MenuItem::with_id(app, "open", "打开 Reman", true, None::<&str>)?;
+	let restart = MenuItem::with_id(app, "restart", "重启运行时", true, None::<&str>)?;
+	let logs = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
+	let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+	let menu = Menu::with_items(app, &[&open, &restart, &logs, &quit_item])?;
+
+	let mut tray = TrayIconBuilder::with_id("reman-tray")
+		.menu(&menu)
+		.show_menu_on_left_click(false)
+		.on_menu_event(|app, event| match event.id().as_ref() {
+			"open" => reveal(app),
+			"restart" => restart_runtime(app),
+			"logs" => open_logs(),
+			"quit" => quit(app),
+			_ => {}
+		})
+		.on_tray_icon_event(|tray, event| {
+			if let TrayIconEvent::Click {
+				button: MouseButton::Left,
+				button_state: MouseButtonState::Up,
+				..
+			} = event
+			{
+				reveal(tray.app_handle());
+			}
+		});
+	if let Some(icon) = app.default_window_icon() {
+		tray = tray.icon(icon.clone());
+	}
+	tray.build(app)?;
+	Ok(())
+}
+
+fn reveal(app: &AppHandle) {
+	if let Some(window) = app.get_webview_window("main") {
+		let _ = window.unminimize();
+		let _ = window.show();
+		let _ = window.set_focus();
+	}
+}
+
+fn quit(app: &AppHandle) {
+	mark_stopping(app);
+	stop_runtime(app);
+	app.exit(0);
+}
+
+fn mark_stopping(app: &AppHandle) {
+	app.state::<RuntimeState>()
+		.stopping
+		.store(true, Ordering::SeqCst);
+}
+
+fn restart_runtime(app: &AppHandle) {
+	let app_handle = app.clone();
+	thread::spawn(move || launch_and_navigate(app_handle, Instant::now()));
+}
+
+fn launch_and_navigate(app: AppHandle, started: Instant) {
+	log_startup(&format!("launch {}ms: start runtime", started.elapsed().as_millis()));
+	// 桌面版使用系统分配的空闲端口，避免先试 6001 失败再重试。
+	match start_runtime(&app, 0) {
+		Ok(runtime) => {
+			log_startup(&format!("ready {}ms: port {}", started.elapsed().as_millis(), runtime.port));
+			if self_test_enabled() {
+				self_test_report(&app, true, "ok", Some(&runtime));
+				return;
+			}
+			open_runtime(&app, runtime, started);
+		}
+		Err(error) => {
+			if self_test_enabled() {
+				self_test_report(&app, false, &error, None);
+			} else {
+				report_error(&app, &error);
+			}
+		}
+	}
+}
+
+fn self_test_enabled() -> bool {
+	env::var_os("REMAN_DESKTOP_SELF_TEST").is_some()
+}
+
+fn self_test_report(app: &AppHandle, ok: bool, message: &str, runtime: Option<&RuntimeInfo>) {
+	let path = data_directory().join("desktop-self-test.json");
+	let payload = serde_json::json!({
+		"ok": ok,
+		"message": message,
+		"port": runtime.map(|runtime| runtime.port),
+		"pid": runtime.map(|runtime| runtime.pid),
+	});
+	if let Some(parent) = path.parent() {
+		let _ = fs::create_dir_all(parent);
+	}
+	let _ = fs::write(&path, payload.to_string());
+	stop_runtime(app);
+	app.exit(if ok { 0 } else { 1 });
+}
+
+fn open_runtime(app: &AppHandle, runtime: RuntimeInfo, started: Instant) {
+	let url = format!("http://127.0.0.1:{}/#token={}", runtime.port, runtime.token);
+	match Url::parse(&url) {
+		Ok(url) => {
+			let Some(window) = wait_for_window(app) else {
+				report_error(app, "找不到主窗口");
+				return;
+			};
+			if let Err(error) = window.navigate(url) {
+				report_error(app, &format!("打开 Reman 页面失败：{error}"));
+				return;
+			}
+			log_startup(&format!("navigate requested {}ms", started.elapsed().as_millis()));
+		}
+		Err(error) => report_error(app, &format!("运行时地址有误：{error}")),
+	}
+}
+
+/// 运行时可能比窗口先准备好；等窗口创建出来再导航。
+fn wait_for_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+	for _ in 0..100 {
+		if let Some(window) = app.get_webview_window("main") {
+			return Some(window);
+		}
+		thread::sleep(Duration::from_millis(10));
+	}
+	None
+}
+
+fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
+	if app.state::<RuntimeState>().stopping.load(Ordering::SeqCst) {
+		return Err("应用正在退出".to_string());
+	}
+	let runtime_dir = runtime_directory(app)?;
+	let node = runtime_dir.join("node.exe");
+	let bundled = runtime_dir.join("src").join("main.bundle.mjs");
+	let main = if bundled.exists() { bundled } else { runtime_dir.join("src").join("main.ts") };
+	if !node.exists() {
+		return Err(format!("找不到内置 Node：{}", node.display()));
+	}
+	if !main.exists() {
+		return Err(format!("找不到运行时入口：{}", main.display()));
+	}
+
+	let data_dir = data_directory();
+	fs::create_dir_all(&data_dir).map_err(|error| format!("创建数据目录失败：{error}"))?;
+	let log_path = log_path();
+	if let Some(parent) = log_path.parent() {
+		fs::create_dir_all(parent).map_err(|error| format!("创建日志目录失败：{error}"))?;
+	}
+	let log = OpenOptions::new()
+		.create(true)
+		.append(true)
+		.open(&log_path)
+		.map_err(|error| format!("打开桌面日志失败：{error}"))?;
+	let log_err = log
+		.try_clone()
+		.map_err(|error| format!("打开桌面日志失败：{error}"))?;
+
+	let compile_cache = data_dir.join("node-compile-cache");
+	let _ = fs::create_dir_all(&compile_cache);
+	let mut command = Command::new(&node);
+	command
+		.env("REMAN_RUNTIME_ROOT", &runtime_dir)
+		.env("NODE_COMPILE_CACHE", &compile_cache)
+		.arg("--disable-warning=ExperimentalWarning")
+		.arg(&main)
+		.arg("--data-dir")
+		.arg(&data_dir)
+		.arg("--port")
+		.arg(port.to_string())
+		.current_dir(&runtime_dir)
+		.stdout(Stdio::from(log))
+		.stderr(Stdio::from(log_err));
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		command.creation_flags(0x0800_0000);
+	}
+
+	let state = app.state::<RuntimeState>();
+	let mut slot = state.child.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
+	if let Some(mut old) = slot.take() {
+		let _ = old.kill();
+		let _ = old.wait();
+	}
+	#[cfg(windows)]
+	if let Ok(mut job_slot) = state.job.lock() {
+		if let Some(job) = job_slot.take() {
+			job.terminate();
+		}
+	}
+	#[cfg(windows)]
+	let job = Job::new();
+	let mut child = command
+		.spawn()
+		.map_err(|error| format!("启动运行时失败：{error}（日志：{}）", log_path.display()))?;
+	let pid = child.id();
+	if state.stopping.load(Ordering::SeqCst) {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Err("应用正在退出".to_string());
+	}
+	*slot = Some(child);
+	#[cfg(windows)]
+	let job = job.filter(|job| job.assign(pid));
+	#[cfg(windows)]
+	{
+		let mut job_slot = state.job.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
+		*job_slot = job;
+	}
+	drop(slot);
+
+	wait_for_runtime(app, pid, &data_dir, &log_path)
+}
+
+fn wait_for_runtime(
+	app: &AppHandle,
+	pid: u32,
+	data_dir: &Path,
+	log_path: &Path,
+) -> Result<RuntimeInfo, String> {
+	let connection = data_dir.join("runtime.json");
+	let deadline = Instant::now() + Duration::from_secs(30);
+	loop {
+		if let Ok(text) = fs::read_to_string(&connection) {
+			if let Ok(info) = serde_json::from_str::<RuntimeInfo>(&text) {
+				if info.pid == pid {
+					return Ok(info);
+				}
+			}
+		}
+		let exited = {
+			let state = app.state::<RuntimeState>();
+			let mut slot = state.child.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
+			slot.as_mut().and_then(|child| child.try_wait().ok().flatten())
+		};
+		if let Some(status) = exited {
+			return Err(format!(
+				"运行时启动后立即退出（{}），请查看日志：{}",
+				status,
+				log_path.display()
+			));
+		}
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"运行时 30 秒内没有启动完成，请查看日志：{}",
+				log_path.display()
+			));
+		}
+		thread::sleep(Duration::from_millis(25));
+	}
+}
+
+fn stop_runtime(app: &AppHandle) {
+	let state = app.state::<RuntimeState>();
+	if let Ok(mut slot) = state.child.lock() {
+		if let Some(mut child) = slot.take() {
+			let _ = child.kill();
+			let _ = child.wait();
+		}
+	};
+	#[cfg(windows)]
+	if let Ok(mut slot) = state.job.lock() {
+		if let Some(job) = slot.take() {
+			job.terminate();
+		}
+	};
+}
+
+fn report_error(app: &AppHandle, message: &str) {
+	eprintln!("{message}");
+	let Some(window) = wait_for_window(app) else { return };
+	let quoted = serde_json::to_string(message).unwrap_or_else(|_| "\"启动失败\"".to_string());
+	let _ = window.eval(format!(
+		"if (window.__remanError) window.__remanError({quoted}); else document.body.innerText = {quoted};"
+	));
+	let _ = window.show();
+	let _ = window.set_focus();
+}
+
+fn runtime_directory(app: &AppHandle) -> Result<PathBuf, String> {
+	if let Some(path) = env::var_os("REMAN_DESKTOP_RUNTIME_DIR") {
+		return Ok(PathBuf::from(path));
+	}
+	let resource = plain_path(
+		app.path()
+			.resource_dir()
+			.map_err(|error| format!("找不到安装资源目录：{error}"))?,
+	);
+	for candidate in [resource.join("runtime"), resource.join("resources").join("runtime")] {
+		if candidate.join("node.exe").exists() {
+			return Ok(candidate);
+		}
+	}
+	Err(format!("安装目录里找不到运行时：{}", resource.display()))
+}
+
+fn plain_path(path: PathBuf) -> PathBuf {
+	let text = path.to_string_lossy().into_owned();
+	if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+		return PathBuf::from(format!(r"\\{rest}"));
+	}
+	match text.strip_prefix(r"\\?\") {
+		Some(rest) => PathBuf::from(rest),
+		None => path,
+	}
+}
+
+fn data_directory() -> PathBuf {
+	if let Some(path) = env::var_os("REMAN_DESKTOP_DATA_DIR") {
+		return PathBuf::from(path);
+	}
+	if let Some(path) = env::var_os("LOCALAPPDATA") {
+		return PathBuf::from(path).join("Reman");
+	}
+	env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("Reman")
+}
+
+fn log_path() -> PathBuf {
+	data_directory().join("logs").join("desktop.log")
+}
+
+fn log_startup(message: &str) {
+	let path = log_path();
+	if let Some(parent) = path.parent() {
+		let _ = fs::create_dir_all(parent);
+	}
+	if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+		let _ = writeln!(file, "[desktop] {message}");
+	}
+}
+
+fn open_logs() {
+	let path = data_directory().join("logs");
+	let _ = fs::create_dir_all(&path);
+	let _ = Command::new("explorer.exe").arg(path).spawn();
+}

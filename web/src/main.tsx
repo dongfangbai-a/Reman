@@ -3,6 +3,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';
 import { App } from './App.tsx';
+import { DesktopTitleBar } from './desktop/DesktopTitleBar.tsx';
 import './index.css';
 import { trackDevicePixel } from './lib/devicePixel.ts';
 import { ErrorBoundary } from './ui/ErrorBoundary.tsx';
@@ -21,7 +22,12 @@ createRoot(document.getElementById('root')!).render(
 		<QueryClientProvider client={queryClient}>
 			<BrowserRouter>
 				<ErrorBoundary>
-					<App />
+					<div className="flex h-full min-h-0 flex-col">
+						<DesktopTitleBar />
+						<div className="min-h-0 flex-1">
+							<App />
+						</div>
+					</div>
 				</ErrorBoundary>
 			</BrowserRouter>
 		</QueryClientProvider>
