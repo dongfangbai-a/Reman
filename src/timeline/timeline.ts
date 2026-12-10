@@ -1,6 +1,7 @@
 import { invalid } from '../common/errors.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
+import { promptText } from '../prompts/index.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
 import type { IPlanItem } from '../plans/plans.ts';
@@ -319,6 +320,89 @@ export class Timeline {
 
 	appendToolResult(memberId: string, requestId: number, result: IToolResult): void {
 		this.append(memberId, [{ kind: 'tool_result', requestId, payload: result }]);
+	}
+
+	/**
+	 * 一次模型请求里的每个工具调用都要有结果。正常执行时结果由工具自己写；运行被中止、内部出错，
+	 * 或者进程被强杀时，这里给还没有结果的调用补一条「无结果」，保证调用和结果一一对应。
+	 */
+	ensureToolResults(memberId: string, requestId: number): void {
+		const items = this.forRequest(memberId, requestId);
+		const calls = new Map<string, string>();
+		const results = new Map<string, number>();
+		for (const item of items) {
+			if (item.kind === 'model_output' && item.output.type === 'function_call') {
+				const callId = item.output['call_id'];
+				if (typeof callId === 'string') calls.set(callId, typeof item.output['name'] === 'string' ? item.output['name'] : 'unknown');
+			} else if (item.kind === 'tool_result') {
+				results.set(item.result.callId, (results.get(item.result.callId) ?? 0) + 1);
+			}
+		}
+		for (const [callId, name] of calls) {
+			if ((results.get(callId) ?? 0) === 0) {
+				this.appendToolResult(memberId, requestId, {
+					callId, name, output: promptText().toolNoResult, isError: true, stopped: 'during',
+				});
+			}
+		}
+	}
+
+	/** 启动或退出前：把没看过的工具调用里还没有结果的补上。 */
+	repairUnseenToolResults(): void {
+		// 按成员查没看过的部分，走 (member_id, item_id) 索引；不要在整个时间线上扫历史。
+		const states = this.db.all<{ member_id: string; seen_through_item_id: number }>(
+			'SELECT member_id, seen_through_item_id FROM member_states',
+		);
+		for (const state of states) {
+			const rows = this.db.all<{ request_id: number }>(`
+				SELECT DISTINCT request_id FROM timeline_items
+				WHERE member_id = ? AND item_id > ? AND kind = 'model_output'
+					AND context_state = 'visible' AND request_id IS NOT NULL
+					AND json_extract(payload_json, '$.type') = 'function_call'
+			`, state.member_id, state.seen_through_item_id);
+			for (const row of rows) this.ensureToolResults(state.member_id, row.request_id);
+		}
+	}
+
+	/**
+	 * 这一轮工具调用的结果是否已经一一对应。对应时把最后一条工具结果标成会唤醒，
+	 * 让重启后的调度器接着处理它；不对应时不标。重复、缺失、多出来的结果都不算完成。
+	 */
+	wakeToolRoundIfComplete(memberId: string, requestId: number): boolean {
+		const items = this.forRequest(memberId, requestId);
+		const calls = new Set<string>();
+		const results = new Map<string, number>();
+		let lastResultItemId: number | undefined;
+		for (const item of items) {
+			if (item.contextState !== 'visible') continue;
+			if (item.kind === 'model_output' && item.output.type === 'function_call') {
+				const callId = item.output['call_id'];
+				if (typeof callId === 'string') calls.add(callId);
+			} else if (item.kind === 'tool_result') {
+				results.set(item.result.callId, (results.get(item.result.callId) ?? 0) + 1);
+				lastResultItemId = item.itemId;
+			}
+		}
+		if (calls.size === 0 || lastResultItemId === undefined) return false;
+		for (const callId of calls) if (results.get(callId) !== 1) return false;
+		if (results.size !== calls.size) return false;
+		this.db.run('UPDATE timeline_items SET wakes = 1 WHERE item_id = ?', lastResultItemId);
+		return true;
+	}
+
+	/** 启动时：把没看过、结果已经收齐的工具轮次标成会唤醒。 */
+	wakeCompleteToolRounds(): void {
+		const states = this.db.all<{ member_id: string; seen_through_item_id: number }>(
+			'SELECT member_id, seen_through_item_id FROM member_states',
+		);
+		for (const state of states) {
+			const rows = this.db.all<{ request_id: number }>(`
+				SELECT DISTINCT request_id FROM timeline_items
+				WHERE member_id = ? AND item_id > ? AND kind = 'tool_result' AND wakes = 0
+					AND context_state = 'visible' AND request_id IS NOT NULL
+			`, state.member_id, state.seen_through_item_id);
+			for (const row of rows) this.wakeToolRoundIfComplete(state.member_id, row.request_id);
+		}
 	}
 
 	appendTaskResult(memberId: string, task: ITaskResult, wakes: boolean): void {
