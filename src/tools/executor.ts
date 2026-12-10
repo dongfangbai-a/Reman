@@ -15,8 +15,13 @@ export const BACKGROUND_AFTER_MS = 30 * 1000;
 /** 要早点转后台的调用（shell 的 background）等多久：一启动就报错的多在一两秒内结束，等一会儿能当场拿到结果；还在跑的也带上这几秒的输出。 */
 export const EARLY_BACKGROUND_AFTER_MS = 3 * 1000;
 
-const STOPPED_BEFORE: IToolCallResult = { output: '未执行：运行在执行前已停止', isError: true, stopped: 'before' };
-const STOPPED_DURING: IToolCallResult = { output: '执行中被中止：运行已停止，可能已执行了一部分', isError: true, stopped: 'during' };
+function notRunResult(): IToolCallResult {
+	return { output: promptText().stoppedBefore, isError: true, stopped: 'before' };
+}
+
+function interruptedResult(): IToolCallResult {
+	return { output: promptText().stoppedDuring, isError: true, stopped: 'during' };
+}
 
 /** 转后台时要知道是谁的、哪次运行、哪个调用：直接发起的调用有 itemId，脚本里的调用共用脚本那次的。 */
 export interface IBackgroundCall {
@@ -81,7 +86,7 @@ export class ToolExecutor {
 	}
 
 	async call(call: IToolCall): Promise<IToolCallResult> {
-		if (call.signal.aborted) return STOPPED_BEFORE;
+		if (call.signal.aborted) return notRunResult();
 		const parsed = this.tools.parse(call.name, call.rawArguments);
 		if (!parsed.ok) return parsed.result;
 		const target = this.target(parsed.tool, parsed.args);
@@ -97,7 +102,7 @@ export class ToolExecutor {
 		try {
 			authorized = await this.authorize(tool, context, args, undefined);
 		} catch (error) {
-			if (call.signal.aborted) return STOPPED_BEFORE;
+			if (call.signal.aborted) return notRunResult();
 			throw error;
 		}
 		if ('output' in authorized) return authorized;
@@ -105,12 +110,15 @@ export class ToolExecutor {
 		try {
 			result = await this.execute(call, tool, authorized, args);
 		} catch (error) {
-			if (call.signal.aborted) return STOPPED_DURING;
+			if (call.signal.aborted) return interruptedResult();
 			throw error;
 		}
+		// 工具自己已经把中止写成了结果，保留它和已有的输出。
+		if (call.signal.aborted && result.stopped) return result;
 		// 有的工具把中止写成自己的出错结果（如脚本里已经打印的日志），保留下来接在后面。
-		if (call.signal.aborted && result.isError && !result.stopped) {
-			return { ...STOPPED_DURING, output: `${STOPPED_DURING.output}\n\n${result.output}` };
+		if (call.signal.aborted && result.isError) {
+			const interrupted = interruptedResult();
+			return { ...interrupted, output: `${interrupted.output}\n\n${result.output}` };
 		}
 		return result;
 	}

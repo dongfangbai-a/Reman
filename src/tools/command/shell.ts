@@ -8,7 +8,7 @@ import type { ISandboxCommand, Sandbox } from '../../sandbox/sandbox.ts';
 import { NO_PAGER, type IShell, type ShellLocator } from '../../shells/shells.ts';
 import { BACKGROUND_AFTER_MS, EARLY_BACKGROUND_AFTER_MS } from '../executor.ts';
 import type { DataProtection } from '../protection.ts';
-import type { ITool, IToolContext } from '../tools.ts';
+import type { ITool, IToolContext, IToolText } from '../tools.ts';
 import { checkCommand, commandLanguage } from './commandApproval.ts';
 import type { CommandParser } from './commandParser.ts';
 import { LOGIN_VARIABLE, LoginShells } from './loginShell.ts';
@@ -29,8 +29,10 @@ interface ICommandResult {
 	/** 被信号终止时的信号名。 */
 	readonly signal: string | null;
 	readonly timedOut: boolean;
-	/** 被中止时是中止的原因（「运行已停止」「已取消」「运行时退出」），写进结果的最后一行。 */
-	readonly cancelled?: string;
+	/** 运行中止或任务取消时是 true；这时代码已经停了。 */
+	readonly cancelled?: true;
+	/** 被中止时命令还没有真正启动。 */
+	readonly notStarted?: true;
 	/** 在沙箱里失败、看起来是被沙箱挡住时的提示。 */
 	readonly hint?: string;
 }
@@ -187,12 +189,15 @@ function requireCommand(args: Record<string, unknown>): string {
 }
 
 /** 直接调用时的文字：输出，下一行写怎么结束的，有提示时再写提示。 */
-export function formatCommand(result: ICommandResult): string {
+export function formatCommand(result: ICommandResult): IToolText {
 	const t = promptText().tools.shell;
-	const status = result.cancelled ? t.cancelledTerminated(result.cancelled)
-		: result.timedOut ? t.timedOut
-			: result.exitCode !== null ? t.exitCode(result.exitCode) : t.signalTerminated(String(result.signal));
-	return `${result.output || t.noOutput}\n\n[${status}]${result.hint ? `\n${result.hint}` : ''}`;
+	if (result.cancelled) {
+		if (result.notStarted) return { text: promptText().stoppedBefore, images: [], isError: true, stopped: 'before' };
+		return { text: `${result.output || t.noOutput}\n\n${t.commandInterrupted}`, images: [], isError: true, stopped: 'during' };
+	}
+	const status = result.timedOut ? t.timedOut
+		: result.exitCode !== null ? t.exitCode(result.exitCode) : t.signalTerminated(String(result.signal));
+	return { text: `${result.output || t.noOutput}\n\n[${status}]${result.hint ? `\n${result.hint}` : ''}`, images: [] };
 }
 
 /**
@@ -206,8 +211,8 @@ export async function runCommand(
 	const env: NodeJS.ProcessEnv = { ...process.env, ...NONINTERACTIVE, CHERE_INVOKING: '1' };
 	const login = shell.kind === 'bash' && logins ? await logins.changes(shell.executable, env) : undefined;
 	if (login) env[LOGIN_VARIABLE] = login;
-	// 第一条命令要先登录记下环境，这时被取消的和执行中被取消的一样。
-	if (signal.aborted) return { output: '', exitCode: null, signal: null, timedOut: false, cancelled: cancelledReason(signal) };
+	// 第一条命令要先登录记下环境；这时已经被取消的，命令还没启动。
+	if (signal.aborted) return { output: '', exitCode: null, signal: null, timedOut: false, cancelled: true, notStarted: true };
 	return withoutViolations(await collect(onOutput => startLocal(shell, shellArguments(shell, command, login), cwd, env, onOutput), timeoutMs, signal, liveOutput));
 }
 
@@ -221,7 +226,7 @@ interface IRunning {
 async function collect(
 	start: (onOutput: (text: string) => void) => IRunning, timeoutMs: number, signal: AbortSignal, liveOutput?: IToolContext['liveOutput'],
 ): Promise<ICommandResult & { readonly violations: readonly string[] }> {
-	signal.throwIfAborted();
+	if (signal.aborted) return { output: '', exitCode: null, signal: null, timedOut: false, cancelled: true, notStarted: true, violations: [] };
 	const output = new OutputCollector();
 	const live = liveOutput?.(() => output.text());
 	let running: IRunning;
@@ -251,7 +256,7 @@ async function collect(
 			exitCode: stopped ? null : exit.exitCode,
 			signal: stopped ? null : exit.signal,
 			timedOut: stopped === 'timeout',
-			...stopped === 'cancelled' && { cancelled: cancelledReason(signal) },
+			...stopped === 'cancelled' && { cancelled: true as const },
 			violations: exit.violations ?? [],
 		};
 	} finally {
@@ -259,11 +264,6 @@ async function collect(
 		signal.removeEventListener('abort', onAbort);
 		live?.close();
 	}
-}
-
-/** 被中止的原因（「运行已停止」「已取消」「运行时退出」）。 */
-function cancelledReason(signal: AbortSignal): string {
-	return signal.reason instanceof Error && signal.reason.message ? signal.reason.message : promptText().tools.shell.cancelDefault;
 }
 
 function withoutViolations({ violations: _, ...result }: ICommandResult & { readonly violations: readonly string[] }): ICommandResult {

@@ -81,6 +81,10 @@ export interface IPromptText {
 	omission(rangeText: string, count: number): string;
 	/** 工具调用没有结果（运行中途停止）时回给模型的说明。 */
 	toolNoResult: string;
+	/** 运行停止时工具还没有开始执行。 */
+	stoppedBefore: string;
+	/** 运行停止时工具已经执行到一半。 */
+	stoppedDuring: string;
 	/** 别的模型产生的步骤，没有可带回的思考。 */
 	foreignReasoning: string;
 	/** 运行环境：操作系统、shell、工作目录、自己建的终端。 */
@@ -281,13 +285,12 @@ export interface IPromptText {
 			errorSandboxExec(message: string): string;
 			errorCommand: string;
 			noOutput: string;
-			cancelledTerminated(reason: string): string;
+			commandInterrupted: string;
 			timedOut: string;
 			exitCode(code: number): string;
 			signalTerminated(signal: string): string;
 			violationLine(list: string): string;
 			violationSeparator: string;
-			cancelDefault: string;
 		};
 		terminal: {
 			description(afterText: string): string;

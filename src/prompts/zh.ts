@@ -81,7 +81,9 @@ ${timeAware ? `
 	/** 没放进上下文的内容的说明。 */
 	omission: (rangeText: string, count: number) => `由于内容过多，${rangeText}收到的内容中有 ${count} 条未放入上下文，原文仍保留。`,
 	/** 工具调用没有结果（运行中途停止）时回给模型的说明。 */
-	toolNoResult: '无结果：本次运行在该调用完成前已停止，无法确定是否已执行。',
+	toolNoResult: '工具结果缺失：无法确定是否已执行。',
+	stoppedBefore: '[未执行]',
+	stoppedDuring: '[已中断]\n工具可能已执行了一部分。',
 	/** 别的模型产生的步骤，没有可带回的思考。 */
 	foreignReasoning: '此步骤由其他模型完成，无可附带的思考内容。',
 
@@ -335,13 +337,12 @@ ${timeAware ? `
 			errorSandboxExec: (message: string) => `无法在沙箱中执行：${message}`,
 			errorCommand: 'command 必须是非空字符串',
 			noOutput: '（无输出）',
-			cancelledTerminated: (reason: string) => `${reason}，命令已终止`,
+			commandInterrupted: '[已中断]\n命令没有正常结束，输出可能不完整。',
 			timedOut: '超时，已终止',
 			exitCode: (code: number) => `退出码 ${code}`,
 			signalTerminated: (signal: string) => `被信号 ${signal} 终止`,
 			violationLine: (list: string) => `拦截记录：${list}`,
 			violationSeparator: '；',
-			cancelDefault: '已取消',
 		},
 
 		terminal: {
