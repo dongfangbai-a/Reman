@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
 	env,
 	fs::{self, OpenOptions},
@@ -16,9 +16,9 @@ use tauri::{
 	menu::{Menu, MenuItem},
 	tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 	webview::{PageLoadEvent, WebviewWindowBuilder},
-	AppHandle, Manager, RunEvent, Url, WebviewUrl,
+	AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl,
 };
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 #[cfg(windows)]
 mod job {
@@ -107,6 +107,42 @@ struct RuntimeState {
 	stopping: AtomicBool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateStatus {
+	phase: String,
+	version: Option<String>,
+	current_version: Option<String>,
+	notes: Option<String>,
+	date: Option<String>,
+	downloaded_bytes: u64,
+	total_bytes: Option<u64>,
+	file: Option<String>,
+	error: Option<String>,
+}
+
+impl Default for UpdateStatus {
+	fn default() -> Self {
+		Self {
+			phase: "idle".to_string(),
+			version: None,
+			current_version: None,
+			notes: None,
+			date: None,
+			downloaded_bytes: 0,
+			total_bytes: None,
+			file: None,
+			error: None,
+		}
+	}
+}
+
+#[derive(Default)]
+struct UpdateState {
+	status: Mutex<UpdateStatus>,
+	update: Mutex<Option<Update>>,
+}
+
 pub fn run() {
 	let started = Instant::now();
 	let mut builder = tauri::Builder::default()
@@ -116,6 +152,7 @@ pub fn run() {
 	builder = builder.setup(move |app| {
 		log_startup(&format!("setup {}ms", started.elapsed().as_millis()));
 		app.manage(RuntimeState::default());
+		app.manage(UpdateState::default());
 		// 先启动运行时，和下面的托盘、WebView2 窗口创建重叠；窗口创建好之前
 		// open_runtime 会等它出现，不会丢掉导航。
 		let app_handle = app.handle().clone();
@@ -129,6 +166,7 @@ pub fn run() {
 	});
 
 	builder
+		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update])
 		.build(tauri::generate_context!())
 		.expect("启动 Reman 桌面壳失败")
 		.run(|app, event| {
@@ -143,12 +181,182 @@ async fn check_update(app: AppHandle) {
 	if cfg!(debug_assertions) || self_test_enabled() {
 		return;
 	}
-	let Ok(updater) = app.updater() else { return };
-	match updater.check().await {
-		Ok(Some(update)) => log_startup(&format!("发现新版本 {}，等待用户确认更新", update.version)),
-		Ok(None) => log_startup("检查更新：已是最新版本"),
-		Err(error) => log_startup(&format!("检查更新失败：{error}")),
+	if let Err(error) = check_updates(&app).await {
+		log_startup(&format!("检查更新失败：{error}"));
 	}
+}
+
+fn set_update_status(app: &AppHandle, status: UpdateStatus) {
+	if let Ok(mut slot) = app.state::<UpdateState>().status.lock() {
+		*slot = status.clone();
+	}
+	let _ = app.emit("update-state", status);
+}
+
+#[tauri::command]
+fn get_update_state(state: State<'_, UpdateState>) -> UpdateStatus {
+	state.status.lock().map(|status| status.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateStatus, String> {
+	check_updates(&app).await
+}
+
+async fn check_updates(app: &AppHandle) -> Result<UpdateStatus, String> {
+	set_update_status(app, UpdateStatus {
+		phase: "checking".to_string(),
+		..UpdateStatus::default()
+	});
+	let updater = match app.updater() {
+		Ok(updater) => updater,
+		Err(error) => {
+			let message = format!("更新器不可用：{error}");
+			set_update_status(app, UpdateStatus {
+				phase: "error".to_string(),
+				error: Some(message.clone()),
+				..UpdateStatus::default()
+			});
+			return Err(message);
+		}
+	};
+	match updater.check().await {
+		Ok(Some(update)) => {
+			let status = UpdateStatus {
+				phase: "available".to_string(),
+				version: Some(update.version.clone()),
+				current_version: Some(update.current_version.clone()),
+				notes: update.body.clone(),
+				date: update.date.clone().map(|date| date.to_string()),
+				..UpdateStatus::default()
+			};
+			if let Ok(mut slot) = app.state::<UpdateState>().update.lock() {
+				*slot = Some(update);
+			}
+			set_update_status(app, status.clone());
+			log_startup(&format!("发现新版本 {}，等待用户确认更新", status.version.as_deref().unwrap_or("")));
+			Ok(status)
+		}
+		Ok(None) => {
+			let status = UpdateStatus {
+				phase: "up-to-date".to_string(),
+				..UpdateStatus::default()
+			};
+			if let Ok(mut slot) = app.state::<UpdateState>().update.lock() {
+				*slot = None;
+			}
+			set_update_status(app, status.clone());
+			log_startup("检查更新：已是最新版本");
+			Ok(status)
+		}
+		Err(error) => {
+			let message = format!("检查更新失败：{error}");
+			set_update_status(app, UpdateStatus {
+				phase: "error".to_string(),
+				error: Some(message.clone()),
+				..UpdateStatus::default()
+			});
+			Err(message)
+		}
+	}
+}
+
+#[tauri::command]
+async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
+	let update = {
+		let state = app.state::<UpdateState>();
+		let slot = state.update.lock().map_err(|_| "更新状态锁已损坏".to_string())?;
+		slot.clone().ok_or_else(|| "还没有可下载的更新".to_string())?
+	};
+	let version = update.version.clone();
+	let current_version = update.current_version.clone();
+	let notes = update.body.clone();
+	let date = update.date.clone().map(|date| date.to_string());
+	let file = update_file_path(&version)?;
+	set_update_status(&app, UpdateStatus {
+		phase: "downloading".to_string(),
+		version: Some(version.clone()),
+		current_version: Some(current_version.clone()),
+		notes: notes.clone(),
+		date: date.clone(),
+		file: Some(file.display().to_string()),
+		..UpdateStatus::default()
+	});
+	let app_for_progress = app.clone();
+	let mut downloaded = 0u64;
+	let mut total = None;
+	let mut last_emit = Instant::now();
+	let bytes = update
+		.download(
+			|chunk, content_length| {
+				downloaded += chunk as u64;
+				total = content_length.or(total);
+				if last_emit.elapsed() >= Duration::from_millis(100) {
+					last_emit = Instant::now();
+					set_update_status(&app_for_progress, UpdateStatus {
+						phase: "downloading".to_string(),
+						version: Some(version.clone()),
+						current_version: Some(current_version.clone()),
+						notes: notes.clone(),
+						date: date.clone(),
+						downloaded_bytes: downloaded,
+						total_bytes: total,
+						file: Some(file.display().to_string()),
+						..UpdateStatus::default()
+					});
+				}
+			},
+			|| {},
+		)
+		.await
+		.map_err(|error| {
+			let message = format!("下载更新失败：{error}");
+			set_update_status(&app, UpdateStatus {
+				phase: "error".to_string(),
+				version: Some(version.clone()),
+				current_version: Some(current_version.clone()),
+				error: Some(message.clone()),
+				..UpdateStatus::default()
+			});
+			message
+		})?;
+	fs::write(&file, &bytes).map_err(|error| {
+		let message = format!("保存更新失败：{error}");
+		set_update_status(&app, UpdateStatus {
+			phase: "error".to_string(),
+			version: Some(version.clone()),
+			current_version: Some(current_version.clone()),
+			error: Some(message.clone()),
+			..UpdateStatus::default()
+		});
+		message
+	})?;
+	let status = UpdateStatus {
+		phase: "downloaded".to_string(),
+		version: Some(version),
+		current_version: Some(current_version),
+		notes,
+		date,
+		downloaded_bytes: bytes.len() as u64,
+		total_bytes: total.or(Some(bytes.len() as u64)),
+		file: Some(file.display().to_string()),
+		error: None,
+	};
+	set_update_status(&app, status.clone());
+	Ok(status)
+}
+
+fn update_file_path(version: &str) -> Result<PathBuf, String> {
+	let directory = data_directory().join("updates");
+	fs::create_dir_all(&directory).map_err(|error| format!("创建更新目录失败：{error}"))?;
+	let safe = version.chars().map(|character| {
+		if character.is_ascii_alphanumeric() || character == '.' || character == '-' || character == '_' {
+			character
+		} else {
+			'_'
+		}
+	}).collect::<String>();
+	Ok(directory.join(format!("Reman_{safe}_x64-setup.exe")))
 }
 
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
