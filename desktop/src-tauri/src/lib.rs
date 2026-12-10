@@ -99,6 +99,18 @@ struct RuntimeInfo {
 	token: String,
 }
 
+#[derive(Clone, Debug)]
+struct StartupFailure {
+	reason: &'static str,
+	detail: String,
+}
+
+impl StartupFailure {
+	fn new(reason: &'static str, detail: impl Into<String>) -> Self {
+		Self { reason, detail: detail.into() }
+	}
+}
+
 #[derive(Default)]
 struct RuntimeState {
 	child: Mutex<Option<Child>>,
@@ -166,7 +178,7 @@ pub fn run() {
 	});
 
 	builder
-		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update, install_downloaded_update])
+		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update, install_downloaded_update, open_log_directory, open_data_directory])
 		.build(tauri::generate_context!())
 		.expect("启动 Reman 桌面壳失败")
 		.run(|app, event| {
@@ -425,16 +437,14 @@ fn setup_window(app: &tauri::App) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 	let open = MenuItem::with_id(app, "open", "打开 Reman", true, None::<&str>)?;
-	let logs = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
-	let quit_item = MenuItem::with_id(app, "quit", "退出 Reman", true, None::<&str>)?;
-	let menu = Menu::with_items(app, &[&open, &logs, &quit_item])?;
+	let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+	let menu = Menu::with_items(app, &[&open, &quit_item])?;
 
 	let mut tray = TrayIconBuilder::with_id("reman-tray")
 		.menu(&menu)
 		.show_menu_on_left_click(false)
 		.on_menu_event(|app, event| match event.id().as_ref() {
 			"open" => reveal(app),
-			"logs" => open_logs(),
 			"quit" => quit(app),
 			_ => {}
 		})
@@ -488,10 +498,11 @@ fn launch_and_navigate(app: AppHandle, started: Instant) {
 			open_runtime(&app, runtime, started);
 		}
 		Err(error) => {
+			let failure = classify_startup_failure(error);
 			if self_test_enabled() {
-				self_test_report(&app, false, &error, None);
+				self_test_report(&app, false, &failure.detail, None);
 			} else {
-				report_error(&app, &error);
+				report_error(&app, &failure);
 			}
 		}
 	}
@@ -522,16 +533,16 @@ fn open_runtime(app: &AppHandle, runtime: RuntimeInfo, started: Instant) {
 	match Url::parse(&url) {
 		Ok(url) => {
 			let Some(window) = wait_for_window(app) else {
-				report_error(app, "找不到主窗口");
+				report_error(app, &StartupFailure::new("无法打开页面", "找不到主窗口"));
 				return;
 			};
 			if let Err(error) = window.navigate(url) {
-				report_error(app, &format!("打开 Reman 页面失败：{error}"));
+				report_error(app, &StartupFailure::new("无法打开页面", format!("打开 Reman 页面失败：{error}")));
 				return;
 			}
 			log_startup(&format!("navigate requested {}ms", started.elapsed().as_millis()));
 		}
-		Err(error) => report_error(app, &format!("运行时地址有误：{error}")),
+		Err(error) => report_error(app, &StartupFailure::new("无法打开页面", format!("运行时地址有误：{error}"))),
 	}
 }
 
@@ -613,7 +624,7 @@ fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
 	let job = Job::new();
 	let mut child = command
 		.spawn()
-		.map_err(|error| format!("启动运行时失败：{error}（日志：{}）", log_path.display()))?;
+		.map_err(|error| format!("启动运行时失败：{error}"))?;
 	let pid = child.id();
 	if state.stopping.load(Ordering::SeqCst) {
 		let _ = child.kill();
@@ -630,14 +641,13 @@ fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
 	}
 	drop(slot);
 
-	wait_for_runtime(app, pid, &data_dir, &log_path)
+	wait_for_runtime(app, pid, &data_dir)
 }
 
 fn wait_for_runtime(
 	app: &AppHandle,
 	pid: u32,
 	data_dir: &Path,
-	log_path: &Path,
 ) -> Result<RuntimeInfo, String> {
 	let connection = data_dir.join("runtime.json");
 	let deadline = Instant::now() + Duration::from_secs(30);
@@ -655,17 +665,10 @@ fn wait_for_runtime(
 			slot.as_mut().and_then(|child| child.try_wait().ok().flatten())
 		};
 		if let Some(status) = exited {
-			return Err(format!(
-				"运行时启动后立即退出（{}），请查看日志：{}",
-				status,
-				log_path.display()
-			));
+			return Err(format!("运行时启动后立即退出（{}）", status));
 		}
 		if Instant::now() >= deadline {
-			return Err(format!(
-				"运行时 30 秒内没有启动完成，请查看日志：{}",
-				log_path.display()
-			));
+			return Err("运行时 30 秒内没有启动完成".to_string());
 		}
 		thread::sleep(Duration::from_millis(25));
 	}
@@ -687,12 +690,36 @@ fn stop_runtime(app: &AppHandle) {
 	};
 }
 
-fn report_error(app: &AppHandle, message: &str) {
-	eprintln!("{message}");
+fn classify_startup_failure(detail: String) -> StartupFailure {
+	let reason = if detail.starts_with("运行时启动后立即退出") {
+		"上次 Reman 可能未完全退出"
+	} else if detail.starts_with("运行时 30 秒内没有启动完成") {
+		"初始化失败"
+	} else if detail.starts_with("找不到内置 Node")
+		|| detail.starts_with("找不到运行时入口")
+		|| detail.starts_with("找不到安装资源目录")
+		|| detail.starts_with("安装目录里找不到运行时")
+	{
+		"安装文件不完整，请重新安装。"
+	} else if detail.starts_with("创建数据目录失败") {
+		"数据目录不可用"
+	} else if detail.starts_with("创建日志目录失败") || detail.starts_with("打开桌面日志失败") {
+		"日志文件不可写"
+	} else {
+		"未知错误"
+	};
+	StartupFailure::new(reason, detail)
+}
+
+fn report_error(app: &AppHandle, failure: &StartupFailure) {
+	// 原始错误只进日志；页面上只显示可读的原因。
+	log_startup(&format!("启动失败：{}", failure.detail));
+	eprintln!("{}", failure.detail);
 	let Some(window) = wait_for_window(app) else { return };
-	let quoted = serde_json::to_string(message).unwrap_or_else(|_| "\"启动失败\"".to_string());
+	let reason = serde_json::to_string(failure.reason).unwrap_or_else(|_| "\"未知错误\"".to_string());
+	let log_path_json = serde_json::to_string(&log_path().display().to_string()).unwrap_or_else(|_| "\"\"".to_string());
 	let _ = window.eval(format!(
-		"if (window.__remanError) window.__remanError({quoted}); else document.body.innerText = {quoted};"
+		"if (window.__remanError) window.__remanError({reason}, {log_path_json}); else document.body.innerText = {reason};"
 	));
 	let _ = window.show();
 	let _ = window.set_focus();
@@ -752,6 +779,18 @@ fn log_startup(message: &str) {
 
 fn open_logs() {
 	let path = data_directory().join("logs");
+	let _ = fs::create_dir_all(&path);
+	let _ = Command::new("explorer.exe").arg(path).spawn();
+}
+
+#[tauri::command]
+fn open_log_directory() {
+	open_logs();
+}
+
+#[tauri::command]
+fn open_data_directory() {
+	let path = data_directory();
 	let _ = fs::create_dir_all(&path);
 	let _ = Command::new("explorer.exe").arg(path).spawn();
 }

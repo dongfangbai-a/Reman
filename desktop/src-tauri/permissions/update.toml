@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-update-commands"
+description = "允许运行时页面调用桌面壳的更新命令。"
+commands.allow = [
+	"get_update_state",
+	"check_for_updates",
+	"download_update",
+	"install_downloaded_update",
+]

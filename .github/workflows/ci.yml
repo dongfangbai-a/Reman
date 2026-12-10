@@ -23,6 +23,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: 版本号是否同步
+        run: npm run version:check
       - name: 运行时和网页端的依赖
         run: |
           npm ci

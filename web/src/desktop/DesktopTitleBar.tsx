@@ -1,5 +1,6 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Minus, Square, X } from 'lucide-react';
+import { DesktopUpdateControls } from './DesktopUpdateControls.tsx';
 
 /** Tauri 会在所有 webview 里注入 isTauri；浏览器里打开时没有这个标题栏。 */
 export function isDesktop(): boolean {
@@ -23,7 +24,8 @@ export function DesktopTitleBar() {
 		>
 			<img src="/favicon.ico" alt="" className="mr-2 size-4" draggable={false} />
 			<span className="font-medium text-fg">Reman</span>
-			<div className="ml-auto flex h-full items-stretch">
+			<div className="flex h-full min-w-0 flex-1 items-stretch">
+				<DesktopUpdateControls />
 				<button
 					type="button"
 					className="flex w-11 items-center justify-center hover:bg-hover hover:text-fg"

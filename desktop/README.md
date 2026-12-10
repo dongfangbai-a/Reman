@@ -24,7 +24,19 @@ npm --prefix desktop run stage
 
 ```bash
 cd desktop
+node ../scripts/sync-version.mjs
 npx tauri build --no-bundle
+```
+
+## 版本号
+
+根目录 `version.json` 的 `version` 是产品版本唯一来源，决定安装包、更新器和「关于」显示的版本。发新版本时只改这一处；`desktop:dev` 和 `desktop:build` 会先把它写入 `desktop/src-tauri/tauri.conf.json`。
+
+`web/`、`desktop/` 的 package 版本和 `Cargo.toml` 的版本是各自模块的版本，和产品版本无关，只有该模块自己需要时才升。
+
+```bash
+npm run version:sync   # 把 version.json 写入 tauri.conf.json
+npm run version:check  # 只检查；CI 使用
 ```
 
 生成 NSIS 安装包：
@@ -42,7 +54,7 @@ npx tauri build
 
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
-- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、打开日志目录和退出。要重启运行时，退出 Reman 后重新打开。
+- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口和退出，日志目录和数据目录在帮助菜单里。要重启运行时，退出后重新打开。
 - 运行时由桌面壳启动，使用系统分配的空闲端口。实际端口和 token 从数据目录的 `runtime.json` 读取。
 - 日志在数据目录的 `logs/desktop.log`。
 
@@ -62,9 +74,13 @@ https://github.com/dongfangbai-a/Reman/releases/latest/download/latest.json
 安装包构建会生成 NSIS 安装器（同时作为更新包）和同名 `.sig`；发布时把安装器、`.sig` 和 `latest.json` 一起上传到 release。生成更新清单：
 
 ```bash
-npm --prefix desktop run latest-json -- --version 0.1.0 --notes "第一版"
+npm --prefix desktop run latest-json -- --notes "第一版"
 ```
+
+版本默认取根目录 `version.json`；只有要生成别的版本时才加 `--version`。
 
 把安装器、`.sig` 和 `desktop/dist/latest.json` 一起上传到对应 tag 的 GitHub Release。`latest.json` 里的 `signature` 必须来自同一把更新私钥。
 
 第一版可以先发布未签名安装包；Windows Authenticode 代码签名和更新签名是两套机制，不要混淆。
+
+更新检查结果显示在窗口标题栏右侧，帮助菜单可以检查更新、查看更新说明和关于 Reman。下载完成后需要在确认窗口里点「立即重启并安装」；不会自动下载、安装或重启。

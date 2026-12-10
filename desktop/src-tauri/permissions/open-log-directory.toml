@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-open-log-directory"
+description = "允许运行时页面打开日志目录。"
+commands.allow = ["open_log_directory"]
