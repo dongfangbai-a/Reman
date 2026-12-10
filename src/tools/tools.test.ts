@@ -555,7 +555,11 @@ test('终端的等待超过转后台的时间转为后台任务：返回里有�
 	assert.equal(result!.output.split('\n')[0], `[终端 ${terminal!.terminalId}，运行中，输出已停止 2 秒]`);
 	// 转后台时给过的输出，结束时不再给一遍。
 	const all = `${notice}\n${result!.output}`;
-	assert.deepEqual([all.split('a2').length - 1, all.split('b4').length - 1, result!.output.includes('b4')], [1, 1, true]);
+	// CI 的提示符里可能带 git 提交号，按子串数会把恰好含 b4 的提交号也算进去；按整行比。
+	const lines = all.split('\n').map(line => line.trim());
+	const count = (text: string) => lines.filter(line => line === text).length;
+	const resultLines = result!.output.split('\n').map(line => line.trim());
+	assert.deepEqual([count('a2'), count('b4'), resultLines.includes('b4')], [1, 1, true]);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(item => item.status), ['completed']);
 	// 被唤醒后又请求了一次模型。
 	assert.equal(model.requests.length, 3);
