@@ -51,15 +51,22 @@ jobs:
             web/package-lock.json
             desktop/package-lock.json
 
+      # 仓库的 Actions 策略只允许 GitHub 自带的 action，Rust 和 Cargo 缓存都用 runner 自带工具。
       - name: Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
 
-      - name: 缓存 Rust 构建
-        uses: Swatinem/rust-cache@v2
+      - name: 缓存 Cargo 依赖
+        uses: actions/cache@v4
         with:
-          workspaces: desktop/src-tauri -> target
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: 检查版本与 tag
         run: |
