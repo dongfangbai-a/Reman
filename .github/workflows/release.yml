@@ -1,0 +1,134 @@
+name: Release
+
+# 发版和 PR 分开：合并到 main 不自动发版，只有推送 v* tag 或手动触发才构建安装包。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的发布标签，必须与 version.json 一致，例如 v0.1.2'
+        required: true
+        type: string
+      notes:
+        description: '更新说明；留空时使用 Reman <version>'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows x64 安装包
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_NOTES: ${{ inputs.notes }}
+    steps:
+      - name: 检出发布提交
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: 检查版本与 tag
+        run: |
+          VERSION=$(node -p "require('./version.json').version")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "tag $TAG 与 version.json 的版本 $VERSION 不一致" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 安装依赖
+        run: |
+          npm ci
+          npm --prefix web ci
+          npm --prefix desktop ci
+
+      - name: 构建安装包
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ] || [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+            echo "缺少更新签名 secrets：TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD" >&2
+            exit 1
+          fi
+          npm run web:build
+          npm --prefix desktop run build
+
+      - name: 生成更新清单
+        run: |
+          NOTES="${RELEASE_NOTES:-Reman $VERSION}"
+          npm --prefix desktop run latest-json -- --notes "$NOTES"
+
+      - name: 校验产物
+        run: |
+          EXE="desktop/src-tauri/target/release/bundle/nsis/Reman_${VERSION}_x64-setup.exe"
+          SIG="${EXE}.sig"
+          test -f "$EXE"
+          test -f "$SIG"
+          test -f desktop/dist/latest.json
+          echo "EXE=$EXE" >> "$GITHUB_ENV"
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync("desktop/dist/latest.json", "utf8"));
+            const signature = fs.readFileSync(process.env.SIG, "utf8").trim();
+            const platform = manifest.platforms["windows-x86_64"];
+            if (manifest.version !== process.env.VERSION) throw new Error("latest.json 版本不一致");
+            if (platform.signature !== signature) throw new Error("latest.json 签名与 .sig 不一致");
+            if (!platform.url.endsWith(`/Reman_${process.env.VERSION}_x64-setup.exe`)) throw new Error("latest.json 下载地址不正确");
+          '
+
+      - name: 上传临时构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: reman-${{ env.VERSION }}-windows-x64
+          path: |
+            ${{ env.EXE }}
+            ${{ env.SIG }}
+            desktop/dist/latest.json
+          if-no-files-found: error
+
+      - name: 发布 GitHub Release
+        run: |
+          NOTES="${RELEASE_NOTES:-Reman $VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$EXE" "$SIG" desktop/dist/latest.json --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --title "Reman $VERSION" --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$EXE" "$SIG" desktop/dist/latest.json \
+              --title "Reman $VERSION" --notes "$NOTES" --verify-tag --repo "$GITHUB_REPOSITORY"
+          fi

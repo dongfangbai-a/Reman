@@ -1073,13 +1073,19 @@ test('shell 执行太久转为后台任务；取消任务会结束整个命令',
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 300 });
 	runtime.tools.setPolicy(ai.memberId, 'shell', 'allow');
-	const command = runtime.shells.current().kind === 'bash' ? 'sleep 30' : 'Start-Sleep 30';
+	const command = runtime.shells.current().kind === 'bash' ? 'echo started; sleep 30' : 'Write-Output started; Start-Sleep 30';
 	model.script = [[call('c1', 'shell', { command })]];
 	runtime.runs.start();
 	send('跑个慢命令');
 	await runtime.runs.idle();
 	const [task] = runtime.tasks.list(ai.memberId);
 	assert.equal(task?.status, 'running');
+	// 等命令真的启动（输出里有 started）再取消：否则可能停在登录 shell 还没起命令的时候，那是「未执行」。
+	const deadline = Date.now() + 5000;
+	while (!runtime.liveOutputs.read(task.runId, task.callId)?.output.includes('started')) {
+		assert.ok(Date.now() < deadline, '命令 5 秒内没有启动');
+		await new Promise(resolve => setTimeout(resolve, 10));
+	}
 
 	const started = Date.now();
 	runtime.tasks.cancel(task.taskId);

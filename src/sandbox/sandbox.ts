@@ -2,7 +2,6 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
 	SandboxManager, VENDORED_SRT_WIN_EXE, checkWindowsDependenciesAsync, getWindowsSandboxUserStatusAsync, installWindowsSandboxAsync, resolveSrtWin,
 	type SandboxRuntimeConfig,
@@ -12,16 +11,17 @@ import { readJsonFile } from '../common/json.ts';
 import type { IShell } from '../shells/shells.ts';
 import { contains } from '../tools/paths.ts';
 import { sensitivePaths } from '../tools/protection.ts';
+import { runtimePath } from '../runtimePaths.ts';
 import { ALLOW_ALL, parseNetwork, serializeNetwork } from './network.ts';
 import type { HostMessage, HostRequest } from './protocol.ts';
 import type { ISandboxNetwork, ISandboxStatus, SandboxState } from './sandboxState.ts';
 
 export type { ISandboxStatus, SandboxState } from './sandboxState.ts';
 
-const HOST_SCRIPT = fileURLToPath(new URL('./host.ts', import.meta.url));
-const UNINSTALL_SCRIPT = fileURLToPath(new URL('./uninstall.ts', import.meta.url));
+const HOST_SCRIPT = runtimePath('src', 'sandbox', 'host.ts');
+const UNINSTALL_SCRIPT = runtimePath('src', 'sandbox', 'uninstall.ts');
 /** Windows 上沙箱里用的 curl：Git Bash 自带的只用 Schannel，沙箱账户里访问不了 HTTPS。见 vendor/curl/README.md。 */
-export const WINDOWS_CURL_DIRECTORY = fileURLToPath(new URL('../../vendor/curl', import.meta.url));
+export const WINDOWS_CURL_DIRECTORY = runtimePath('vendor', 'curl');
 /**
  * Windows 上沙箱里的命令不登录，也不带用户的登录环境（会把用户的变量带进沙箱），只补语言：
  * 和 Git Bash 的 /etc/profile.d/lang.sh 一样，没设时取 locale -uU。没有它时命令按字节处理中文。

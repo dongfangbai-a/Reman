@@ -1,5 +1,4 @@
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
 import { Browsers } from './browsers/browsers.ts';
@@ -25,6 +24,7 @@ import { Describer } from './runs/describe.ts';
 import { Optimizer } from './runs/optimizer.ts';
 import { Plans } from './plans/plans.ts';
 import { Resources } from './resources/resources.ts';
+import { runtimePath } from './runtimePaths.ts';
 import { Sandbox } from './sandbox/sandbox.ts';
 import { Runs } from './runs/runs.ts';
 import { Reminders } from './reminders/reminders.ts';
@@ -63,9 +63,9 @@ import { TerminalSettings } from './terminals/settings.ts';
 import { systemNotice, Timeline } from './timeline/timeline.ts';
 
 /** 随运行时提供的内置技能。 */
-const BUILTIN_SKILLS_DIRECTORY = fileURLToPath(new URL('../skills', import.meta.url));
+const BUILTIN_SKILLS_DIRECTORY = runtimePath('skills');
 /** 随运行时提供的内置自定义工具。 */
-const BUILTIN_CUSTOM_TOOLS_DIRECTORY = fileURLToPath(new URL('../custom-tools', import.meta.url));
+const BUILTIN_CUSTOM_TOOLS_DIRECTORY = runtimePath('custom-tools');
 /** 审批多久没人处理就自动拒绝。 */
 const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 

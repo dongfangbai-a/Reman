@@ -1,0 +1,19 @@
+{
+  "identifier": "main-capability",
+  "description": "Reman 桌面壳主窗口",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-update-commands",
+    "allow-open-log-directory",
+    "allow-open-data-directory",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close"
+  ],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  }
+}

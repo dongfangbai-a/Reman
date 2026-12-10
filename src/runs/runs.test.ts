@@ -94,6 +94,23 @@ test('唤醒后发消息，运行中收到的消息在下一次请求带上，�
 	await runtime.close();
 });
 
+test('重启确认的屏障到期后自动恢复排队的新消息', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安', { directMessage: 'all' });
+	runtime.runs.start();
+	runtime.runs.beginRestartBarrier('test', 30);
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '稍后再说');
+	await new Promise(resolve => setTimeout(resolve, 10));
+	assert.equal(model.requests.length, 0);
+	const deadline = Date.now() + 1000;
+	while (model.requests.length === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+	assert.equal(model.requests.length, 1);
+	await runtime.runs.idle();
+	await runtime.close();
+});
+
 test('请求直接用判断要不要压缩时拼好的上下文：拼完以后、请求发出前到的消息不算这次看到过，留到下一次请求', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });

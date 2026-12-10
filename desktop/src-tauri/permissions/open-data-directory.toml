@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-open-data-directory"
+description = "允许运行时页面打开数据目录。"
+commands.allow = ["open_data_directory"]

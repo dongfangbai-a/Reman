@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { updateProgress, updateStatusLabel, type IDesktopUpdateStatus } from './update.ts';
+
+const status = (change: Partial<IDesktopUpdateStatus>): IDesktopUpdateStatus => ({
+	phase: 'idle', version: null, currentVersion: null, notes: null, date: null, downloadedBytes: 0, totalBytes: null, file: null, error: null, ...change,
+});
+
+test('更新状态在标题栏上的文字和下载进度', () => {
+	assert.equal(updateStatusLabel(undefined), undefined);
+	assert.equal(updateStatusLabel(status({})), undefined);
+	assert.equal(updateStatusLabel(status({ phase: 'checking' })), '正在检查更新');
+	assert.equal(updateStatusLabel(status({ phase: 'available', version: '0.2.0' })), '有新版本 0.2.0');
+	assert.equal(updateStatusLabel(status({ phase: 'downloading', downloadedBytes: 512, totalBytes: 2048 })), '下载 25%');
+	assert.equal(updateStatusLabel(status({ phase: 'downloading' })), '正在下载更新');
+	assert.equal(updateStatusLabel(status({ phase: 'downloaded' })), '待重启安装');
+	assert.equal(updateStatusLabel(status({ phase: 'up-to-date' })), '已是最新');
+	assert.equal(updateStatusLabel(status({ phase: 'error' })), '更新失败');
+});
+
+test('更新下载进度只按总大小算，超过范围时夹在 0 到 1', () => {
+	assert.equal(updateProgress(status({ downloadedBytes: 512, totalBytes: 2048 })), 0.25);
+	assert.equal(updateProgress(status({ downloadedBytes: 4096, totalBytes: 2048 })), 1);
+	assert.equal(updateProgress(status({ downloadedBytes: -1, totalBytes: 2048 })), 0);
+	assert.equal(updateProgress(status({ downloadedBytes: 512 })), undefined);
+	assert.equal(updateProgress(status({ downloadedBytes: 512, totalBytes: 0 })), undefined);
+});

@@ -1,7 +1,6 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fileURLToPath } from 'node:url';
 import { Client, SdkError, SdkErrorCode, StreamableHTTPClientTransport, type CallToolResult, type Tool } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { errorMessage, invalid, notFound } from '../common/errors.ts';
@@ -9,6 +8,7 @@ import { isRecord, readJsonFile } from '../common/json.ts';
 import { undecryptable, type Secrets } from '../common/secrets.ts';
 import { clipEnd } from '../common/text.ts';
 import type { Resources } from '../resources/resources.ts';
+import { runtimePath } from '../runtimePaths.ts';
 import { declareType } from '../tools/runToolScript.ts';
 import { NO_STRUCTURED_RETURNS, toolResultHandler } from '../tools/toolResult.ts';
 import type { IAutoPolicy, ITool, IToolGroup } from '../tools/tools.ts';
@@ -18,7 +18,7 @@ import {
 } from './config.ts';
 
 /** 连接时报给服务器的客户端名字和版本，和 package.json 一致。 */
-const CLIENT_INFO = { name: 'reman-runtime', version: (readJsonFile(fileURLToPath(new URL('../../package.json', import.meta.url))) as { version: string }).version };
+const CLIENT_INFO = { name: 'reman-runtime', version: (readJsonFile(runtimePath('package.json')) as { version: string }).version };
 const AUTO_POLICY: IAutoPolicy = { label: '只读操作免审批', description: '服务器标记为只读的工具直接执行，其他工具均须审批' };
 /** 连接（包括取工具列表）最多等多久。 */
 const CONNECT_TIMEOUT_MS = 60 * 1000;
@@ -532,5 +532,5 @@ function isChannel(client: Client): boolean {
 
 /** 内置事件来源的脚本。 */
 function builtinScript(builtin: BuiltinSource): string {
-	return fileURLToPath(new URL(`../sources/${builtin}.ts`, import.meta.url));
+	return runtimePath('src', 'sources', `${builtin}.ts`);
 }

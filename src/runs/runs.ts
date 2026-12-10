@@ -138,6 +138,8 @@ const MANUAL_MIN_RATIO = 0.6;
 const OPTIMIZE_COOLDOWN_MS = 7 * 60 * 1000;
 /** 推送正在做什么时，参数里的文字最多留这么长。 */
 const ACTIVITY_TEXT_LIMIT = 200;
+/** 更新重启确认的有效期：用户在这个时间内决定稍后或立即重启。 */
+const RESTART_BARRIER_MS = 5 * 60 * 1000;
 
 /**
  * 运行：成员被唤醒后，反复「请求模型 → 执行工具」，直到某一轮模型没有调用工具。
@@ -167,6 +169,8 @@ export class Runs {
 	private readonly backlogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
 	private started = false;
 	private unsubscribe: (() => void) | undefined;
+	/** 更新重启确认期间暂停开始新的运行；已经开始的运行和后台任务继续跑完。 */
+	private restartBarrier: { readonly snapshotId: string; readonly expiresAt: number; readonly timer: NodeJS.Timeout } | undefined;
 
 	constructor(
 		db: Database, events: EventHub, members: Members, timeline: Timeline, context: ContextBuilder, optimizer: Optimizer,
@@ -208,11 +212,59 @@ export class Runs {
 	/** 中止所有运行并等它们结束。 */
 	async shutdown(): Promise<void> {
 		this.started = false;
+		this.clearRestartBarrier();
 		this.unsubscribe?.();
 		for (const run of this.active.values()) this.abort(run, '运行时退出');
 		await this.idle();
 		// 正常退出前也补一次：不把缺结果留给下次启动。
 		this.timeline.repairUnseenToolResults();
+	}
+
+	/**
+	 * 更新重启确认开始：暂停开始新的运行，返回这次确认的有效期。
+	 * 已经开始的运行和后台任务不受影响；收到的消息照常入队。重复调用会作废上一次的确认。
+	 */
+	beginRestartBarrier(snapshotId: string, ttlMs = RESTART_BARRIER_MS): number {
+		this.clearRestartBarrier();
+		const expiresAt = Date.now() + ttlMs;
+		const timer = setTimeout(() => {
+			if (this.restartBarrier?.snapshotId !== snapshotId) return;
+			this.restartBarrier = undefined;
+			this.resumeAfterRestartBarrier();
+		}, ttlMs);
+		timer.unref();
+		this.restartBarrier = { snapshotId, expiresAt, timer };
+		return expiresAt;
+	}
+
+	/** 用户选了「稍后」，恢复被屏障暂停的运行。 */
+	cancelRestartBarrier(): void {
+		if (!this.restartBarrier) return;
+		this.clearRestartBarrier();
+		this.resumeAfterRestartBarrier();
+	}
+
+	/** 用户确认立即重启：这次快照还在有效期内时返回 true。 */
+	confirmRestartBarrier(snapshotId: string): boolean {
+		const barrier = this.restartBarrier;
+		if (!barrier || barrier.snapshotId !== snapshotId) return false;
+		if (barrier.expiresAt <= Date.now()) {
+			this.cancelRestartBarrier();
+			return false;
+		}
+		return true;
+	}
+
+	private clearRestartBarrier(): void {
+		if (!this.restartBarrier) return;
+		clearTimeout(this.restartBarrier.timer);
+		this.restartBarrier = undefined;
+	}
+
+	private resumeAfterRestartBarrier(): void {
+		for (const member of this.members.list()) {
+			if (member.type === 'ai' && !member.deleted && !member.paused) this.reminder(member.memberId);
+		}
 	}
 
 	/** 等到没有正在进行的运行（包括结束后接着开始的运行）。 */
@@ -398,7 +450,7 @@ export class Runs {
 
 	/** continueStopped：用户恢复、重试时，停在了工具结果上也开始运行，不需要新内容。 */
 	private reminder(memberId: string, continueStopped = false): void {
-		if (!this.started || this.active.has(memberId)) return;
+		if (!this.started || this.restartBarrier || this.active.has(memberId)) return;
 		const member = this.members.get(memberId);
 		if (!member || member.type !== 'ai' || member.deleted || member.paused) return;
 		if (!this.hasPendingWake(memberId) && !(continueStopped && this.stoppedOnToolResults(memberId))) return;
@@ -410,6 +462,7 @@ export class Runs {
 	 * 下次被唤醒时不用先等；失败的回复运行不自动重来；压缩运行结束后检查有没有要处理的唤醒。
 	 */
 	private launch(memberId: string, kind: RunKind, body: (runId: number, signal: AbortSignal) => Promise<void>): void {
+		if (this.restartBarrier) return;
 		const run: IActiveRun = { controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve() };
 		this.active.set(memberId, run);
 		run.done = this.execute(memberId, kind, run, body).then(status => {

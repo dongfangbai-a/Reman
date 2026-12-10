@@ -28,7 +28,7 @@ export type { IAttachment } from '../../../src/messages/attachments.ts';
 export type { ConversationTarget, IConversationSummary, IMessage } from '../../../src/messages/messages.ts';
 export type { IContextUsageInfo, IRun } from '../../../src/runs/runs.ts';
 export type { ContextCategory } from '../../../src/runs/optimizer.ts';
-export type { IMemberState, MemberStatus, TimelineEntry } from '../../../src/server/protocol.ts';
+export type { IMemberState, MemberStatus, IRestartMember, IRestartSnapshot, IRestartTask, IRestartTerminal, TimelineEntry } from '../../../src/server/protocol.ts';
 export type { IContentCounts } from '../../../src/timeline/counts.ts';
 export type { ContextState, IExternalEventItem, IGroupEvent, IModelOutputItem, IOptimization, IOptimizationRequestRecord, IPlanNote, ITaskResult, IToolResult } from '../../../src/timeline/timeline.ts';
 export type { IExternalOverview, IExternalRoute, IExternalSource } from '../../../src/external/external.ts';

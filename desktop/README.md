@@ -1,0 +1,104 @@
+# Reman Windows 桌面壳
+
+这是 Reman 的 Windows x64 桌面版外壳，基于 Tauri v2 和系统 WebView2。运行时随安装包一起发布；构建时会把运行时源码打成一个 `src/main.bundle.mjs` 入口，`node_modules` 里的原生和可选依赖仍外部加载，以减少启动时要加载的模块。
+
+## 目录
+
+- `src-tauri/`：Tauri/Rust 外壳，负责启动内置运行时、单实例、托盘和窗口。
+- `ui/`：壳自己的启动页，只在运行时页面加载完成前隐藏使用，正常启动不会显示。
+- `scripts/bundle-runtime.mjs`：把运行时源码打成一个入口，减少启动模块数量。
+- `scripts/stage-runtime.mjs`：把运行时源码、打包入口、`web/dist`、生产依赖和 `node.exe` 组装到 `src-tauri/runtime/`。
+- `src-tauri/runtime/`：组装结果，构建时作为资源打进安装包，不提交。
+
+## 开发构建
+
+需要 Windows x64、Node.js 24、Rust stable MSVC 工具链和 WebView2。
+
+```bash
+npm run web:build
+npm --prefix desktop install
+npm --prefix desktop run stage
+```
+
+只编译壳：
+
+```bash
+cd desktop
+node ../scripts/sync-version.mjs
+npx tauri build --no-bundle
+```
+
+## 版本号
+
+根目录 `version.json` 的 `version` 是产品版本唯一来源，决定安装包、更新器和「关于」显示的版本。发新版本时只改这一处；`desktop:dev` 和 `desktop:build` 会先把它写入 `desktop/src-tauri/tauri.conf.json`。
+
+`web/`、`desktop/` 的 package 版本和 `Cargo.toml` 的版本是各自模块的版本，和产品版本无关，只有该模块自己需要时才升。
+
+```bash
+npm run version:sync   # 把 version.json 写入 tauri.conf.json
+npm run version:check  # 只检查；CI 使用
+```
+
+本地调试构建（正式发布由 CI 完成，见下面「发布」）：
+
+```bash
+cd desktop
+$env:TAURI_SIGNING_PRIVATE_KEY = "C:\path\to\tauri-updater.key"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "密码"
+npx tauri build
+```
+
+更新包签名私钥不要提交到仓库，发布时由发布者保管。`tauri.conf.json` 里的 `plugins.updater.pubkey` 是公钥，可以公开。
+
+## 发布
+
+正式发布不在本地构建。`.github/workflows/release.yml` 在推送 `v*` tag 或手动触发时构建 Windows 安装包，生成签名和 `latest.json`，然后创建 GitHub Release。
+
+发布步骤：
+
+1. 确认根目录 `version.json` 的版本，例如 `0.1.2`
+2. 把对应代码合并到 `main`
+3. 在 `main` 的对应提交上打 tag，例如 `v0.1.2`
+4. 推送 tag；也可以手动触发 workflow，填入已存在的 tag
+
+CI 需要仓库的 Actions secrets：
+
+- `TAURI_SIGNING_PRIVATE_KEY`：更新签名私钥的完整内容
+- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码
+
+workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安装包、`.sig` 和 `latest.json`。平时合并 PR 不触发发布，也不需要更新签名私钥。
+
+## 安装和运行
+
+- 安装目录：`%LOCALAPPDATA%\Programs\Reman`
+- 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
+- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口和退出，日志目录和数据目录在帮助菜单里。要重启运行时，退出后重新打开。
+- 运行时由桌面壳启动，使用系统分配的空闲端口。实际端口和 token 从数据目录的 `runtime.json` 读取。
+- 日志在数据目录的 `logs/desktop.log`。
+
+开发时可以用环境变量隔离：
+
+- `REMAN_DESKTOP_DATA_DIR`：桌面壳使用的数据目录。
+- `REMAN_DESKTOP_RUNTIME_DIR`：运行时目录，默认是安装资源目录下的 `runtime/`。
+
+## 自动更新
+
+更新清单地址为 GitHub Release 的 `latest.json`：
+
+```text
+https://github.com/dongfangbai-a/Reman/releases/latest/download/latest.json
+```
+
+安装包构建会生成 NSIS 安装器（同时作为更新包）和同名 `.sig`；发布时把安装器、`.sig` 和 `latest.json` 一起上传到 release。生成更新清单：
+
+```bash
+npm --prefix desktop run latest-json -- --notes "第一版"
+```
+
+版本默认取根目录 `version.json`；只有要生成别的版本时才加 `--version`。
+
+把安装器、`.sig` 和 `desktop/dist/latest.json` 一起上传到对应 tag 的 GitHub Release。`latest.json` 里的 `signature` 必须来自同一把更新私钥。
+
+第一版可以先发布未签名安装包；Windows Authenticode 代码签名和更新签名是两套机制，不要混淆。
+
+更新检查结果显示在窗口标题栏右侧，帮助菜单可以检查更新、查看更新说明和关于 Reman。下载完成后需要在确认窗口里点「立即重启并安装」；不会自动下载、安装或重启。
