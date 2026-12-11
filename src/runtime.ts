@@ -222,6 +222,7 @@ export class Runtime {
 			options.skillsDirectory, BUILTIN_SKILLS_DIRECTORY,
 			{
 				members_directory: options.membersDirectory, event_routes_directory: eventRoutesDirectory, event_logs_directory: eventLogsDirectory,
+				mcp_path: options.mcpPath ?? (options.dataDirectory === undefined ? '' : join(options.dataDirectory, 'mcp.json')),
 				custom_tools_directory: customToolsDirectory ?? '', builtin_custom_tools_directory: builtinCustomToolsDirectory,
 			},
 			options.skillDefaultsPath, () => this.models.describeAvailable(), () => {

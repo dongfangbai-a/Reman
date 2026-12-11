@@ -19,7 +19,7 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 		'create-custom-tool/builtin/新建、修改或删除自定义工具。',
 		'manage-members/builtin/新建、修改或删除 AI 成员，查看现有成员和群聊。需要创建一批成员（例如组织一场游戏、组建一个团队）时使用。',
 		'office-documents/builtin/创建、读取和编辑 Word / Excel 文档，检查版式，并读取、编辑或处理 PDF。用户要求处理本地文档、生成交付物或检查文档时使用。',
-		'write-event-routes/builtin/新建、修改或删除外部事件的路由，决定飞书消息、GitHub 通知等外部事件投递给哪个 AI 成员或哪个群聊。用户要求安排外部事件的处理人，或询问某个事件为何未送达时使用。',
+		'write-event-routes/builtin/配置 MCP 服务器和事件来源，新建、修改或删除外部事件的路由，决定飞书消息、GitHub 通知等外部事件投递给哪个 AI 成员或哪个群聊。用户要求安装或配置 MCP、安排外部事件的处理人，或询问某个事件为何未送达时使用。',
 		'write-skill/data/自己改过的写技能规则',
 		'notes/data/记笔记的方法， 分两行写',
 	]);
@@ -41,7 +41,7 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	await runtime.close();
 });
 
-test('技能正文里的脚本路径和事件路由目录换成实际路径', async t => {
+test('技能正文里的脚本、事件路由和 MCP 配置路径换成实际路径', async t => {
 	const runtime = testRuntime(t);
 	const host = addAi(runtime, '沈安', { skills: ['write-event-routes'] });
 	const context = { memberId: host.memberId, workingDirectory: runtime.skills.directory, signal: new AbortController().signal };
@@ -49,6 +49,7 @@ test('技能正文里的脚本路径和事件路由目录换成实际路径', as
 	assert.match(text, /技能目录：.*write-event-routes/);
 	assert.ok(text.includes('scripts/test-event-route.mjs'));
 	assert.ok(text.includes(`--event-routes-dir "${runtime.external.routes.directory}"`));
-	assert.doesNotMatch(text, /\{\{skill_directory\}\}/);
+	assert.match(text, /MCP 配置文件：`.*mcp\.json`/);
+	assert.doesNotMatch(text, /\{\{(?:skill_directory|mcp_path)\}\}/);
 	await runtime.close();
 });

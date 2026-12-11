@@ -29,7 +29,7 @@ export function CreateFirstHuman() {
 		<div className="flex h-full items-center justify-center p-8">
 			<form onSubmit={event => void submit(event)} className="flex w-80 flex-col gap-3">
 				<div className="text-[17px] font-semibold">欢迎使用 Reman</div>
-				<div className="text-fg-2">请先填写你的名字，创建一个代表你本人的真人成员，并在对话中以该成员的身份收发消息。</div>
+				<div className="text-fg-2">创建一个代表你的真人成员</div>
 				<input
 					autoFocus
 					value={name}

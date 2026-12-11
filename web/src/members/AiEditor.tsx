@@ -19,7 +19,7 @@ import { MemberName } from '../ui/MemberName.tsx';
 import { AiTag } from '../ui/MemberNote.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { MAX_TERMINALS_PER_MEMBER } from '../../../src/terminals/limits.ts';
-import { EMPTY_FORM, RULE_LABELS, directoryValue, fromMember, sameForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
+import { EMPTY_FORM, RULE_LABELS, RULE_TITLES, directoryValue, fromMember, sameForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
 import { suggestMemberName } from './memberNames.ts';
 import { MemberPicker } from './MemberPicker.tsx';
 import { ModelSelects } from './ModelSelects.tsx';
@@ -495,11 +495,16 @@ function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note 
 		<div>
 			<div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={label}>
 				{(Object.keys(RULE_LABELS) as MemberRuleMode[]).map(item => (
-					<Choice key={item} checked={mode === item} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
+					<Choice key={item} checked={mode === item} title={RULE_TITLES[item]} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
 				))}
 			</div>
 			{(mode === 'allow' || mode === 'deny') && (
-				<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} /></div>
+				<>
+					<div className="mt-2 text-xs text-fg-3">
+						{mode === 'allow' ? '白名单：只允许选中的 AI 成员' : '黑名单：选中的 AI 成员不允许，其他成员允许'}
+					</div>
+					<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} /></div>
+				</>
 			)}
 			<div className="mt-1.5 text-xs text-fg-3">{note}</div>
 		</div>

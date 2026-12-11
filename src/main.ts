@@ -47,10 +47,13 @@ async function main(): Promise<void> {
 		cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
 		accessToken: token,
 	});
-	try {
-		runtime.seedBuiltinMembers();
-	} catch (error) {
-		console.error('创建内置成员失败：', error);
+	// 只在桌面客户端首次启动时创建内置成员；评测、脚本和直接 npm start 都不播种。
+	if (process.env['REMAN_DESKTOP'] === '1') {
+		try {
+			runtime.seedBuiltinMembers();
+		} catch (error) {
+			console.error('创建内置成员失败：', error);
+		}
 	}
 	const server = new RuntimeServer(runtime, token, WEB_DIRECTORY);
 	let port: number;

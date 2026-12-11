@@ -115,4 +115,10 @@ export const DELETE_DETAIL = '该成员创建的群聊将解散，定时将暂�
 export const PURGE_DETAIL = '时间线、运行记录、定时和浏览数据将被删除，且无法恢复。对话中的消息将保留。';
 
 /** 私聊、拉进群聊的规则。 */
-export const RULE_LABELS: Record<MemberRuleMode, string> = { none: '不允许', all: '全部允许', allow: '仅允许以下成员', deny: '允许以下成员之外的所有成员' };
+export const RULE_LABELS: Record<MemberRuleMode, string> = { none: '不允许', all: '全部允许', allow: '白名单', deny: '黑名单' };
+export const RULE_TITLES: Record<MemberRuleMode, string> = {
+	none: '不允许任何 AI 成员',
+	all: '允许所有 AI 成员',
+	allow: '白名单：只允许选中的 AI 成员',
+	deny: '黑名单：选中的 AI 成员不允许，其他成员允许',
+};
