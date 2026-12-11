@@ -592,6 +592,7 @@ fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
 	let mut command = Command::new(&node);
 	command
 		.env("REMAN_RUNTIME_ROOT", &runtime_dir)
+		.env("REMAN_DESKTOP", "1")
 		.env("NODE_COMPILE_CACHE", &compile_cache)
 		.arg("--disable-warning=ExperimentalWarning")
 		.arg(&main)

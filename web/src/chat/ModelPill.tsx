@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { ChevronDown } from 'lucide-react';
 import { useState } from 'react';
+import { useNavigate } from 'react-router';
 import { api } from '../api/client.ts';
 import { useModels } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
@@ -12,9 +13,10 @@ import { modelKey, REASONING_LABELS } from '../members/aiForm.ts';
 import { modelDisplay, ModelSelects } from '../members/ModelSelects.tsx';
 
 /** 私聊顶部的模型标签：写 AI 成员实际用的模型和思考强度，点开直接改，选了立刻保存。 */
-export function ModelPill({ member, onOpenSettings }: { member: IMember; onOpenSettings: () => void }) {
+export function ModelPill({ member }: { member: IMember }) {
 	const models = useModels();
 	const queryClient = useQueryClient();
+	const navigate = useNavigate();
 	const [open, setOpen] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string>();
@@ -73,10 +75,10 @@ export function ModelPill({ member, onOpenSettings }: { member: IMember; onOpenS
 							className="text-accent hover:underline"
 							onClick={() => {
 								setOpen(false);
-								onOpenSettings();
+								navigate('/settings/models');
 							}}
 						>
-							全部设置
+							模型设置
 						</button>
 					</div>
 				</Popover.Content>

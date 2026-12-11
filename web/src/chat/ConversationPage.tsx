@@ -126,7 +126,7 @@ function Conversation({ target }: { target: ConversationTarget }) {
 				<AiTag member={peer} />
 				<span className={clsx('truncate font-semibold', target.kind === 'direct' && 'shrink-0')}>{title}</span>
 				<MemberNote member={peer} className="text-[13px]" />
-				{aiPeer && !peer.deleted && <span className="flex min-w-0 @max-[30rem]:hidden"><ModelPill member={peer} onOpenSettings={openSettings} /></span>}
+				{aiPeer && !peer.deleted && <span className="flex min-w-0 @max-[30rem]:hidden"><ModelPill member={peer} /></span>}
 				{aiPeer && !peer.deleted && <DirectoryPill member={peer} onOpenSettings={openSettings} />}
 				{group.data && <span className="shrink-0 text-[13px] text-fg-3">{group.data.members.length} 人</span>}
 				{group.data && <GroupStatusSummary memberIds={group.data.members.map(membership => membership.memberId)} states={states.data} />}

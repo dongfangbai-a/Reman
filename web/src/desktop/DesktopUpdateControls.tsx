@@ -282,8 +282,8 @@ export function DesktopUpdateControls() {
 
 function UpdateIcon({ status }: { status: IDesktopUpdateStatus | undefined }) {
 	if (status?.phase === 'error') return <TriangleAlert size={13} className="shrink-0" aria-hidden />;
-	if (status?.phase === 'checking' || status?.phase === 'downloading') return <LoaderCircle size={13} className="shrink-0 animate-spin" aria-hidden />;
-	if (status?.phase === 'downloaded' || status?.phase === 'up-to-date') return <Check size={13} className="shrink-0" aria-hidden />;
+	if (status?.phase === 'downloading') return <LoaderCircle size={13} className="shrink-0 animate-spin" aria-hidden />;
+	if (status?.phase === 'downloaded') return <Check size={13} className="shrink-0" aria-hidden />;
 	return <Download size={13} className="shrink-0" aria-hidden />;
 }
 

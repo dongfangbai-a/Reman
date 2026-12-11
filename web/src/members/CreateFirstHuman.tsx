@@ -8,7 +8,7 @@ import { Button } from '../ui/Button.tsx';
 /** 还没有任何真人成员时，先创建一个，代表使用者自己。 */
 export function CreateFirstHuman() {
 	const queryClient = useQueryClient();
-	const [name, setName] = useState('');
+	const [name, setName] = useState('明月');
 	const [error, setError] = useState('');
 	const [busy, setBusy] = useState(false);
 
@@ -29,7 +29,7 @@ export function CreateFirstHuman() {
 		<div className="flex h-full items-center justify-center p-8">
 			<form onSubmit={event => void submit(event)} className="flex w-80 flex-col gap-3">
 				<div className="text-[17px] font-semibold">欢迎使用 Reman</div>
-				<div className="text-fg-2">请先填写你的名字，创建一个代表你本人的真人成员，并在对话中以该成员的身份收发消息。</div>
+				<div className="text-fg-2">创建一个代表你的真人成员</div>
 				<input
 					autoFocus
 					value={name}
@@ -38,6 +38,9 @@ export function CreateFirstHuman() {
 						setError('');
 					}}
 					placeholder="你的名字"
+					onFocus={event => {
+						if (event.currentTarget.value === '明月') event.currentTarget.select();
+					}}
 					className="h-9 rounded-md border border-line-strong bg-raised px-3 outline-none focus:border-accent"
 				/>
 				{error && <div className="text-[13px] text-danger">{error}</div>}
