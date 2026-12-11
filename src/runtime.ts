@@ -1,3 +1,4 @@
+import { rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
@@ -8,6 +9,7 @@ import { ExternalEvents } from './external/external.ts';
 import { Database } from './database/database.ts';
 import { Groups } from './groups/groups.ts';
 import { McpServers } from './mcp/servers.ts';
+import { BUILTIN_MEMBERS } from './members/builtinMembers.ts';
 import { MemberFolders } from './members/folders.ts';
 import { MemberPage } from './members/memberPage.ts';
 import { Members, type IMember } from './members/members.ts';
@@ -351,6 +353,38 @@ export class Runtime {
 		this.customTools.cleanTemporaryDirectories();
 	}
 
+	/**
+	 * 第一次启动时创建三个内置 AI 成员。只看 members 表的总行数：删除和彻底删除的成员也占着一行，
+	 * 所以用户之后删掉它们也不会再补。成员文件夹写到一半失败时，把这次新建的文件夹清理掉，下次启动可以重试。
+	 */
+	seedBuiltinMembers(): void {
+		const created: IMember[] = [];
+		try {
+			this.db.transaction(() => {
+				if (this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM members')!.count > 0) return;
+				const defaultSkills = this.skills.defaults();
+				const defaultTools = this.tools.defaultEnabledNames();
+				for (const spec of BUILTIN_MEMBERS) {
+					created.push(this.memberFolders.create(spec.name, {
+						definition: {
+							description: spec.description,
+							directMessage: spec.directMessage,
+							skills: unique([...defaultSkills, ...spec.extraSkills]),
+							tools: unique([...defaultTools, ...spec.extraTools]),
+						},
+						prompt: spec.prompt,
+					}));
+				}
+				// 把创建时的默认审批方式记成它们自己的，以后改新成员默认设置不会影响内置成员。
+				this.pinToolSettings(created.map(member => member.memberId));
+			});
+		} catch (error) {
+			for (const member of created) rmSync(join(this.memberFolders.directory, member.name), { recursive: true, force: true });
+			this.memberFolders.sync();
+			throw error;
+		}
+	}
+
 	/** 恢复已删除的 AI 成员：生成成员文件夹、还原群聊；定时继续，删除期间错过的补触发一次；有要处理的内容就开始运行。 */
 	restoreMember(memberId: string): IMember {
 		const member = this.memberFolders.restore(memberId);
@@ -436,4 +470,8 @@ export class Runtime {
 		await this.portableGit.shutdown();
 		this.db.close();
 	}
+}
+
+function unique<T>(values: readonly T[]): T[] {
+	return [...new Set(values)];
 }

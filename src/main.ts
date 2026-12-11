@@ -47,6 +47,11 @@ async function main(): Promise<void> {
 		cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
 		accessToken: token,
 	});
+	try {
+		runtime.seedBuiltinMembers();
+	} catch (error) {
+		console.error('创建内置成员失败：', error);
+	}
 	const server = new RuntimeServer(runtime, token, WEB_DIRECTORY);
 	let port: number;
 	try {
