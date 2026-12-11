@@ -8,7 +8,7 @@ import { Button } from '../ui/Button.tsx';
 /** 还没有任何真人成员时，先创建一个，代表使用者自己。 */
 export function CreateFirstHuman() {
 	const queryClient = useQueryClient();
-	const [name, setName] = useState('');
+	const [name, setName] = useState('明月');
 	const [error, setError] = useState('');
 	const [busy, setBusy] = useState(false);
 
@@ -38,6 +38,9 @@ export function CreateFirstHuman() {
 						setError('');
 					}}
 					placeholder="你的名字"
+					onFocus={event => {
+						if (event.currentTarget.value === '明月') event.currentTarget.select();
+					}}
 					className="h-9 rounded-md border border-line-strong bg-raised px-3 outline-none focus:border-accent"
 				/>
 				{error && <div className="text-[13px] text-danger">{error}</div>}

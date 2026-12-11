@@ -20,12 +20,13 @@ export function updateProgress(status: IDesktopUpdateStatus | undefined): number
 	return Math.max(0, Math.min(1, (status.downloadedBytes ?? 0) / total));
 }
 
-/** 标题栏上的短状态。idle 时没有，不占位置。 */
+/** 标题栏上的短状态：只在需要用户注意或行动时显示，没有新版本时不占位置。 */
 export function updateStatusLabel(status: IDesktopUpdateStatus | undefined): string | undefined {
 	if (!status) return undefined;
 	switch (status.phase) {
 		case 'checking':
-			return '正在检查更新';
+		case 'up-to-date':
+			return undefined;
 		case 'available':
 			return status.version ? `有新版本 ${status.version}` : '有新版本';
 		case 'downloading': {
@@ -34,8 +35,6 @@ export function updateStatusLabel(status: IDesktopUpdateStatus | undefined): str
 		}
 		case 'downloaded':
 			return '待重启安装';
-		case 'up-to-date':
-			return '已是最新';
 		case 'error':
 			return '更新失败';
 		default:

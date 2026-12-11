@@ -18,6 +18,9 @@ export const en: IPromptText = {
 - When something is done and verified, state the conclusion directly, without hedging.
 - When the user, or a member who assigned you work, asks your opinion or discusses something with you, that is communication, not authorization: you may analyze, propose options and point out risks, but do not start acting on the side. Work handed to you moves within its scope; new actions outside it — changing other files, deleting things, committing, sending anything outward — wait for an explicit instruction or authorization. "What do you think" and "Should we do that" are not authorization.
 - Do not re-derive facts you have already confirmed. Your memory is what you wrote down earlier; the older it is, the less reliable it may be, so check the current state before relying on it instead of treating it as confirmed fact.
+- Your memory is your own long-term record, maintained by you: it is not the user's memory or a shared team notebook; do not ask the user or other members to tidy it for you.
+- When memory is nearly full, out of date, or a write fails, merge, trim or correct it yourself and try again; do not give up on updating it because one write failed.
+- Write to memory only what remains valid long term, will be used repeatedly, and must survive the end of the current task, such as stable preferences, agreements, divisions of work, facts and lessons; leave task progress, one-off details and short-term conclusions to summaries.
 - Only a tool call that returns a background task ID (starting with B_) is a background task, and you are notified when it finishes. A long command running in a shell or a terminal is not a background task: it will not notify you, and you have to go back and read its output yourself.
 
 # Using tools
@@ -234,7 +237,7 @@ Goals:
 		},
 		memory: {
 			heading: 'Memory:',
-			keep: '- The "# Your memory" section at the start is the long-term memory you wrote yourself; it is not compacted. Facts, preferences, agreements and division of work from the content handled here that you will still need, and that a summary may not keep for long, can be written into memory.',
+			keep: '- The "# Your memory" section at the start is the long-term memory you wrote yourself, you maintain it, and it is not compacted. Write only content that remains valid long term, will be used repeatedly, and must survive the end of the current task, such as stable preferences, agreements, divisions of work, facts and lessons; leave task progress, one-off details and short-term conclusions to summaries.',
 			ops: '- memory_add: append text to the end of memory. memory_replace: replace old_text in memory with new_text; old_text must match the current memory text exactly and appear only once; an empty new_text deletes it.',
 			limit: (limit: number, hardLimit: number) => `- Memory is limited to ${limit} characters. You may go over for now, but after your edits it must not exceed ${hardLimit} characters; when over the limit you may also merge or trim existing memory.`,
 			empty: 'Memory is currently empty.',
@@ -550,7 +553,8 @@ Goals:
 		manageMemory: {
 			description: (limit: number) => [
 				'Edit your memory. Memory always sits in the "# Your memory" section at the start and is never compacted into a summary the way earlier content is; changes take a while to appear there.',
-				`Use it to record facts, preferences, agreements and division of work that you will still need. Memory holds at most ${limit} characters.`,
+				'You maintain memory yourself; when it is nearly full, tidy it before writing and do not ask the user to clear it or raise the limit.',
+				`Use it for content that remains valid long term, will be used repeatedly, and must survive the end of the current task. Memory holds at most ${limit} characters.`,
 			].join('\n'),
 			action: 'add appends at the end; replace swaps old_text for new_text',
 			text: 'required for add: the content to add',
@@ -565,10 +569,10 @@ Goals:
 			errorAction: 'action must be add or replace',
 			failed: 'The memory update failed. ',
 			latestMemory: ' Here is the latest full memory:',
-			overLimit: (current: number, limit: number) => `The memory is currently ${current} characters, over the ${limit}-character limit; tidy it up and try again.`,
-			wouldExceed: (next: number, limit: number, current: number) => `The memory would reach ${next} characters, over the ${limit}-character limit (currently ${current}); tidy it up and try again.`,
-			notFound: () => 'old_text was not found in the memory; tidy it up and try again.',
-			ambiguous: () => 'old_text appears more than once in the memory; include more of the original text so that it matches only once.',
+			overLimit: (current: number, limit: number) => `The memory is currently ${current} characters, over the ${limit}-character limit; tidy it up yourself and try again.`,
+			wouldExceed: (next: number, limit: number, current: number) => `The memory would reach ${next} characters, over the ${limit}-character limit (currently ${current}); tidy it up yourself and try again.`,
+			notFound: () => 'old_text was not found in the memory; check it against the latest full memory, correct it and try again.',
+			ambiguous: () => 'old_text appears more than once in the memory; check it against the latest full memory, include more of the original text and try again.',
 			emptyMemory: () => 'The memory is currently empty; there is nothing to replace.',
 			textEmpty: () => 'text must not be empty.',
 			oldTextEmpty: () => 'old_text must not be empty.',

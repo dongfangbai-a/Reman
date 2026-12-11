@@ -144,7 +144,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 						</>
 					)}
 				</span>
-				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} onOpenSettings={openSettings} /></span>}
+				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} /></span>}
 				{mode === 'center' && !member.deleted && <DirectoryPill member={member} onOpenSettings={openSettings} />}
 				<div className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}

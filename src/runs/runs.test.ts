@@ -653,7 +653,7 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 	assert.ok(taskOf(optimization!).includes('记忆的当前内容与开头「# 你的记忆」相同，共 7 字。'));
 	assert.equal((retry!.input.at(-1) as any).content[0].text, [
 		'上次的方案存在以下不符合要求之处，整份方案均未执行：',
-		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文，请重新整理。',
+		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文，请对照最新全文修正后重试。',
 		`- memory_add「${'长'.repeat(40)}……」：修改后记忆共 6018 字，超过 6000 字上限`,
 		'',
 		'请修正后重新输出完整的方案。',
