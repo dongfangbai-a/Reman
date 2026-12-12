@@ -27,7 +27,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 			<div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-pane px-3 py-1.5 text-xs">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5 text-fg-2">
 					<ScrollText size={14} className="shrink-0 text-fg-3" />
-					<span className="shrink-0 font-medium text-fg">上下文预览</span>
+					<span className="shrink-0 font-medium text-fg">上下文预览（预估）</span>
 					<span className="min-w-0 truncate">{memberName ? `· ${memberName}` : ''}</span>
 					{data && (
 						<>
@@ -62,7 +62,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 					<div className="space-y-3 p-4">
 						<ToolsSection tools={data.tools} tokens={data.toolsTokens} />
 						<ParamsSection params={data.params} />
-						<ItemsSection items={data.items} />
+						<ItemsSection items={data.items} snapshotKey={data.generatedAt} />
 					</div>
 				)}
 			</div>
@@ -70,7 +70,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 	);
 }
 
-function ItemsSection({ items }: { items: readonly IContextPreviewItem[] }) {
+function ItemsSection({ items, snapshotKey }: { items: readonly IContextPreviewItem[]; snapshotKey: number }) {
 	const callNames = new Map<string, string>();
 	return (
 		<section>
@@ -83,7 +83,7 @@ function ItemsSection({ items }: { items: readonly IContextPreviewItem[] }) {
 					const row = describeItem(item, callNames);
 					return (
 						<PreviewRow
-							key={index}
+							key={`${snapshotKey}-${index}`}
 							label={row.label}
 							trailing={`${formatTokens(item.tokens)} token`}
 							line={row.line}
@@ -164,7 +164,7 @@ interface IRowDescription {
 function describeItem(item: IContextPreviewItem, callNames: Map<string, string>): IRowDescription {
 	const record = item.value as Record<string, unknown>;
 	if (item.kind === 'call') callNames.set(String(record['call_id']), String(record['name']));
-	return { ...ROW_STYLE[item.kind], label: label(record, item.kind, callNames) };
+	return { ...(ROW_STYLE[item.kind] ?? ROW_STYLE.other), label: label(record, item.kind, callNames) };
 }
 
 function label(record: Record<string, unknown>, kind: ContextInputKind, callNames: ReadonlyMap<string, string>): string {
@@ -198,21 +198,24 @@ function textOf(record: Record<string, unknown>): string {
 	return oneLine(rawTextOf(record));
 }
 
-function rawTextOf(record: Record<string, unknown>): string {
+function rawTextOf(record: Record<string, unknown>, max = 1200): string {
 	const content = record['content'] ?? record['summary'];
-	if (typeof content === 'string') return content;
+	if (typeof content === 'string') return content.slice(0, max);
 	if (content === null || content === undefined) return '';
-	if (!Array.isArray(content)) return JSON.stringify(content) ?? '';
-	return content
-		.map(part => {
-			if (typeof part === 'string') return part;
-			const item = part as Record<string, unknown>;
-			if (typeof item['text'] === 'string') return item['text'];
-			if (item['type'] === 'input_image') return '[图片]';
-			return '';
-		})
-		.filter(Boolean)
-		.join('\n');
+	if (!Array.isArray(content)) return (JSON.stringify(content) ?? '').slice(0, max);
+	const parts: string[] = [];
+	let used = 0;
+	for (const part of content) {
+		const text = typeof part === 'string' ? part : part && typeof part === 'object' && typeof (part as Record<string, unknown>)['text'] === 'string'
+			? String((part as Record<string, unknown>)['text'])
+			: part && typeof part === 'object' && (part as Record<string, unknown>)['type'] === 'input_image' ? '[图片]' : '';
+		if (!text) continue;
+		const room = max - used;
+		if (room <= 0) break;
+		parts.push(text.length > room ? text.slice(0, room) : text);
+		used += Math.min(text.length, room);
+	}
+	return parts.join('\n');
 }
 
 /** 单行摘要；只处理开头一段，避免对整段长文本做正则，超过 300 字由 CSS 决定省略。 */

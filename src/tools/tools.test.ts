@@ -1607,7 +1607,7 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	leaveContext(runtime, ai.memberId);
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['看看这两个'] }));
-	assert.ok(output.includes(`看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`), output);
+	assert.ok(output.includes(`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`), output);
 	await runtime.close();
 });
 

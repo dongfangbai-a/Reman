@@ -1,8 +1,10 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { ChevronDown, Copy, FileText, GitBranch, LoaderCircle, Maximize2, Minimize2, Pencil, Plus, ScrollText, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type RefObject } from 'react';
 import { api } from '../api/client.ts';
+import { queryKeys } from '../api/keys.ts';
 import { useTasks } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import { useOutputtingTerminals, useTerminals } from '../api/system.ts';
@@ -46,6 +48,7 @@ export function Workbench() {
 	const names = usePreferences(state => state.terminalNames);
 	const maximized = usePreferences(state => state.workbenchMaximized);
 	const set = usePreferences(state => state.set);
+	const queryClient = useQueryClient();
 	const phone = useIsPhone();
 	const [creating, setCreating] = useState(false);
 	const [closing, setClosing] = useState<ITerminalInfo>();
@@ -60,7 +63,11 @@ export function Workbench() {
 			if (item.terminal.status === 'running') setClosing(item.terminal);
 			else void closeTerminal(item.terminal).catch(() => undefined);
 		} else if (item.kind === 'file') closeFile(item.path);
-		else if (item.kind === 'context') closeContext(item.memberId);
+		else if (item.kind === 'context') {
+			closeContext(item.memberId);
+			// 关掉再打开要重新取一次；切标签不经过这里，继续用内存里的快照。
+			queryClient.removeQueries({ queryKey: queryKeys.contextPreview(item.memberId) });
+		}
 		else if (item.kind === 'git') closeGit(item.root);
 		else closeTasks(item.memberId);
 	};

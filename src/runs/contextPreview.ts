@@ -13,6 +13,8 @@ export interface IContextPreviewItem {
 export interface IContextPreviewInput {
 	readonly value: object;
 	readonly kind: ContextInputKind;
+	/** 估算 token 用的原值。materialize 只影响展示，不影响估算，所以和 value 可能不同。 */
+	readonly estimateValue: object;
 }
 
 /**
@@ -38,7 +40,7 @@ export function describeContextPreview(
 ): IContextPreview {
 	const body = requestBody({ ...requestBase, input: input.map(item => item.value), tools });
 	const { input: _input, tools: _tools, ...params } = body;
-	const items = input.map((item): IContextPreviewItem => ({ value: redactImages(item.value), kind: item.kind, tokens: estimateItemTokens(item.value) }));
+	const items = input.map((item): IContextPreviewItem => ({ value: redactImages(item.value), kind: item.kind, tokens: estimateItemTokens(item.estimateValue) }));
 	const toolsTokens = estimateTokens(tools);
 	return {
 		memberId, memberName, generatedAt, items, tools, toolsTokens,

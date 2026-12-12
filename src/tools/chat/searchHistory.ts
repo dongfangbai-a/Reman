@@ -243,7 +243,7 @@ function renderItem(describer: Describer, item: TimelineItem, body: string): str
 	switch (item.kind) {
 		case 'model_output': return item.output.type === 'message' ? promptText().tools.searchHistory.modelMessage(body) : promptText().tools.searchHistory.modelToolCall(body);
 		case 'tool_result': return promptText().tools.searchHistory.toolResult(item.result.name, item.result.isError, body);
-		case 'user_input': return describer.userInput({ ...item.input, text: body });
+		case 'user_input': return `${promptText().userInputSource}\n${describer.userInput({ ...item.input, text: body })}`;
 		case 'external_event': return describer.externalEvent({ source: item.external.source, meta: {}, text: body });
 		case 'task_result': return describer.taskResult({ ...item.task, output: body });
 		default: throw new Error(promptText().tools.searchHistory.errorUnsearchable(item.kind));

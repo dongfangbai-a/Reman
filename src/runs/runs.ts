@@ -422,13 +422,28 @@ export class Runs {
 	 */
 	async contextPreview(memberId: string): Promise<IContextPreview> {
 		const member = this.members.requireAi(memberId);
-		const model = this.models.resolve(member.model);
+		// 预览只拼上下文，不请求模型：模型配置不可用时也照常返回；model 和 prompt_cache_key 仍按成员保留。
+		let model: IResolvedModel | undefined;
+		try {
+			model = this.models.resolve(member.model);
+		} catch {
+			model = undefined;
+		}
 		await this.snapshots.prepare(member);
 		const built = this.context.build(memberId);
 		const input = this.context.input(this.context.prefix(member), built);
 		const kinds = this.context.inputKinds(built);
-		const entries = input.map((value, index) => ({ value, kind: kinds[index] ?? 'other' }));
-		return describeContextPreview(memberId, member.name, Date.now(), this.requestBase(member, model), entries, this.snapshots.current(member).tools);
+		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
+		// 正常请求会按当前模型能不能看图处理图片。预览也走同一套 materialize，再把图片内容抹成占位。
+		const previewInput = model ? this.resources.materialize(input, model.entry.vision) : input;
+		// materialize 只影响页面上的展示；token 估算仍用原始上下文，和上下文用量同一口径。
+		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: input[index]! }));
+		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
+		const requestBase = model ? this.requestBase(member, model) : {
+			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: member.reasoningEffort,
+			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
+		};
+		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, this.snapshots.current(member).tools);
 	}
 
 	/** 上下文用量，以及现在能不能手动压缩。 */

@@ -10,6 +10,8 @@ import { estimateTokens } from './tokens.ts';
 
 type Script = (memberId: string, index: number, request: IModelRequest) => IModelOutputItem[] | IModelResponse;
 
+const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+
 /** 假的模型：按脚本返回输出，并记下每次请求。 */
 class FakeModel implements IModelClient {
 	readonly requests: (IModelRequest & { memberId: string })[] = [];
@@ -239,8 +241,12 @@ test('上下文预览：按正常请求前的逻辑拼好，不建请求、不�
 	runtime.runs.start();
 	model.script = () => [say('好')];
 	runtime.timeline.appendUserInput(host.memberId, { text: '你好' });
+	const timelineBefore = runtime.timeline.all(host.memberId);
+	const seenBefore = runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', host.memberId)?.seen_through_item_id;
 
 	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.deepEqual(runtime.timeline.all(host.memberId), timelineBefore);
+	assert.equal(runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', host.memberId)?.seen_through_item_id, seenBefore);
 	assert.equal(model.requests.length, 0);
 	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
 	assert.equal(preview.items.length, 3);
@@ -255,6 +261,83 @@ test('上下文预览：按正常请求前的逻辑拼好，不建请求、不�
 	runtime.timeline.appendChangeNotice(host.memberId, { text: '系统提示：测试变动', brief: '测试变动' });
 	const afterNotice = await runtime.runs.contextPreview(host.memberId);
 	assert.ok(afterNotice.items.some(item => item.kind === 'change_notice'));
+	await runtime.close();
+});
+
+test('上下文预览：私聊、群聊、外部事件的来源类型', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const group = runtime.groups.create(human.memberId, '讨论', [host.memberId]);
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '私聊');
+	runtime.messages.send(human.memberId, { kind: 'group', groupId: group.groupId }, '群聊');
+	runtime.timeline.appendExternalEvent(host.memberId, { source: '外部', meta: {}, text: '外部事件' }, false);
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const kinds = preview.items.map(item => item.kind);
+	assert.ok(kinds.includes('direct'), String(kinds));
+	assert.ok(kinds.includes('group'), String(kinds));
+	assert.ok(kinds.includes('external'), String(kinds));
+	await runtime.close();
+});
+
+test('上下文预览：压缩后的摘要和省略说明仍能对齐', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const host = addAi(runtime, '沈安');
+	runtime.timeline.appendUserInput(host.memberId, { text: '第一条' });
+	runtime.timeline.appendUserInput(host.memberId, { text: '第二条' });
+	const [first, second] = runtime.timeline.all(host.memberId);
+	const summary = runtime.timeline.appendSummary(host.memberId, {
+		text: '摘要', keywords: [], anchorItemId: first!.itemId,
+		startTime: first!.createdAt, endTime: first!.createdAt, rangeText: '',
+		counts: { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 },
+	});
+	runtime.timeline.setContextState(host.memberId, [first!.itemId], 'summarized', summary);
+	runtime.timeline.omit(host.memberId, [second!]);
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.ok(preview.items.some(item => item.kind === 'summary'));
+	assert.ok(preview.items.some(item => item.kind === 'omission'));
+	await runtime.close();
+});
+
+test('上下文预览：图片按模型能不能看图处理，模型配置坏掉仍能返回', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: false }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const image = runtime.attachments.save('a.png', PNG);
+	runtime.timeline.appendUserInput(host.memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const serialized = JSON.stringify(preview.items);
+	assert.match(serialized, /不能看图，已省略/);
+	assert.doesNotMatch(serialized, /base64/);
+	assert.equal(model.requests.length, 0);
+	// 展示是“不能看图”，token 仍按 materialize 前的原始上下文估算，和圆环同口径。
+	assert.ok(preview.items.find(item => item.kind === 'user_input')!.tokens >= 1944);
+
+	const bad = addAi(runtime, '康宁', { model: { provider: 'test', name: 'missing' } });
+	const fallback = await runtime.runs.contextPreview(bad.memberId);
+	assert.ok(fallback.items.length >= 2);
+	assert.equal(fallback.params.model, 'missing');
+	assert.equal(typeof fallback.params.prompt_cache_key, 'string');
+	assert.ok((fallback.params.prompt_cache_key as string).length > 0);
+	await runtime.close();
+});
+
+test('上下文预览：视觉模型的图片 materialize 后仍抹成占位', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: true }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const image = runtime.attachments.save('a.png', PNG);
+	runtime.timeline.appendUserInput(host.memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const serialized = JSON.stringify(preview.items);
+	assert.match(serialized, /\[图片 image\/png/);
+	assert.ok(preview.items.find(item => item.kind === 'user_input')!.tokens >= 1944);
+	assert.doesNotMatch(serialized, /base64/);
+	assert.equal(model.requests.length, 0);
 	await runtime.close();
 });
 

@@ -833,7 +833,25 @@ test('上下文预览接口：拼出现在会发给上游的内容，不建请�
 	assert.equal(preview.params.model, 'fake');
 	assert.equal('provider' in preview, false);
 	assert.equal('model' in preview, false);
+	assert.equal(JSON.stringify(preview).includes('apiKey'), false);
 	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
+});
+
+test('上下文预览：模型配置不可用也返回上下文，不报 500', async t => {
+	const runtime = testRuntime(t, { models: testModels() });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '康宁', { model: { provider: 'test', name: 'missing' } });
+	const response = await fetch(`${base}/v1/members/${ai.memberId}/context/preview`, { headers: { Authorization: 'Bearer secret' } });
+	assert.equal(response.status, 200);
+	const { preview } = await response.json() as { preview: { items: unknown[]; params: { model?: string; prompt_cache_key?: string } } };
+	assert.ok(preview.items.length >= 2);
+	assert.equal(preview.params.model, 'missing');
+	assert.equal(typeof preview.params.prompt_cache_key, 'string');
 });
 
 test('搜索消息和取单条消息的接口', async t => {

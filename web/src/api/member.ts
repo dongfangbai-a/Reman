@@ -73,7 +73,13 @@ export function useContextPreview(memberId: string, enabled: boolean) {
 		queryKey: queryKeys.contextPreview(memberId),
 		queryFn: async () => (await api<{ preview: IContextPreview }>('GET', `/v1/members/${memberId}/context/preview`)).preview,
 		enabled,
-		staleTime: 0,
+		// 预览是一份固定快照：第一次打开、关掉再打开、整页刷新或点刷新按钮时取；
+		// 在工作台里切标签、断线重连、运行时 resync 都沿用内存里的这一份。
+		staleTime: Infinity,
+		gcTime: Infinity,
+		refetchOnWindowFocus: false,
+		refetchOnReconnect: false,
+		refetchOnMount: false,
 	});
 }
 

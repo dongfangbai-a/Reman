@@ -40,6 +40,8 @@ export type ContextInputKind =
  */
 export interface IBuiltContext {
 	readonly units: readonly ContextUnit[];
+	/** 拼 units 时已经取过的消息，预览判来源类型时直接复用。 */
+	readonly messages: ReadonlyMap<number, IMessage>;
 	readonly seenThroughItemId: number;
 }
 
@@ -100,23 +102,24 @@ export class ContextBuilder {
 
 	/** 拼一次上下文，同时记下拼到了哪一条。 */
 	build(memberId: string): IBuiltContext {
-		return { units: this.units(memberId), seenThroughItemId: this.timeline.latestItemId(memberId) };
+		const { units, messages } = this.unitsWithMessages(memberId);
+		return { units, messages, seenThroughItemId: this.timeline.latestItemId(memberId) };
 	}
 
 	/**
 	 * 预览用：和 input() 一一对应的来源类型。开头两项是开发者规则和开头那条用户消息。
 	 */
 	inputKinds(built: IBuiltContext): ContextInputKind[] {
-		return ['developer', 'context', ...built.units.flatMap(unit => this.unitKinds(unit))];
+		return ['developer', 'context', ...built.units.flatMap(unit => this.unitKinds(unit, built.messages))];
 	}
 
-	/** 一个单元里每条输入的来源类型。 */
-	private unitKinds(unit: ContextUnit): ContextInputKind[] {
+	/** 一个单元里每条输入的来源类型。消息一次批量取，避免逐条点查。 */
+	private unitKinds(unit: ContextUnit, messages: ReadonlyMap<number, IMessage>): ContextInputKind[] {
 		switch (unit.kind) {
 			case 'incoming': {
 				const item = unit.items[0];
 				if (item.kind === 'message') {
-					const message = this.messages.get(item.messageId);
+					const message = messages.get(item.messageId);
 					return [message ? message.conversation.kind === 'direct' ? 'direct' : 'group' : 'other'];
 				}
 				return [item.kind === 'external_event' ? 'external' : item.kind];
@@ -142,6 +145,11 @@ export class ContextBuilder {
 	 * 只读在上下文里的条目，按写进时间线、请求发出时存下的位置排，耗时和时间线多长无关（运行时设计第 5 部分「上下文里的先后」）。
 	 */
 	units(memberId: string): ContextUnit[] {
+		return this.unitsWithMessages(memberId).units;
+	}
+
+	/** 拼上下文时一次取完收到的消息；build 和预览判来源类型共用这一份。 */
+	private unitsWithMessages(memberId: string): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
 		const entries = this.timeline.inContext(memberId);
 		const requestInfo = new Map(this.db.all<{ request_id: number; run_id: number; provider: string; model: string }>(`
 			SELECT request_id, run_id, provider, model FROM model_requests WHERE request_id IN (
@@ -183,7 +191,7 @@ export class ContextBuilder {
 			|| left.at - right.at
 			|| Number(right.before) - Number(left.before)
 			|| left.unit.items[0]!.itemId - right.unit.items[0]!.itemId);
-		return placed.map(entry => entry.unit);
+		return { units: placed.map(entry => entry.unit), messages };
 	}
 
 	/** 收到的一条内容在上下文里估算多少 token；不是收到的内容、或已经不在上下文里时是 0。 */
