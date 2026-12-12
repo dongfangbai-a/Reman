@@ -1,0 +1,290 @@
+import { useState } from 'react';
+import clsx from 'clsx';
+import { Check, ChevronRight, Download, RotateCw, ScrollText } from 'lucide-react';
+import { useContextPreview } from '../api/member.ts';
+import { useMembers } from '../api/queries.ts';
+import type { ContextInputKind, IContextPreview, IContextPreviewItem } from '../api/types.ts';
+import { formatTokens, fullTime, shortTime } from '../lib/format.ts';
+import { CenteredMessage } from '../ui/CenteredMessage.tsx';
+import { CodeScroll } from '../ui/CopyButton.tsx';
+import { IconButton } from '../ui/Button.tsx';
+
+/**
+ * 工作台里的上下文预览：按正常请求前的逻辑拼出“现在会发给上游什么”，只读，不建请求、不调用上游。
+ * 默认全部折叠；展开的一项可以很高，内容在固定高度里滚动、复制。
+ */
+export function ContextView({ memberId }: { memberId: string }) {
+	const members = useMembers();
+	const preview = useContextPreview(memberId, true);
+	const member = members.data?.find(item => item.memberId === memberId);
+	const data = preview.data;
+	const memberName = data?.memberName || member?.name;
+	const model = data && typeof data.params.model === 'string' ? data.params.model : '';
+	const [downloadedAt, setDownloadedAt] = useState<number>();
+	const downloaded = data !== undefined && downloadedAt === data.generatedAt;
+	return (
+		<div className="flex h-full min-h-0 flex-col">
+			<div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-pane px-3 py-1.5 text-xs">
+				<div className="flex min-w-0 flex-1 items-center gap-1.5 text-fg-2">
+					<ScrollText size={14} className="shrink-0 text-fg-3" />
+					<span className="shrink-0 font-medium text-fg">上下文预览</span>
+					<span className="min-w-0 truncate">{memberName ? `· ${memberName}` : ''}</span>
+					{data && (
+						<>
+							<span className="min-w-0 truncate">· {model ? `${model} · ` : ''}{formatTokens(data.totalTokens)} token</span>
+							<span className="shrink-0 text-fg-3" title={fullTime(data.generatedAt)}>· 获取于 {shortTime(data.generatedAt)}</span>
+						</>
+					)}
+				</div>
+				<div className="flex shrink-0 items-center gap-0.5">
+					{preview.isFetching && <span className="mr-1 text-fg-3" role="status">正在拼上下文…</span>}
+					<IconButton
+						label={downloaded ? '已下载，再次下载上下文' : '下载上下文'}
+						className={clsx('size-6', downloaded && 'text-success')}
+						onClick={() => {
+							if (!data) return;
+							downloadContext(data);
+							setDownloadedAt(data.generatedAt);
+						}}
+						disabled={!data}
+					>
+						{downloaded ? <Check size={14} /> : <Download size={14} />}
+					</IconButton>
+					<IconButton label="重新拼上下文" className="size-6" onClick={() => void preview.refetch()}>
+						<RotateCw size={14} className={preview.isFetching ? 'animate-spin' : undefined} />
+					</IconButton>
+				</div>
+			</div>
+			<div className="min-h-0 flex-1 overflow-auto">
+				{preview.isError && <CenteredMessage title="上下文预览加载失败" detail={preview.error.message} />}
+				{preview.isPending && <CenteredMessage title="正在拼上下文" />}
+				{data && (
+					<div className="space-y-3 p-4">
+						<ToolsSection tools={data.tools} tokens={data.toolsTokens} />
+						<ParamsSection params={data.params} />
+						<ItemsSection items={data.items} />
+					</div>
+				)}
+			</div>
+		</div>
+	);
+}
+
+function ItemsSection({ items }: { items: readonly IContextPreviewItem[] }) {
+	const callNames = new Map<string, string>();
+	return (
+		<section>
+			<h2 className="mb-2 flex items-baseline gap-2 text-[13px] font-medium">
+				请求内容
+				<span className="text-xs font-normal text-fg-3">按发给上游的顺序 · 共 {items.length} 项</span>
+			</h2>
+			<div className="space-y-1">
+				{items.map((item, index) => {
+					const row = describeItem(item, callNames);
+					return (
+						<PreviewRow
+							key={index}
+							label={row.label}
+							trailing={`${formatTokens(item.tokens)} token`}
+							line={row.line}
+							value={item.value}
+						/>
+					);
+				})}
+			</div>
+		</section>
+	);
+}
+
+function ToolsSection({ tools, tokens }: { tools: readonly { readonly name: string; readonly description?: string; readonly parameters?: unknown }[]; tokens: number }) {
+	const [open, setOpen] = useState(false);
+	if (tools.length === 0) return null;
+	return (
+		<details className="group rounded-lg border border-line bg-raised [content-visibility:auto] [contain-intrinsic-size:auto_3rem]" onToggle={event => setOpen(event.currentTarget.open)}>
+			<Summary label="工具列表" detail={`${tools.length} 个 · 约 ${formatTokens(tokens)} token`} />
+			{open && (
+				<div className="space-y-1 border-t border-line p-3">
+					{tools.map(tool => (
+						<PreviewRow
+							key={tool.name}
+							label={tool.name}
+							meta={tool.description?.split('\n')[0] ?? ''}
+							line="bg-series-5/45"
+							value={tool}
+						/>
+					))}
+				</div>
+			)}
+		</details>
+	);
+}
+
+function ParamsSection({ params }: { params: Record<string, unknown> }) {
+	const [open, setOpen] = useState(false);
+	return (
+		<details className="group rounded-lg border border-line bg-raised [content-visibility:auto] [contain-intrinsic-size:auto_3rem]" onToggle={event => setOpen(event.currentTarget.open)}>
+			<Summary label="其他参数" detail={`${Object.keys(params).length} 项`} />
+			{open && (
+				<div className="border-t border-line p-3">
+					<CodeScroll text={JSON.stringify(params, null, 2)} className="max-h-[60vh]" />
+				</div>
+			)}
+		</details>
+	);
+}
+
+/** 颜色按注意力层级：输入/私聊/群聊/输出最显眼，系统注入次之，工具更弱，思考最轻；工具和系统注入用不同色相区分。 */
+const ROW_STYLE: Record<ContextInputKind, { readonly line: string }> = {
+	developer: { line: 'bg-line-strong' },
+	context: { line: 'bg-line-strong' },
+	user_input: { line: 'bg-accent' },
+	direct: { line: 'bg-source-in' },
+	group: { line: 'bg-source-in' },
+	external: { line: 'bg-line-strong' },
+	output: { line: 'bg-source-out' },
+	thinking: { line: 'bg-line' },
+	call: { line: 'bg-series-5/45' },
+	result: { line: 'bg-series-5/45' },
+	group_event: { line: 'bg-series-7/50' },
+	task_result: { line: 'bg-series-7/50' },
+	terminal_event: { line: 'bg-series-7/50' },
+	reminder: { line: 'bg-series-7/50' },
+	change_notice: { line: 'bg-series-7/50' },
+	plan: { line: 'bg-series-7/50' },
+	summary: { line: 'bg-series-7/50' },
+	omission: { line: 'bg-series-7/50' },
+	other: { line: 'bg-line-strong' },
+};
+
+interface IRowDescription {
+	readonly line: string;
+	readonly label: string;
+}
+
+function describeItem(item: IContextPreviewItem, callNames: Map<string, string>): IRowDescription {
+	const record = item.value as Record<string, unknown>;
+	if (item.kind === 'call') callNames.set(String(record['call_id']), String(record['name']));
+	return { ...ROW_STYLE[item.kind], label: label(record, item.kind, callNames) };
+}
+
+function label(record: Record<string, unknown>, kind: ContextInputKind, callNames: ReadonlyMap<string, string>): string {
+	switch (kind) {
+		case 'call': return `工具调用 ${String(record['name'])}：${textOf({ content: record['arguments'] })}`;
+		case 'result': {
+			const name = callNames.get(String(record['call_id']));
+			return `工具结果${name ? ` ${name}` : ''}：${textOf({ content: record['output'] })}`;
+		}
+		case 'thinking': return `思考：${textOf(record)}`;
+		case 'output': return `输出：${textOf(record)}`;
+		case 'developer': return `开发者：${textOf(record)}`;
+		case 'context': return `上下文：${textOf(record)}`;
+		case 'user_input':
+		case 'direct':
+		case 'group':
+		case 'external': return textOf(record);
+		case 'group_event': return `群聊变动：${textOf(record)}`;
+		case 'task_result': return `后台任务：${textOf(record)}`;
+		case 'terminal_event': return `终端事件：${textOf(record)}`;
+		case 'reminder': return `定时：${textOf(record)}`;
+		case 'change_notice': return `变动说明：${textOf(record)}`;
+		case 'plan': return `计划：${textOf(record)}`;
+		case 'summary': return `摘要：${textOf(record)}`;
+		case 'omission': return `省略说明：${textOf(record)}`;
+		default: return textOf(record);
+	}
+}
+
+function textOf(record: Record<string, unknown>): string {
+	return oneLine(rawTextOf(record));
+}
+
+function rawTextOf(record: Record<string, unknown>): string {
+	const content = record['content'] ?? record['summary'];
+	if (typeof content === 'string') return content;
+	if (content === null || content === undefined) return '';
+	if (!Array.isArray(content)) return JSON.stringify(content) ?? '';
+	return content
+		.map(part => {
+			if (typeof part === 'string') return part;
+			const item = part as Record<string, unknown>;
+			if (typeof item['text'] === 'string') return item['text'];
+			if (item['type'] === 'input_image') return '[图片]';
+			return '';
+		})
+		.filter(Boolean)
+		.join('\n');
+}
+
+/** 单行摘要；只处理开头一段，避免对整段长文本做正则，超过 300 字由 CSS 决定省略。 */
+function oneLine(text: string, max = 300): string {
+	const head = text.length > max * 4 ? text.slice(0, max * 4) : text;
+	const flat = head.replace(/\s+/g, ' ').trim();
+	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/** 一行默认折叠；展开后才生成完整内容，内容在一个有最大高度的滚动区里。 */
+function PreviewRow({ label, meta, trailing, line, value }: { label: string; meta?: string; trailing?: string; line: string; value: unknown }) {
+	const [open, setOpen] = useState(false);
+	return (
+		<details className="group overflow-hidden rounded-md border border-line bg-raised [content-visibility:auto] [contain-intrinsic-size:auto_3rem]" onToggle={event => setOpen(event.currentTarget.open)}>
+			<summary className="flex cursor-pointer list-none items-stretch gap-2 pr-2.5 text-[13px] hover:bg-hover">
+				<span aria-hidden className={`w-0.5 shrink-0 ${line}`} />
+				<span className="flex min-w-0 flex-1 items-center gap-2 py-2 pl-3">
+					<ChevronRight size={14} className="shrink-0 text-fg-3 transition-transform group-open:rotate-90" />
+					<span className="min-w-0 flex-1">
+						<span className="block truncate text-xs">{label}</span>
+						{meta && <span className="mt-0.5 block truncate text-xs text-fg-3">{meta}</span>}
+					</span>
+					{trailing && <span className="w-20 shrink-0 text-right text-xs text-fg-3 tabular-nums">{trailing}</span>}
+				</span>
+			</summary>
+			{open && (
+				<div className="flex">
+					<span aria-hidden className={`w-0.5 shrink-0 ${line}`} />
+					<div className="min-w-0 flex-1 border-t border-line p-3">
+						<CodeScroll text={formatValue(value)} className="max-h-[60vh] min-h-24" />
+					</div>
+				</div>
+			)}
+		</details>
+	);
+}
+
+/** 保存接口返回的 preview 原值，不加入网页端的展示字段。 */
+function downloadContext(data: IContextPreview): void {
+	const blob = new Blob([JSON.stringify({ preview: data }, null, 2)], { type: 'application/json;charset=utf-8' });
+	const url = URL.createObjectURL(blob);
+	const link = document.createElement('a');
+	link.href = url;
+	link.download = `reman-context-${safeFileName(data.memberName || data.memberId)}-${fileTime(data.generatedAt)}.json`;
+	link.rel = 'noopener';
+	link.style.display = 'none';
+	document.body.append(link);
+	link.click();
+	link.remove();
+	// 给浏览器留出开始保存的时间，再释放临时地址。
+	window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function safeFileName(name: string): string {
+	return name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'member';
+}
+
+function fileTime(at: number): string {
+	return new Date(at).toISOString().replace(/[:.]/g, '-');
+}
+
+function Summary({ label, detail }: { label: string; detail: string }) {
+	return (
+		<summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[13px] hover:bg-hover">
+			<ChevronRight size={14} className="shrink-0 text-fg-3 transition-transform group-open:rotate-90" />
+			<span className="font-medium">{label}</span>
+			<span className="text-xs text-fg-3">{detail}</span>
+		</summary>
+	);
+}
+
+function formatValue(value: unknown): string {
+	if (typeof value === 'string') return value;
+	return JSON.stringify(value, null, 2) ?? '';
+}

@@ -6,7 +6,7 @@ import { useGroup, useMembers } from '../api/queries.ts';
 import { useTerminals } from '../api/system.ts';
 import type { ContextState, ICodeCall, ITask, IToolResult } from '../api/types.ts';
 import { CodeBlock } from '../chat/Markdown.tsx';
-import { attachmentLabel } from '../chat/MessageItem.tsx';
+import { attachmentLabel, ImageViewer } from '../chat/MessageItem.tsx';
 import { firstLine } from '../lib/format.ts';
 import { PlanItems, planItemsOf, planProgress } from '../overview/PlanItems.tsx';
 import { delayText, reminderWhen } from '../lib/reminder.ts';
@@ -523,10 +523,12 @@ function ResultView({ result, title = '结果' }: { result: CallResult; title?: 
 			{result.output && <Pre className={result.isError ? 'text-danger' : undefined}>{result.output}</Pre>}
 			{result.images && result.images.length > 0 && (
 				<div className="mt-1 flex flex-wrap gap-2">
-					{result.images.map(id => (
-						<a key={id} href={resourceUrl(id)} target="_blank" rel="noreferrer">
-							<img src={resourceUrl(id)} alt="" className="max-h-48 max-w-full rounded-md border border-line object-contain" />
-						</a>
+					{result.images.map((id, index) => (
+						<ImageViewer key={id} url={resourceUrl(id)} name={`图片 ${index + 1}`}>
+							<button type="button" aria-label={`查看图片 ${index + 1}`} title="点击查看大图" className="cursor-zoom-in overflow-hidden rounded-md border border-line">
+								<img src={resourceUrl(id)} alt="" className="max-h-48 max-w-full object-contain" />
+							</button>
+						</ImageViewer>
 					))}
 				</div>
 			)}

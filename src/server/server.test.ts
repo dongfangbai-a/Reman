@@ -814,6 +814,28 @@ test('前端新建终端：不填起始目录时用用户目录，一开始由�
 	assert.deepEqual([terminal.cwd, terminal.createdBy, terminal.controller], [homedir(), null, 'user']);
 });
 
+test('上下文预览接口：拼出现在会发给上游的内容，不建请求', async t => {
+	const runtime = testRuntime(t, { models: testModels() });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '沈安');
+	const response = await fetch(`${base}/v1/members/${ai.memberId}/context/preview`, { headers: { Authorization: 'Bearer secret' } });
+	assert.equal(response.status, 200);
+	const { preview } = await response.json() as { preview: { items: { kind: string }[]; memberName: string; generatedAt: number; params: { model?: string } } };
+	assert.ok(preview.items.length >= 2);
+	assert.deepEqual(preview.items.slice(0, 2).map(item => item.kind), ['developer', 'context']);
+	assert.equal(preview.memberName, '沈安');
+	assert.ok(preview.generatedAt > 0);
+	assert.equal(preview.params.model, 'fake');
+	assert.equal('provider' in preview, false);
+	assert.equal('model' in preview, false);
+	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
+});
+
 test('搜索消息和取单条消息的接口', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');

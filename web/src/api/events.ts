@@ -116,29 +116,29 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 			queryClient, queryKeys.members, queryKeys.memberStates,
 			// 工具开没开记在成员的配置里，工具列表要跟着刷新。
 			queryKeys.tools(event.memberId), queryKeys.memory(event.memberId),
-			// 提示词、记忆、模型、通讯录都会影响上下文用量。
-			['contextUsage'],
+			// 提示词、记忆、模型、通讯录都会影响上下文用量和上下文预览。
+			['contextUsage'], ['contextPreview'],
 		);
 		// 新建的补进来，彻底删除的去掉。
 		patchMemberOverview(queryClient, [event.memberId]);
 	},
 	// 成员的工具和技能来自成员文件夹。
-	'memberFolders.changed': queryClient => invalidate(queryClient, queryKeys.members, queryKeys.memberFolders, ['tools'], queryKeys.skills, ['contextUsage']),
+	'memberFolders.changed': queryClient => invalidate(queryClient, queryKeys.members, queryKeys.memberFolders, ['tools'], queryKeys.skills, ['contextUsage'], ['contextPreview']),
 	// 成员文件没写技能时用新成员的默认技能，默认技能变了成员的技能也变。
-	'skills.changed': queryClient => invalidate(queryClient, queryKeys.skills, queryKeys.members, ['skill'], ['skillSources']),
+	'skills.changed': queryClient => invalidate(queryClient, queryKeys.skills, queryKeys.members, ['skill'], ['skillSources'], ['contextPreview']),
 	// 每个 MCP 服务器是工具列表里的一项，服务器增减时工具列表也变；外部事件的来源就是 MCP 服务器。
-	'mcp.changed': queryClient => invalidate(queryClient, queryKeys.mcp, queryKeys.toolCatalog, ['tools'], queryKeys.external),
+	'mcp.changed': queryClient => invalidate(queryClient, queryKeys.mcp, queryKeys.toolCatalog, ['tools'], queryKeys.external, ['contextPreview']),
 	// 每项自定义工具是工具列表里的一项，配置好没有也显示在成员设置里。
-	'customTools.changed': queryClient => invalidate(queryClient, queryKeys.customTools, queryKeys.toolCatalog, ['tools']),
+	'customTools.changed': queryClient => invalidate(queryClient, queryKeys.customTools, queryKeys.toolCatalog, ['tools'], ['contextPreview']),
 	'external.changed': queryClient => invalidate(queryClient, queryKeys.external),
-	'tools.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tools(event.memberId), queryKeys.contextUsage(event.memberId)),
+	'tools.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tools(event.memberId), queryKeys.contextUsage(event.memberId), queryKeys.contextPreview(event.memberId)),
 	'toolDefaults.changed': queryClient => invalidate(queryClient, queryKeys.toolCatalog),
 	'browserBlocklist.changed': queryClient => invalidate(queryClient, queryKeys.browserBlocklist),
 	// 自定义工具的配置可以选模型设置里的供应商，删了供应商它就不能用了。
-	'models.changed': queryClient => invalidate(queryClient, queryKeys.models, ['contextUsage'], queryKeys.customTools, ['tools']),
-	'group.changed': (queryClient, event) => invalidate(queryClient, queryKeys.group(event.groupId), queryKeys.groups, ['conversations']),
+	'models.changed': queryClient => invalidate(queryClient, queryKeys.models, ['contextUsage'], queryKeys.customTools, ['tools'], ['contextPreview']),
+	'group.changed': (queryClient, event) => invalidate(queryClient, queryKeys.group(event.groupId), queryKeys.groups, ['conversations'], ['contextPreview']),
 	'message.created': (queryClient, event) => {
-		invalidate(queryClient, ...event.memberIds.map(queryKeys.conversations));
+		invalidate(queryClient, ...event.memberIds.map(queryKeys.conversations), ...event.memberIds.map(queryKeys.contextPreview));
 		// 发送人最近的结果、接收的真人的未读变了。
 		patchMemberOverview(queryClient, event.memberIds);
 		const key = refKey(event.conversation);
@@ -153,7 +153,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	'timeline.viewed': (queryClient, event) => patchMemberOverview(queryClient, [event.memberId]),
 	'timeline.appended': (queryClient, event) => {
 		void patchTimeline(queryClient, event.memberId);
-		invalidate(queryClient, queryKeys.contextUsage(event.memberId));
+		invalidate(queryClient, queryKeys.contextUsage(event.memberId), queryKeys.contextPreview(event.memberId));
 		// 成员页的时间和最近的结果也跟着变。
 		patchMemberOverview(queryClient, [event.memberId]);
 		// 运行中的请求次数、token 跟着新内容更新：时间线最后那行「运行中」的统计。运行列表只在运行开始、结束时有事件。
@@ -163,14 +163,14 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	},
 	'timeline.updated': (queryClient, event) => {
 		void patchTimeline(queryClient, event.memberId, event.itemIds);
-		invalidate(queryClient, queryKeys.contextUsage(event.memberId));
+		invalidate(queryClient, queryKeys.contextUsage(event.memberId), queryKeys.contextPreview(event.memberId));
 	},
 	'run.changed': (queryClient, event) => {
 		// 运行开始或结束。已经有这次运行的流式内容说明是结束：等时间线刷新完再清掉，没进时间线的（比如被暂停打断）不再显示。
 		if (useStreams.getState().streams[event.memberId]?.runId === event.runId) {
 			void patchTimeline(queryClient, event.memberId).then(() => clearStream(event.memberId, event.runId));
 		}
-		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId));
+		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId), queryKeys.contextPreview(event.memberId));
 	},
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
@@ -179,7 +179,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	'codeCall.changed': (queryClient, event) => invalidate(queryClient, queryKeys.codeCalls(event.memberId, event.runId, event.callId)),
 	'portableGit.changed': queryClient => invalidate(queryClient, queryKeys.portableGit),
 	// 沙箱能不能用决定命令工具的说明、参数和自动审批的写法。
-	'sandbox.changed': queryClient => invalidate(queryClient, queryKeys.sandbox, queryKeys.toolCatalog, ['tools'], ['contextUsage']),
+	'sandbox.changed': queryClient => invalidate(queryClient, queryKeys.sandbox, queryKeys.toolCatalog, ['tools'], ['contextUsage'], ['contextPreview']),
 	'remote.changed': queryClient => invalidate(queryClient, queryKeys.remote),
 	'terminal.changed': queryClient => invalidate(queryClient, queryKeys.terminals),
 };

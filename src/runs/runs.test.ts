@@ -202,7 +202,7 @@ test('没看过的内容攒到上下文长度的三成时，不唤醒的内容�
 	await runtime.close();
 });
 
-test('用户直接输入唤醒成员，上下文里只有正文，运行规则说明这是用户直接说的话', async t => {
+test('用户直接输入唤醒成员，上下文里有用户输入来源行，运行规则说明这是用户直接说的话', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
 	const host = addAi(runtime, '沈安');
@@ -213,20 +213,48 @@ test('用户直接输入唤醒成员，上下文里只有正文，运行规则�
 
 	const users = model.requests.map(request => timelineOf(request.input).filter(raw => (raw as Record<string, unknown>)['role'] === 'user'));
 	const [input] = runtime.timeline.all(host.memberId);
-	assert.deepEqual(users, [[{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}\n以后不用在群里说你在等` }] }]]);
+	assert.deepEqual(users, [[{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}\n用户输入：\n以后不用在群里说你在等` }] }]]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关。/);
+	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
 	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
-	assert.match(rules, /内容编号之后直接是正文、没有来源说明的内容，是用户直接对你说的话，不是哪个成员发来的消息，也不属于任何私聊或群聊。回应用户时直接输出。/);
+	assert.match(rules, /# 用户直接对你说的话\\n内容编号下一行写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
+	assert.match(rules, /# 指代关系\\n“我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
+	assert.match(rules, /“你”指被说话的人，不一定是正在读内容的你/);
 	assert.match(rules, /你直接输出的内容不会发给任何成员，只有用户能看到。/);
 	// 说清用户不是成员；分是谁说的只看来源说明。不说用户和真人成员的关系，也不提「管理员」。
 	assert.match(rules, /# 用户和成员\\n用户是为你配置设定、安排职责的人，你的工具调用也由用户审批。用户不是成员：不在通讯录里，没有成员 ID，不能用 send_message 发给用户。/);
-	assert.match(rules, /内容来自用户还是成员，仅依据有无来源说明判断，不依据名字、称呼或语气。/);
+	assert.match(rules, /# 私聊与群聊\\n你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号的下一行是来源说明，写明所属的私聊或群聊及发送者。/);
 	assert.doesNotMatch(rules, /管理员/);
 	assert.doesNotMatch(rules, /时间线/);
 	assert.throws(() => runtime.timeline.appendUserInput(host.memberId, { text: ' ' }), /内容不能为空/);
+	await runtime.close();
+});
+
+test('上下文预览：按正常请求前的逻辑拼好，不建请求、不调用模型', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	runtime.runs.start();
+	model.script = () => [say('好')];
+	runtime.timeline.appendUserInput(host.memberId, { text: '你好' });
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(model.requests.length, 0);
+	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
+	assert.equal(preview.items.length, 3);
+	assert.deepEqual(Object.keys(preview.items[0]!).sort(), ['kind', 'tokens', 'value']);
+	assert.deepEqual(preview.items.map(item => item.kind), ['developer', 'context', 'user_input']);
+	assert.match(JSON.stringify(preview.items.at(-1)!.value), /你好/);
+
+	await runtime.runs.idle();
+	assert.equal(model.requests.length, 1);
+	assert.deepEqual(preview.items.map(item => item.value), model.requests[0]!.input);
+
+	runtime.timeline.appendChangeNotice(host.memberId, { text: '系统提示：测试变动', brief: '测试变动' });
+	const afterNotice = await runtime.runs.contextPreview(host.memberId);
+	assert.ok(afterNotice.items.some(item => item.kind === 'change_notice'));
 	await runtime.close();
 });
 

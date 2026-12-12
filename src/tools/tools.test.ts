@@ -1584,7 +1584,7 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	await runtime.close();
 });
 
-test('时间线里直接说话带附件：上下文里正文后面每个附件一行，图片跟在后面，没有来源说明；查历史也带上附件', async t => {
+test('时间线里直接说话带附件：上下文里来源行下面写正文，每个附件一行，图片跟在后面；查历史也带上附件', async t => {
 	const model = new FakeModel();
 	const config = testModels([{ model: 'fake', vision: true }]);
 	const { runtime, ai } = setup(t, model, { models: config });
@@ -1599,10 +1599,10 @@ test('时间线里直接说话带附件：上下文里正文后面每个附件�
 	// 第一条带完整的时间，写在编号后面；紧接着的第二条不带。
 	const [first, second] = runtime.timeline.all(ai.memberId);
 	assert.equal(second!.time, undefined);
-	// 编号下面直接是正文；只有附件时，编号下面就是附件。
+	// 编号下面先是来源行，再是正文；只有附件时，来源行下面就是附件。
 	assert.deepEqual(inputs.map(input => input['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22))), [
-		[`[内容编号 ${first!.itemId}] ${first!.time!.text}\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
-		[`[内容编号 ${second!.itemId}]\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`[内容编号 ${first!.itemId}] ${first!.time!.text}\n用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`[内容编号 ${second!.itemId}]\n用户输入：\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
 	]);
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	leaveContext(runtime, ai.memberId);

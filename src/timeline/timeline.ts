@@ -94,7 +94,7 @@ export interface IExternalEventItem {
 	readonly text: string;
 }
 
-/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时只有正文和附件，没有来源说明。 */
+/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时正文和附件前有「用户输入：」来源行。 */
 export interface IUserInput {
 	readonly text: string;
 	readonly attachments: readonly IAttachment[];

@@ -168,3 +168,22 @@ export function closeTasks(memberId: string): void {
 	const { openTaskLists, workbenchOrder, set } = usePreferences.getState();
 	set({ openTaskLists: openTaskLists.filter(list => list.memberId !== memberId), workbenchOrder: workbenchOrder.filter(key => key !== tasksTab(memberId)) });
 }
+
+/** 上下文预览标签的标识：每个成员一个。 */
+export function contextTab(memberId: string): string {
+	return `context:${memberId}`;
+}
+
+/** 在工作台打开成员的上下文预览；已经开着时切过去。 */
+export function openContext(memberId: string): void {
+	const { openContexts, set } = usePreferences.getState();
+	set({
+		workbenchOpen: true, timelineOpen: false, workbenchTab: contextTab(memberId),
+		...(openContexts.some(context => context.memberId === memberId) ? {} : { openContexts: [...openContexts, { memberId, openedAt: Date.now() }] }),
+	});
+}
+
+export function closeContext(memberId: string): void {
+	const { openContexts, workbenchOrder, set } = usePreferences.getState();
+	set({ openContexts: openContexts.filter(context => context.memberId !== memberId), workbenchOrder: workbenchOrder.filter(key => key !== contextTab(memberId)) });
+}

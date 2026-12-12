@@ -1,7 +1,9 @@
 import * as Popover from '@radix-ui/react-popover';
 import clsx from 'clsx';
+import { ScrollText } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ContextCategory, IContextUsageInfo } from '../api/types.ts';
+import { openContext } from '../workbench/tabs.ts';
 import { formatTokens } from '../lib/format.ts';
 
 /** 各部分在卡片里的名字和颜色，按上下文里的先后排。 */
@@ -25,7 +27,7 @@ const OPEN_DELAY_MS = 150;
 const CLOSE_DELAY_MS = 120;
 
 /** 上下文用量圆环：填充的比例是已用占上下文长度的比例。悬停或点击显示各部分的用量。 */
-export function ContextRing({ usage }: { usage: IContextUsageInfo }) {
+export function ContextRing({ memberId, usage }: { memberId: string; usage: IContextUsageInfo }) {
 	const [open, setOpen] = useState(false);
 	const timer = useRef<number | undefined>(undefined);
 	const pointer = useRef('mouse');
@@ -77,8 +79,18 @@ export function ContextRing({ usage }: { usage: IContextUsageInfo }) {
 					{...hoverHandlers}
 					className="z-50 w-60 rounded-lg border border-line bg-raised p-3 text-[13px] shadow-lg"
 				>
-					<div className="flex items-baseline justify-between gap-3">
-						<span className="font-medium">上下文</span>
+					<div className="flex items-center justify-between gap-3">
+						<span className="flex items-center gap-1 font-medium">上下文
+							<button
+								type="button"
+								title="在工作台查看发给上游的上下文"
+								aria-label="在工作台查看发给上游的上下文"
+								onClick={() => { setOpen(false); openContext(memberId); }}
+								className="inline-flex size-5 items-center justify-center rounded text-fg-3 outline-none hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+							>
+								<ScrollText size={13} />
+							</button>
+						</span>
 						<span className="tabular-nums text-fg-2">{summary}</span>
 					</div>
 					<div className="mt-2 flex h-1.5 gap-0.5 overflow-hidden rounded-full bg-selected">

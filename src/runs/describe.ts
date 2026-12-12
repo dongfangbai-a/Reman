@@ -36,7 +36,7 @@ export class Describer {
 		return promptText().describe.externalSource(event.source, externalBody(event.meta, event.text));
 	}
 
-	/** 用户在时间线里直接说的话：只有正文，没有来源说明；附件和消息一样每个一行。 */
+	/** 用户在时间线里直接说的话：正文和附件；来源行在拼上下文时加。 */
 	userInput(input: IUserInput): string {
 		return this.withAttachments(undefined, input.text, input.attachments).text;
 	}

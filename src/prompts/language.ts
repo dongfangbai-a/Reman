@@ -73,6 +73,8 @@ export interface IPromptText {
 	};
 	/** 内容编号这一行的标签，例如 [内容编号 1234]。 */
 	number(itemId: number): string;
+	/** 用户直接说的话在内容编号下面的来源行。 */
+	userInputSource: string;
 	/** 摘要开头一句，后面接原摘要正文。 */
 	summaryHead(rangeText: string): string;
 	/** 摘要末尾的关键词：整行，含开头的换行；没有关键词时是空串。 */
@@ -105,6 +107,8 @@ export interface IPromptText {
 		groupsHeading: string;
 		directHeading: string;
 		none: string;
+		/** 通讯录列表末尾的说明，避免紧挨着的下一条内容被误认成来源行。 */
+		footer: string;
 		listSeparator: string;
 		noteSeparator: string;
 		quote(name: string): string;

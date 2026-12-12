@@ -203,6 +203,7 @@ function addressBook(state: IState): string {
 	lines.push('', text.directHeading);
 	for (const label of state.contacts.values()) lines.push(`- ${label}`);
 	if (state.contacts.size === 0) lines.push(text.none);
+	lines.push('', text.footer);
 	return lines.join('\n');
 }
 

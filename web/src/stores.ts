@@ -27,6 +27,12 @@ export interface IOpenTaskList {
 	readonly openedAt: number;
 }
 
+/** 工作台里开着的一个上下文预览标签。 */
+export interface IOpenContext {
+	readonly memberId: string;
+	readonly openedAt: number;
+}
+
 /** 工作台里开着的一个 Git 仓库标签：仓库的根目录。 */
 export interface IOpenRepository {
 	readonly root: string;
@@ -60,6 +66,8 @@ interface IPreferences {
 	openFiles: readonly IOpenFile[];
 	/** 工作台里开着的后台任务标签：哪个成员的、打开的时间。 */
 	openTaskLists: readonly IOpenTaskList[];
+	/** 工作台里开着的上下文预览标签。 */
+	openContexts: readonly IOpenContext[];
 	/** 工作台里开着的 Git 标签：哪个仓库、打开的时间。 */
 	openRepositories: readonly IOpenRepository[];
 	/** 你给终端起的名字，按终端 ID 记，只在这个浏览器里有效；终端没了就删掉。 */
@@ -107,6 +115,7 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	workbenchOrder: [],
 	openFiles: [],
 	openTaskLists: [],
+	openContexts: [],
 	openRepositories: [],
 	terminalNames: {},
 	perspectiveId: undefined,

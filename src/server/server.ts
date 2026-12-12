@@ -488,6 +488,8 @@ export class RuntimeServer {
 		}));
 		this.route('POST', '/v1/members/:memberId/optimize', ({ memberId }) => (runs.optimize(memberId!), {}));
 		this.route('GET', '/v1/members/:memberId/context', ({ memberId }) => ({ context: runs.contextUsage(memberId!) }));
+		// 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。
+		this.route('GET', '/v1/members/:memberId/context/preview', async ({ memberId }) => ({ preview: await runs.contextPreview(memberId!) }));
 		// 模型用量：上游返回的真实 token，可以只看某个成员、某段时间（毫秒时间戳，含头不含尾），按模型或按成员分组。
 		this.route('GET', '/v1/usage', (_, __, url) => {
 			const memberId = url.searchParams.get('memberId') ?? undefined;

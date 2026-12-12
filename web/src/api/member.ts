@@ -3,7 +3,7 @@ import { useCallback } from 'react';
 import { create } from 'zustand';
 import { api, ApiError } from './client.ts';
 import { queryKeys } from './keys.ts';
-import type { IApproval, ICodeCall, IContextUsageInfo, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
+import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
 
 const TIMELINE_PAGE = 100;
 /** 刷新时一次往后取多少条。 */
@@ -64,6 +64,16 @@ export function useContextUsage(memberId: string, enabled: boolean) {
 		queryKey: queryKeys.contextUsage(memberId),
 		queryFn: async () => (await api<{ context: IContextUsageInfo }>('GET', `/v1/members/${memberId}/context`)).context,
 		enabled,
+	});
+}
+
+/** 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。 */
+export function useContextPreview(memberId: string, enabled: boolean) {
+	return useQuery({
+		queryKey: queryKeys.contextPreview(memberId),
+		queryFn: async () => (await api<{ preview: IContextPreview }>('GET', `/v1/members/${memberId}/context/preview`)).preview,
+		enabled,
+		staleTime: 0,
 	});
 }
 

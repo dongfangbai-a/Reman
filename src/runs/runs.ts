@@ -12,6 +12,7 @@ import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, IBuiltContext } from './context.ts';
+import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
 import { JSON_OBJECT_FORMAT, outputText, reasoningText, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 
@@ -413,6 +414,21 @@ export class Runs {
 		if (problem) throw invalid(problem);
 		if (!this.started) throw invalid('运行时尚未开始调度');
 		this.launch(memberId, 'optimization', (runId, signal) => this.optimizeManually(memberId, runId, signal));
+	}
+
+	/**
+	 * 现在如果请求一次，会发给上游的上下文。和正常请求前一样拼快照、上下文和工具，
+	 * 但不建 model_requests、不写时间线、不调用上游；只用于网页端排查。
+	 */
+	async contextPreview(memberId: string): Promise<IContextPreview> {
+		const member = this.members.requireAi(memberId);
+		const model = this.models.resolve(member.model);
+		await this.snapshots.prepare(member);
+		const built = this.context.build(memberId);
+		const input = this.context.input(this.context.prefix(member), built);
+		const kinds = this.context.inputKinds(built);
+		const entries = input.map((value, index) => ({ value, kind: kinds[index] ?? 'other' }));
+		return describeContextPreview(memberId, member.name, Date.now(), this.requestBase(member, model), entries, this.snapshots.current(member).tools);
 	}
 
 	/** 上下文用量，以及现在能不能手动压缩。 */

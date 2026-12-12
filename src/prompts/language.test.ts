@@ -92,16 +92,18 @@ test('英文里固定术语只有一个说法，避免同义混用', () => {
 test('上下文里的标签也分语言：段落标题、内容编号、摘要、遗漏说明、无结果说明', () => {
 	const enStrings = [
 		en.prefix.memberProfileHeading, en.prefix.memberProfileIntro, en.prefix.memoryHeading, en.prefix.memoryIntro,
-		en.number(1234), en.summaryHead('Jan 1, 10:00 to 11:00'), en.keywordsLine(['alpha', 'beta']),
+		en.number(1234), en.userInputSource, en.summaryHead('Jan 1, 10:00 to 11:00'), en.keywordsLine(['alpha', 'beta']),
 		en.omission('Jan 1, 10:00 to 11:00', 3), en.toolNoResult, en.foreignReasoning,
 	];
 	for (const text of enStrings) assert.doesNotMatch(text, CJK);
 	assert.equal(en.number(1234), '[content 1234]');
+	assert.equal(en.userInputSource, 'User input:');
 	assert.match(en.keywordsLine(['alpha', 'beta']), /^\nKeywords: alpha, beta$/);
 	assert.equal(en.keywordsLine([]), '');
 
 	// 中文版保持原样：内容编号的标签不能变，规则里引用的就是这个写法。
 	assert.equal(zh.number(1234), '[内容编号 1234]');
+	assert.equal(zh.userInputSource, '用户输入：');
 	assert.match(zh.prefix.memberProfileHeading, /^# 成员设定$/);
 	assert.match(zh.keywordsLine(['甲', '乙']), /^\n关键词：甲、乙$/);
 });
@@ -111,7 +113,7 @@ test('运行环境和通讯录的标签也分语言，英文用逗号加空格�
 		en.environment.heading, en.environment.osLine('Linux'), en.environment.shellLine('bash', 'bash'),
 		en.environment.hintLine('hint'), en.environment.workingDirectoryLine('/work'),
 		en.environment.terminalsHeading, en.environment.terminalLine('T_1', 'main'), en.environment.bashPathHint,
-		en.directory.heading, en.directory.intro, en.directory.groupsHeading, en.directory.directHeading, en.directory.none,
+		en.directory.heading, en.directory.intro, en.directory.groupsHeading, en.directory.directHeading, en.directory.none, en.directory.footer,
 		en.directory.groupLabel('"team"', 'G_1'),
 		en.directory.groupSummaryLine('"team" (G_1)', 'Alice (M_1, human)', true),
 		en.directory.membersLine('Alice (M_1, human), you'),
@@ -126,6 +128,7 @@ test('运行环境和通讯录的标签也分语言，英文用逗号加空格�
 	assert.equal(en.directory.listSeparator, ', ');
 	assert.equal(en.directory.memberLabel('Alice', 'M_1', ['human']), 'Alice (M_1, human)');
 	assert.equal(en.directory.groupSummaryLine('"team" (G_1)', 'Alice', false), '"team" (G_1), creator: Alice, not followed');
+	assert.equal(en.directory.footer, 'The list above is the contact list, not a source line.');
 
 	// 中文原样：顿号分隔、全角括号、群名用「」。
 	assert.equal(zh.directory.listSeparator, '、');

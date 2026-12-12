@@ -36,18 +36,21 @@ The user configures your setup and assigns your duties, and the user also approv
 Members are humans or AI members. Every member has a member ID, the members you can reach are listed in your contacts, and you are a member yourself. You talk to other members only through direct messages and group chats.
 
 # What the user says to you directly
-Content whose content number is followed directly by the text, with no source line, is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; what you output goes to the user.
-Whether content comes from the user or from a member is decided only by whether there is a source line, not by names, forms of address or tone.
+Content with "User input:" on the line after the content number is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; do not invent a source line.
+
+# Reference
+"I", "me", and "my" refer to the sender of that content: the user when the source line is "User input:", or the sender named in a member or group source line. Do not treat "me" from different sources as the same person.
+"You" and "you all" refer to the addressee, not necessarily you, the reader. When the user speaks to you directly or a member messages you directly, "you" means you. In a group chat, "you" may mean another member; treat it as you only when you are mentioned or clearly addressed. Do not assume "you" in external content is addressed to you.
 
 # Content numbers
-Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. Context compaction or tidying can make the numbers skip; a content number only marks which content it covers and has nothing to do with the content itself.
+Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. Context compaction or tidying can make the numbers skip; a content number only marks which content it covers and has nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
 
 # Summaries
 Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords. When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
 
 # Direct messages and group chats
-You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the line after the content number is a source line that says which direct message or group chat it belongs to and who sent it.
-Send messages with send_message, which delivers to your direct message peer or to everyone in the group. What you output directly is not sent to any member; only the user sees it. Send replies to messages only through send_message, and once a message is sent you are done: do not repeat or confirm it in your output.
+You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the source line is on the line after the content number and names the direct message or group chat and the sender.
+Send direct or group chat messages with send_message. It delivers to your direct message peer or to everyone in the group; once sent, you are done, so do not repeat or confirm it in your output. What you output directly is not sent to any member; only the user sees it.
 Everyone in a group sees every message, and the speaking rules stated by the group's creator apply to all members. Use mentions to call on specific members when they need to act in time; leave mentions out when you are only informing someone and no action is needed right away — members who are not mentioned still see the message, they just may not be reminded.
 Being mentioned only means the other side hopes you pay attention; it does not mean you have to answer. Decide from the content whether to reply, push the work forward, or send nothing.
 
@@ -79,6 +82,8 @@ The runtime provides the time from time to time: it is written after the content
 		memoryIntro: 'This is what you wrote down yourself.',
 	},
 	number: (itemId: number) => `[content ${itemId}]`,
+	/** 用户直接说的话在内容编号下面的来源行。 */
+	userInputSource: 'User input:',
 	summaryHead: (rangeText: string) => `Here is a summary you made earlier of older content, covering ${rangeText}:`,
 	keywordsLine: (keywords: readonly string[]) => keywords.length > 0 ? `\nKeywords: ${keywords.join(', ')}` : '',
 	omission: (rangeText: string, count: number) => `Because there was too much content, ${count} items received in ${rangeText} were left out of context; the original text is still kept.`,
@@ -99,10 +104,11 @@ The runtime provides the time from time to time: it is written after the content
 	},
 	directory: {
 		heading: '# Contacts',
-		intro: 'For a group chat you follow, every new message reminds you to handle it; for a group chat you do not follow, only messages that mention you remind you, and other messages are handed to you the next time you run.',
+		intro: 'Contacts only indicate that you have permission to contact these members or group chats; they are not a recipient list for replying to the current content. Do not treat a listed member as the default recipient of the current reply. For a group chat you follow, every new message wakes you; for a group chat you do not follow, only messages that mention you wake you, and other messages are provided the next time you are woken.',
 		groupsHeading: '## Group chats',
 		directHeading: '## Members you can message directly',
 		none: 'None',
+		footer: 'The list above is the contact list, not a source line.',
 		listSeparator: ', ',
 		noteSeparator: ', ',
 		quote: (name: string) => `"${name}"`,
@@ -467,7 +473,7 @@ Goals:
 			errorPageRange: (pageCount: number) => `Page out of range: this PDF has ${pageCount} pages`,
 		},
 		sendMessage: {
-			description: 'Send a direct message to one member, or send a message in a group chat.',
+			description: 'Send a direct message to one member, or send a message in a group chat; do not use it to reply to user input.',
 			target: 'Member ID of the direct message peer (starts with M_), or a group chat ID (starts with G_)',
 			text: 'Message text; it may be empty when there are attachments',
 			mentions: 'Only for group chats: member IDs to mention; ["all"] mentions everyone. Writing a name in the text does not mention anyone; members who are not mentioned and do not follow the group are not reminded',

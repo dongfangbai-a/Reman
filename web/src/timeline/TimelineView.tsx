@@ -140,7 +140,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					{!member.deleted && (usage.data || usage.isPending) && (
 						<>
 							<span className="text-fg-3">·</span>
-							{usage.data ? <ContextRing usage={usage.data} /> : <span className="size-6 shrink-0" />}
+							{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
 						</>
 					)}
 				</span>

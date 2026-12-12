@@ -28,6 +28,12 @@ export type ContextUnit =
 	| { readonly kind: 'summary'; readonly number: number; readonly items: readonly [SummaryItem]; readonly input: readonly object[] }
 	| { readonly kind: 'omission'; readonly number: number; readonly items: readonly [OmissionItem]; readonly input: readonly object[] };
 
+/** 上下文里一条输入的来源；预览据此判断类型和颜色，不解析消息文字。 */
+export type ContextInputKind =
+	| 'developer' | 'context' | 'user_input' | 'direct' | 'group' | 'external'
+	| 'group_event' | 'task_result' | 'terminal_event' | 'reminder' | 'change_notice' | 'plan'
+	| 'summary' | 'omission' | 'output' | 'thinking' | 'call' | 'result' | 'other';
+
 /**
  * 拼好的上下文，和拼的时候时间线上最新的一条。请求按 seenThroughItemId 记下看到了哪里：拼完以后才到的内容不在这次的输入里，
  * 留到下一次请求，不能拿发请求时最新的一条代替。
@@ -98,6 +104,30 @@ export class ContextBuilder {
 	}
 
 	/**
+	 * 预览用：和 input() 一一对应的来源类型。开头两项是开发者规则和开头那条用户消息。
+	 */
+	inputKinds(built: IBuiltContext): ContextInputKind[] {
+		return ['developer', 'context', ...built.units.flatMap(unit => this.unitKinds(unit))];
+	}
+
+	/** 一个单元里每条输入的来源类型。 */
+	private unitKinds(unit: ContextUnit): ContextInputKind[] {
+		switch (unit.kind) {
+			case 'incoming': {
+				const item = unit.items[0];
+				if (item.kind === 'message') {
+					const message = this.messages.get(item.messageId);
+					return [message ? message.conversation.kind === 'direct' ? 'direct' : 'group' : 'other'];
+				}
+				return [item.kind === 'external_event' ? 'external' : item.kind];
+			}
+			case 'request': return unit.input.map(inputKind);
+			case 'summary': return ['summary'];
+			case 'omission': return ['omission'];
+		}
+	}
+
+	/**
 	 * 一次正常请求的输入。built 是请求前判断要不要压缩时拼好的，之后没有变动就直接用，不再拼一次。
 	 * 时间由收到的内容带着，照着读，这里不判断要不要加（运行时设计第 5 部分「时间」）。
 	 */
@@ -161,17 +191,18 @@ export class ContextBuilder {
 		return isIncoming(item) && item.contextState === 'visible' ? estimateTokens([this.incomingInput(viewerMemberId, item)]) : 0;
 	}
 
-	/** 收到的一条内容在上下文里的样子：第一行是编号，带着时间时写在编号后面。消息和用户直接说的话里的图片附件跟在文字中间。 */
+	/** 收到的一条内容在上下文里的样子：第一行是编号，带着时间时写在编号后面。用户直接说的话下一行写明来源，消息的来源由说明行带着；图片附件跟在文字中间。 */
 	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object {
 		const time = item.time?.text;
 		if (item.kind !== 'message' && item.kind !== 'user_input') return userMessage(numbered(item.itemId, this.incomingText(viewerMemberId, item), time));
+		const source = item.kind === 'user_input' ? promptText().userInputSource : undefined;
 		const parts = item.kind === 'message'
 			? this.describer.receivedMessageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
 			: this.describer.userInputParts(item.input);
 		const content = parts.map(part => part.type === 'text' ? { type: 'input_text', text: part.text } : resourceImage(part.resourceId));
 		const first = parts[0];
-		if (first?.type === 'text') content[0] = { type: 'input_text', text: numbered(item.itemId, first.text, time) };
-		else content.unshift({ type: 'input_text', text: numberLine(item.itemId, time) });
+		if (first?.type === 'text') content[0] = { type: 'input_text', text: numbered(item.itemId, source ? `${source}\n${first.text}` : first.text, time) };
+		else content.unshift({ type: 'input_text', text: numberLine(item.itemId, time) }, ...(source ? [{ type: 'input_text', text: source }] : []));
 		return { type: 'message', role: 'user', content };
 	}
 
@@ -226,6 +257,19 @@ function requestInput(group: readonly RunItem[], foreign: boolean): { input: obj
 	// 有的服务要求工具调用带着思考的明文，别的模型没留下能带回的思考时补一句说明。
 	if (foreign && calls.length > 0 && !input.some(item => (item as { type?: unknown }).type === 'reasoning')) input.unshift(plainReasoning(foreignReasoning()));
 	return { input, number };
+}
+
+/** 请求单元里一条输入的类型。请求里的用户消息只有工具结果和结果说明；其余按角色和类型分。 */
+function inputKind(value: object): ContextInputKind {
+	const record = value as Record<string, unknown>;
+	switch (record['type']) {
+		case 'function_call': return 'call';
+		case 'function_call_output': return 'result';
+		case 'reasoning': return 'thinking';
+	}
+	if (record['role'] === 'assistant') return 'output';
+	if (record['role'] === 'developer') return 'developer';
+	return 'other';
 }
 
 /** 开头加一行内容编号。 */
