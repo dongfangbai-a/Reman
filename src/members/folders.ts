@@ -12,7 +12,7 @@ import { skillNameProblem } from '../skills/skills.ts';
 import {
 	AVATAR_FILES, DEFINITION_FILE, INDEX_FILE, MEMORY_FILE, PROMPT_FILE, ruleNames, parseDefinition, serializeDefinition, type IMemberDefinition,
 } from './definition.ts';
-import type { IAiDefinition, IMember, Members } from './members.ts';
+import { checkWorkingDirectory, type IAiDefinition, type IMember, type Members } from './members.ts';
 import { formatLocalTime } from '../common/text.ts';
 
 const DEFINITION_MAX_BYTES = 64 * 1024;
@@ -79,7 +79,7 @@ interface IFolderScan {
  * memory.md 是成员自己记下的记忆，由 Memories 读写。
  * 文件改了就同步进数据库：文件有误时已有成员保持上一次正确的配置。数据库里同时存一份成员文件的内容。
  * 文件夹删掉时成员软删除；同名文件夹再出现时不读取，只能由用户在网页端恢复，恢复时文件夹不在就用存的内容重新生成。
- * 审批方式、工作目录、暂停不在文件里，只能由用户设置，成员改不了。
+ * 审批方式和暂停不在文件里，只能由用户设置；工作目录可以写在 member.json，修改这份配置仍要经过审批。
  */
 export class MemberFolders {
 	readonly directory: string;
@@ -164,6 +164,19 @@ export class MemberFolders {
 			this.sync();
 			throw error;
 		}
+	}
+
+	/** 改写 member.json 里的工作目录；null 表示恢复默认目录。 */
+	setWorkingDirectory(memberId: string, workingDirectory: string | null): IMember {
+		const member = this.members.requireAi(memberId);
+		const directory = checkWorkingDirectory(workingDirectory);
+		const definitionPath = join(this.directory, member.name, DEFINITION_FILE);
+		if (!existsSync(definitionPath)) throw notFound(`成员文件夹「${member.name}」缺少 ${DEFINITION_FILE}`);
+		const current = parseDefinition(readOptional(definitionPath) ?? '{}');
+		if (current.issues) throw invalid(`成员配置有误，请先修正：${current.issues.join('；')}`);
+		const next = parseDefinition(JSON.stringify({ ...current.definition, workingDirectory: directory }));
+		if (next.issues) throw invalid(next.issues.join('；'));
+		return this.update(memberId, { definition: next.definition });
 	}
 
 	/**
@@ -477,6 +490,7 @@ function toAiDefinition(scan: IFolderScan): IAiDefinition {
 		tools: definition.tools ?? null,
 		skills: definition.skills ?? null,
 		avatar: scan.avatar,
+		workingDirectory: definition.workingDirectory,
 		definitionJson: serializeDefinition(definition),
 	};
 }

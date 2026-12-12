@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-download-commands"
+description = "允许页面打开下载文件夹并定位文件；文件保存由 WebView 的下载处理完成。"
+commands.allow = ["open_downloads_directory", "reveal_download"]

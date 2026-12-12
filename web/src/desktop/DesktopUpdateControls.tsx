@@ -1,6 +1,7 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { DesktopDownloads } from './DesktopDownloads.tsx';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import clsx from 'clsx';
 import { Check, ChevronDown, ChevronRight, Download, LoaderCircle, TriangleAlert } from 'lucide-react';
@@ -233,6 +234,7 @@ export function DesktopUpdateControls() {
 					<MenuItem onSelect={openAbout}>关于 Reman</MenuItem>
 				</MenuContent>
 			</DropdownMenu.Root>
+			<DesktopDownloads />
 			<div aria-hidden className="min-w-0 flex-1" />
 			{label && (
 				<button

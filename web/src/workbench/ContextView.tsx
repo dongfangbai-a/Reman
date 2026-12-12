@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import clsx from 'clsx';
 import { Check, ChevronRight, Download, RotateCw, ScrollText } from 'lucide-react';
+import { downloadBlob } from '../chat/downloads.ts';
 import { useContextPreview } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import type { ContextInputKind, IContextPreview, IContextPreviewItem } from '../api/types.ts';
@@ -27,11 +28,11 @@ export function ContextView({ memberId }: { memberId: string }) {
 			<div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-pane px-3 py-1.5 text-xs">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5 text-fg-2">
 					<ScrollText size={14} className="shrink-0 text-fg-3" />
-					<span className="shrink-0 font-medium text-fg">上下文预览（预估）</span>
+					<span className="shrink-0 font-medium text-fg">上下文预览</span>
 					<span className="min-w-0 truncate">{memberName ? `· ${memberName}` : ''}</span>
 					{data && (
 						<>
-							<span className="min-w-0 truncate">· {model ? `${model} · ` : ''}{formatTokens(data.totalTokens)} token</span>
+							<span className="min-w-0 truncate">· {model ? `${model} · ` : ''}约 {formatTokens(data.totalTokens)} token</span>
 							<span className="shrink-0 text-fg-3" title={fullTime(data.generatedAt)}>· 获取于 {shortTime(data.generatedAt)}</span>
 						</>
 					)}
@@ -39,7 +40,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 				<div className="flex shrink-0 items-center gap-0.5">
 					{preview.isFetching && <span className="mr-1 text-fg-3" role="status">正在拼上下文…</span>}
 					<IconButton
-						label={downloaded ? '已下载，再次下载上下文' : '下载上下文'}
+						label={downloaded ? '下载过，再次下载上下文' : '下载上下文'}
 						className={clsx('size-6', downloaded && 'text-success')}
 						onClick={() => {
 							if (!data) return;
@@ -60,7 +61,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 				{preview.isPending && <CenteredMessage title="正在拼上下文" />}
 				{data && (
 					<div className="space-y-3 p-4">
-						<ToolsSection tools={data.tools} tokens={data.toolsTokens} />
+						<ToolsSection tools={data.tools} tokens={data.toolsTokens} toolTokens={data.toolTokens} />
 						<ParamsSection params={data.params} />
 						<ItemsSection items={data.items} snapshotKey={data.generatedAt} />
 					</div>
@@ -96,7 +97,7 @@ function ItemsSection({ items, snapshotKey }: { items: readonly IContextPreviewI
 	);
 }
 
-function ToolsSection({ tools, tokens }: { tools: readonly { readonly name: string; readonly description?: string; readonly parameters?: unknown }[]; tokens: number }) {
+function ToolsSection({ tools, tokens, toolTokens }: { tools: readonly { readonly name: string; readonly description?: string; readonly parameters?: unknown }[]; tokens: number; toolTokens: readonly number[] }) {
 	const [open, setOpen] = useState(false);
 	if (tools.length === 0) return null;
 	return (
@@ -104,11 +105,12 @@ function ToolsSection({ tools, tokens }: { tools: readonly { readonly name: stri
 			<Summary label="工具列表" detail={`${tools.length} 个 · 约 ${formatTokens(tokens)} token`} />
 			{open && (
 				<div className="space-y-1 border-t border-line p-3">
-					{tools.map(tool => (
+					{tools.map((tool, index) => (
 						<PreviewRow
 							key={tool.name}
 							label={tool.name}
 							meta={tool.description?.split('\n')[0] ?? ''}
+							trailing={toolTokens[index] === undefined ? undefined : `约 ${formatTokens(toolTokens[index])} token`}
 							line="bg-series-5/45"
 							value={tool}
 						/>
@@ -256,17 +258,7 @@ function PreviewRow({ label, meta, trailing, line, value }: { label: string; met
 /** 保存接口返回的 preview 原值，不加入网页端的展示字段。 */
 function downloadContext(data: IContextPreview): void {
 	const blob = new Blob([JSON.stringify({ preview: data }, null, 2)], { type: 'application/json;charset=utf-8' });
-	const url = URL.createObjectURL(blob);
-	const link = document.createElement('a');
-	link.href = url;
-	link.download = `reman-context-${safeFileName(data.memberName || data.memberId)}-${fileTime(data.generatedAt)}.json`;
-	link.rel = 'noopener';
-	link.style.display = 'none';
-	document.body.append(link);
-	link.click();
-	link.remove();
-	// 给浏览器留出开始保存的时间，再释放临时地址。
-	window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+	downloadBlob(`reman-context-${safeFileName(data.memberName || data.memberId)}-${fileTime(data.generatedAt)}.json`, blob);
 }
 
 function safeFileName(name: string): string {

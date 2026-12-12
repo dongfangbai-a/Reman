@@ -693,7 +693,7 @@ test('输入到了七成时压缩：运行结束时马上压缩；编号写在�
 	await fromHuman('订好了吗');
 
 	const [, second, optimization] = model.requests;
-	assert.equal(optimization!.toolChoice, 'none');
+	assert.equal(optimization!.toolChoice, undefined);
 	// 前面和正常请求一样（末尾的运行环境和通讯录每次重新生成），能命中缓存；没调用工具的回复没有编号，跟着前面的编号。
 	assert.deepEqual(optimization!.input.slice(0, second!.input.length - 2), second!.input.slice(0, -2));
 	assert.deepEqual(heads(optimization!.input), ['[内容编号 1]', `输出:${ORDER_REPLY}`, '[内容编号 3]', '输出:已订好', '【上下文压缩任务】本次不是正常对话，只输出压缩方案。']);

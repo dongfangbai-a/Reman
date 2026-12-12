@@ -175,7 +175,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
 					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
-					<Button className="shrink-0" onClick={() => void act('retry')}>重试</Button>
+					<TextButton tone="danger" className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}

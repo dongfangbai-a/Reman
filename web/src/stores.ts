@@ -7,7 +7,7 @@ export type Theme = 'system' | 'light' | 'dark';
 export type MessageNotifications = 'off' | 'mentions' | 'all';
 /** 成员页的类型筛选。 */
 export type MemberFilter = 'all' | 'ai' | 'human';
-/** 成员页的排序：按名字，最新创建（新建的在前），最早创建（先建的在前）。 */
+/** 成员页的排序：按名字，最新创建（新建的在前，默认），最早创建（先建的在前）。 */
 export type MemberSort = 'name' | 'newest' | 'oldest';
 
 /** 一个对话的草稿：文字和点名。附件另放在 draftAttachments 的持久化 store 里。 */
@@ -122,7 +122,8 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	membersPath: undefined,
 	perspectiveConversations: {},
 	memberFilter: 'all',
-	memberSort: 'name',
+	// 用户明确要求成员页默认按最新创建排序。
+	memberSort: 'newest',
 	collapsedSections: [],
 	overviewCollapsed: [],
 	deletedOpen: false,

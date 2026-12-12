@@ -50,6 +50,34 @@ test('受保护的范围：数据目录里除了 workspaces 都算，读也要�
 	assert.equal(await touch(join(data, 'workspaces', 'M_1', 'link', '林舟', 'prompt.md')), 'protected/修改成员配置：林舟');
 });
 
+test('成员文件夹里的 member.json：成员目录内算、别的项目里的同名文件不算；通过链接指进去的也算；文件名大小写只在不区分大小写的系统上忽略', async t => {
+	const data = temporaryDirectory(t);
+	const directories = {
+		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
+		eventRoutesDirectory: join(data, 'event-routes'),
+		customToolsDirectory: join(data, 'custom-tools'),
+	};
+	const protection = new DataProtection(directories);
+	mkdirSync(join(data, 'members', '林舟'), { recursive: true });
+	mkdirSync(join(data, 'workspaces', 'M_1', 'node_modules', 'pkg'), { recursive: true });
+	assert.equal(await protection.isMemberDefinition(join(data, 'members', '林舟', 'member.json')), true);
+	// 还没建出来的文件也算：真实路径找最近存在的上级。
+	assert.equal(await protection.isMemberDefinition(join(data, 'members', '新成员', 'member.json')), true);
+	assert.equal(await protection.isMemberDefinition(join(data, 'workspaces', 'M_1', 'node_modules', 'pkg', 'member.json')), false);
+	assert.equal(await protection.isMemberDefinition(join(data, 'members', '林舟', 'prompt.md')), false);
+	assert.equal(await protection.isMemberDefinition(join(data, 'members', '林舟')), false);
+	assert.equal(await new DataProtection().isMemberDefinition(join(data, 'members', '林舟', 'member.json')), false);
+
+	// Windows 和 macOS 默认不区分文件名大小写；Linux 上 Member.JSON 是另一个文件，不当成员配置。
+	const insensitive = process.platform === 'win32' || process.platform === 'darwin';
+	assert.equal(await protection.isMemberDefinition(join(data, 'members', '林舟', 'Member.JSON')), insensitive);
+
+	// 工作目录里的链接指到成员目录：按真实路径算。
+	symlinkSync(join(data, 'members'), join(data, 'workspaces', 'M_1', 'link'), 'junction');
+	assert.equal(await protection.isMemberDefinition(join(data, 'workspaces', 'M_1', 'link', '林舟', 'member.json')), true);
+	assert.equal(await protection.isMemberDefinition(join(data, 'workspaces', 'M_1', 'link', '林舟', 'Member.JSON')), insensitive);
+});
+
 test('PowerShell 命令里可能是路径的词：去掉引号，取等号后面的部分，通配符取前面的目录，含变量的跳过', () => {
 	assert.deepEqual(commandWords(`cat "E:\\DATA\\a b\\models.json" && rm -rf ./x;echo hi>out.txt`), ['cat', 'E:\\DATA\\a b\\models.json', 'rm', '-rf', './x', 'echo', 'hi', 'out.txt']);
 	assert.deepEqual(commandWords('grep --file=../../models.json -r key ../../*'), ['grep', '--file=../../models.json', '../../models.json', '-r', 'key', '../../']);

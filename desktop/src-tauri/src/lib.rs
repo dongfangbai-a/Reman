@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+	collections::HashMap,
 	env,
 	fs::{self, OpenOptions},
 	io::Write,
@@ -7,7 +8,7 @@ use std::{
 	process::{Child, Command, Stdio},
 	sync::{
 		atomic::{AtomicBool, Ordering},
-		Mutex,
+		Arc, Mutex,
 	},
 	thread,
 	time::{Duration, Instant},
@@ -15,7 +16,7 @@ use std::{
 use tauri::{
 	menu::{Menu, MenuItem},
 	tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-	webview::{PageLoadEvent, WebviewWindowBuilder},
+	webview::{DownloadEvent, PageLoadEvent, WebviewWindowBuilder},
 	AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl,
 };
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -99,6 +100,30 @@ struct RuntimeInfo {
 	token: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopDownloadStatus {
+	state: String,
+	name: String,
+	path: Option<String>,
+}
+
+/** 下载开始时的文件名。Finished 失败时 WebView 不给路径，标题栏还要用它。 */
+#[derive(Default)]
+struct DownloadNames(Mutex<HashMap<String, String>>);
+
+impl DownloadNames {
+	fn remember(&self, url: &str, name: &str) {
+		if let Ok(mut names) = self.0.lock() {
+			names.insert(url.to_string(), name.to_string());
+		}
+	}
+
+	fn take(&self, url: &str) -> Option<String> {
+		self.0.lock().ok()?.remove(url)
+	}
+}
+
 #[derive(Clone, Debug)]
 struct StartupFailure {
 	reason: &'static str,
@@ -178,7 +203,10 @@ pub fn run() {
 	});
 
 	builder
-		.invoke_handler(tauri::generate_handler![get_update_state, check_for_updates, download_update, install_downloaded_update, open_log_directory, open_data_directory])
+		.invoke_handler(tauri::generate_handler![
+			get_update_state, check_for_updates, download_update, install_downloaded_update,
+			open_log_directory, open_data_directory, open_downloads_directory, reveal_download,
+		])
 		.build(tauri::generate_context!())
 		.expect("启动 Reman 桌面壳失败")
 		.run(|app, event| {
@@ -403,6 +431,7 @@ fn update_file_path(version: &str) -> Result<PathBuf, String> {
 }
 
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+	let download_names = Arc::new(DownloadNames::default());
 	WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
 		.title("Reman")
 		.inner_size(1280.0, 860.0)
@@ -410,6 +439,29 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 		.center()
 		.decorations(false)
 		.visible(false)
+		.on_download(move |webview, event| {
+			match event {
+				DownloadEvent::Requested { url, destination } => {
+					let name = destination.file_name().and_then(|value| value.to_str()).unwrap_or("下载").to_string();
+					download_names.remember(&url.to_string(), &name);
+					let _ = webview.emit("desktop-download", DesktopDownloadStatus {
+						state: "downloading".to_string(), name, path: None,
+					});
+				}
+				DownloadEvent::Finished { url, path, success } => {
+					let name = download_names.take(&url.to_string())
+						.or_else(|| path.as_ref().and_then(|value| value.file_name()).and_then(|value| value.to_str()).map(|value| value.to_string()))
+						.unwrap_or_else(|| "下载".to_string());
+					let _ = webview.emit("desktop-download", DesktopDownloadStatus {
+						state: if success { "downloaded" } else { "failed" }.to_string(),
+						name,
+						path: path.as_ref().map(|value| value.display().to_string()),
+					});
+				}
+				_ => {}
+			}
+			true
+		})
 		.on_page_load(|window, payload| {
 			// 窗口先隐藏加载运行时页面，加载完成后再显示。避免用户看到启动占位页。
 			if payload.event() == PageLoadEvent::Finished
@@ -778,6 +830,40 @@ fn log_startup(message: &str) {
 	}
 }
 
+fn downloads_directory(app: &AppHandle) -> Result<PathBuf, String> {
+	let path = app.path().download_dir().map_err(|error| format!("找不到下载目录：{error}"))?;
+	fs::create_dir_all(&path).map_err(|error| format!("创建下载目录失败：{error}"))?;
+	Ok(path)
+}
+
+#[tauri::command]
+fn open_downloads_directory(app: AppHandle) -> Result<(), String> {
+	let path = downloads_directory(&app)?;
+	Command::new("explorer.exe")
+		.arg(path)
+		.spawn()
+		.map_err(|error| format!("打开下载目录失败：{error}"))?;
+	Ok(())
+}
+
+#[tauri::command]
+fn reveal_download(app: AppHandle, path: String) -> Result<(), String> {
+	let directory = downloads_directory(&app)?;
+	let directory = fs::canonicalize(&directory).map_err(|error| format!("下载目录不可用：{error}"))?;
+	let original = PathBuf::from(&path);
+	let target = fs::canonicalize(&original).map_err(|error| format!("下载的文件不存在：{error}"))?;
+	if !target.starts_with(&directory) {
+		return Err("只能打开下载目录里的文件".to_string());
+	}
+	// canonicalize 在 Windows 上会带 \\?\ 前缀，Explorer 的 /select 不认；判断用 canonical，传原路径。
+	Command::new("explorer.exe")
+		.arg("/select,")
+		.arg(original)
+		.spawn()
+		.map_err(|error| format!("打开下载目录失败：{error}"))?;
+	Ok(())
+}
+
 fn open_logs() {
 	let path = data_directory().join("logs");
 	let _ = fs::create_dir_all(&path);
@@ -794,4 +880,25 @@ fn open_data_directory() {
 	let path = data_directory();
 	let _ = fs::create_dir_all(&path);
 	let _ = Command::new("explorer.exe").arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn download_names_keep_the_name_for_a_failed_download() {
+		let names = DownloadNames::default();
+		names.remember("https://example.test/a.txt", "a.txt");
+		assert_eq!(names.take("https://example.test/a.txt").as_deref(), Some("a.txt"));
+		assert_eq!(names.take("https://example.test/a.txt"), None);
+	}
+
+	#[test]
+	fn download_status_serializes_nullable_fields_as_null() {
+		let value = serde_json::to_value(DesktopDownloadStatus {
+			state: "failed".to_string(), name: "a.txt".to_string(), path: None,
+		}).unwrap();
+		assert_eq!(value["path"], serde_json::Value::Null);
+	}
 }

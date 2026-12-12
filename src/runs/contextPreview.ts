@@ -1,6 +1,6 @@
 import { requestBody, type IFunctionTool, type IModelRequest } from '../models/client.ts';
 import type { ContextInputKind } from './context.ts';
-import { estimateItemTokens, estimateTokens } from './tokens.ts';
+import { estimateItemTokens } from './tokens.ts';
 
 /** 上下文预览的一项：展示用的原值（图片已换成占位），来源类型，和估算 token。展示用的说明由网页端生成。 */
 export interface IContextPreviewItem {
@@ -28,6 +28,8 @@ export interface IContextPreview {
 	readonly generatedAt: number;
 	readonly items: readonly IContextPreviewItem[];
 	readonly tools: readonly IFunctionTool[];
+	/** 和 tools 一一对应的估算 token，展开工具列表时逐项显示。 */
+	readonly toolTokens: readonly number[];
 	readonly toolsTokens: number;
 	readonly totalTokens: number;
 	readonly params: Record<string, unknown>;
@@ -41,9 +43,10 @@ export function describeContextPreview(
 	const body = requestBody({ ...requestBase, input: input.map(item => item.value), tools });
 	const { input: _input, tools: _tools, ...params } = body;
 	const items = input.map((item): IContextPreviewItem => ({ value: item.value, kind: item.kind, tokens: estimateItemTokens(item.estimateValue) }));
-	const toolsTokens = estimateTokens(tools);
+	const toolTokens = tools.map(tool => estimateItemTokens(tool));
+	const toolsTokens = toolTokens.reduce((sum, tokens) => sum + tokens, 0);
 	return {
-		memberId, memberName, generatedAt, items, tools, toolsTokens,
+		memberId, memberName, generatedAt, items, tools, toolTokens, toolsTokens,
 		totalTokens: toolsTokens + items.reduce((sum, item) => sum + item.tokens, 0),
 		params,
 	};

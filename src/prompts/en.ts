@@ -219,6 +219,7 @@ Goals:
 - summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
 - prune: delete low-value content outright, keeping no summary.
 - The same content number may appear in only one operation.
+- ids may only contain content numbers that actually appear in the context; do not write any other number, and do not infer, fill in or invent numbers from a pattern. A number that does not exist discards the whole plan.
 - The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:

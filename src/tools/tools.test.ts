@@ -475,7 +475,7 @@ test('审批终端时选了「这个终端里都允许」：之后这个成员�
 	const { runtime, ai, send } = setup(t, model, {});
 	// 终端开着时进程不会退出，断言失败也要关掉；终端不开在临时目录里，免得终端还没结束时删不掉。
 	t.after(() => runtime.close());
-	runtime.members.setWorkingDirectory(ai.memberId, process.cwd());
+	runtime.memberFolders.setWorkingDirectory(ai.memberId, process.cwd());
 	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['terminal'] } });
 	runtime.events.subscribe(({ event }) => {
 		if (event.type !== 'approval.changed') return;
@@ -501,7 +501,7 @@ test('审批终端时选了「这个终端里都允许」：之后这个成员�
 /** 给成员开终端工具、不用审批，终端开在仓库目录里（不开在临时目录里，免得终端还没结束时删不掉）。断言失败也要关掉终端，不然进程不退出。 */
 function useTerminal(t: TestContext, runtime: Runtime, memberId: string): void {
 	t.after(() => runtime.close());
-	runtime.members.setWorkingDirectory(memberId, process.cwd());
+	runtime.memberFolders.setWorkingDirectory(memberId, process.cwd());
 	runtime.memberFolders.update(memberId, { definition: { tools: ['terminal'] } });
 	runtime.tools.setPolicy(memberId, 'terminal', 'allow');
 }
@@ -752,7 +752,7 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 	const before = new Runtime(databasePath, options);
 	const human = before.members.createHuman('张三');
 	const ai = addAi(before, '沈安', { tools: ['terminal'] });
-	before.members.setWorkingDirectory(ai.memberId, process.cwd());
+	before.memberFolders.setWorkingDirectory(ai.memberId, process.cwd());
 	before.tools.setPolicy(ai.memberId, 'terminal', 'allow');
 	model.script = [[call('c1', 'terminal', { background: true, idle_ms: 1_000 })]];
 	before.runs.start();
@@ -1283,6 +1283,63 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	assert.ok(existsSync(join(data, 'skills', 'notes', 'more.md')));
 	// 工具列表写明哪些工具的「不用审批」仍有例外。
 	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['custom:pdf', 'files', 'send_message', 'shell', 'terminal']);
+	await runtime.close();
+});
+
+test('改 member.json 的工作目录时，审批理由写明旧值和新值', async t => {
+	const model = new FakeModel();
+	const data = temporaryDirectory(t);
+	const { runtime, ai, send } = setup(t, model, {
+		dataDirectory: data, membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'), workspacesDirectory: join(data, 'workspaces'),
+	});
+	const target = join(data, 'project');
+	const next = join(data, 'next');
+	mkdirSync(target, { recursive: true });
+	mkdirSync(next, { recursive: true });
+	let reasons: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'approval.changed') return;
+		for (const item of runtime.approvals.list({ pendingOnly: true })) {
+			reasons = [...reasons, ...item.protectedReasons];
+			runtime.approvals.approve(item.approvalId);
+		}
+	});
+	const memberJson = join(data, 'members', '沈安', 'member.json');
+	model.script = [
+		[call('c1', 'write_file', { path: memberJson, content: JSON.stringify({ workingDirectory: target }), overwrite: true })],
+		[],
+	];
+	runtime.runs.start();
+	send('改工作目录');
+	await runtime.runs.idle();
+
+	assert.ok(reasons.some(reason => reason.includes('工作目录') && reason.includes(target)), reasons.join('；'));
+	assert.ok(reasons.some(reason => reason.includes('不再逐次审批')), reasons.join('；'));
+	runtime.memberFolders.sync();
+	assert.equal(runtime.members.require(ai.memberId).workingDirectory, target);
+
+	model.script[2] = [call('c2', 'edit_file', { path: memberJson, edits: [{ old_text: JSON.stringify(target).slice(1, -1), new_text: JSON.stringify(next).slice(1, -1) }] })];
+	model.script[3] = [];
+	send('改到另一个目录');
+	await runtime.runs.idle();
+	assert.ok(reasons.some(reason => reason.includes('从') && reason.includes(next)), reasons.join('；'));
+	runtime.memberFolders.sync();
+	assert.equal(runtime.members.require(ai.memberId).workingDirectory, next);
+
+	// Windows 上文件名不区分大小写：写 Member.JSON 也要在审批理由里说清工作目录的变化。
+	if (process.platform === 'win32') {
+		const third = join(data, 'third');
+		mkdirSync(third, { recursive: true });
+		const before = reasons.length;
+		model.script[4] = [call('c3', 'write_file', { path: join(data, 'members', '沈安', 'Member.JSON'), content: JSON.stringify({ workingDirectory: third }), overwrite: true })];
+		model.script[5] = [];
+		send('换个大小写再改');
+		await runtime.runs.idle();
+		const added = reasons.slice(before);
+		assert.ok(added.some(reason => reason.includes('工作目录') && reason.includes(third)), added.join('；'));
+		runtime.memberFolders.sync();
+		assert.equal(runtime.members.require(ai.memberId).workingDirectory, third);
+	}
 	await runtime.close();
 });
 

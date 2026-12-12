@@ -780,8 +780,9 @@ export class Runs {
 							...this.requestBase(member, model),
 							input: this.resources.materialize(input, model.entry.vision),
 							// 和正常请求保持一样的工具列表，前面的内容一致，才有机会命中缓存。
+							// 不带 tool_choice：不同模型供应商的处理不同，设置none时，有些供应商会把工具定义直接剔除，导致压缩时无法命中缓存。
+							// 模型可能因此真的调用工具，那时输出不是 JSON，校验会判不合规再请求一次。
 							tools: this.snapshots.current(member).tools,
-							toolChoice: 'none',
 							textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat,
 						}, (kind, delta, tryNumber) => {
 							// 输出的是方案的 JSON，生成中看没有意义，只推思考。

@@ -1,11 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Minus, Square, X } from 'lucide-react';
 import { DesktopUpdateControls } from './DesktopUpdateControls.tsx';
-
-/** Tauri 会在所有 webview 里注入 isTauri；浏览器里打开时没有这个标题栏。 */
-export function isDesktop(): boolean {
-	return (window as unknown as { isTauri?: boolean }).isTauri === true;
-}
+import { isDesktop } from './platform.ts';
 
 /**
  * 桌面壳使用无边框窗口，这里代替原生标题栏。颜色和左侧成员列一样，

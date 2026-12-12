@@ -175,13 +175,17 @@ export class RuntimeServer {
 			if (type !== 'ai') throw invalid('成员类型只能是 human 或 ai');
 			const policies = Object.entries(stringRecord(body, 'toolPolicies')) as [string, ToolPolicy][];
 			for (const [toolName, policy] of policies) tools.checkPolicy(toolName, policy);
-			const workingDirectory = checkWorkingDirectory(nullable(body, 'workingDirectory'));
-			let member = memberFolders.create(string(body, 'name'), memberFiles(body));
+			const hasWorkingDirectory = 'workingDirectory' in body;
+			const workingDirectory = hasWorkingDirectory ? checkWorkingDirectory(nullable(body, 'workingDirectory')) : undefined;
+			const files = memberFiles(body);
+			let member = memberFolders.create(string(body, 'name'), files);
 			// 没给的工具设置和技能按现在的默认记下来，以后改默认设置不影响它。
 			this.runtime.pinToolSettings([member.memberId]);
 			this.runtime.pinSkills([member.memberId]);
 			for (const [toolName, policy] of policies) tools.setPolicy(member.memberId, toolName, policy);
-			if (workingDirectory) member = members.setWorkingDirectory(member.memberId, workingDirectory);
+			if (hasWorkingDirectory && (files.definition?.workingDirectory ?? null) !== (workingDirectory ?? null)) {
+				member = memberFolders.setWorkingDirectory(member.memberId, workingDirectory ?? null);
+			}
 			return { member: members.get(member.memberId)! };
 		});
 		this.route('GET', '/v1/members/:memberId', ({ memberId }) => ({ member: members.get(memberId!) ?? throwNotFound(`成员不存在：${memberId}`) }));
@@ -213,7 +217,7 @@ export class RuntimeServer {
 			member: members.setHumanDescription(memberId!, string(body, 'description')),
 		}));
 		this.route('PUT', '/v1/members/:memberId/working-directory', ({ memberId }, body) => ({
-			member: members.setWorkingDirectory(memberId!, nullable(body, 'workingDirectory') ?? null),
+			member: memberFolders.setWorkingDirectory(memberId!, nullable(body, 'workingDirectory') ?? null),
 		}));
 		// 换头像：请求体是图片内容。
 		this.route('PUT', '/v1/members/:memberId/avatar', ({ memberId }, _, __, raw) => ({ member: memberFolders.setAvatar(memberId!, raw) }), true);

@@ -69,6 +69,8 @@ function missingGroups(member: IMember, tools: readonly IToolInfo[]): IAiForm['t
 export function toDefinition(form: IAiForm, nameOf: (memberId: string) => string): IMemberDefinition {
 	const definition: { -readonly [K in keyof IMemberDefinition]: IMemberDefinition[K] } = {};
 	if (form.description.trim()) definition.description = form.description.trim();
+	const workingDirectory = directoryValue(form);
+	if (workingDirectory) definition.workingDirectory = workingDirectory;
 	if (form.model) {
 		const [provider, name] = form.model.split('\n') as [string, string];
 		definition.model = { provider, name };

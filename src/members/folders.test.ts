@@ -24,7 +24,7 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 		张三: 'error:名字已被真人「张三」使用',
 		沈安: 'warning:私聊名单中的「不存在」不是现有的 AI 成员，已忽略',
 		陈屿: 'ok:',
-		顾宁: 'error:无法识别的字段「foo」；可用字段：description、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals',
+		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals',
 	});
 	const host = runtime.members.findByName('沈安')!;
 	const alice = runtime.members.findByName('陈屿')!;
@@ -221,6 +221,54 @@ test('时间感知：member.json 没写时开着，写 false 关掉并写回文�
 	await runtime.close();
 });
 
+test('member.json 可以写工作目录：绝对路径生效；省略保持现有设置，null 恢复默认', async t => {
+	const runtime = testRuntime(t);
+	const directory = join(runtime.members.workspacesDirectory, 'project');
+	mkdirSync(directory, { recursive: true });
+	const member = runtime.memberFolders.create('沈安', { definition: { workingDirectory: directory } });
+	try {
+		assert.equal(member.workingDirectory, directory);
+		assert.equal(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')).workingDirectory, directory);
+
+		// 改别的字段时不写工作目录，数据库里的现有设置保留。
+		assert.equal(runtime.memberFolders.update(member.memberId, { definition: { description: '审查' } }).workingDirectory, directory);
+		assert.equal(runtime.members.require(member.memberId).workingDirectory, directory);
+
+		// 网页/API 的设置写回文件；null 显式恢复默认目录。
+		assert.equal(runtime.memberFolders.setWorkingDirectory(member.memberId, directory).workingDirectory, directory);
+		assert.equal(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')).workingDirectory, directory);
+		assert.equal(runtime.memberFolders.setWorkingDirectory(member.memberId, null).workingDirectory, null);
+		assert.equal(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')).workingDirectory, null);
+
+		assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, 'relative'), /绝对路径/);
+		if (process.platform === 'win32') {
+			for (const wrong of ['/project', '\\\\server\\share\\project', '//server/share/project', '\\\\?\\C:\\project', '\\\\.\\pipe\\project']) {
+				assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, wrong), /绝对路径/, wrong);
+			}
+		}
+	} finally {
+		await runtime.close();
+	}
+});
+
+test('改工作目录时 member.json 缺失或本身有错会直接报错，不悄悄改数据库', async t => {
+	const runtime = testRuntime(t);
+	const member = runtime.memberFolders.create('沈安', { definition: {} });
+	const file = join(runtime.memberFolders.directory, '沈安', 'member.json');
+	const directory = join(runtime.members.workspacesDirectory, 'project');
+	mkdirSync(directory, { recursive: true });
+	const saved = readFileSync(file, 'utf8');
+	try {
+		rmSync(file);
+		assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, directory), /缺少 member\.json/);
+		writeFileSync(file, '{"foo":1}');
+		assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, directory), /成员配置有误/);
+	} finally {
+		writeFileSync(file, saved);
+		await runtime.close();
+	}
+});
+
 test('AI 成员有默认工作目录（不管用没用），真人没有；成员文件夹快照带上默认目录所在的目录', async t => {
 	const runtime = testRuntime(t);
 	const ai = addAi(runtime, '沈安');
@@ -239,7 +287,7 @@ test('指定的工作目录不存在、不是文件夹时成员数据写明原�
 	assert.equal(ai.workingDirectoryProblem, null);
 	const directory = join(runtime.members.workspacesDirectory, '..', 'project');
 	mkdirSync(directory, { recursive: true });
-	assert.equal(runtime.members.setWorkingDirectory(ai.memberId, directory).workingDirectoryProblem, null);
+	assert.equal(runtime.memberFolders.setWorkingDirectory(ai.memberId, directory).workingDirectoryProblem, null);
 	rmSync(directory, { recursive: true });
 	assert.equal(runtime.members.require(ai.memberId).workingDirectoryProblem, '目录不存在');
 	writeFileSync(directory, '');

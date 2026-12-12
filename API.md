@@ -36,14 +36,14 @@
 | `GET /v1/members` | 全部成员，包括已删除的（`deletedAt` 不为 `null`）和彻底删除的（`purged` 为 `true`，对话里显示发送者用）。已删除的 AI 成员带 `deletion`：删除时解散的群聊、退出的群聊、暂停的定时数 |
 | `GET /v1/members/:memberId` | 一个成员 |
 | `POST /v1/members` | 新建成员，见下 |
-| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变 |
+| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
 | `GET /v1/members/:memberId/memory` | AI 成员的记忆：`{ memory, limit }`，`memory` 是 `memory.md` 的内容（没有时是空字符串），`limit` 是上限字数 |
 | `PUT /v1/members/:memberId/memory` | `{ "memory": "..." }` 替换记忆，空字符串删掉 `memory.md`；会刷新成员上下文开头的记忆。返回和 GET 一样 |
 | `GET /v1/members/:memberId/plan` | AI 成员的计划：`{ items, updatedAt }`，`items` 每项 `{ text, status }`，按成员写的顺序，`status` 是 `pending`、`in_progress` 或 `completed`；`updatedAt` 是最近一次更新的时间。没有更新过时 `items` 是空列表、`updatedAt` 是 `null`；清空过、或全部完成后自动清空了时 `items` 是空列表，所以不会出现全部是 `completed` 的计划。计划只由成员用 `update_plan` 更新，用户只能清空（见下一行） |
 | `DELETE /v1/members/:memberId/plan` | 清空 AI 成员的计划，返回清空后的计划（写法同上，`items` 是空列表）。计划不为空时，在成员的时间线末尾追加一条变动说明「用户清空了你的计划。」，不唤醒成员；本来就是空的时不做什么。成员忘了更新计划时用 |
 | `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null }`：只改 `member.json` 里的模型和思考强度，其他字段原样保留；`null` 表示用默认模型、不指定思考强度。从下一次运行开始生效 |
 | `PUT /v1/members/:memberId/description` | 真人的备注：`{ "description": "..." }`，空字符串清空。AI 成员的备注在 `member.json` 里 |
-| `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，`null` 表示用默认工作目录 |
+| `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，绝对路径在 Windows 上只认本地盘符路径（如 `C:\project`），不支持网络路径和设备前缀；`null` 表示用默认工作目录；同时写回 `member.json`。成员文件夹缺少 `member.json` 时返回 404，`member.json` 本身有错时返回 400 |
 | `PUT /v1/members/:memberId/avatar` | 换头像，请求体是 png、jpg、webp 或 gif 图片 |
 | `DELETE /v1/members/:memberId/avatar` | 删除头像 |
 | `GET /v1/members/:memberId/avatar` | 取头像：成员文件夹里的头像文件；已删除的成员没有 |
@@ -57,13 +57,14 @@
 新建成员 `POST /v1/members`：
 
 - 真人：`{ "type": "human", "name": "..." }`。
-- AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
+- AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。`workingDirectory` 必须是绝对路径（Windows 上只认本地盘符路径，如 `C:\project`，不支持网络路径和设备前缀），也可以写在 `definition` 里；最外层写了时以最外层为准。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
 
 成员数据里：
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
+- `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。
 - `workingDirectoryProblem`：指定的工作目录不存在、不是文件夹或无法访问时写明原因（每次取成员数据时检查），否则是 `null`。
 
 ## 工具和审批方式
@@ -112,7 +113,7 @@
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
 | `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件 |
 | `GET /v1/members/:memberId/context` | 上下文用量，见下 |
-| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位，token 仍按处理前的原始上下文估算；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
+| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 是和 `tools` 一一对应的每个工具的估算 token，`toolsTokens` 是它们的合计，token 仍按处理前的原始上下文估算；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
 | `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
 | `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |

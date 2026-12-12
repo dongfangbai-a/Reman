@@ -1,3 +1,4 @@
+import { isAbsolute, parse } from 'node:path';
 import { errorMessage } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { memberDescriptionProblem } from '../common/names.ts';
@@ -20,6 +21,8 @@ export type MemberRuleDefinition = 'none' | 'all' | { readonly allow: readonly s
 /** member.json 的内容。省略的字段取默认值，写回文件时也保持省略。私聊、群聊名单写成员名，不写 ID。 */
 export interface IMemberDefinition {
 	readonly description?: string;
+	/** 工作目录；null 表示恢复运行时默认目录，省略表示保持现有设置。 */
+	readonly workingDirectory?: string | null;
 	readonly model?: { readonly provider: string; readonly name: string };
 	readonly reasoning?: string;
 	readonly directMessage?: MemberRuleDefinition;
@@ -34,7 +37,25 @@ export interface IMemberDefinition {
 	readonly maxTerminals?: number;
 }
 
-const FIELDS = ['description', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals'];
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals'];
+
+/** 写错了工作目录时给用户看的说明。 */
+export function workingDirectoryProblem(): string {
+	return process.platform === 'win32'
+		? '必须是本地盘符的绝对路径（如 C:\\project）；不支持网络路径（\\\\server\\share）、设备前缀（\\\\?\\、\\\\.\\）和 /project 这种当前盘符相对路径；也可以写 null'
+		: '必须是绝对路径，也可以写 null';
+}
+
+/**
+ * 绝对路径；Windows 上只认本地盘符路径。
+ * 网络路径和设备前缀在沙箱、真实路径比较和「在文件夹中显示」里都没验证过，工作目录又是免逐次审批的写入范围，
+ * 所以不接进来；`/project` 这种当前盘符相对路径也拒绝。
+ */
+export function isAbsoluteWorkingDirectory(value: string): boolean {
+	if (!isAbsolute(value)) return false;
+	if (process.platform !== 'win32') return true;
+	return /^[a-zA-Z]:[\\/]?$/.test(parse(value).root);
+}
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
 
@@ -64,6 +85,17 @@ export function parseDefinition(text: string): DefinitionParseResult {
 			const problem = memberDescriptionProblem(description.trim());
 			if (problem) issues.push(`description：${problem}`);
 			else if (description.trim()) definition.description = description.trim();
+		}
+	}
+	if ('workingDirectory' in value) {
+		const workingDirectory = value['workingDirectory'];
+		if (workingDirectory === null || workingDirectory === '') definition.workingDirectory = null;
+		else if (typeof workingDirectory !== 'string') issues.push('workingDirectory 必须是绝对路径或 null');
+		else {
+			const directory = workingDirectory.trim();
+			if (!directory) definition.workingDirectory = null;
+			else if (!isAbsoluteWorkingDirectory(directory)) issues.push(`workingDirectory ${workingDirectoryProblem()}`);
+			else definition.workingDirectory = directory;
 		}
 	}
 	if ('model' in value) {
@@ -114,6 +146,7 @@ export function parseDefinition(text: string): DefinitionParseResult {
 export function serializeDefinition(definition: IMemberDefinition): string {
 	const output: Record<string, unknown> = {};
 	if (definition.description) output['description'] = definition.description;
+	if (definition.workingDirectory !== undefined) output['workingDirectory'] = definition.workingDirectory;
 	if (definition.model) output['model'] = { provider: definition.model.provider, name: definition.model.name };
 	if (definition.reasoning) output['reasoning'] = definition.reasoning;
 	if (definition.directMessage !== undefined) output['directMessage'] = definition.directMessage;

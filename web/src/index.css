@@ -187,6 +187,18 @@ body {
 	.avatar {
 		@apply shrink-0 rounded-md;
 	}
+	/* 没有图片时用浅色纸片加同色深字，色相仍按成员 ID 固定；浅色和暗色都跟主题走。 */
+	.avatar-tint {
+		background: var(--c-raised);
+		background: color-mix(in srgb, var(--avatar-tint) 40%, var(--c-raised));
+		color: var(--c-text);
+		color: color-mix(in srgb, var(--avatar-tint) 50%, var(--c-text));
+		/* 用 border 而不是 inset box-shadow：外面加 ring-2 时 box-shadow 会被整个覆盖。 */
+		border: 1px solid color-mix(in srgb, var(--avatar-tint) 20%, transparent);
+	}
+	.dark .avatar-tint {
+		color: color-mix(in srgb, var(--avatar-tint) 30%, var(--c-text));
+	}
 	/* 输入框（ui/Dialog.tsx 的 INPUT_CLASS）。 */
 	.field-input {
 		@apply h-8 w-full rounded-md border border-line-strong bg-page px-2.5 text-[13px] outline-none focus:border-accent disabled:opacity-60;
@@ -200,6 +212,35 @@ body {
 	.tag {
 		@apply shrink-0 rounded border border-line px-1.5 text-[11px] leading-4 text-fg-3;
 	}
+}
+
+/* 标题栏的下载胶囊从文件夹图标右侧展开；只播一次，不从屏幕上横穿过来。 */
+@keyframes download-chip-in {
+	from {
+		clip-path: inset(0 100% 0 0 round 6px);
+		opacity: 0;
+		transform: translateX(-6px);
+	}
+	to {
+		clip-path: inset(0 0 0 0 round 6px);
+		opacity: 1;
+		transform: translateX(0);
+	}
+}
+
+.download-chip-in {
+	animation: download-chip-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.download-chip-in {
+		animation: download-chip-fade-in 120ms ease-out;
+	}
+}
+
+@keyframes download-chip-fade-in {
+	from { opacity: 0; }
+	to { opacity: 1; }
 }
 
 /* AI 消息的 Markdown。 */
