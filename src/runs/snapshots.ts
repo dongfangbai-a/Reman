@@ -114,6 +114,14 @@ export class ContextSnapshots {
 		this.stored.set(member.memberId, this.build(member));
 	}
 
+	/**
+	 * 沙箱还在检查时等它检查完：工具说明和参数按沙箱能不能用来写，等完再拼才和请求前一致。
+	 * 只等，不生成、不存快照（预览用）。检查有结果之前 state() 是 checking，这时工具列表是「没有沙箱」那版。
+	 */
+	async waitForSandbox(): Promise<void> {
+		if (this.dependencies.sandbox.state().kind === 'checking') await this.dependencies.sandbox.check();
+	}
+
 	/** 和上一次请求时比，有变动时返回说明，并记下这次的状态。没有存下的快照时不比。 */
 	changes(member: IMember): IChangeNotice | undefined {
 		const stored = this.stored.get(member.memberId);

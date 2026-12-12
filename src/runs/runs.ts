@@ -419,6 +419,7 @@ export class Runs {
 	/**
 	 * 现在如果请求一次，会发给上游的上下文。和正常请求前一样拼上下文和工具，
 	 * 但不建 model_requests、不写时间线、不调用上游；只用于网页端排查。
+	 * 沙箱还在检查时和请求前一样先等检查完，工具说明和参数才和请求一致（只等，不生成快照）。
 	 * 也不生成、不存下快照（正常请求前的 prepare 会）：缺快照时临时生成一份，否则压缩之后点开预览，
 	 * 会让下一次请求沿用预览这一刻的工具和运行环境。代价是换了模型、还没跑过时，这里看到的工具和运行环境
 	 * 还是上一份快照里的（下一次请求会重新生成）。
@@ -432,6 +433,7 @@ export class Runs {
 		} catch {
 			model = undefined;
 		}
+		await this.snapshots.waitForSandbox();
 		const built = this.context.build(memberId);
 		const input = this.context.input(this.context.prefix(member), built);
 		const kinds = this.context.inputKinds(built);

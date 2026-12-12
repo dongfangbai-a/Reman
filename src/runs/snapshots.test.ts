@@ -108,6 +108,8 @@ test('上下文预览不生成、不存下快照：之后改了工具，下一�
 	const [request] = model.requests;
 	assert.ok(request!.tools.every(tool => tool.name !== 'browser'), request!.tools.map(tool => tool.name).join('、'));
 	assert.deepEqual(notices(runtime, host.memberId), []);
+	// 沙箱检查结束后，预览的工具列表和请求实际带的一样（预览等沙箱检查，不会给出「没有沙箱」那版说明）。
+	assert.deepEqual((await runtime.runs.contextPreview(host.memberId)).tools, request!.tools);
 	await runtime.close();
 });
 
