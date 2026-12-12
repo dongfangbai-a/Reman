@@ -417,8 +417,11 @@ export class Runs {
 	}
 
 	/**
-	 * 现在如果请求一次，会发给上游的上下文。和正常请求前一样拼快照、上下文和工具，
+	 * 现在如果请求一次，会发给上游的上下文。和正常请求前一样拼上下文和工具，
 	 * 但不建 model_requests、不写时间线、不调用上游；只用于网页端排查。
+	 * 也不生成、不存下快照（正常请求前的 prepare 会）：缺快照时临时生成一份，否则压缩之后点开预览，
+	 * 会让下一次请求沿用预览这一刻的工具和运行环境。代价是换了模型、还没跑过时，这里看到的工具和运行环境
+	 * 还是上一份快照里的（下一次请求会重新生成）。
 	 */
 	async contextPreview(memberId: string): Promise<IContextPreview> {
 		const member = this.members.requireAi(memberId);
@@ -429,14 +432,13 @@ export class Runs {
 		} catch {
 			model = undefined;
 		}
-		await this.snapshots.prepare(member);
 		const built = this.context.build(memberId);
 		const input = this.context.input(this.context.prefix(member), built);
 		const kinds = this.context.inputKinds(built);
 		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
-		// 正常请求会按当前模型能不能看图处理图片。预览也走同一套 materialize，再把图片内容抹成占位。
-		const previewInput = model ? this.resources.materialize(input, model.entry.vision) : input;
-		// materialize 只影响页面上的展示；token 估算仍用原始上下文，和上下文用量同一口径。
+		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
+		const previewInput = this.resources.describe(input, model?.entry.vision);
+		// 占位只影响页面上的展示；token 估算仍用原始上下文，和上下文用量同一口径。
 		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: input[index]! }));
 		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
 		const requestBase = model ? this.requestBase(member, model) : {

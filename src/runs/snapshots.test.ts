@@ -91,6 +91,26 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	await runtime.close();
 });
 
+test('上下文预览不生成、不存下快照：之后改了工具，下一次请求仍用新的', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const configure = configurer(runtime, host.memberId);
+	runtime.runs.start();
+	model.script = () => [say('好')];
+
+	// 还没有快照时（刚启动、压缩之后都是这种状态）打开预览：不能顺手生成并存下，否则下一次请求会沿用这一刻的工具。
+	await runtime.runs.contextPreview(host.memberId);
+	configure([], ['browser']);
+	runtime.timeline.appendUserInput(host.memberId, { text: '你好' });
+	await runtime.runs.idle();
+
+	const [request] = model.requests;
+	assert.ok(request!.tools.every(tool => tool.name !== 'browser'), request!.tools.map(tool => tool.name).join('、'));
+	assert.deepEqual(notices(runtime, host.memberId), []);
+	await runtime.close();
+});
+
 test('换了模型或压缩之后重新生成快照，不追加说明', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'a', contextWindow: 100_000 }, { model: 'b', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });

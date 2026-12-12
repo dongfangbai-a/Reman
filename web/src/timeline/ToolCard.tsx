@@ -511,6 +511,12 @@ function ArgList({ args }: { args: unknown }) {
 	);
 }
 
+/** 资源 ID 带着扩展名（`<名字>.<扩展名>`）；下载时保留，否则存下来的文件没有类型、打不开。 */
+function extensionOf(id: string): string {
+	const dot = id.lastIndexOf('.');
+	return dot <= id.lastIndexOf('/') ? '' : id.slice(dot);
+}
+
 function MentionNames({ ids }: { ids: readonly string[] }) {
 	const members = useMembers();
 	return <>{ids.map(id => id === 'all' ? '所有人' : members.data?.find(member => member.memberId === id)?.name ?? id).join('、')}</>;
@@ -524,7 +530,7 @@ function ResultView({ result, title = '结果' }: { result: CallResult; title?: 
 			{result.images && result.images.length > 0 && (
 				<div className="mt-1 flex flex-wrap gap-2">
 					{result.images.map((id, index) => (
-						<ImageViewer key={id} url={resourceUrl(id)} name={`图片 ${index + 1}`}>
+						<ImageViewer key={id} url={resourceUrl(id)} name={`图片 ${index + 1}${extensionOf(id)}`}>
 							<button type="button" aria-label={`查看图片 ${index + 1}`} title="点击查看大图" className="cursor-zoom-in overflow-hidden rounded-md border border-line">
 								<img src={resourceUrl(id)} alt="" className="max-h-48 max-w-full object-contain" />
 							</button>

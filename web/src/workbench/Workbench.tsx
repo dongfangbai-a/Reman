@@ -1,5 +1,5 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { ChevronDown, Copy, FileText, GitBranch, LoaderCircle, Maximize2, Minimize2, Pencil, Plus, ScrollText, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type RefObject } from 'react';
@@ -63,11 +63,7 @@ export function Workbench() {
 			if (item.terminal.status === 'running') setClosing(item.terminal);
 			else void closeTerminal(item.terminal).catch(() => undefined);
 		} else if (item.kind === 'file') closeFile(item.path);
-		else if (item.kind === 'context') {
-			closeContext(item.memberId);
-			// 关掉再打开要重新取一次；切标签不经过这里，继续用内存里的快照。
-			queryClient.removeQueries({ queryKey: queryKeys.contextPreview(item.memberId) });
-		}
+		else if (item.kind === 'context') closeContextTab(queryClient, item.memberId);
 		else if (item.kind === 'git') closeGit(item.root);
 		else closeTasks(item.memberId);
 	};
@@ -89,8 +85,8 @@ export function Workbench() {
 		if (!members.data) return;
 		const alive = new Set(members.data.filter(member => !member.purged).map(member => member.memberId));
 		for (const list of taskLists) if (!alive.has(list.memberId)) closeTasks(list.memberId);
-		for (const context of contexts) if (!alive.has(context.memberId)) closeContext(context.memberId);
-	}, [members.data, taskLists, contexts]);
+		for (const context of contexts) if (!alive.has(context.memberId)) closeContextTab(queryClient, context.memberId);
+	}, [queryClient, members.data, taskLists, contexts]);
 
 	// 终端关掉、运行时重启后没了时，它的名字一起删掉。
 	useEffect(() => {
@@ -233,6 +229,12 @@ function TasksLabel({ memberId, member }: { memberId: string; member: IMember | 
 			{running && <LoaderCircle size={12} className="shrink-0 animate-spin text-accent" aria-label="有运行中的任务" />}
 		</>
 	);
+}
+
+/** 关掉上下文预览标签，并清掉这份快照：关掉再打开要重新取；切标签不经过这里，继续用内存里的快照。 */
+function closeContextTab(queryClient: QueryClient, memberId: string): void {
+	closeContext(memberId);
+	queryClient.removeQueries({ queryKey: queryKeys.contextPreview(memberId) });
 }
 
 /** 拖过的在前、按拖的顺序；没拖过的按新建、打开的先后排在后面。 */

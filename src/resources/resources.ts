@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { ID_ALPHABET } from '../common/ids.ts';
 
@@ -13,6 +13,11 @@ const IMAGE_TYPES = [
 
 /** 上下文里引用资源的图片写成这个前缀加资源 ID，发请求前再换成图片内容。 */
 const RESOURCE_URL_PREFIX = 'resource:';
+
+/** 模型不能看图时，上下文里的图片换成这句说明。预览也用这一句，两边不能各写一种说法。 */
+const IMAGE_OMITTED = '[图片：当前模型不能看图，已省略]';
+/** 资源文件没了时的说明。 */
+const IMAGE_MISSING = '[图片：文件已不存在]';
 
 /**
  * 资源文件名的长度。比 ID 长：ID 生成时能查重、撞了就重新抽，资源的名字由内容定，撞了只能加长。
@@ -103,9 +108,9 @@ export class Resources {
 			const record = value as Record<string, unknown>;
 			const url = record['image_url'];
 			if (record['type'] === 'input_image' && typeof url === 'string' && url.startsWith(RESOURCE_URL_PREFIX)) {
-				if (!vision) return { type: 'input_text', text: '[图片：当前模型不能看图，已省略]' };
+				if (!vision) return { type: 'input_text', text: IMAGE_OMITTED };
 				const dataUrl = this.dataUrl(url.slice(RESOURCE_URL_PREFIX.length));
-				return dataUrl ? { ...record, image_url: dataUrl } : { type: 'input_text', text: '[图片：文件已不存在]' };
+				return dataUrl ? { ...record, image_url: dataUrl } : { type: 'input_text', text: IMAGE_MISSING };
 			}
 			return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, visit(item)]));
 		};
@@ -123,6 +128,69 @@ export class Resources {
 			return undefined;
 		}
 	}
+
+	/**
+	 * 预览用：和 materialize 同一套判定，但不读图片内容、不产生 base64，只写成占位。
+	 * 只有资源引用按模型能不能看图处理（materialize 也一样）：别的 input_image 真实请求原样发出去，这里也原样留着，
+	 * 只把图片内容本身抹成占位。预览要回答的是「哪些图会发出去、多大」，不需要把图片读出来再抹掉：
+	 * 图多时省下的是整个文件的读取和 base64 编码。vision 未知（模型配置不可用）时写成资源 ID，不替成员猜。
+	 */
+	describe(input: readonly object[], vision?: boolean): object[] {
+		const visit = (value: unknown): unknown => {
+			if (Array.isArray(value)) return value.map(visit);
+			if (!value || typeof value !== 'object') return value;
+			const record = value as Record<string, unknown>;
+			const url = record['image_url'];
+			if (record['type'] === 'input_image' && typeof url === 'string') {
+				// 只有资源引用按模型能不能看图处理，和 materialize 一致；别的 input_image 真实请求原样发出去。
+				if (url.startsWith(RESOURCE_URL_PREFIX)) {
+					if (vision === false) return { type: 'input_text', text: IMAGE_OMITTED };
+					const id = url.slice(RESOURCE_URL_PREFIX.length);
+					const placeholder = vision === true ? this.imagePlaceholder(id) : `[图片：${id}]`;
+					return placeholder ? { ...record, image_url: placeholder } : { type: 'input_text', text: IMAGE_MISSING };
+				}
+				// 不是资源引用：外部链接原样留着，图片内容本身（data: URL）换成占位，不把 base64 带到页面上。
+				if (url.startsWith('data:')) return { ...record, image_url: dataPlaceholder(url) };
+			}
+			return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, visit(item)]));
+		};
+		return input.map(item => visit(item) as object);
+	}
+
+	/** 图片的占位：类型和文件大小，只读文件头和 stat，不读图片内容。认不出图片格式时返回 undefined。 */
+	private imagePlaceholder(id: string): string | undefined {
+		const path = this.path(id);
+		if (!path) return undefined;
+		try {
+			const size = statSync(path).size;
+			const head = Buffer.alloc(16);
+			const fd = openSync(path, 'r');
+			let length = 0;
+			try {
+				length = readSync(fd, head, 0, head.length, 0);
+			} finally {
+				closeSync(fd);
+			}
+			const type = detectImage(head.subarray(0, length));
+			return type && `[图片 ${type.mimeType}，${kiloBytes(size)}]`;
+		} catch {
+			return undefined;
+		}
+	}
+}
+
+/** 图片内容本身（data: URL）的占位：按长度算个大概的大小，不解析内容。 */
+function dataPlaceholder(url: string): string {
+	const comma = url.indexOf(',');
+	const bytes = comma < 0 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
+	const end = url.indexOf(';');
+	const type = url.startsWith('data:') && end > 5 ? ` ${url.slice(5, end)}` : '';
+	return `[图片${type}，${kiloBytes(bytes)}]`;
+}
+
+/** 文件大小写成 12.3 KB 这样。 */
+function kiloBytes(bytes: number): string {
+	return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 /** 引用一张资源图片：和模型接口的图片输入同一个形状，image_url 是资源 ID，发请求前才换成图片内容。 */
