@@ -517,6 +517,7 @@ export class RuntimeServer {
 			const item = timeline.get(memberId!, pathNumber(itemId!));
 			if (item?.kind !== 'user_input') throw notFound(`时间线中不存在该条用户输入：${itemId}`);
 			const attachment = item.input.attachments[pathNumber(index!)] ?? throwNotFound(`附件不存在：${index}`);
+			if (!attachment.path) throw notFound(`附件内容已丢失：${index}`);
 			return new FileReply(attachment.path, attachment.mimeType);
 		});
 		this.route('GET', '/v1/members/:memberId/conversations', ({ memberId }) => ({ conversations: messages.conversations(memberId!) }));

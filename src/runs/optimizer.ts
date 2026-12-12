@@ -349,7 +349,7 @@ export class Optimizer {
 					pruned.push(countContent(items));
 				} else {
 					const summaryItemId = this.timeline.appendSummary(memberId, {
-						text: operation.summary, keywords: operation.keywords, anchorItemId: anchorOf(units[0]!), ...timeRange(units), counts: countContent(items),
+						text: operation.summary, keywords: operation.keywords, anchorContentNumber: anchorOf(units[0]!), ...timeRange(units), counts: countContent(items),
 					});
 					this.timeline.setContextState(memberId, itemIds, 'summarized', summaryItemId);
 					this.timeline.repointSummarized(memberId, oldSummaryIds, summaryItemId);
@@ -482,9 +482,8 @@ function summaryShare(groups: readonly IGroup[], contextWindow: number): number 
 
 /** 摘要排在它代替的最早那条内容的位置：代替的是摘要或说明时，用它们自己的位置。 */
 function anchorOf(unit: ContextUnit): number {
-	if (unit.kind === 'summary') return unit.items[0].summary.anchorItemId;
-	if (unit.kind === 'omission') return unit.items[0].omission.anchorItemId;
-	return unit.items[0]!.itemId;
+	if (unit.kind === 'summary' || unit.kind === 'omission') return unit.number;
+	return unit.items[0]!.contentNumber;
 }
 
 /** 一组内容的时间范围，和上下文里写的范围（按现在的时区写下，之后不改）；其中的摘要和说明按它们自己记下的时刻算。 */

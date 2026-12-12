@@ -6,7 +6,7 @@ import { contains } from './paths.ts';
 const SENSITIVE: readonly { readonly name: string; readonly reason: string; readonly directory?: true }[] = [
 	...['access-token', 'runtime.json', 'secret-key'].map(name => ({ name, reason: '涉及运行时的令牌和密钥' })),
 	{ name: 'browsers', reason: '涉及成员浏览器的数据', directory: true },
-	...['runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm'].map(name => ({ name, reason: '涉及全部对话数据' })),
+	...['runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak'].map(name => ({ name, reason: '涉及全部对话数据' })),
 ];
 
 /** 数据目录里读也要审批的文件和目录，目录的末尾带分隔符（srt 给还不存在的路径建占位时，按这个建成目录）。 */

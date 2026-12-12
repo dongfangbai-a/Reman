@@ -131,12 +131,12 @@ const work = (memberId: string, target: { kind: 'direct'; memberId: string } | {
 // 压缩：上下文里的内容多了就把最早的一批换成摘要，摘要多了再合成一条，和真实的压缩一样只改状态、不删内容。
 // 和真实的压缩一样：摘要再被摘要时沿用最早的编号，时间范围按被代替的摘要的范围算；一次请求的输出和工具结果一起处理，不拆开；只处理看过的。
 const summarize = (memberId: string, items: readonly TimelineItem[]) => {
-	const anchors = items.map(item => item.kind === 'summary' ? item.summary.anchorItemId : item.itemId);
+	const anchors = items.map(item => item.kind === 'summary' ? item.summary.anchorContentNumber : item.contentNumber);
 	const times = items.flatMap(item => item.kind === 'summary' ? [item.summary.startTime, item.summary.endTime] : [item.createdAt]);
 	const [startTime, endTime] = [Math.min(...times), Math.max(...times)];
 	const summaryId = timeline.appendSummary(memberId, {
 		text: Array.from({ length: 12 }, () => sentence(20)).join('\n'), keywords: [],
-		anchorItemId: Math.min(...anchors), startTime, endTime, rangeText: timeRangeText(startTime, endTime), counts: countContent(items),
+		anchorContentNumber: Math.min(...anchors), startTime, endTime, rangeText: timeRangeText(startTime, endTime), counts: countContent(items),
 	});
 	timeline.setContextState(memberId, items.map(item => item.itemId), 'summarized', summaryId);
 	timeline.repointSummarized(memberId, items.filter(item => item.kind === 'summary').map(item => item.itemId), summaryId);

@@ -7,7 +7,7 @@ let nextId = 1;
 
 function output(requestId: number, item: IModelOutputItem, contextState: 'visible' | 'unreturned' = 'visible'): TimelineEntry {
 	const itemId = nextId++;
-	return { kind: 'model_output', itemId, requestId, runId: 1, output: item, wakes: false, contextState, summaryItemId: null, createdAt: itemId };
+	return { kind: 'model_output', itemId, contentNumber: itemId, requestId, runId: 1, output: item, wakes: false, contextState, summaryItemId: null, createdAt: itemId };
 }
 
 const think = (text: string): IModelOutputItem => ({ type: 'reasoning', summary: [{ type: 'summary_text', text }] });
@@ -37,13 +37,13 @@ test('没有实际产出的一轮（运行时记成 unreturned）：思考、其
 
 function entry(fields: Record<string, unknown>): TimelineEntry {
 	const itemId = nextId++;
-	return { itemId, wakes: false, contextState: 'visible', summaryItemId: null, createdAt: itemId, ...fields } as unknown as TimelineEntry;
+	return { itemId, contentNumber: itemId, wakes: false, contextState: 'visible', summaryItemId: null, createdAt: itemId, ...fields } as unknown as TimelineEntry;
 }
 
 const counts = { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 };
 const record = () => entry({ kind: 'optimization', optimization: { trigger: 'manual', status: 'completed', error: null, startedAt: 0, endedAt: 0, estimate: { before: 2, after: 1 }, requests: [] } });
 const memory = () => entry({ kind: 'memory_change', change: { operations: [], length: 0 } });
-const summary = () => entry({ kind: 'summary', summary: { text: '摘要', anchorItemId: 1, startTime: 0, endTime: 0, rangeText: '', counts } });
+const summary = () => entry({ kind: 'summary', summary: { text: '摘要', anchorContentNumber: 1, startTime: 0, endTime: 0, rangeText: '', counts } });
 const pruning = () => entry({ kind: 'pruning', pruning: { counts } });
 const plan = () => entry({ kind: 'plan', plan: { items: [{ text: '订会议室', status: 'pending' }] } });
 

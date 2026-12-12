@@ -81,7 +81,8 @@ The runtime provides the time from time to time: it is written after the content
 		memoryHeading: '# Your memory',
 		memoryIntro: 'This is what you wrote down yourself.',
 	},
-	number: (itemId: number) => `[content ${itemId}]`,
+	number: (contentNumber: number) => `[content ${contentNumber}]`,
+	unreadable: '[unreadable history]',
 	/** 用户直接说的话在内容编号下面的来源行。 */
 	userInputSource: 'User input:',
 	summaryHead: (rangeText: string) => `Here is a summary you made earlier of older content, covering ${rangeText}:`,
@@ -162,6 +163,7 @@ The runtime provides the time from time to time: it is written after the content
 		mentionSeparator: ', ',
 		actorUser: 'the user',
 		attachmentLine: (index: number, name: string, image: boolean, size: string, path: string) => `Attachment ${index}: ${name} (${image ? 'image, ' : ''}${size}), path ${path}`,
+		attachmentMissing: (index: number, name: string) => `Attachment ${index}: ${name} (content lost)`,
 	},
 
 	describeEvents: {

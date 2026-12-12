@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ModelError, type IModelClient, type IModelRequest, type IModelResponse, type OutputListener } from '../models/client.ts';
+import { promptText } from '../prompts/index.ts';
 import { addAi, memberOfRequest, memoryOf, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { distribute } from './optimizer.ts';
@@ -264,6 +265,94 @@ test('上下文预览：按正常请求前的逻辑拼好，不建请求、不�
 	await runtime.close();
 });
 
+test('内容编号按成员独立，摘要和省略说明的锚点也是成员内编号', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const one = addAi(runtime, '沈安');
+	const two = addAi(runtime, '康宁');
+	const first = runtime.timeline.appendUserInput(one.memberId, { text: '第一条' });
+	const second = runtime.timeline.appendUserInput(one.memberId, { text: '第二条' });
+	const other = runtime.timeline.appendUserInput(two.memberId, { text: '另一个成员的第一条' });
+	assert.deepEqual([first.contentNumber, second.contentNumber, other.contentNumber], [1, 2, 1]);
+
+	runtime.timeline.appendSummary(one.memberId, {
+		text: '摘要', keywords: [], anchorContentNumber: first.contentNumber,
+		startTime: first.createdAt, endTime: first.createdAt, rangeText: '',
+		counts: { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 },
+	});
+	const omissionItemId = runtime.timeline.omit(one.memberId, [second]);
+	const summary = runtime.timeline.all(one.memberId).find(item => item.kind === 'summary')!;
+	const omission = runtime.timeline.get(one.memberId, omissionItemId)!;
+	assert.equal(summary.summary.anchorContentNumber, first.contentNumber);
+	assert.equal(omission.kind, 'omission');
+	if (omission.kind !== 'omission') throw new Error('应写入省略说明');
+	assert.equal(omission.omission.anchorContentNumber, second.contentNumber);
+	await runtime.close();
+});
+
+test('同一次调用的重复工具结果只带第一条', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 'function_call', call_id: 'c1', name: 'x', arguments: '{}' }]);
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: '第一条', isError: false });
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: '第二条', isError: false });
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	const outputs = preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output');
+	assert.equal(outputs.length, 1);
+	assert.match(String((outputs[0]!.value as Record<string, unknown>)['output']), /第一条/);
+	assert.doesNotMatch(String((outputs[0]!.value as Record<string, unknown>)['output']), /第二条/);
+	await runtime.close();
+});
+
+test('调用没有工具结果时补一条缺失说明', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 'function_call', call_id: 'c1', name: 'x', arguments: '{}' }]);
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	const outputs = preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output');
+	assert.equal(outputs.length, 1);
+	assert.ok(String((outputs[0]!.value as Record<string, unknown>)['output']).endsWith(promptText().toolNoResult));
+	await runtime.close();
+});
+
+test('坏 model_output 不会留下孤立的工具结果', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	const outputId = runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 42 } as unknown as IModelOutputItem])[0]!;
+	runtime.db.run("UPDATE timeline_items SET context_state = 'visible' WHERE item_id = ?", outputId);
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: 'r', isError: false });
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	assert.equal(preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output').length, 0);
+	await runtime.close();
+});
+
+test('一次 append 多条内容时按顺序分配连续的内容编号', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const host = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", host.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	const itemIds = runtime.timeline.appendModelOutputs(host.memberId, requestId, [say('一'), say('二')]);
+	assert.deepEqual(itemIds.map(itemId => runtime.timeline.get(host.memberId, itemId)!.contentNumber), [1, 2]);
+	await runtime.close();
+});
+
 test('上下文预览：私聊、群聊、外部事件的来源类型', async t => {
 	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
 	const human = runtime.members.createHuman('张三');
@@ -288,7 +377,7 @@ test('上下文预览：压缩后的摘要和省略说明仍能对齐', async t 
 	runtime.timeline.appendUserInput(host.memberId, { text: '第二条' });
 	const [first, second] = runtime.timeline.all(host.memberId);
 	const summary = runtime.timeline.appendSummary(host.memberId, {
-		text: '摘要', keywords: [], anchorItemId: first!.itemId,
+		text: '摘要', keywords: [], anchorContentNumber: first!.contentNumber,
 		startTime: first!.createdAt, endTime: first!.createdAt, rangeText: '',
 		counts: { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 },
 	});

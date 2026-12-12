@@ -101,7 +101,7 @@ export interface IUserInput {
 }
 
 /**
- * 压缩写下的摘要。排在它所覆盖的最早那条内容的位置（anchorItemId 是那条内容的第一个 itemId）。
+ * 压缩写下的摘要。排在它所覆盖的最早那条内容的位置（anchorContentNumber 是那条内容的成员内编号）。
  * startTime、endTime 是它代替的内容的时间范围，代替的是摘要时按那些摘要的范围算；rangeText 是上下文里写的范围，
  * 压缩时按当时的时区写下，之后不改（见 timeRangeText）。counts 是它代替了哪些内容，给用户看。
  * keywords 是模型从被代替的内容里摘出、运行时核对过确实查得到的关键词，供以后查原文。
@@ -109,7 +109,7 @@ export interface IUserInput {
 export interface ISummary {
 	readonly text: string;
 	readonly keywords: readonly string[];
-	readonly anchorItemId: number;
+	readonly anchorContentNumber: number;
 	readonly startTime: number;
 	readonly endTime: number;
 	readonly rangeText: string;
@@ -117,11 +117,11 @@ export interface ISummary {
 }
 
 /**
- * 没看过的内容太多时，拿出上下文的一批内容的说明。排在第一条被拿掉的内容的位置（anchorItemId），
+ * 没看过的内容太多时，拿出上下文的一批内容的说明。排在第一条被拿掉的内容的位置（anchorContentNumber），
  * startTime、endTime 是被拿掉的内容的时间范围，rangeText 是上下文里写的范围，拿出上下文时写下，之后不改；count 是条数。
  */
 export interface IOmission {
-	readonly anchorItemId: number;
+	readonly anchorContentNumber: number;
 	readonly startTime: number;
 	readonly endTime: number;
 	readonly rangeText: string;
@@ -214,6 +214,8 @@ export function hasVisibleOutput(outputs: readonly IModelOutputItem[]): boolean 
 
 interface IItemBase {
 	readonly itemId: number;
+	/** 成员内的内容编号，从 1 开始；上下文里的编号和压缩方案用它。 */
+	readonly contentNumber: number;
 	readonly wakes: boolean;
 	readonly contextState: ContextState;
 	readonly summaryItemId: number | null;
@@ -250,6 +252,7 @@ const INCOMING_SQL = [...ARRIVALS, 'change_notice', 'plan'].map(kind => `'${kind
 
 interface ITimelineRow {
 	readonly item_id: number;
+	readonly content_number: number;
 	readonly kind: ItemKind;
 	readonly message_id: number | null;
 	readonly request_id: number | null;
@@ -448,9 +451,13 @@ export class Timeline {
 
 	/** 把没看过的一批内容拿出上下文，在第一条的位置放一条说明。返回说明的 itemId。 */
 	omit(memberId: string, items: readonly TimelineItem[]): number {
-		const startTime = items[0]!.createdAt;
+		const first = items[0]!;
+		// 说明和摘要一样，锚在它代替的最早一条原始内容上；如果这一批里已经有摘要/说明，沿用它们的锚点。
+		const anchorContentNumber = first.kind === 'summary' ? first.summary.anchorContentNumber
+			: first.kind === 'omission' ? first.omission.anchorContentNumber : first.contentNumber;
+		const startTime = first.createdAt;
 		const endTime = items.at(-1)!.createdAt;
-		const omission: IOmission = { anchorItemId: items[0]!.itemId, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
+		const omission: IOmission = { anchorContentNumber, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
 		const itemId = this.append(memberId, [{ kind: 'omission', payload: omission }])[0]!;
 		this.setContextState(memberId, items.map(item => item.itemId), 'omitted', null);
 		return itemId;
@@ -548,8 +555,8 @@ export class Timeline {
 		return rows.map(row => {
 			const item = this.toItem(row);
 			if (item.kind !== 'summary' && item.kind !== 'omission') return { item, place: placeOf(row) };
-			const anchorItemId = item.kind === 'summary' ? item.summary.anchorItemId : item.omission.anchorItemId;
-			const anchor = this.db.get<IPlaceRow>('SELECT request_id, seen_request_id FROM timeline_items WHERE item_id = ? AND member_id = ?', anchorItemId, memberId);
+			const anchorContentNumber = item.kind === 'summary' ? item.summary.anchorContentNumber : item.omission.anchorContentNumber;
+			const anchor = this.db.get<IPlaceRow>('SELECT request_id, seen_request_id FROM timeline_items WHERE member_id = ? AND content_number = ?', memberId, anchorContentNumber);
 			return { item, place: anchor ? placeOf(anchor) : { requestId: null, reply: false } };
 		});
 	}
@@ -599,12 +606,37 @@ export class Timeline {
 		`, memberId) !== undefined;
 	}
 
-	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。 */
+	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。坏 payload 用占位，不让整个时间线打不开。 */
 	private toItem(row: ITimelineRow): TimelineItem {
 		const item = toItem(row);
 		if (item.kind !== 'user_input') return item;
-		const { text, attachments } = JSON.parse(row.payload_json!) as { text: string; attachments?: string[] };
-		return { ...item, input: { text, attachments: (attachments ?? []).map(attachmentId => this.attachments.require(attachmentId)) } };
+		let text = promptText().unreadable;
+		let attachmentIds: (string | undefined)[] = [];
+		try {
+			const payload = JSON.parse(row.payload_json ?? '') as { text?: unknown; attachments?: unknown };
+			if (typeof payload?.text === 'string') text = payload.text;
+			if (Array.isArray(payload?.attachments)) attachmentIds = payload.attachments.map(id => typeof id === 'string' ? id : undefined);
+		} catch {
+			// 坏 payload 保留原值；这里只显示占位。
+		}
+		const missingAttachment = (attachmentId: string): IAttachment => ({
+			attachmentId, resourceId: '', name: promptText().unreadable, kind: 'file',
+			mimeType: 'application/octet-stream', size: 0, path: '',
+		});
+		const attachments: IAttachment[] = [];
+		for (const attachmentId of attachmentIds) {
+			if (attachmentId === undefined) {
+				attachments.push(missingAttachment(''));
+				continue;
+			}
+			try {
+				attachments.push(this.attachments.require(attachmentId));
+			} catch {
+				// 保持数组长度和 payload 里的附件序号一致；缺失项用占位，避免旧链接按下标取到别的附件。
+				attachments.push(missingAttachment(attachmentId));
+			}
+		}
+		return { ...item, input: { text, attachments } };
 	}
 
 	private isAi(memberId: string): boolean {
@@ -628,44 +660,115 @@ export class Timeline {
 
 	/** 写进时间线。成员开着时间感知时，收到的内容判断要不要带时间，时间和内容在同一行；一次写好几条时，后面的和前面刚写下的比。 */
 	private append(memberId: string, entries: readonly IEntry[]): number[] {
-		const now = Date.now();
-		const aware = entries.some(entry => ARRIVALS.has(entry.kind)) && this.timeAware(memberId);
-		const itemIds = entries.map(entry => {
-			const note = aware && ARRIVALS.has(entry.kind) ? this.timeNote(memberId) : undefined;
-			return this.db.run(
-				'INSERT INTO timeline_items (member_id, kind, message_id, request_id, payload_json, wakes, context_state, time_text, time_at, time_zone, time_full, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-				memberId, entry.kind, entry.messageId ?? null, entry.requestId ?? null,
-				entry.payload === undefined ? null : JSON.stringify(entry.payload), entry.wakes ? 1 : 0, entry.contextState ?? 'visible',
-				note?.text ?? null, note?.at ?? null, note?.timeZone ?? null, note === undefined ? null : note.full ? 1 : 0, now,
-			).lastId;
+		return this.db.transaction(() => {
+			const now = Date.now();
+			const aware = entries.some(entry => ARRIVALS.has(entry.kind)) && this.timeAware(memberId);
+			// 编号分配和插入必须在同一个写事务里；运行时单进程，数据目录锁保证没有第二个写者。
+			const base = this.db.get<{ number: number }>('SELECT COALESCE(MAX(content_number), 0) AS number FROM timeline_items WHERE member_id = ?', memberId)?.number ?? 0;
+			const itemIds = entries.map((entry, index) => {
+				const note = aware && ARRIVALS.has(entry.kind) ? this.timeNote(memberId) : undefined;
+				return this.db.run(
+					'INSERT INTO timeline_items (member_id, content_number, kind, message_id, request_id, payload_json, wakes, context_state, time_text, time_at, time_zone, time_full, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+					memberId, base + index + 1, entry.kind, entry.messageId ?? null, entry.requestId ?? null,
+					entry.payload === undefined ? null : JSON.stringify(entry.payload), entry.wakes ? 1 : 0, entry.contextState ?? 'visible',
+					note?.text ?? null, note?.at ?? null, note?.timeZone ?? null, note === undefined ? null : note.full ? 1 : 0, now,
+				).lastId;
+			});
+			this.events.emit({ type: 'timeline.appended', memberId, itemIds });
+			return itemIds;
 		});
-		this.events.emit({ type: 'timeline.appended', memberId, itemIds });
-		return itemIds;
 	}
+}
+
+const EMPTY_COUNTS: IContentCounts = { summaries: 0, messages: 0, thinking: 0, outputs: 0, calls: 0, events: 0 };
+
+function summaryOf(payload: unknown, row: ITimelineRow): ISummary {
+	const value = payload && typeof payload === 'object' ? payload as Partial<ISummary> : undefined;
+	return {
+		text: typeof value?.text === 'string' ? value.text : promptText().unreadable,
+		keywords: Array.isArray(value?.keywords) ? value.keywords : [],
+		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
+		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
+		endTime: typeof value?.endTime === 'number' ? value.endTime : row.created_at,
+		rangeText: typeof value?.rangeText === 'string' ? value.rangeText : '',
+		counts: value?.counts ?? EMPTY_COUNTS,
+	};
+}
+
+function omissionOf(payload: unknown, row: ITimelineRow): IOmission {
+	const value = payload && typeof payload === 'object' ? payload as Partial<IOmission> : undefined;
+	return {
+		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
+		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
+		endTime: typeof value?.endTime === 'number' ? value.endTime : row.created_at,
+		rangeText: typeof value?.rangeText === 'string' ? value.rangeText : '',
+		count: typeof value?.count === 'number' ? value.count : 0,
+	};
 }
 
 function toItem(row: ITimelineRow): TimelineItem {
 	const base = {
-		itemId: row.item_id, wakes: row.wakes === 1, contextState: row.context_state, summaryItemId: row.summary_item_id, createdAt: row.created_at,
+		itemId: row.item_id, contentNumber: row.content_number, wakes: row.wakes === 1, contextState: row.context_state, summaryItemId: row.summary_item_id, createdAt: row.created_at,
 		...row.time_text === null ? {} : { time: { text: row.time_text, at: row.time_at!, timeZone: row.time_zone!, full: row.time_full === 1 } },
 	};
-	const payload = row.payload_json === null ? undefined : JSON.parse(row.payload_json);
+	let payload: unknown;
+	try {
+		payload = row.payload_json === null ? undefined : JSON.parse(row.payload_json);
+	} catch {
+		// 迁移遇到坏 JSON 时保留原值；摘要/说明用占位继续显示，不让整个时间线打不开。
+		payload = undefined;
+	}
+	const value = payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
+	const unreadableNotice = (): TimelineItem => ({ ...base, kind: 'change_notice', notice: { text: promptText().unreadable, brief: promptText().unreadable } });
+	const hasString = (key: string): boolean => typeof value?.[key] === 'string';
 	switch (row.kind) {
 		case 'message': return { ...base, kind: 'message', messageId: row.message_id! };
-		case 'group_event': return { ...base, kind: 'group_event', event: payload as IGroupEvent };
-		case 'model_output': return { ...base, kind: 'model_output', requestId: row.request_id!, runId: row.run_id!, output: payload as IModelOutputItem };
-		case 'tool_result': return { ...base, kind: 'tool_result', requestId: row.request_id!, runId: row.run_id!, result: payload as IToolResult };
-		case 'task_result': return { ...base, kind: 'task_result', task: payload as ITaskResult };
-		case 'terminal_event': return { ...base, kind: 'terminal_event', event: payload as ITerminalEvent };
-		case 'external_event': return { ...base, kind: 'external_event', external: payload as IExternalEventItem };
+		case 'group_event':
+			if (!hasString('type') || !hasString('groupId') || !hasString('groupName')) return unreadableNotice();
+			return { ...base, kind: 'group_event', event: payload as IGroupEvent };
+		case 'model_output':
+			// timeline_items_output_idx 的 json_extract 会让坏 JSON 在写入时就失败；这里只防合法 JSON 但形状不对。
+			if (!hasString('type')) return unreadableNotice();
+			return { ...base, kind: 'model_output', requestId: row.request_id!, runId: row.run_id!, output: payload as IModelOutputItem };
+		case 'tool_result':
+			if (!hasString('callId') || !hasString('name') || !hasString('output')) return unreadableNotice();
+			return { ...base, kind: 'tool_result', requestId: row.request_id!, runId: row.run_id!, result: payload as IToolResult };
+		case 'task_result':
+			if (!hasString('taskId') || !hasString('toolName') || !hasString('status') || !hasString('output')) return unreadableNotice();
+			return { ...base, kind: 'task_result', task: payload as ITaskResult };
+		case 'terminal_event':
+			if (!hasString('terminalId') || !hasString('event')) return unreadableNotice();
+			return { ...base, kind: 'terminal_event', event: payload as ITerminalEvent };
+		case 'external_event':
+			if (!hasString('source') || !hasString('text') || !value || !value['meta'] || typeof value['meta'] !== 'object') return unreadableNotice();
+			return { ...base, kind: 'external_event', external: payload as IExternalEventItem };
 		case 'user_input': return { ...base, kind: 'user_input', input: payload as IUserInput };
-		case 'reminder': return { ...base, kind: 'reminder', reminder: payload as IReminderFired };
-		case 'summary': return { ...base, kind: 'summary', summary: payload as ISummary };
-		case 'omission': return { ...base, kind: 'omission', omission: payload as IOmission };
-		case 'memory_change': return { ...base, kind: 'memory_change', change: payload as IMemoryChange };
-		case 'pruning': return { ...base, kind: 'pruning', pruning: payload as IPruning };
-		case 'optimization': return { ...base, kind: 'optimization', optimization: payload as IOptimization };
-		case 'change_notice': return { ...base, kind: 'change_notice', notice: payload as IChangeNotice };
-		case 'plan': return { ...base, kind: 'plan', plan: payload as IPlanNote };
+		case 'reminder':
+			if (!hasString('note') || !hasString('time') || !hasString('timeZone')) return unreadableNotice();
+			return { ...base, kind: 'reminder', reminder: payload as IReminderFired };
+		case 'summary': return { ...base, kind: 'summary', summary: summaryOf(payload, row) };
+		case 'omission': return { ...base, kind: 'omission', omission: omissionOf(payload, row) };
+		case 'memory_change':
+			if (!value || !Array.isArray(value['operations']) || typeof value['length'] !== 'number') return { ...base, kind: 'memory_change', change: { operations: [], length: 0 } };
+			return { ...base, kind: 'memory_change', change: payload as IMemoryChange };
+		case 'pruning':
+			if (!value || !value['counts'] || typeof value['counts'] !== 'object') return { ...base, kind: 'pruning', pruning: { counts: EMPTY_COUNTS } };
+			return { ...base, kind: 'pruning', pruning: payload as IPruning };
+		case 'optimization':
+			if (!hasString('trigger') || !hasString('status') || !value || !value['estimate'] || !Array.isArray(value['requests'])) {
+				return {
+					...base, kind: 'optimization', optimization: {
+						trigger: 'manual', status: 'failed', error: promptText().unreadable, startedAt: row.created_at, endedAt: row.created_at,
+						estimate: { before: 0, after: null }, requests: [],
+					},
+				};
+			}
+			return { ...base, kind: 'optimization', optimization: payload as IOptimization };
+		case 'change_notice':
+			if (!hasString('text') || !hasString('brief')) return unreadableNotice();
+			return { ...base, kind: 'change_notice', notice: payload as IChangeNotice };
+		case 'plan':
+			if (!value || !Array.isArray(value['items'])) return unreadableNotice();
+			return { ...base, kind: 'plan', plan: payload as IPlanNote };
 	}
 }

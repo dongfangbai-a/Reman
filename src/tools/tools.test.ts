@@ -1611,6 +1611,26 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	await runtime.close();
 });
 
+test('上下文里的编号用成员内 contentNumber，不是全局 itemId', async t => {
+	const model = new FakeModel();
+	const { runtime, ai } = setup(t, model, {});
+	const other = addAi(runtime, '另一个');
+	// 另一个成员先写，让后面这个成员的 itemId 和 contentNumber 不相等。
+	runtime.timeline.appendUserInput(other.memberId, { text: '别人的第一条' });
+	runtime.timeline.appendUserInput(ai.memberId, { text: '我的第一条' });
+	runtime.runs.start();
+	await runtime.runs.idle();
+	const request = model.requests.find(item => JSON.stringify(item.input).includes('我的第一条'));
+	assert.ok(request);
+	const numbered = timelineOf(request.input).map(raw => raw as Record<string, any>).find(item => {
+		const content = item['content'];
+		return Array.isArray(content) && typeof content[0]?.['text'] === 'string' && content[0]['text'].includes('我的第一条');
+	});
+	assert.ok(numbered);
+	assert.match(numbered['content'][0]['text'], /^\[内容编号 1\]( 时间：[^\n]*)?\n用户输入：\n我的第一条/);
+	await runtime.close();
+});
+
 test('查历史不查上下文里看得到的内容：自己发的消息按发出它的调用判断；附件按文件名也能找到；images_only 只查含图片的内容', async t => {
 	const model = new FakeModel();
 	const { runtime, human, ai } = setup(t, model, {});

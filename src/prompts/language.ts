@@ -72,7 +72,9 @@ export interface IPromptText {
 		memoryIntro: string;
 	};
 	/** 内容编号这一行的标签，例如 [内容编号 1234]。 */
-	number(itemId: number): string;
+	number(contentNumber: number): string;
+	/** 时间线里的旧 payload 解析不了时的占位。 */
+	unreadable: string;
 	/** 用户直接说的话在内容编号下面的来源行。 */
 	userInputSource: string;
 	/** 摘要开头一句，后面接原摘要正文。 */
@@ -159,6 +161,7 @@ export interface IPromptText {
 		mentionSeparator: string;
 		actorUser: string;
 		attachmentLine(index: number, name: string, image: boolean, size: string, path: string): string;
+		attachmentMissing(index: number, name: string): string;
 	};
 	/** 群聊事件、后台任务、定时、终端事件的说法。 */
 	describeEvents: {

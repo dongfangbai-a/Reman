@@ -24,6 +24,7 @@ test('受保护的范围：数据目录里除了 workspaces 都算，读也要�
 	assert.equal(await touch(join(data, 'event-logs', '2026-11-02.jsonl')), 'protected/修改运行时的数据：event-logs/2026-11-02.jsonl');
 	assert.equal(await touch(join(data, 'browsers', 'M_1', 'Cookies')), 'sensitive/涉及成员浏览器的数据：browsers/M_1/Cookies');
 	assert.equal(await touch(join(data, 'runtime.sqlite-wal')), 'sensitive/涉及全部对话数据：runtime.sqlite-wal');
+	assert.equal(await touch(join(data, 'runtime.sqlite.bak')), 'sensitive/涉及全部对话数据：runtime.sqlite.bak');
 	assert.equal(await touch(join(data, 'secret-key')), 'sensitive/涉及运行时的令牌和密钥：secret-key');
 	assert.equal(await touch(join(data, 'models.json')), 'protected/修改运行时的数据：models.json');
 	assert.equal(await touch(join(data, 'access-token')), 'sensitive/涉及运行时的令牌和密钥：access-token');

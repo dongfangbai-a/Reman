@@ -191,6 +191,7 @@ function messageBody(message: IMessage): string {
 
 /** 附件那一行：文件名、是不是图片、大小和本地路径。index 从 0 算。 */
 function attachmentLine(attachment: IAttachment, index: number): string {
+	if (!attachment.path) return promptText().describe.attachmentMissing(index + 1, attachment.name);
 	return promptText().describe.attachmentLine(index + 1, attachment.name, attachment.kind === 'image', formatSize(attachment.size), attachment.path);
 }
 

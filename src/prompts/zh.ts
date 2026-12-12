@@ -79,7 +79,8 @@ ${timeAware ? `
 		memoryIntro: '以下是你自己记录的内容。',
 	},
 	/** 内容编号这一行的标签，例如 [内容编号 1234]。 */
-	number: (itemId: number) => `[内容编号 ${itemId}]`,
+	number: (contentNumber: number) => `[内容编号 ${contentNumber}]`,
+	unreadable: '[无法解析的历史内容]',
 	/** 用户直接说的话在内容编号下面的来源行。 */
 	userInputSource: '用户输入：',
 	/** 摘要开头一句，后面接原摘要正文。 */
@@ -170,6 +171,7 @@ ${timeAware ? `
 		mentionSeparator: '、',
 		actorUser: '用户',
 		attachmentLine: (index: number, name: string, image: boolean, size: string, path: string) => `附件 ${index}：${name}（${image ? '图片，' : ''}${size}），路径 ${path}`,
+		attachmentMissing: (index: number, name: string) => `附件 ${index}：${name}（内容已丢失）`,
 	},
 
 	/** 群聊事件、后台任务、定时、终端事件的说法。 */
