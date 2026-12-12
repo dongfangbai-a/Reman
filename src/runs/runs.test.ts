@@ -414,7 +414,7 @@ test('上下文预览：图片按模型能不能看图处理，模型配置坏�
 	await runtime.close();
 });
 
-test('上下文预览：视觉模型的图片 materialize 后仍抹成占位', async t => {
+test('上下文预览：视觉模型的图片只写成占位，不读图片内容', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: true }]), modelClient: model });
 	const host = addAi(runtime, '沈安');
