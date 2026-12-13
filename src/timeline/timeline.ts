@@ -581,22 +581,8 @@ export class Timeline {
 	}
 
 	/**
-	 * 在上下文里的条目，按写进来的先后，带着在上下文里的位置。只读在上下文里的，耗时和时间线多长无关；
-	 * 摘要和说明的位置按它们代替的最早那条内容查。
-	 */
-	inContext(memberId: string): { readonly item: TimelineItem; readonly place: IContextPlace }[] {
-		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL}) ORDER BY item.item_id`, memberId);
-		return rows.map(row => {
-			const item = this.toItem(row);
-			if (item.kind !== 'summary' && item.kind !== 'omission') return { item, place: placeOf(row) };
-			const anchorContentNumber = item.kind === 'summary' ? item.summary.anchorContentNumber : item.omission.anchorContentNumber;
-			return { item, place: this.placeOfNumber(memberId, anchorContentNumber) };
-		});
-	}
-
-	/**
-	 * 在上下文里的条目的形状：只读编号、种类和位置，摘要、说明另带 payload 取锚点，不读其余内容。
-	 * 算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
+	 * 在上下文里的条目，按写进来的先后，带着在上下文里的位置：只读编号、种类和位置，摘要、说明另带 payload 取锚点，不读其余内容。
+	 * 耗时和时间线多长无关。算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
 	 */
 	inContextShape(memberId: string): IContextShapeRow[] {
 		return this.db.all<IContextShapeRow>(`
