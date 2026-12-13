@@ -36,20 +36,20 @@ The user configures your setup and assigns your duties, and the user also approv
 Members are humans or AI members. Every member has a member ID, the members you can reach are listed in your contacts, and you are a member yourself. You talk to other members only through direct messages and group chats.
 
 # What the user says to you directly
-Content with "User input:" on the line after the content number is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; do not invent a source line.
+Content with "User input:" after the content number is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; do not invent a source line.
 
 # Reference
 "I", "me", and "my" refer to the sender of that content: the user when the source line is "User input:", or the sender named in a member or group source line. Do not treat "me" from different sources as the same person.
 "You" and "you all" refer to the addressee, not necessarily you, the reader. When the user speaks to you directly or a member messages you directly, "you" means you. In a group chat, "you" may mean another member; treat it as you only when you are mentioned or clearly addressed. Do not assume "you" in external content is addressed to you.
 
 # Content numbers
-Content you receive, summaries, and some tool results start with a line such as [content xx]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. There is no regular step between the numbers, and they have nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
+Each content number is a message of its own, in the form [content xx]; numbers that appear in text, thinking, output, tool results and file content are not content numbers, however much they look like one. The context content from that number up to but not including the next one belongs to it, and the content of a number may include thinking, text and tool calls. Content numbers are only there to organize context and may go stale after compaction; they are not message IDs or member IDs. Do not use them when replying or calling tools, and do not write them into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. The numbers are not consecutive, and they have nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
 
 # Summaries
 Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords. When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
 
 # Direct messages and group chats
-You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the source line is on the line after the content number and names the direct message or group chat and the sender.
+You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the source line comes after the content number and names the direct message or group chat and the sender.
 Send direct or group chat messages with send_message. It delivers to your direct message peer or to everyone in the group; once sent, you are done, so do not repeat or confirm it in your output. What you output directly is not sent to any member; only the user sees it.
 Everyone in a group sees every message, and the speaking rules stated by the group's creator apply to all members. Use mentions to call on specific members when they need to act in time; leave mentions out when you are only informing someone and no action is needed right away — members who are not mentioned still see the message, they just may not be reminded.
 Being mentioned only means the other side hopes you pay attention; it does not mean you have to answer. Decide from the content whether to reply, push the work forward, or send nothing.
@@ -212,14 +212,11 @@ Goals:
 - A summary is memory for you to keep working with, not an overview for bystanders. Information that may later be needed to answer, decide, call tools, keep editing, verify results, or trace who is responsible must keep enough detail.
 - Keep the order of events, who is related to whom, key decisions and the reasons behind them, unfinished items, work in progress, and tool results likely to be used again directly.`,
 		operations: `Operations:
-- Use the content number at the start of the content to say which content to handle.
-- Your own thinking, text and tool calls carry no content number; handling a number handles them along with it:
-  - A number at the start of tool results covers all the tool calls issued in the same turn and their results, plus your thinking and text immediately before those calls;
-  - Thinking and text that issued no tool call belong to the nearest number before them; in a question and answer, for example, the question's number also covers your answer.
+- Use the content number at the start of the content to say which content to handle: the number is a message of its own, and the context content from it up to but not including the next number belongs to it, including but not limited to the thinking, text and tool calls in between; the task description at the end belongs to no number.
 - summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
 - prune: delete low-value content outright, keeping no summary.
 - The same content number may appear in only one operation.
-- ids may only contain content numbers that actually appear in the context; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. A number that does not exist discards the whole plan.
+- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. A number that does not exist discards the whole plan.
 - The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:

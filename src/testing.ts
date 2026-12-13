@@ -108,22 +108,12 @@ export function memoryOf(input: readonly object[]): string | undefined {
 	return /^# 你的记忆\n以下是你自己记录的内容。\n\n([\s\S]*?)\n\n# 运行环境\n/m.exec(openingOf(input))?.[1];
 }
 
-/** 去掉上下文里收到的内容和工具结果开头的编号行（连同写在编号后面的时间），方便对比。时间单独在「时间」的测试里看。 */
+/** 去掉上下文里只有内容编号的消息（连同写在编号后面的时间），方便对比。时间单独在「时间」的测试里看。 */
 export function withoutNumbers(input: readonly object[]): object[] {
-	const strip = (text: string) => text.replace(/^\[内容编号 \d+\]( 时间：[^\n]*)?(\n|$)/, '');
-	return input.map(raw => {
+	const isNumber = (raw: unknown) => {
 		const item = raw as Record<string, any>;
-		if (item['type'] === 'function_call_output') {
-			const output = item['output'];
-			return {
-				...item,
-				output: typeof output === 'string' ? strip(output)
-					: (output as Record<string, any>[]).map((part, index) => index === 0 && part['type'] === 'input_text' ? { ...part, text: strip(part['text']) } : part),
-			};
-		}
-		if (item['role'] !== 'user' || !Array.isArray(item['content']) || item['content'][0]?.type !== 'input_text') return item;
-		const [first, ...rest] = item['content'] as Record<string, any>[];
-		const text = strip(first!['text']);
-		return { ...item, content: text ? [{ ...first, text }, ...rest] : rest };
-	});
+		return item['role'] === 'user' && Array.isArray(item['content']) && item['content'].length === 1
+			&& item['content'][0]?.type === 'input_text' && /^\[内容编号 \d+\]( 时间：[^\n]*)?$/.test(String(item['content'][0]['text']));
+	};
+	return input.filter(raw => !isNumber(raw));
 }

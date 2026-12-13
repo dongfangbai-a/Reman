@@ -1625,11 +1625,14 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '看附件', [], [image.attachmentId, file.attachmentId]);
 	await runtime.runs.idle();
 
-	const received = (timelineOf(model.requests[0]!.input) as Record<string, any>[]).find(item => item['role'] === 'user')!;
+	const items = timelineOf(model.requests[0]!.input) as Record<string, any>[];
 	const [message] = runtime.timeline.all(ai.memberId);
-	// 新成员收到的第一条内容带完整的时间，写在编号后面。
+	// 编号是一条单独的消息；新成员收到的第一条内容带完整的时间，写在编号后面。
+	const number = items.find(item => item['role'] === 'user' && /^\[内容编号 \d+\]/.test(String(item['content'][0].text)))!;
+	assert.equal(number['content'][0].text, `[内容编号 ${message!.itemId}] ${message!.time!.text}`);
+	const received = items.find(item => item['role'] === 'user' && String(item['content'][0].text).includes('看附件'))!;
 	assert.deepEqual(received['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22)), [
-		`[内容编号 ${message!.itemId}] ${message!.time!.text}\n张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
+		`张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
 		'data:image/png;base64,',
 		`附件 2：doc.pdf（${file.size} B），路径 ${file.path}`,
 	]);
@@ -1652,14 +1655,18 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	runtime.timeline.appendUserInput(ai.memberId, { text: '', attachmentIds: [file.attachmentId] });
 	await runtime.runs.idle();
 
-	const inputs = (timelineOf(model.requests[0]!.input) as Record<string, any>[]).filter(item => item['role'] === 'user').slice(-2);
-	// 第一条带完整的时间，写在编号后面；紧接着的第二条不带。
+	const timeline = timelineOf(model.requests[0]!.input) as Record<string, any>[];
+	const inputs = (withoutNumbers(timeline) as Record<string, any>[]).filter(item => item['role'] === 'user').slice(-2);
+	// 编号各是一条单独的消息：第一条带完整的时间，写在编号后面；紧接着的第二条不带。
 	const [first, second] = runtime.timeline.all(ai.memberId);
 	assert.equal(second!.time, undefined);
-	// 编号下面先是来源行，再是正文；只有附件时，来源行下面就是附件。
+	assert.deepEqual(timeline.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => /^\[内容编号 \d+\]/.test(text)), [
+		`[内容编号 ${first!.itemId}] ${first!.time!.text}`, `[内容编号 ${second!.itemId}]`,
+	]);
+	// 编号后面先是来源行，再是正文；只有附件时，来源行下面就是附件。
 	assert.deepEqual(inputs.map(input => input['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22))), [
-		[`[内容编号 ${first!.itemId}] ${first!.time!.text}\n用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
-		[`[内容编号 ${second!.itemId}]\n用户输入：\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`用户输入：\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
 	]);
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	leaveContext(runtime, ai.memberId);
@@ -1679,12 +1686,15 @@ test('上下文里的编号用成员内 contentNumber，不是全局 itemId', as
 	await runtime.runs.idle();
 	const request = model.requests.find(item => JSON.stringify(item.input).includes('我的第一条'));
 	assert.ok(request);
-	const numbered = timelineOf(request.input).map(raw => raw as Record<string, any>).find(item => {
+	const items = timelineOf(request.input).map(raw => raw as Record<string, any>);
+	const index = items.findIndex(item => {
 		const content = item['content'];
 		return Array.isArray(content) && typeof content[0]?.['text'] === 'string' && content[0]['text'].includes('我的第一条');
 	});
-	assert.ok(numbered);
-	assert.match(numbered['content'][0]['text'], /^\[内容编号 1\]( 时间：[^\n]*)?\n用户输入：\n我的第一条/);
+	assert.ok(index > 0);
+	// 正文前面一条是只写着编号的消息：成员内的第一条是 1，全局的 itemId 更大。
+	assert.match(items[index - 1]!['content'][0]['text'], /^\[内容编号 1\]( 时间：[^\n]*)?$/);
+	assert.match(items[index]!['content'][0]['text'], /^用户输入：\n我的第一条/);
 	await runtime.close();
 });
 

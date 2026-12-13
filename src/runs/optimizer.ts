@@ -122,10 +122,12 @@ export class Optimizer {
 			incoming: 0, toolCalls: 0, outputs: 0, summaries: 0,
 		};
 		for (const unit of units) {
+			// 收到的内容、摘要和省略说明：编号消息和正文一起归到这一类。
 			if (unit.kind === 'incoming') estimates.incoming += estimateTokens(unit.input);
 			else if (unit.kind === 'summary' || unit.kind === 'omission') estimates.summaries += estimateTokens(unit.input);
 			else {
-				for (const item of unit.input) {
+				// 请求单元的第一项是只有编号的用户消息：它不是输出，也不是工具调用，不计入任何一类（总数由 distribute 按比例补齐）。
+				for (const item of unit.number !== null ? unit.input.slice(1) : unit.input) {
 					const type = (item as Record<string, unknown>)['type'];
 					estimates[type === 'function_call' || type === 'function_call_output' ? 'toolCalls' : 'outputs'] += estimateTokens([item]);
 				}
@@ -519,7 +521,7 @@ function timeRange(units: readonly ContextUnit[]): { startTime: number; endTime:
  */
 function shrinks(summaries: readonly { text: string; keywords: readonly string[]; units: readonly ContextUnit[] }[], replaced: readonly ContextUnit[]): boolean {
 	if (summaries.length === 0) return true;
-	const written = estimateTokens(summaries.map(summary => summaryMessage({ text: summary.text, keywords: summary.keywords, ...timeRange(summary.units) }, 0)));
+	const written = estimateTokens(summaries.flatMap(summary => summaryMessage({ text: summary.text, keywords: summary.keywords, ...timeRange(summary.units) }, 0)));
 	return written < estimateTokens(replaced.flatMap(unit => unit.input)) * MAX_SUMMARY_RATIO;
 }
 

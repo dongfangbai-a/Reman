@@ -19,8 +19,9 @@ type OmissionItem = Extract<TimelineItem, { kind: 'omission' }>;
 /**
  * 上下文的一条内容：收到的一条消息或群聊变动；自己的一次模型请求（全部输出和这些工具调用的结果，不拆开）；
  * 一条摘要；或者没放进上下文的内容的说明。
- * number 是开头写的成员内内容编号，压缩时用它指明内容。成员自己的输出不加编号：调用了工具的请求，
- * 编号写在第一个工具结果开头，用这次回复第一项内容的编号；没调用工具的请求没有编号，是 null。摘要和说明用它们代替的最早那条内容的编号。
+ * number 是这一条开头的成员内内容编号，压缩时用它指明内容：写在输入最前面一条单独的用户消息里，
+ * 从它到下一条编号消息之前的内容都属于它。成员自己的输出只有调用了工具的请求有编号，用这次回复第一项内容的编号；
+ * 没调用工具的请求没有编号，是 null，它的内容属于前面最近的一条编号。摘要和说明用它们代替的最早那条内容的编号。
  */
 export type ContextUnit =
 	| { readonly kind: 'incoming'; readonly number: number; readonly items: readonly [IncomingItem]; readonly input: readonly object[] }
@@ -32,7 +33,7 @@ export type ContextUnit =
 export type ContextInputKind =
 	| 'developer' | 'context' | 'user_input' | 'direct' | 'group' | 'external'
 	| 'group_event' | 'task_result' | 'terminal_event' | 'reminder' | 'change_notice' | 'plan'
-	| 'summary' | 'omission' | 'output' | 'thinking' | 'call' | 'result' | 'other';
+	| 'summary' | 'omission' | 'number' | 'output' | 'thinking' | 'call' | 'result' | 'other';
 
 /**
  * 拼好的上下文，和拼的时候时间线上最新的一条。请求按 seenThroughItemId 记下看到了哪里：拼完以后才到的内容不在这次的输入里，
@@ -115,18 +116,21 @@ export class ContextBuilder {
 
 	/** 一个单元里每条输入的来源类型。消息一次批量取，避免逐条点查。 */
 	private unitKinds(unit: ContextUnit, messages: ReadonlyMap<number, IMessage>): ContextInputKind[] {
+		// 有编号的单元第一项是只有编号的用户消息，后面才是正文。
+		const kinds = unit.input.map(inputKind);
+		if (unit.number !== null) kinds[0] = 'number';
 		switch (unit.kind) {
 			case 'incoming': {
 				const item = unit.items[0];
 				if (item.kind === 'message') {
 					const message = messages.get(item.messageId);
-					return [message ? message.conversation.kind === 'direct' ? 'direct' : 'group' : 'other'];
+					return [kinds[0]!, message ? message.conversation.kind === 'direct' ? 'direct' : 'group' : 'other'];
 				}
-				return [item.kind === 'external_event' ? 'external' : item.kind];
+				return [kinds[0]!, item.kind === 'external_event' ? 'external' : item.kind];
 			}
-			case 'request': return unit.input.map(inputKind);
-			case 'summary': return ['summary'];
-			case 'omission': return ['omission'];
+			case 'summary': return [kinds[0]!, 'summary'];
+			case 'omission': return [kinds[0]!, 'omission'];
+			default: return kinds;
 		}
 	}
 
@@ -169,13 +173,13 @@ export class ContextBuilder {
 				request.items.push(item);
 			} else if (item.kind === 'summary') {
 				const anchor = item.summary.anchorContentNumber;
-				placed.push({ unit: { kind: 'summary', number: anchor, items: [item], input: [summaryMessage(item.summary, anchor)] }, place, at: anchor, before: true });
+				placed.push({ unit: { kind: 'summary', number: anchor, items: [item], input: summaryMessage(item.summary, anchor) }, place, at: anchor, before: true });
 			} else if (item.kind === 'omission') {
 				const anchor = item.omission.anchorContentNumber;
-				placed.push({ unit: { kind: 'omission', number: anchor, items: [item], input: [omissionMessage(item.omission, anchor)] }, place, at: anchor, before: true });
+				placed.push({ unit: { kind: 'omission', number: anchor, items: [item], input: omissionInput(item.omission, anchor) }, place, at: anchor, before: true });
 			} else if (isIncoming(item)) {
 				const input = this.incomingInput(memberId, item, item.kind === 'message' ? messages.get(item.messageId) : undefined);
-				placed.push({ unit: { kind: 'incoming', number: item.contentNumber, items: [item], input: [input] }, place, at: item.contentNumber, before: false });
+				placed.push({ unit: { kind: 'incoming', number: item.contentNumber, items: [item], input }, place, at: item.contentNumber, before: false });
 			}
 			// 记忆变动、删除记录、压缩记录给使用者看，不进上下文。
 		}
@@ -196,22 +200,24 @@ export class ContextBuilder {
 
 	/** 收到的一条内容在上下文里估算多少 token；不是收到的内容、或已经不在上下文里时是 0。 */
 	incomingTokens(viewerMemberId: string, item: TimelineItem): number {
-		return isIncoming(item) && item.contextState === 'visible' ? estimateTokens([this.incomingInput(viewerMemberId, item)]) : 0;
+		return isIncoming(item) && item.contextState === 'visible' ? estimateTokens(this.incomingInput(viewerMemberId, item)) : 0;
 	}
 
-	/** 收到的一条内容在上下文里的样子：第一行是编号，带着时间时写在编号后面。用户直接说的话下一行写明来源，消息的来源由说明行带着；图片附件跟在文字中间。 */
-	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object {
-		const time = item.time?.text;
-		if (item.kind !== 'message' && item.kind !== 'user_input') return userMessage(numbered(item.contentNumber, this.incomingText(viewerMemberId, item), time));
+	/**
+	 * 收到的一条内容在上下文里的样子：第一条是只有编号的用户消息（带着时间时写在编号后面），第二条是正文。
+	 * 用户直接说的话开头写明来源，消息的来源由说明行带着；图片附件跟在文字中间。
+	 */
+	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object[] {
+		const number = numberMessage(item.contentNumber, item.time?.text);
+		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(this.incomingText(viewerMemberId, item))];
 		const source = item.kind === 'user_input' ? promptText().userInputSource : undefined;
 		const parts = item.kind === 'message'
 			? this.describer.receivedMessageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
 			: this.describer.userInputParts(item.input);
 		const content = parts.map(part => part.type === 'text' ? { type: 'input_text', text: part.text } : resourceImage(part.resourceId));
-		const first = parts[0];
-		if (first?.type === 'text') content[0] = { type: 'input_text', text: numbered(item.contentNumber, source ? `${source}\n${first.text}` : first.text, time) };
-		else content.unshift({ type: 'input_text', text: numberLine(item.contentNumber, time) }, ...(source ? [{ type: 'input_text', text: source }] : []));
-		return { type: 'message', role: 'user', content };
+		if (source && parts[0]?.type === 'text') content[0] = { type: 'input_text', text: `${source}\n${parts[0].text}` };
+		else if (source) content.unshift({ type: 'input_text', text: source });
+		return [number, { type: 'message', role: 'user', content }];
 	}
 
 	/** 收到的一条内容在上下文里的文字，不含编号。 */
@@ -233,28 +239,26 @@ export class ContextBuilder {
 
 
 /**
- * 一次请求的输出和工具结果，以及这次请求的编号：写在第一个工具结果开头，用这次回复第一项输出的成员内编号。输出在执行工具之前
- * 写进时间线，执行期间收到的内容编号都比它大，排在它后面，编号和先后一致。没调用工具的请求没有编号。
+ * 一次请求的输出和工具结果，以及这次请求的编号：调用了工具的请求在输入最前面加一条只有编号的用户消息，
+ * 用这次回复第一项输出的成员内编号。输出在执行工具之前写进时间线，执行期间收到的内容编号都比它大，排在它后面，
+ * 编号和先后一致。没调用工具的请求没有编号。编号放在输出和调用之前：调用和结果仍然紧挨着，不会被隔开。
  * 运行停止时调用的结果都会记下；还是没有结果的（运行时崩溃、内部出错），补一条说明，保证调用和结果成对。
  * foreign：这次请求是别的模型产生的，思考按别的模型的规则带回。
  */
 function requestInput(group: readonly RunItem[], foreign: boolean): { input: object[]; number: number | null } {
-	const input: object[] = [];
+	const output: object[] = [];
 	const calls: string[] = [];
 	// 先把输出和调用收齐，再处理结果：坏掉的 model_output 降级后，不能把同组的 tool_result 变成孤立结果。
 	for (const item of group) {
 		if (item.kind !== 'model_output') continue;
-		const output = foreign ? foreignOutput(item.output) : replayOutput(item.output);
-		if (output) input.push(output);
+		const replayed = foreign ? foreignOutput(item.output) : replayOutput(item.output);
+		if (replayed) output.push(replayed);
 		if (item.output.type === 'function_call') calls.push(String(item.output['call_id']));
 	}
 	const number = calls.length > 0 ? group[0]!.contentNumber : null;
 	const answered = new Set<string>();
-	let written = false;
-	const pushResult = (callId: string, output: string, images?: readonly string[]) => {
-		const text = written ? output : numbered(number!, output);
-		written = true;
-		input.push({ type: 'function_call_output', call_id: callId, output: images?.length ? [{ type: 'input_text', text }, ...images.map(resourceImage)] : text });
+	const pushResult = (callId: string, text: string, images?: readonly string[]) => {
+		output.push({ type: 'function_call_output', call_id: callId, output: images?.length ? [{ type: 'input_text', text }, ...images.map(resourceImage)] : text });
 	};
 	for (const item of group) {
 		if (item.kind !== 'tool_result') continue;
@@ -267,8 +271,8 @@ function requestInput(group: readonly RunItem[], foreign: boolean): { input: obj
 		if (!answered.has(callId)) pushResult(callId, promptText().toolNoResult);
 	}
 	// 有的服务要求工具调用带着思考的明文，别的模型没留下能带回的思考时补一句说明。
-	if (foreign && calls.length > 0 && !input.some(item => (item as { type?: unknown }).type === 'reasoning')) input.unshift(plainReasoning(foreignReasoning()));
-	return { input, number };
+	if (foreign && calls.length > 0 && !output.some(item => (item as { type?: unknown }).type === 'reasoning')) output.unshift(plainReasoning(foreignReasoning()));
+	return { input: number === null ? output : [numberMessage(number), ...output], number };
 }
 
 /** 请求单元里一条输入的类型。请求里的用户消息只有工具结果和结果说明；其余按角色和类型分。 */
@@ -284,9 +288,9 @@ function inputKind(value: object): ContextInputKind {
 	return 'other';
 }
 
-/** 开头加一行内容编号。 */
-function numbered(contentNumber: number, text: string, time?: string): string {
-	return `${numberLine(contentNumber, time)}\n${text}`;
+/** 只有内容编号的用户消息：一行编号，带着时间时写在后面。 */
+function numberMessage(contentNumber: number, time?: string): object {
+	return userMessage(numberLine(contentNumber, time));
 }
 
 /** 内容编号这一行。写明「内容编号」，不和内容里的 issue 编号、标签之类混。收到的内容带着时间时写在编号后面。 */
@@ -308,14 +312,14 @@ export function userMessage(text: string): object {
 }
 
 /** 摘要在上下文里的样子：编号下面写明它代替的内容的时间范围（压缩时写下的，原样用），成员要找回细节时知道按哪段时间去查。 */
-export function summaryMessage(summary: Pick<ISummary, 'text' | 'rangeText' | 'keywords'>, contentNumber: number): object {
+export function summaryMessage(summary: Pick<ISummary, 'text' | 'rangeText' | 'keywords'>, contentNumber: number): object[] {
 	const keywords = promptText().keywordsLine(summary.keywords);
-	return userMessage(numbered(contentNumber, `${promptText().summaryHead(summary.rangeText)}\n${summary.text}${keywords}`));
+	return [numberMessage(contentNumber), userMessage(`${promptText().summaryHead(summary.rangeText)}\n${summary.text}${keywords}`)];
 }
 
 /** 没放进上下文的内容的说明，时间范围是拿出上下文时写下的，原样用。会唤醒的可能夹在中间还留着，所以写「里有 N 条」。 */
-function omissionMessage(omission: IOmission, contentNumber: number): object {
-	return userMessage(numbered(contentNumber, promptText().omission(omission.rangeText, omission.count)));
+function omissionInput(omission: IOmission, contentNumber: number): object[] {
+	return [numberMessage(contentNumber), userMessage(promptText().omission(omission.rangeText, omission.count))];
 }
 
 const foreignReasoning = () => promptText().foreignReasoning;

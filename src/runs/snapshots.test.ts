@@ -155,14 +155,20 @@ test('换了模型或压缩之后重新生成快照，不追加说明', async t 
 const FULL_TIME = /^时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）$/;
 const MINUTE_TIME = /^时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 
-/** 请求里张三私聊来的每条消息：正文和编号后面带的时间（没带时是 undefined）。 */
+/** 请求里张三私聊来的每条消息：正文和它前面那条编号消息里带的时间（没带时是 undefined）。 */
 function received(request: IModelRequest): [string, string | undefined][] {
-	return request.input.flatMap(raw => {
+	const found: [string, string | undefined][] = [];
+	let time: string | undefined;
+	for (const raw of request.input) {
 		const item = raw as Record<string, any>;
-		if (item['role'] !== 'user' || !Array.isArray(item['content'])) return [];
-		const match = /^\[内容编号 \d+\](?: (时间：[^\n]*))?\n张三\(\w+\) 私聊你：\n([\s\S]*)$/.exec(String(item['content'][0].text));
-		return match ? [[match[2]!, match[1]]] : [];
-	});
+		if (item['role'] !== 'user' || !Array.isArray(item['content'])) continue;
+		const text = String(item['content'][0].text);
+		const number = /^\[内容编号 \d+\](?: (时间：[^\n]*))?$/.exec(text);
+		if (number) { time = number[1]; continue; }
+		const body = /^张三\(\w+\) 私聊你：\n([\s\S]*)$/.exec(text);
+		if (body) found.push([body[1]!, time]);
+	}
+	return found;
 }
 
 test('时间：收到的内容写在编号后面；新成员收到第一条时写完整的，离最晚的一条满 10 分钟写到分钟的，换了一天写完整的；连着调用工具、运行开始时不写；写下的留在原处', async t => {
@@ -295,11 +301,12 @@ test('开头：身份和规则是开发者消息，成员设定到通讯录是�
 	await runtime.runs.idle();
 
 	const input = model.requests[0]!.input as Record<string, any>[];
-	assert.deepEqual([input[0]!['role'], input[1]!['role'], input[2]!['role'], input.length], ['developer', 'user', 'user', 3]);
+	assert.deepEqual([input[0]!['role'], input[1]!['role'], input[2]!['role'], input[3]!['role'], input.length], ['developer', 'user', 'user', 'user', 4]);
 	assert.match(openingOf(input), /^# 成员设定\n[\s\S]*你负责订会议室。\n\n# 你的记忆\n[\s\S]*张三喜欢周五开会\n\n# 运行环境\n- 操作系统：[\s\S]*\n\n# 通讯录\n/);
 	assert.doesNotMatch(openingOf(input), /时间/);
-	// 时间写在内容编号那一行的后面，不另占一条。
-	assert.match(input[2]!['content'][0].text, /^\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）\n[\s\S]*在吗$/);
+	// 编号是一条单独的消息，时间写在编号后面；正文是下一条。
+	assert.match(input[2]!['content'][0].text, /^\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）$/);
+	assert.match(input[3]!['content'][0].text, /^[\s\S]*在吗$/);
 	await runtime.close();
 });
 

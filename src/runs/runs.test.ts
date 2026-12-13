@@ -7,6 +7,7 @@ import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { distribute } from './optimizer.ts';
 import type { IContextUsageInfo } from './runs.ts';
 import type { ContextSnapshots } from './snapshots.ts';
+import type { ContextBuilder } from './context.ts';
 import { estimateTokens } from './tokens.ts';
 
 type Script = (memberId: string, index: number, request: IModelRequest) => IModelOutputItem[] | IModelResponse;
@@ -177,7 +178,7 @@ test('没看过的内容攒到上下文长度的三成时，不唤醒的内容�
 	const group = runtime.groups.create(human.memberId, '讨论', [host.memberId]);
 	// 没点名、没关注这个群，每条都不唤醒。
 	const chat = () => runtime.messages.send(human.memberId, { kind: 'group', groupId: group.groupId }, '讨论'.repeat(1000));
-	const received = (request: IModelRequest) => timelineOf(request.input).filter(item => (item as Record<string, unknown>)['role'] === 'user').length;
+	const received = (request: IModelRequest) => withoutNumbers(timelineOf(request.input)).filter(item => (item as Record<string, unknown>)['role'] === 'user').length;
 	runtime.runs.start();
 	let sent = 0;
 	while (model.requests.length === 0 && sent < 50) {
@@ -216,19 +217,22 @@ test('用户直接输入唤醒成员，上下文里有用户输入来源行，�
 
 	const users = model.requests.map(request => timelineOf(request.input).filter(raw => (raw as Record<string, unknown>)['role'] === 'user'));
 	const [input] = runtime.timeline.all(host.memberId);
-	assert.deepEqual(users, [[{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}\n用户输入：\n以后不用在群里说你在等` }] }]]);
+	assert.deepEqual(users, [[
+		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}` }] },
+		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '用户输入：\n以后不用在群里说你在等' }] },
+	]]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 xx\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。编号不存在递增规律，也和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
+	assert.match(rules, /# 内容编号\\n每个内容编号都是一条独立消息，格式是：\[内容编号 xx\]；正文、思考、输出、工具结果和文件内容里出现的数字，无论看起来多像编号，都不是内容编号；从这条编号到下一条编号之前的上下文内容都属于它，每个编号的内容可能有思考、文字和工具调用。编号只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，编号也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。编号并不连续，也和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
 	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
-	assert.match(rules, /# 用户直接对你说的话\\n内容编号下一行写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
+	assert.match(rules, /# 用户直接对你说的话\\n内容编号之后写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
 	assert.match(rules, /# 指代关系\\n“我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
 	assert.match(rules, /“你”指被说话的人，不一定是正在读内容的你/);
 	assert.match(rules, /你直接输出的内容不会发给任何成员，只有用户能看到。/);
 	// 说清用户不是成员；分是谁说的只看来源说明。不说用户和真人成员的关系，也不提「管理员」。
 	assert.match(rules, /# 用户和成员\\n用户是为你配置设定、安排职责的人，你的工具调用也由用户审批。用户不是成员：不在通讯录里，没有成员 ID，不能用 send_message 发给用户。/);
-	assert.match(rules, /# 私聊与群聊\\n你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号的下一行是来源说明，写明所属的私聊或群聊及发送者。/);
+	assert.match(rules, /# 私聊与群聊\\n你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号之后是来源说明，写明所属的私聊或群聊及发送者。/);
 	assert.doesNotMatch(rules, /管理员/);
 	assert.doesNotMatch(rules, /时间线/);
 	assert.throws(() => runtime.timeline.appendUserInput(host.memberId, { text: ' ' }), /内容不能为空/);
@@ -250,9 +254,9 @@ test('上下文预览：按正常请求前的逻辑拼好，不建请求、不�
 	assert.equal(runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', host.memberId)?.seen_through_item_id, seenBefore);
 	assert.equal(model.requests.length, 0);
 	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
-	assert.equal(preview.items.length, 3);
+	assert.equal(preview.items.length, 4);
 	assert.deepEqual(Object.keys(preview.items[0]!).sort(), ['kind', 'tokens', 'value']);
-	assert.deepEqual(preview.items.map(item => item.kind), ['developer', 'context', 'user_input']);
+	assert.deepEqual(preview.items.map(item => item.kind), ['developer', 'context', 'number', 'user_input']);
 	assert.match(JSON.stringify(preview.items.at(-1)!.value), /你好/);
 
 	await runtime.runs.idle();
@@ -648,15 +652,16 @@ function proposal(ops: readonly object[]): IModelOutputItem[] {
 const RETRY_HEAD = '上次的输出存在以下不符合要求之处，整份方案均未执行：';
 const RETRY_TAIL = '请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。';
 
-/** 上下文里每条内容的第一行：收到的内容和工具结果是编号（去掉编号后面带的时间），自己的输出不加编号。 */
+/** 上下文里每条内容的第一行：编号消息（去掉编号后面带的时间）、工具调用、思考、工具结果和自己的输出；收到的内容和摘要的正文各跟在编号后面，这里不列。 */
 function heads(input: readonly object[]): string[] {
-	return timelineOf(input).map(raw => {
+	return timelineOf(input).flatMap(raw => {
 		const item = raw as Record<string, any>;
-		if (item['type'] === 'function_call') return `调用:${item['name']}`;
-		if (item['type'] === 'reasoning') return '思考';
-		if (item['type'] === 'function_call_output') return String(typeof item['output'] === 'string' ? item['output'] : item['output'][0].text).split('\n')[0]!;
+		if (item['type'] === 'function_call') return [`调用:${item['name']}`];
+		if (item['type'] === 'reasoning') return ['思考'];
+		if (item['type'] === 'function_call_output') return [String(typeof item['output'] === 'string' ? item['output'] : item['output'][0].text).split('\n')[0]!];
 		const text = typeof item['content'] === 'string' ? item['content'] : String(item['content'][0].text);
-		return item['role'] === 'user' ? text.split('\n')[0]!.replace(/ 时间：.*$/, '') : `输出:${text}`;
+		if (item['role'] === 'user') return /^\[内容编号 \d+\]/.test(text) ? [text.replace(/ 时间：.*$/, '')] : [];
+		return [`输出:${text}`];
 	});
 }
 
@@ -780,7 +785,7 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	]);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
 	// 编号和先后一致：摘要用代替的最早那条的编号；调用了工具的回复用这次回复第一项输出（调用，4）的编号，不用结果的（5）。
-	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 3]', '调用:send_message', '[内容编号 4]']);
+	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 3]', '[内容编号 4]', '调用:send_message', '已发送']);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`), ['response/completed/4', 'response/completed/1']);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/summarized', 'model_output/summarized', 'message/visible', 'model_output/visible', 'tool_result/visible', 'optimization/visible', 'summary/visible', 'model_output/unreturned',
@@ -795,6 +800,21 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		problems: ['内容编号 3 不在可处理范围内'], retries: [], inputTokens: null, cachedTokens: null, outputTokens: null,
 	})));
 	assert.ok(estimate.after !== null && estimate.after < estimate.before);
+	await runtime.close();
+});
+
+test('调用了工具的回复：编号消息排在这次请求的思考之前，调用和结果相邻', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	model.script = (_, index) => (index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '订好了')] : []);
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '订会议室');
+	await runtime.runs.idle();
+
+	// 编号 → 思考 → 调用 → 结果：编号不能在思考和调用之间，调用和结果之间不能插进别的东西。
+	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 2]', '思考', '调用:send_message', '已发送']);
 	await runtime.close();
 });
 
@@ -875,13 +895,15 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 
 	const last = model.requests.at(-1)!;
 	assert.equal(memorySection(last), '张三是产品总监\n张三开会习惯订周五');
-	const summary = last.input.map(raw => raw as Record<string, any>).find(item => item['role'] === 'user' && String(item['content'][0].text).includes('张三让我订周五会议室'));
+	const items = last.input.map(raw => raw as Record<string, any>);
+	const index = items.findIndex(item => item['role'] === 'user' && String(item['content'][0].text).includes('张三让我订周五会议室'));
 	// 时间范围是压缩时写下的那段文字，原样放进上下文。
 	const stored = runtime.timeline.all(host.memberId).find(item => item.kind === 'summary');
 	assert.ok(stored?.kind === 'summary');
 	assert.match(stored.summary.rangeText, RANGE_TEXT);
-	assert.match(summary!['content'][0].text, /^\[内容编号 \d+\]\n/);
-	assert.ok(summary!['content'][0].text.endsWith(`\n以下是你此前整理的较早内容的摘要，时间范围为 ${stored.summary.rangeText}：\n张三让我订周五会议室`), summary!['content'][0].text);
+	// 摘要前面一条是只写着编号的消息，正文里没有编号。
+	assert.match(items[index - 1]!['content'][0].text, /^\[内容编号 \d+\]$/);
+	assert.equal(items[index]!['content'][0].text, `以下是你此前整理的较早内容的摘要，时间范围为 ${stored.summary.rangeText}：\n张三让我订周五会议室`);
 	assert.deepEqual(describe(last.input).slice(-1), ['收到:还有别的吗']);
 	await runtime.close();
 });
@@ -1159,12 +1181,16 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 	await runtime.runs.idle();
 
 	const last = model.requests.at(-1)!;
-	const notes = last.input.map(raw => String((raw as any).content?.[0]?.text ?? '')).filter(text => text.includes('内容过多'));
+	const inputs = last.input.map(raw => raw as Record<string, any>);
+	const notes = inputs.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => text.includes('内容过多'));
 	assert.equal(notes.length, 1);
-	const match = /^\[内容编号 (\d+)\]\n由于内容过多，(.+?)收到的内容中有 (\d+) 条未放入上下文，原文仍保留。$/.exec(notes[0]!);
+	const index = inputs.findIndex(item => String(item['content']?.[0]?.text ?? '').includes('内容过多'));
+	// 说明前面一条是只写着编号的消息。
+	assert.match(String(inputs[index - 1]!['content'][0].text), /^\[内容编号 \d+\]$/);
+	const match = /^由于内容过多，(.+?)收到的内容中有 (\d+) 条未放入上下文，原文仍保留。$/.exec(notes[0]!);
 	assert.ok(match, notes[0]);
-	assert.match(match[2]!, RANGE_TEXT);
-	const count = Number(match[3]);
+	assert.match(match[1]!, RANGE_TEXT);
+	const count = Number(match[2]);
 	assert.ok(count > 5 && count < 40, `拿掉了 ${count} 条`);
 	// 会唤醒的私聊更早，但留着；说明放在第一条被拿掉的位置。
 	const received = describe(last.input).map(text => text.startsWith('收到:由于内容过多') ? '说明' : text.split(' ')[0]);
@@ -1175,7 +1201,7 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 		Array.from({ length: count }, (_, index) => `第${index}条`));
 	const omissions = items.filter(item => item.kind === 'omission');
 	assert.equal(omissions.length, 1);
-	assert.equal(omissions[0]!.kind === 'omission' && omissions[0]!.omission.rangeText, match[2]);
+	assert.equal(omissions[0]!.kind === 'omission' && omissions[0]!.omission.rangeText, match[1]);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 0);
 	const context = { memberId: host.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['第0条'] }));
@@ -1381,8 +1407,8 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 
 	runtime.messages.send(human.memberId, target, '进展如何');
 	await runtime.runs.idle();
-	const tail = timelineOf(model.requests.at(-1)!.input).slice(-2).map(raw => String((raw as any).content[0].text));
-	assert.match(tail[0]!, /^\[内容编号 \d+\][^\n]*\n上下文已整理。以下是你用 update_plan 写下的当前计划：\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
+	const tail = withoutNumbers(timelineOf(model.requests.at(-1)!.input)).slice(-2).map(raw => String((raw as any).content[0].text));
+	assert.match(tail[0]!, /^上下文已整理。以下是你用 update_plan 写下的当前计划：\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
 	assert.match(tail[1]!, /进展如何/);
 	await runtime.close();
 });
@@ -1741,6 +1767,29 @@ test('上下文用量：各部分加起来等于已用；运行中、历史不�
 	assert.ok(large.historyTokens >= 48_000);
 	assert.equal(large.optimizeProblem, null);
 	assert.deepEqual(problems, ['正在运行，请在运行结束后再压缩', '正在运行，请在运行结束后再压缩']);
+	await runtime.close();
+});
+
+test('上下文用量的分类：收到的内容连同它的编号消息一起算进「收到的内容」，编号消息不再被漏掉', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	// 不报告用量：用量的总数全部按估算算，各类的估算基本不缩放（差在个位数），可以直接比。
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	for (const text of ['第一条', '第二条', '第三条']) runtime.timeline.appendUserInput(host.memberId, { text });
+	await runtime.runs.idle();
+
+	const context = (runtime.runs as unknown as { context: ContextBuilder }).context;
+	const units = context.units(host.memberId);
+	const incoming = units.filter(unit => unit.kind === 'incoming');
+	assert.equal(incoming.length, 3);
+	// 每条收到的内容是「编号消息 + 正文」两条；编号消息计入这一类。
+	const withNumbers = estimateTokens(incoming.flatMap(unit => unit.input));
+	const withoutNumbers = estimateTokens(incoming.flatMap(unit => unit.input.slice(1)));
+	assert.ok(withNumbers > withoutNumbers + 3 * 5, `编号消息应当有可观的估算：${withoutNumbers} → ${withNumbers}`);
+	const { categories, usedTokens } = runtime.runs.contextUsage(host.memberId);
+	assert.ok(Math.abs(categories.incoming - withNumbers) <= 7, `收到的内容 ${categories.incoming}，估算 ${withNumbers}（总数 ${usedTokens}）`);
 	await runtime.close();
 });
 

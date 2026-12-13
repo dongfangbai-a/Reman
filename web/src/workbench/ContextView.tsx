@@ -155,6 +155,7 @@ const ROW_STYLE: Record<ContextInputKind, { readonly line: string }> = {
 	plan: { line: 'bg-series-7/50' },
 	summary: { line: 'bg-series-7/50' },
 	omission: { line: 'bg-series-7/50' },
+	number: { line: 'bg-line-strong' },
 	other: { line: 'bg-line-strong' },
 };
 
@@ -192,6 +193,7 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 		case 'plan': return `计划：${textOf(record)}`;
 		case 'summary': return `摘要：${textOf(record)}`;
 		case 'omission': return `省略说明：${textOf(record)}`;
+		case 'number': return textOf(record);
 		default: return textOf(record);
 	}
 }

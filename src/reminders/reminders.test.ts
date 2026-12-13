@@ -156,8 +156,9 @@ test('定时：错过的只补一次并写明晚了多久；到点准时唤醒�
 	await runtime.runs.idle();
 	const input = JSON.stringify(model.requests.at(-1)!.input);
 	assert.match(input, /已新建定时 R_\w+：2099 年 1 月 1 日 周四 06:00（America\/Chicago），约 \d+ 天[ \d小时分钟]*后到时间。届时系统会提醒你。/);
-	// 新成员收到的第一条内容带完整的时间，写在编号后面。
-	assert.match(input, /"\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）\\n系统提示：定时 R_\w+ 已到时间/);
+	// 新成员收到的第一条内容带完整的时间，写在编号后面；编号是一条单独的消息。
+	assert.match(input, /"\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）"/);
+	assert.match(input, /"系统提示：定时 R_\w+ 已到时间/);
 	// note 只在建定时的调用里出现一次。
 	assert.equal(input.split('查天气，私聊告诉张三').length, 2);
 
