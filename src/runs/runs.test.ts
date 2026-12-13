@@ -220,7 +220,7 @@ test('用户直接输入唤醒成员，上下文里有用户输入来源行，�
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
+	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 xx\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。编号不存在递增规律，也和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
 	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
 	assert.match(rules, /# 用户直接对你说的话\\n内容编号下一行写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
 	assert.match(rules, /# 指代关系\\n“我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
@@ -644,6 +644,10 @@ function proposal(ops: readonly object[]): IModelOutputItem[] {
 	return [say(JSON.stringify({ ops }))];
 }
 
+/** 第二次压缩请求里运行时指令的开头和结尾（中文提示词，见 src/prompts/zh.ts 的 compaction）。 */
+const RETRY_HEAD = '上次的输出存在以下不符合要求之处，整份方案均未执行：';
+const RETRY_TAIL = '请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。';
+
 /** 上下文里每条内容的第一行：收到的内容和工具结果是编号（去掉编号后面带的时间），自己的输出不加编号。 */
 function heads(input: readonly object[]): string[] {
 	return timelineOf(input).map(raw => {
@@ -696,7 +700,10 @@ test('输入到了七成时压缩：运行结束时马上压缩；编号写在�
 	assert.equal(optimization!.toolChoice, undefined);
 	// 前面和正常请求一样（末尾的运行环境和通讯录每次重新生成），能命中缓存；没调用工具的回复没有编号，跟着前面的编号。
 	assert.deepEqual(optimization!.input.slice(0, second!.input.length - 2), second!.input.slice(0, -2));
-	assert.deepEqual(heads(optimization!.input), ['[内容编号 1]', `输出:${ORDER_REPLY}`, '[内容编号 3]', '输出:已订好', '【上下文压缩任务】本次不是正常对话，只输出压缩方案。']);
+	// 任务说明是运行时的指令（developer 角色），排在输入的最后一项；时间线部分和正常请求逐项相同。
+	assert.deepEqual(heads(optimization!.input), ['[内容编号 1]', `输出:${ORDER_REPLY}`, '[内容编号 3]', '输出:已订好']);
+	assert.equal((optimization!.input.at(-1) as any).role, 'developer');
+	assert.ok(taskOf(optimization!).startsWith('【上下文压缩任务】本次不是正常对话，只输出压缩方案。'));
 	// 没有没看过的内容，最近看过的一组（订好了吗和回答）不能处理。
 	assert.ok(taskOf(optimization!).includes('- 内容编号 3 及排在其后的内容是最近的内容，本次不得处理。'));
 	assert.doesNotMatch(taskOf(optimization!), /只提供了其中一部分/);
@@ -769,7 +776,7 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		// 思考和文字一起带回，和平时带回模型的输出一样：思考去掉 id。
 		{ type: 'reasoning', summary: [], encrypted_content: '加密的rs_1' },
 		...answer.slice(1),
-		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '上次的方案存在以下不符合要求之处，整份方案均未执行：\n- 内容编号 3 不在可处理范围内\n\n请修正后重新输出完整的方案。' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: '上次的输出存在以下不符合要求之处，整份方案均未执行：\n- 内容编号 3 不在可处理范围内\n\n请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。' }] },
 	]);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
 	// 编号和先后一致：摘要用代替的最早那条的编号；调用了工具的回复用这次回复第一项输出（调用，4）的编号，不用结果的（5）。
@@ -810,7 +817,7 @@ test('压缩的输出只有思考、没有文字时，第二次请求不带回�
 	const [first, second] = model.requests.filter(request => request.textFormat);
 	assert.deepEqual(second!.input, [
 		...first!.input,
-		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '上次的方案存在以下不符合要求之处，整份方案均未执行：\n- 输出不符合要求的 JSON 格式\n\n请修正后重新输出完整的方案。' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: '上次的输出存在以下不符合要求之处，整份方案均未执行：\n- 输出不符合要求的 JSON 格式\n\n请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。' }] },
 	]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'optimization/visible', 'pruning/visible',
@@ -851,12 +858,13 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 	const [optimization, retry] = model.requests.filter(request => request.textFormat);
 	assert.equal(memorySection(optimization!), '张三是产品经理');
 	assert.ok(taskOf(optimization!).includes('记忆的当前内容与开头「# 你的记忆」相同，共 7 字。'));
+	assert.equal((retry!.input.at(-1) as any).role, 'developer');
 	assert.equal((retry!.input.at(-1) as any).content[0].text, [
-		'上次的方案存在以下不符合要求之处，整份方案均未执行：',
+		RETRY_HEAD,
 		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文，请对照最新全文修正后重试。',
 		`- memory_add「${'长'.repeat(40)}……」：修改后记忆共 6018 字，超过 6000 字上限`,
 		'',
-		'请修正后重新输出完整的方案。',
+		RETRY_TAIL,
 	].join('\n'));
 	assert.equal(runtime.memories.read(host.memberId), '张三是产品总监\n张三开会习惯订周五');
 	const change = runtime.timeline.all(host.memberId).find(item => item.kind === 'memory_change');
@@ -1053,7 +1061,9 @@ test('最近看过的内容按组往前算到上下文长度的 5%，跨过线�
 	// 往前：调用那一组，第 9、8 条还不到 5000，第 7 条跨过线，整条算进去。
 	assert.deepEqual(processable(optimization!), messages.slice(0, 7));
 	assert.ok(taskOf(optimization!).includes(`- 内容编号 ${messages[7]} 及排在其后的内容是最近的内容，本次不得处理。`));
-	assert.deepEqual(describe(optimization!.input).slice(-4, -1).map(text => text.split(':')[0]), ['调用', '结果', '输出']);
+	// 时间线部分以「调用、结果、输出」结尾，任务说明排在最后一项（describe 只看时间线部分）。
+	assert.deepEqual(describe(optimization!.input).slice(-3).map(text => text.split(':')[0]), ['调用', '结果', '输出']);
+	assert.equal((optimization!.input.at(-1) as any).role, 'developer');
 	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.contextState === 'pruned').length, 7);
 	await runtime.close();
 });
@@ -1731,6 +1741,75 @@ test('上下文用量：各部分加起来等于已用；运行中、历史不�
 	assert.ok(large.historyTokens >= 48_000);
 	assert.equal(large.optimizeProblem, null);
 	assert.deepEqual(problems, ['正在运行，请在运行结束后再压缩', '正在运行，请在运行结束后再压缩']);
+	await runtime.close();
+});
+
+test('压缩时模型调用了工具：不合规说明写明工具名，第二次请求带回调用和「未执行」的说明并禁止工具，第二次给出合法方案就执行', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	// 第一次压缩模型调了工具（还带思考和一段说明文字），第二次才给出合法方案。
+	const firstAnswer = [think('rs_1'), say('我先看看上下文'), sendCall('c1', human.memberId, '订好了')];
+	model.script = (_, index, request) => {
+		if (request.textFormat) return model.requests.filter(item => item.textFormat).length === 1 ? firstAnswer : proposal([{ op: 'prune', ids: [1] }]);
+		// 第二次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组不能处理。
+		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
+	};
+	runtime.runs.start();
+	for (const text of [ORDER, '订好了吗']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+
+	const [first, second] = model.requests.filter(request => request.textFormat);
+	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
+	// 第一次的方案里有工具调用：整份不执行，报的是工具调用那条，写明工具名。
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.deepEqual(record.optimization.requests[0]!.problems, ['输出中调用了工具（send_message）；这个任务不得调用任何工具']);
+	// 第二次请求：思考、文字和工具调用一起带回，每个调用后面一条「未执行」的说明，最后是禁止工具的运行时指令。
+	assert.deepEqual(second!.input.slice(first!.input.length), [
+		{ type: 'reasoning', summary: [], encrypted_content: '加密的rs_1' },
+		...firstAnswer.slice(1),
+		{ type: 'function_call_output', call_id: 'c1', output: '上下文压缩任务不得调用工具，没有执行任何工具。' },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: `${RETRY_HEAD}\n- 输出中调用了工具（send_message）；这个任务不得调用任何工具\n\n${RETRY_TAIL}` }] },
+	]);
+	// 第二次合法：执行了删除。工具没有真的执行，也没有进时间线。
+	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
+		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'optimization/visible', 'pruning/visible',
+	]);
+	assert.equal(runtime.timeline.all(host.memberId).some(item => item.kind === 'tool_result'), false);
+	await runtime.close();
+});
+
+test('压缩时模型调用了工具，第二次仍然调用：整轮失败，上下文不动，记下两次的原因', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const call = [sendCall('c1', human.memberId, '订好了')];
+	model.script = (_, index, request) => {
+		if (request.textFormat) return call;
+		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
+	};
+	runtime.runs.start();
+	for (const text of [ORDER, '订好了吗']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.status, 'failed');
+	assert.deepEqual(record.optimization.requests.map(request => request.problems), [
+		['输出中调用了工具（send_message）；这个任务不得调用任何工具'],
+		['输出中调用了工具（send_message）；这个任务不得调用任何工具'],
+	]);
+	// 上下文没有被压缩：没有摘要，也没有删除记录。
+	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
+		'message/visible', 'model_output/visible', 'message/visible', 'model_output/visible', 'optimization/visible',
+	]);
 	await runtime.close();
 });
 

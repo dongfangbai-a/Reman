@@ -9,7 +9,7 @@ import type { IPromptText } from './language.ts';
  *   task, terminal, run, context, compaction, summary, tool, approval, working directory, data
  *   directory, member profile, memory, runtime environment, contacts, plan, reminder, skill,
  *   custom tool, external source, time awareness, reasoning effort;
- * - tool names, `B_` ids, `member_id`, `REMAN_*` and `[content 1234]` stay as they are;
+ * - tool names, `B_` ids, `member_id`, `REMAN_*` and `[content xx]` stay as they are;
  * - address the model as "you", never "the assistant"; no honorifics, no rhetorical questions.
  */
 export const en: IPromptText = {
@@ -43,7 +43,7 @@ Content with "User input:" on the line after the content number is what the user
 "You" and "you all" refer to the addressee, not necessarily you, the reader. When the user speaks to you directly or a member messages you directly, "you" means you. In a group chat, "you" may mean another member; treat it as you only when you are mentioned or clearly addressed. Do not assume "you" in external content is addressed to you.
 
 # Content numbers
-Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. Context compaction or tidying can make the numbers skip; a content number only marks which content it covers and has nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
+Content you receive, summaries, and some tool results start with a line such as [content xx]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. There is no regular step between the numbers, and they have nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
 
 # Summaries
 Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords. When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
@@ -219,7 +219,7 @@ Goals:
 - summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
 - prune: delete low-value content outright, keeping no summary.
 - The same content number may appear in only one operation.
-- ids may only contain content numbers that actually appear in the context; do not write any other number, and do not infer, fill in or invent numbers from a pattern. A number that does not exist discards the whole plan.
+- ids may only contain content numbers that actually appear in the context; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. A number that does not exist discards the whole plan.
 - The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:
@@ -233,11 +233,15 @@ Goals:
 - A plan you wrote with update_plan does not need its original text kept for the plan's sake: after compaction, unfinished plans are put back into the context.
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
-		output: `Output: output only one JSON object, with no other text, in the form {"ops": [operation, ...]}, containing at least one operation. Each operation is one of:
+		output: `Output: output only one JSON object, with no other text, in the form {"ops": [operation, ...]}, containing at least one operation. Do not call any tool: the plan is the only output. Each operation is one of:
 - {"op": "summarize", "ids": [number, ...], "summary": "summary text", "keywords": ["keyword", ...]}
 - {"op": "prune", "ids": [number, ...]}
 - {"op": "memory_add", "text": "content to add"}
 - {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}`,
+
+		toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
+		retryHead: 'The last attempt did not meet the requirements, and none of it was carried out:',
+		retryTail: 'Output the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.',
 
 		scope: {
 			boundary: (boundary: number) => `- Content numbered ${boundary} and after it is recent content and must not be handled this time.`,
@@ -255,6 +259,7 @@ Goals:
 		},
 		problems: {
 			invalidJson: 'The output is not the required JSON format',
+			toolCalled: (names: string) => `The output called tools (${names}); no tool may be called in this task`,
 			idsNeedNumbers: (op: string) => `${op}: ids must be content numbers`,
 			label: (numbers: string) => `Content numbers ${numbers}`,
 			notProcessable: (number: number) => `Content number ${number} is not in the range that may be handled`,

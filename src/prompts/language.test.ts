@@ -191,3 +191,17 @@ test('条目描述也只分语言：消息、群聊事件、后台任务、定�
 	assert.equal(zh.describe.receivedDirect('张三(M_2)', undefined), '张三(M_2) 私聊你');
 	assert.equal(en.describeEvents.taskHead('B_1', 'shell'), 'Background task B_1 (tool shell)');
 });
+
+test('压缩任务的中英文文案：都禁止调用工具，英文里没有中文', () => {
+	for (const text of [en.compaction.taskHead, en.compaction.operations, en.compaction.principles, en.compaction.output, en.compaction.toolNotRun, en.compaction.retryHead, en.compaction.retryTail, en.compaction.problems.toolCalled('shell')]) {
+		assert.doesNotMatch(text, CJK);
+	}
+	// 任务说明和重试指令都写明不要调用工具。
+	assert.match(en.compaction.output, /Do not call any tool/);
+	assert.match(zh.compaction.output, /不要调用任何工具/);
+	assert.match(en.compaction.retryTail, /Do not call any tool/);
+	assert.match(zh.compaction.retryTail, /不要调用任何工具/);
+	// 工具调用的不合规说明带着工具名。
+	assert.equal(en.compaction.problems.toolCalled('shell, send_message'), 'The output called tools (shell, send_message); no tool may be called in this task');
+	assert.equal(zh.compaction.problems.toolCalled('shell、send_message'), '输出中调用了工具（shell、send_message）；这个任务不得调用任何工具');
+});

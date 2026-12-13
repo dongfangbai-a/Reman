@@ -11,7 +11,7 @@ import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
 import { hasVisibleOutput, messageText, type IModelOutputItem, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
-import { replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit } from './context.ts';
+import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens } from './tokens.ts';
@@ -187,7 +187,7 @@ export class Optimizer {
 		const open = groups.filter(group => !group.protected);
 		if (open.length === 0) return undefined;
 		const limit = contextWindow * REQUEST_RATIO;
-		const taskTokens = estimateTokens([userMessage(this.taskText(member.memberId, groups.find(group => group.protected)?.number, false, summaryShare(open, contextWindow)))]);
+		const taskTokens = estimateTokens([developerMessage(this.taskText(member.memberId, groups.find(group => group.protected)?.number, false, summaryShare(open, contextWindow)))]);
 
 		let included = groups;
 		if (this.measure(member, prefix, units) + taskTokens > limit) {
@@ -203,8 +203,10 @@ export class Optimizer {
 		const processable = included.filter(group => !group.protected);
 		const share = summaryShare(processable, contextWindow);
 		const task = this.taskText(member.memberId, included.find(group => group.protected)?.number, partial, share);
+		// 任务说明是运行时的指令，用 developer 角色：上下文里用户说过的话同样是 user 消息，任务不能和它们同级。
+		// 位置必须在末尾：缓存按前缀匹配，挪到开头就全失效了。
 		return {
-			input: [...prefix, ...partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input), userMessage(task)],
+			input: [...prefix, ...partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input), developerMessage(task)],
 			textFormat: OUTPUT_FORMAT,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			numbers: new Set(groups.map(group => group.number)),
@@ -218,6 +220,12 @@ export class Optimizer {
 	 * 可以暂时超过上限，但不能超过兜底。摘要合计的长度、要不要处理旧摘要按整份方案检查。
 	 */
 	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[]): ICheckedProposal {
+		// 压缩不执行工具：模型调了工具说明它没在做压缩任务，方案按未产出处理，不从跑偏的回答里挑操作执行。
+		const calls = output.filter(item => item.type === 'function_call');
+		if (calls.length > 0) {
+			const names = [...new Set(calls.map(item => String(item['name'] ?? '?')))].join(promptText().compaction.problems.listSeparator);
+			return { context: [], memory: [], problems: [promptText().compaction.problems.toolCalled(names)] };
+		}
 		let ops: unknown;
 		try {
 			ops = (JSON.parse(outputText(output)) as { ops?: unknown } | null)?.ops;
@@ -298,14 +306,23 @@ export class Optimizer {
 
 	/**
 	 * 第二次请求的输入：第一次的请求，加上模型这次的输出和不合规的地方。输出和平时带回模型的输出一样：思考和文字一起带回，
-	 * 压缩请求带着工具定义，有的服务要求这样的请求产出的思考在后续请求里一起带回；没有文字时都不带。只在这次压缩里用，不进时间线。
+	 * 压缩请求带着工具定义，有的服务要求这样的请求产出的思考在后续请求里一起带回；没有文字时都不带。
+	 * 模型调用了工具时，调用也带回，每个调用后面补一条说明：压缩不执行工具，没有结果。让它看到「调了工具但被拒绝」，下一轮才老实输出方案。
+	 * 最后是运行时的指令（developer 角色）：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。
+	 * 只在这次压缩里用，不进时间线。
 	 */
 	retryInput(request: IOptimizationRequest, output: readonly IModelOutputItem[], problems: readonly string[]): object[] {
 		const replayed = output.filter(item => item.type === 'reasoning' || item.type === 'message');
+		const calls = output.filter(item => item.type === 'function_call');
+		const replay = [
+			...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
+			...calls.map(replayOutput),
+			...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: promptText().compaction.toolNotRun })),
+		];
 		return [
 			...request.input,
-			...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
-			userMessage(['上次的方案存在以下不符合要求之处，整份方案均未执行：', ...problems.map(problem => `- ${problem}`), '', '请修正后重新输出完整的方案。'].join('\n')),
+			...replay,
+			developerMessage([promptText().compaction.retryHead, ...problems.map(problem => `- ${problem}`), '', promptText().compaction.retryTail].join('\n')),
 		];
 	}
 

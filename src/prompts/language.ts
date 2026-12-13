@@ -208,6 +208,11 @@ export interface IPromptText {
 		operations: string;
 		principles: string;
 		output: string;
+		/** 压缩不执行工具：第二次请求里给每个工具调用配的说明。 */
+		toolNotRun: string;
+		/** 第二次请求里运行时指令的开头和结尾：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。 */
+		retryHead: string;
+		retryTail: string;
 		scope: {
 			boundary(boundary: number): string;
 			leftOut: string;
@@ -225,6 +230,7 @@ export interface IPromptText {
 		/** 校验压缩方案时回给模型的问题说明。 */
 		problems: {
 			invalidJson: string;
+			toolCalled(names: string): string;
 			idsNeedNumbers(op: string): string;
 			label(numbers: string): string;
 			notProcessable(number: number): string;
