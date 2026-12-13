@@ -474,8 +474,8 @@ export class Runs {
 	contextUsage(memberId: string): IContextUsageInfo {
 		const member = this.members.requireAi(memberId);
 		const contextWindow = this.contextWindow(member);
-		// 用量和能不能压缩看的是同一份上下文，拼一次。
-		const units = this.context.units(memberId);
+		// 用量和能不能压缩看的是同一份上下文：只要每个单元的估算，不拼输入（见 ContextBuilder.unitInfos）。
+		const units = this.context.unitInfos(memberId);
 		const usage = this.optimizer.usage(member, this.context.prefix(member), units);
 		const { incoming, toolCalls, outputs, summaries } = usage.categories;
 		const historyTokens = incoming + toolCalls + outputs + summaries;
@@ -890,7 +890,7 @@ export class Runs {
 			return false;
 		}
 		const max = windowOf(model);
-		const units = this.context.units(memberId);
+		const units = this.context.unitInfos(memberId);
 		return this.optimizer.inputTokens(member, this.context.prefix(member), units) >= max * OPTIMIZE_RATIO
 			&& this.optimizer.canOptimize(memberId, max, units);
 	}

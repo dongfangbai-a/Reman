@@ -1,4 +1,4 @@
-import { promptText } from '../prompts/index.ts';
+import { promptLanguage, promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember, Members } from '../members/members.ts';
 import type { Memories } from '../members/memory.ts';
@@ -6,10 +6,10 @@ import type { IMessage, Messages } from '../messages/messages.ts';
 import type { IModelRef } from '../models/config.ts';
 import { planNoteText } from '../plans/plans.ts';
 import { resourceImage } from '../resources/resources.ts';
-import type { IContextPlace, IModelOutputItem, IOmission, ISummary, Timeline, TimelineItem } from '../timeline/timeline.ts';
+import { placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Describer } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
-import { estimateTokens } from './tokens.ts';
+import { estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
 
 export type IncomingItem = Extract<TimelineItem, { kind: 'message' | 'group_event' | 'task_result' | 'terminal_event' | 'external_event' | 'user_input' | 'reminder' | 'change_notice' | 'plan' }>;
 type RunItem = Extract<TimelineItem, { kind: 'model_output' | 'tool_result' }>;
@@ -24,10 +24,44 @@ type OmissionItem = Extract<TimelineItem, { kind: 'omission' }>;
  * 没调用工具的请求没有编号，是 null，它的内容属于前面最近的一条编号。摘要和说明用它们代替的最早那条内容的编号。
  */
 export type ContextUnit =
-	| { readonly kind: 'incoming'; readonly number: number; readonly items: readonly [IncomingItem]; readonly input: readonly object[] }
-	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly items: readonly RunItem[]; readonly input: readonly object[] }
-	| { readonly kind: 'summary'; readonly number: number; readonly items: readonly [SummaryItem]; readonly input: readonly object[] }
-	| { readonly kind: 'omission'; readonly number: number; readonly items: readonly [OmissionItem]; readonly input: readonly object[] };
+	| { readonly kind: 'incoming'; readonly number: number; readonly requestId: null; readonly items: readonly [IncomingItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'summary'; readonly number: number; readonly requestId: null; readonly items: readonly [SummaryItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens };
+
+/**
+ * 一个单元的形状和估算：算用量、判断能不能压缩只要这些，不读内容。
+ * 拼好的 ContextUnit 也满足它（带着 items 和 input），所以同一个单元的估算只算一次。
+ */
+export interface IUnitShape {
+	readonly kind: 'incoming' | 'request' | 'summary' | 'omission';
+	readonly number: number | null;
+	readonly requestId: number | null;
+	readonly itemIds: readonly number[];
+	readonly tokens: IUnitTokens;
+}
+
+/** 一个成员的单元估算缓存：units 按单元记估算；usable 记请求类的条目能不能按种类用（查过就在里面，值是结果）。 */
+interface IUnitCache {
+	readonly basis: string;
+	readonly units: Map<string, { readonly number: number | null; readonly tokens: IUnitTokens }>;
+	readonly usable: Map<number, boolean>;
+}
+
+/** 在上下文里的一个单元的位置和形状，还没读内容。 */
+interface IPlacedUnit {
+	readonly kind: 'incoming' | 'request' | 'summary' | 'omission';
+	/** 摘要和说明是它们代替的最早那条的编号，收到的内容是它自己的编号；请求单元的编号要看有没有调用工具， materialize 时才知道。 */
+	readonly number: number | null;
+	readonly requestId: number | null;
+	readonly itemIds: readonly number[];
+	readonly place: IContextPlace;
+	readonly at: number;
+	readonly before: boolean;
+	/** 这次请求是不是别的模型产生的（只对请求单元有意义）。 */
+	readonly foreign: boolean;
+	readonly runId: number;
+}
 
 /** 上下文里一条输入的来源；预览据此判断类型和颜色，不解析消息文字。 */
 export type ContextInputKind =
@@ -60,6 +94,7 @@ export class ContextBuilder {
 	private readonly memories: Memories;
 	private readonly snapshots: ContextSnapshots;
 	private readonly currentModel: (member: IMember) => IModelRef | undefined;
+	private readonly unitCaches = new Map<string, IUnitCache>();
 
 	/** currentModel：成员现在用的模型，配置有误时是 undefined。 */
 	constructor(
@@ -101,9 +136,15 @@ export class ContextBuilder {
 		return memory ? [promptText().prefix.memoryHeading, promptText().prefix.memoryIntro, '', memory].join('\n') : undefined;
 	}
 
-	/** 拼一次上下文，同时记下拼到了哪一条。 */
+	/**
+	 * 拼一次上下文，同时记下拼到了哪一条。
+	 * 每个单元的估算也在这里算好存进缓存：之后按形状取用量（unitInfos）不用再读内容。
+	 */
 	build(memberId: string): IBuiltContext {
 		const { units, messages } = this.unitsWithMessages(memberId);
+		const cache = this.unitCache(memberId);
+		cache.units.clear();
+		for (const unit of units) cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens });
 		return { units, messages, seenThroughItemId: this.timeline.latestItemId(memberId) };
 	}
 
@@ -152,50 +193,143 @@ export class ContextBuilder {
 		return this.unitsWithMessages(memberId).units;
 	}
 
+	/**
+	 * 每个单元的形状和估算，按模型看到的先后排，和 units() 的顺序一样。
+	 * 估算有缓存：缓存里没有的单元才读它的内容来算（见 unitCache）。上下文用量、能不能压缩用这个，不必每次读全部内容。
+	 */
+	unitInfos(memberId: string): IUnitShape[] {
+		const cache = this.unitCache(memberId);
+		const entries = this.placedUnits(memberId);
+		const keys = entries.map(entry => unitKey(entry.kind, entry.requestId, entry.itemIds));
+		// 缓存里没有的单元才读内容，一次读完：冷缓存时和拼一遍上下文的代价一样，之后只读新增的那几个单元。
+		const missing = entries.filter((_, index) => !cache.units.has(keys[index]!));
+		if (missing.length > 0) {
+			const units = this.readUnits(memberId, missing).units;
+			units.forEach((unit, index) => cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens }));
+		}
+		// 已经不在上下文里的单元不留着：压缩、拿出上下文后缓存和上下文一样大。
+		const current = new Set(keys);
+		for (const key of cache.units.keys()) if (!current.has(key)) cache.units.delete(key);
+		return entries.map((entry, index) => {
+			const cached = cache.units.get(keys[index]!)!;
+			return { kind: entry.kind, number: cached.number, requestId: entry.requestId, itemIds: entry.itemIds, tokens: cached.tokens };
+		});
+	}
+
+	/**
+	 * 单元估算的缓存，按「种类 + 请求或条目 ID + 这一组条目」记：一次请求的输出和工具结果到齐之前，单元的内容会变，键也跟着变。
+	 * 单元的输入只取决于它的内容、提示词的语言和成员现在用的模型（别的模型产生的请求，思考按另一种方式带回）：
+	 * 内容写进时间线后不再改，语言在启动时定下，模型变了就整体换掉。每个成员一份，换成员不会互相清空。
+	 * 消息的来源行里带着对方和群聊的名字，是拼的时候现查的：成员名和群名现在建了就不能改，所以不影响缓存。
+	 * 哪天能改名了，要在这里加一个通讯录版本号之类的东西，否则缓存里的估算会停在旧名字上。
+	 */
+	private unitCache(memberId: string): IUnitCache {
+		const member = this.members.get(memberId);
+		const model = member?.type === 'ai' ? this.currentModel(member) : undefined;
+		const basis = `${promptLanguage()}/${model?.provider ?? ''}/${model?.model ?? ''}`;
+		const stored = this.unitCaches.get(memberId);
+		if (stored?.basis === basis) return stored;
+		// 估算跟着模型和语言变，整体重算；usable 只看 payload，和它们无关，留着不用再解析一遍。
+		const cache: IUnitCache = { basis, units: new Map(), usable: stored?.usable ?? new Map() };
+		this.unitCaches.set(memberId, cache);
+		return cache;
+	}
+
 	/** 拼上下文时一次取完收到的消息；build 和预览判来源类型共用这一份。 */
 	private unitsWithMessages(memberId: string): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
-		const entries = this.timeline.inContext(memberId);
+		return this.readUnits(memberId, this.placedUnits(memberId));
+	}
+
+	/**
+	 * 读出这些单元的内容并拼好输入：条目和收到的消息各一次查询，不一条一条查。
+	 * 返回拼好的单元和读到的消息；拼上下文时这份消息直接给预览判来源类型用。
+	 */
+	private readUnits(memberId: string, entries: readonly IPlacedUnit[]): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
+		const items = this.timeline.getMany(memberId, entries.flatMap(entry => entry.itemIds));
+		const messages = this.messages.getMany([...items.values()].flatMap(item => item.kind === 'message' ? [item.messageId] : []));
+		return { units: entries.map(entry => this.materialize(memberId, entry, items, messages)), messages };
+	}
+
+	/**
+	 * 在上下文里的单元的位置和形状，按模型看到的先后排：收到的内容按「模型什么时候看到」排，一次请求发出后才到的消息排在这次请求的输出后面；
+	 * 摘要排在它覆盖的最早那条内容的位置，没放进上下文的内容的说明排在第一条被拿掉的内容的位置。只读条目的形状，不读内容。
+	 */
+	private placedUnits(memberId: string): IPlacedUnit[] {
+		const rows = this.timeline.inContextShape(memberId);
 		const requestInfo = new Map(this.db.all<{ request_id: number; run_id: number; provider: string; model: string }>(`
 			SELECT request_id, run_id, provider, model FROM model_requests WHERE request_id IN (
 				SELECT request_id FROM timeline_items WHERE member_id = ? AND context_state = 'visible' AND request_id IS NOT NULL)
 		`, memberId).map(row => [row.request_id, row]));
 		const member = this.members.get(memberId);
 		const target = member?.type === 'ai' ? this.currentModel(member) : undefined;
-		// 收到的消息一次取完。
-		const messages = this.messages.getMany(entries.flatMap(({ item }) => item.kind === 'message' ? [item.messageId] : []));
 
-		// 每个单元带着排序用的位置：排在哪次请求那里、是不是这次请求的输出、在那里按哪个条目 ID 排；摘要和说明排在它代替的那条前面。
-		const placed: { unit: ContextUnit; place: IContextPlace; at: number; before: boolean }[] = [];
-		const requests = new Map<number, { items: RunItem[]; place: IContextPlace }>();
-		for (const { item, place } of entries) {
-			if (item.kind === 'model_output' || item.kind === 'tool_result') {
-				const request = requests.get(item.requestId) ?? requests.set(item.requestId, { items: [], place }).get(item.requestId)!;
-				request.items.push(item);
-			} else if (item.kind === 'summary') {
-				const anchor = item.summary.anchorContentNumber;
-				placed.push({ unit: { kind: 'summary', number: anchor, items: [item], input: summaryMessage(item.summary, anchor) }, place, at: anchor, before: true });
-			} else if (item.kind === 'omission') {
-				const anchor = item.omission.anchorContentNumber;
-				placed.push({ unit: { kind: 'omission', number: anchor, items: [item], input: omissionInput(item.omission, anchor) }, place, at: anchor, before: true });
-			} else if (isIncoming(item)) {
-				const input = this.incomingInput(memberId, item, item.kind === 'message' ? messages.get(item.messageId) : undefined);
-				placed.push({ unit: { kind: 'incoming', number: item.contentNumber, items: [item], input }, place, at: item.contentNumber, before: false });
+		// 形状不对的输出和工具结果读出来会降级成一条「不可读」的变动说明：它不是这次请求的一部分，按收到的内容进上下文
+		// （和按解析后的种类分组时一样），对应的调用由 requestInput 补一条「没有结果」。
+		// 判断要解析 payload，只查还没认过的条目；条目的 payload 写进去之后不改，认过一次就一直作数。
+		const cache = this.unitCache(memberId);
+		const requested = rows.filter(row => row.request_id !== null);
+		for (const [itemId, usable] of this.timeline.usableKinds(memberId, requested.filter(row => !cache.usable.has(row.item_id)).map(row => row.item_id))) cache.usable.set(itemId, usable);
+		// 查过的只留还在上下文里的：不然它会跟着时间线一直长。
+		const present = new Set(requested.map(row => row.item_id));
+		for (const itemId of cache.usable.keys()) if (!present.has(itemId)) cache.usable.delete(itemId);
+
+		const placed: IPlacedUnit[] = [];
+		const requests = new Map<number, { itemIds: number[]; place: IContextPlace; firstNumber: number }>();
+		for (const row of rows) {
+			if (row.request_id !== null && cache.usable.get(row.item_id) === true) {
+				const request = requests.get(row.request_id) ?? requests.set(row.request_id, { itemIds: [], place: placeOf(row), firstNumber: row.content_number }).get(row.request_id)!;
+				request.itemIds.push(row.item_id);
+			} else if (row.kind === 'summary' || row.kind === 'omission') {
+				// 摘要和说明排在它们代替的最早那条内容的位置；坏 payload 没有锚点，用自己的编号。
+				const anchor = anchorNumber(row.payload_json, row.content_number);
+				placed.push({
+					kind: row.kind, number: anchor, requestId: null, itemIds: [row.item_id],
+					place: this.timeline.placeOfNumber(memberId, anchor), at: anchor, before: true, foreign: false, runId: 0,
+				});
+			} else {
+				placed.push({
+					kind: 'incoming', number: row.content_number, requestId: null, itemIds: [row.item_id],
+					place: placeOf(row), at: row.content_number, before: false, foreign: false, runId: 0,
+				});
 			}
-			// 记忆变动、删除记录、压缩记录给使用者看，不进上下文。
+			// 记忆变动、删除记录、压缩记录给使用者看，不进上下文，查询里已经滤掉。
 		}
-		for (const [requestId, { items, place }] of requests) {
+		for (const [requestId, { itemIds, place, firstNumber }] of requests) {
 			const info = requestInfo.get(requestId);
 			const foreign = !!info && !!target && (info.provider !== target.provider || info.model !== target.model);
-			const { input, number } = requestInput(items, foreign);
-			placed.push({ unit: { kind: 'request', requestId, runId: info?.run_id ?? 0, items, number, input }, place, at: items[0]!.contentNumber, before: false });
+			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign, runId: info?.run_id ?? 0 });
 		}
 		const order = (requestId: number | null) => requestId ?? Number.MAX_SAFE_INTEGER;
 		placed.sort((left, right) => order(left.place.requestId) - order(right.place.requestId)
 			|| Number(left.place.reply) - Number(right.place.reply)
 			|| left.at - right.at
 			|| Number(right.before) - Number(left.before)
-			|| left.unit.items[0]!.itemId - right.unit.items[0]!.itemId);
-		return { units: placed.map(entry => entry.unit), messages };
+			|| left.itemIds[0]! - right.itemIds[0]!);
+		return placed;
+	}
+
+	/** 把一个单元的内容拼成它在上下文里的输入，并估算 token。items 和 messages 是已经读出来的。 */
+	private materialize(memberId: string, entry: IPlacedUnit, items: ReadonlyMap<number, TimelineItem>, messages: ReadonlyMap<number, IMessage>): ContextUnit {
+		if (entry.kind === 'request') {
+			const group = entry.itemIds.map(itemId => items.get(itemId) as RunItem);
+			const { input, number } = requestInput(group, entry.foreign);
+			return {
+				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, items: group, itemIds: entry.itemIds, input,
+				tokens: unitTokens('request', number !== null, input),
+			};
+		}
+		const item = items.get(entry.itemIds[0]!)!;
+		const number = entry.number!;
+		if (entry.kind === 'incoming') {
+			const incoming = item as IncomingItem;
+			const input = this.incomingInput(memberId, incoming, incoming.kind === 'message' ? messages.get(incoming.messageId) : undefined);
+			return { kind: 'incoming', number, requestId: null, items: [incoming], itemIds: entry.itemIds, input, tokens: unitTokens('incoming', true, input) };
+		}
+		const input = entry.kind === 'summary' ? summaryMessage((item as SummaryItem).summary, number) : omissionInput((item as OmissionItem).omission, number);
+		const single = [item as SummaryItem | OmissionItem] as readonly [SummaryItem] | readonly [OmissionItem];
+		return entry.kind === 'summary'
+			? { kind: 'summary', number, requestId: null, items: single as readonly [SummaryItem], itemIds: entry.itemIds, input, tokens: unitTokens('summary', true, input) }
+			: { kind: 'omission', number, requestId: null, items: single as readonly [OmissionItem], itemIds: entry.itemIds, input, tokens: unitTokens('omission', true, input) };
 	}
 
 	/** 收到的一条内容在上下文里估算多少 token；不是收到的内容、或已经不在上下文里时是 0。 */
@@ -286,6 +420,24 @@ function inputKind(value: object): ContextInputKind {
 	if (record['role'] === 'assistant') return 'output';
 	if (record['role'] === 'developer') return 'developer';
 	return 'other';
+}
+
+/**
+ * 单元估算缓存的键。一次请求的输出和工具结果到齐之前，这个单元的内容会变：带上条目数和最后一条，
+ * 内容变了键就变，不会取到旧的估算。
+ */
+function unitKey(kind: IPlacedUnit['kind'], requestId: number | null, itemIds: readonly number[]): string {
+	return requestId === null ? `i:${itemIds[0]}` : `r:${requestId}:${itemIds.length}:${itemIds.at(-1)}`;
+}
+
+/** 摘要和说明的锚点：它们代替的最早那条内容的编号。坏 payload 没有锚点，用自己的编号（和时间线条目的兜底一样）。 */
+function anchorNumber(payload: string | null, own: number): number {
+	try {
+		const value = (payload === null ? undefined : JSON.parse(payload)) as { anchorContentNumber?: unknown } | undefined;
+		return typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : own;
+	} catch {
+		return own;
+	}
 }
 
 /** 只有内容编号的用户消息：一行编号，带着时间时写在后面。 */

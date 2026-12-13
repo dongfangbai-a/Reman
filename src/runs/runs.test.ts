@@ -2024,6 +2024,117 @@ test('模型报告的数字和估算对不上时不校准；换了模型也不�
 	await runtime.close();
 });
 
+test('按形状取用量和拼一遍上下文结果一致；缓存只读新增的单元，离上下文的单元不留着；换模型后重算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	/** 缓存里的单元和拼好的单元一一对应：顺序、种类、编号、条目、各项估算都一样。 */
+	const sameAsBuilt = () => {
+		const units = context.units(host.memberId);
+		const infos = context.unitInfos(host.memberId);
+		assert.equal(infos.length, units.length);
+		for (const [index, info] of infos.entries()) {
+			const unit = units[index]!;
+			assert.deepEqual([info.kind, info.number, info.requestId, info.itemIds], [unit.kind, unit.number, unit.requestId, unit.itemIds]);
+			assert.deepEqual(info.tokens, unit.tokens);
+		}
+		// 用量总数一样：缓存里的估算合计等于整体估算。
+		const whole = optimizer.estimate(member(), context.prefix(member()));
+		const cached = infos.reduce((sum, info) => sum + info.tokens.other + info.tokens.thinking, 0) + optimizer.fixedTokens(member(), context.prefix(member()));
+		assert.equal(cached, whole);
+		return units;
+	};
+	/** 读内容的次数：缓存里没有的单元才读。 */
+	let readCount = 0;
+	const original = context['readUnits'].bind(context);
+	context['readUnits'] = (...args: Parameters<typeof original>) => { readCount += args[1].length; return original(...args); };
+	const clearCache = () => context['unitCaches'].delete(host.memberId);
+	const cacheSize = () => context['unitCaches'].get(host.memberId)?.units.size ?? 0;
+
+	model.script = (_, index) => index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '好')] : [say('好')];
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+
+	// 冷缓存读全部，之后一条都不读。
+	clearCache();
+	readCount = 0;
+	const cold = context.unitInfos(host.memberId);
+	assert.equal(readCount, cold.length);
+	readCount = 0;
+	assert.equal(context.unitInfos(host.memberId).length, cold.length);
+	assert.equal(readCount, 0);
+	sameAsBuilt();
+
+	// 新增一条收到的内容：只读这一条。暂停着发：不然这条消息唤醒成员，运行时自己开始运行、算一次用量，新单元已经进了缓存。
+	runtime.runs.pause(host.memberId);
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '再来一句');
+	readCount = 0;
+	context.unitInfos(host.memberId);
+	assert.equal(readCount, 1);
+	sameAsBuilt();
+
+	// 删掉最早的一条：离上下文的单元不留在缓存里，缓存和上下文一样大。
+	const units = context.units(host.memberId);
+	runtime.timeline.setContextState(host.memberId, units[0]!.itemIds, 'pruned', null);
+	context.unitInfos(host.memberId);
+	assert.equal(cacheSize(), context.units(host.memberId).length);
+	sameAsBuilt();
+
+	// 换了模型：别的模型的思考按另一种方式带回，估算变了，缓存整体重算。
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	readCount = 0;
+	context.unitInfos(host.memberId);
+	assert.equal(readCount, context.units(host.memberId).length);
+	sameAsBuilt();
+	await runtime.close();
+});
+
+test('形状不对的输出和工具结果降级成「不可读」的说明，按收到的内容进上下文，不从上下文里悄悄消失', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const { context } = runtime.runs as unknown as { context: ContextBuilder };
+	const memberId = host.memberId;
+	// 直接写一行合法的 JSON、形状不对的输出：运行时认不出它，读出来降级成一条变动说明。工具结果缺 output，同样降级。
+	runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 1, 2)`, memberId);
+	const runId = runtime.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+	runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at, ended_at) VALUES (?, 'response', 'p', 'm', 0, 'completed', 1, 2)`, runId);
+	const requestId = runtime.db.get<{ id: number }>('SELECT MAX(request_id) AS id FROM model_requests')!.id;
+	runtime.db.transaction(() => {
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 1, 'model_output', ?, ?, 0, 'visible', 1)`,
+			memberId, requestId, JSON.stringify({ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' }));
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 2, 'model_output', ?, ?, 0, 'visible', 2)`,
+			memberId, requestId, JSON.stringify({ ok: true }));
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 3, 'tool_result', ?, ?, 0, 'visible', 3)`,
+			memberId, requestId, JSON.stringify({ callId: 'c1', name: 'shell' }));
+	});
+	// 好的那条和调用成对（结果降级了，补一条「没有结果」）；两条降级的各自作为收到的内容进上下文，带着编号和「不可读」的说明。
+	const shapes = () => context.unitInfos(memberId).map(info => `${info.kind}/${info.number}/${info.itemIds.join(',')}`);
+	assert.deepEqual(shapes(), ['request/1/1', 'incoming/2/2', 'incoming/3/3']);
+	// 判断结果记下来了：再取一次一条都不重查，结论不变。
+	const usable = context['unitCaches'].get(memberId)!.usable;
+	assert.deepEqual([...usable.entries()].sort(([left], [right]) => left - right), [[1, true], [2, false], [3, false]]);
+	const original = runtime.timeline.usableKinds.bind(runtime.timeline);
+	let checked = 0;
+	runtime.timeline.usableKinds = (...args: Parameters<typeof original>) => { checked += args[1].length; return original(...args); };
+	assert.deepEqual(shapes(), ['request/1/1', 'incoming/2/2', 'incoming/3/3']);
+	assert.equal(checked, 0);
+	// 查过的只留还在上下文里的：条目被删掉后不留着。
+	runtime.timeline.setContextState(memberId, [1], 'pruned', null);
+	context.unitInfos(memberId);
+	assert.deepEqual([...context['unitCaches'].get(memberId)!.usable.keys()], [2, 3]);
+	const texts = context.units(memberId).flatMap(unit => unit.input.flatMap(item => (item as { content?: { text?: string }[] }).content?.map(part => part.text ?? '') ?? []));
+	assert.equal(texts.filter(text => text.includes('[无法解析的历史内容]')).length, 2);
+	// 按形状取的和拼好的结果一致。
+	const units = context.units(memberId);
+	context.unitInfos(memberId).forEach((info, index) => assert.deepEqual(info.tokens, units[index]!.tokens));
+	await runtime.close();
+});
+
 test('上下文用量的分类：收到的内容连同它的编号消息一起算进「收到的内容」，编号消息不再被漏掉', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });

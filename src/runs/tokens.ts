@@ -25,6 +25,41 @@ export function estimateSplit(items: readonly object[]): { readonly other: numbe
 	return { other, thinking };
 }
 
+/**
+ * 一个单元的输入估算成的几份。other + thinking 是这个单元的估算（和 estimateTokens 一样）；
+ * 其余几份是按部分分的：收到的内容、摘要和说明整个单元归一类，请求单元里工具调用和结果是 toolCalls，
+ * 别的（思考、文字、别的模型补的说明）是 outputs，只有编号的那条用户消息不归任何一类
+ * （用量的总数由各部分按比例分摊，编号消息算在 other 里）。
+ */
+export interface IUnitTokens {
+	/** 不是思考的部分：编号消息、正文、工具调用和结果、输出的文字。 */
+	readonly other: number;
+	/** 思考项，包括别的模型补的明文思考说明。 */
+	readonly thinking: number;
+	readonly incoming: number;
+	readonly summaries: number;
+	readonly toolCalls: number;
+	readonly outputs: number;
+}
+
+/** 一个单元的输入估算成几份（见 IUnitTokens）。numbered：请求单元最前面有只有编号的用户消息。 */
+export function unitTokens(kind: 'incoming' | 'request' | 'summary' | 'omission', numbered: boolean, input: readonly object[]): IUnitTokens {
+	const tokens = { other: 0, thinking: 0, incoming: 0, summaries: 0, toolCalls: 0, outputs: 0 };
+	input.forEach((item, index) => {
+		const value = estimateItemTokens(item);
+		const type = (item as Record<string, unknown>)['type'];
+		if (type === 'reasoning') tokens.thinking += value;
+		else tokens.other += value;
+		if (kind === 'incoming') tokens.incoming += value;
+		else if (kind === 'summary' || kind === 'omission') tokens.summaries += value;
+		else if (!(numbered && index === 0)) {
+			if (type === 'function_call' || type === 'function_call_output') tokens.toolCalls += value;
+			else tokens.outputs += value;
+		}
+	});
+	return tokens;
+}
+
 export function estimateItemTokens(item: object): number {
 	const record = item as Record<string, unknown>;
 	if (record['type'] === 'reasoning') return estimateReasoningTokens(record);

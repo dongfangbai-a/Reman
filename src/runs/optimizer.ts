@@ -12,10 +12,10 @@ import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
 import { hasVisibleOutput, messageText, type IModelOutputItem, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
-import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit } from './context.ts';
+import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
-import { estimateSplit, estimateTokens } from './tokens.ts';
+import { estimateTokens } from './tokens.ts';
 
 export interface IOptimizationRequest {
 	readonly input: object[];
@@ -60,9 +60,9 @@ interface IAnchor {
 }
 
 /** 一个编号和它管着的内容：没调用工具的回复没有编号，跟着前面最近的编号。protected 是不能处理。 */
-interface IGroup {
+interface IGroup<T extends IUnitShape = IUnitShape> {
 	readonly number: number;
-	readonly units: ContextUnit[];
+	readonly units: T[];
 	protected: boolean;
 }
 
@@ -145,12 +145,12 @@ export class Optimizer {
 	 * 下一次请求的输入长度：以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算）。
 	 * 压缩生效后也一样：估算变短多少，就按比值折算成实际变短多少，不用回到整体估算。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
 	 */
-	inputTokens(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): number {
+	inputTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
 		return this.measure(member, prefix, units);
 	}
 
 	/** 上下文用量和各部分的分布。各部分是估算，按比例分摊到 inputTokens 算出的输入上。 */
-	usage(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): IContextUsage {
+	usage(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): IContextUsage {
 		const inputTokens = this.measure(member, prefix, units);
 		const memorySection = this.context.memorySection(member.memberId);
 		const memory = memorySection ? estimateTokens([userMessage(memorySection)]) : 0;
@@ -160,29 +160,24 @@ export class Optimizer {
 			memory,
 			incoming: 0, toolCalls: 0, outputs: 0, summaries: 0,
 		};
+		// 各部分用每个单元拼输入时算好的估算（见 unitTokens），这里不再重新估一遍。
 		for (const unit of units) {
-			// 收到的内容、摘要和省略说明：编号消息和正文一起归到这一类。
-			if (unit.kind === 'incoming') estimates.incoming += estimateTokens(unit.input);
-			else if (unit.kind === 'summary' || unit.kind === 'omission') estimates.summaries += estimateTokens(unit.input);
-			else {
-				// 请求单元的第一项是只有编号的用户消息：它不是输出，也不是工具调用，不计入任何一类（总数由 distribute 按比例补齐）。
-				for (const item of unit.number !== null ? unit.input.slice(1) : unit.input) {
-					const type = (item as Record<string, unknown>)['type'];
-					estimates[type === 'function_call' || type === 'function_call_output' ? 'toolCalls' : 'outputs'] += estimateTokens([item]);
-				}
-			}
+			estimates.incoming += unit.tokens.incoming;
+			estimates.summaries += unit.tokens.summaries;
+			estimates.toolCalls += unit.tokens.toolCalls;
+			estimates.outputs += unit.tokens.outputs;
 		}
 		return { usedTokens: inputTokens, categories: distribute(estimates, inputTokens) };
 	}
 
-	private measure(member: IMember, prefix: readonly object[], units: readonly ContextUnit[]): number {
+	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): number {
 		const anchor = this.anchors.get(member.memberId);
 		// 换了模型就不拿旧模型的比值来校准：它来自另一种计数方式。
 		if (anchor && anchor.model === modelKey(this.currentModel(member)) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
 			const ratio = anchor.real / anchor.estimate;
 			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
 				const fixed = this.fixedTokens(member, prefix);
-				const { other, thinking } = estimateSplit(units.flatMap(unit => unit.input));
+				const { other, thinking } = splitTokens(units);
 				const now = fixed + other + thinking;
 				// 估算没变时正好是模型报告的数字；压缩后估算变短，扣掉的也按同一个比值折算。
 				// 比值小于 1 时（上游少计）不低于其余内容的估算：它们一定被计入（实测文本的计数和估算差在 1% 到 3%）。
@@ -201,17 +196,17 @@ export class Optimizer {
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
 		`, member.memberId);
 		if (last && last.ended_at > this.optimizedAt(member.memberId)) {
-			return last.input_tokens + estimateTokens(units.filter(unit => unit.items.some(item => item.itemId > last.seen_through_item_id)).flatMap(unit => unit.input));
+			return last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id)));
 		}
-		return this.fixedTokens(member, prefix) + estimateTokens(units.flatMap(unit => unit.input));
+		return this.fixedTokens(member, prefix) + totalTokens(units);
 	}
 
 	/**
 	 * 全部按估算算的输入长度，不用模型报告的用量。比较压缩前后有没有变短时用它：实际用量和估算可能差得多，
 	 * 拿压缩前的实际用量和压缩后的估算比，变短了也会被当成没变短。
 	 */
-	estimate(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): number {
-		return this.fixedTokens(member, prefix) + estimateTokens(units.flatMap(unit => unit.input));
+	estimate(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
+		return this.fixedTokens(member, prefix) + totalTokens(units);
 	}
 
 	/** 每次请求都有的固定内容的估算：工具定义，开头的规则、设定、记忆、运行环境和通讯录。 */
@@ -220,12 +215,12 @@ export class Optimizer {
 	}
 
 	/** 有没有可以压缩的内容：最近的内容以外还有别的。 */
-	canOptimize(memberId: string, contextWindow: number, units: readonly ContextUnit[] = this.context.units(memberId)): boolean {
+	canOptimize(memberId: string, contextWindow: number, units: readonly IUnitShape[] = this.context.unitInfos(memberId)): boolean {
 		return this.groups(memberId, units, contextWindow).some(group => !group.protected);
 	}
 
 	/** 按编号分组，标出不能处理的最近的内容。界线每次按当时算：成员看到了哪里，最后一次完成的回复请求是哪次。 */
-	private groups(memberId: string, units: readonly ContextUnit[], contextWindow: number): IGroup[] {
+	private groups<T extends IUnitShape>(memberId: string, units: readonly T[], contextWindow: number): IGroup<T>[] {
 		const seenThrough = this.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', memberId)?.seen_through_item_id ?? 0;
 		const lastRequestId = this.db.get<{ request_id: number }>(`
 			SELECT request.request_id FROM model_requests request JOIN runs run ON run.run_id = request.run_id
@@ -514,11 +509,11 @@ export class Optimizer {
  * 所以最近看过的一组总在里面。没看过的是：最后一次完成的回复请求（lastRequestId）调用了工具时，这次的调用和结果
  * （之后还没有请求看到结果），以及 seenThrough 以后收到的内容。它们排在最后：碰到第一组没看过的，后面的都没看过。
  */
-function groupUnits(units: readonly ContextUnit[], seenThrough: number, lastRequestId: number, recentTokens: number): IGroup[] {
-	const unseen = (unit: ContextUnit) => (unit.kind === 'request' && unit.requestId === lastRequestId && unit.number !== null)
-		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && unit.items[0].itemId > seenThrough);
-	const groups: IGroup[] = [];
-	let leading: ContextUnit[] = [];
+function groupUnits<T extends IUnitShape>(units: readonly T[], seenThrough: number, lastRequestId: number, recentTokens: number): IGroup<T>[] {
+	const unseen = (unit: IUnitShape) => (unit.kind === 'request' && unit.requestId === lastRequestId && unit.number !== null)
+		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && unit.itemIds[0]! > seenThrough);
+	const groups: IGroup<T>[] = [];
+	let leading: T[] = [];
 	let closed = false;
 	for (const unit of units) {
 		closed ||= unseen(unit);
@@ -544,12 +539,12 @@ function groupUnits(units: readonly ContextUnit[], seenThrough: number, lastRequ
 }
 
 function tokensOf(group: IGroup): number {
-	return estimateTokens(group.units.flatMap(unit => unit.input));
+	return totalTokens(group.units);
 }
 
 /** 这些组里的摘要占上下文长度的比例，超过上限时返回它，没超过时是 undefined。 */
 function summaryShare(groups: readonly IGroup[], contextWindow: number): number | undefined {
-	const tokens = estimateTokens(groups.flatMap(group => group.units.filter(unit => unit.kind === 'summary').flatMap(unit => unit.input)));
+	const tokens = totalTokens(groups.flatMap(group => group.units.filter(unit => unit.kind === 'summary')));
 	const share = tokens / contextWindow;
 	return share > SUMMARY_SHARE_LIMIT ? share : undefined;
 }
@@ -578,6 +573,24 @@ function shrinks(summaries: readonly { text: string; keywords: readonly string[]
 	if (summaries.length === 0) return true;
 	const written = estimateTokens(summaries.flatMap(summary => summaryMessage({ text: summary.text, keywords: summary.keywords, ...timeRange(summary.units) }, 0)));
 	return written < estimateTokens(replaced.flatMap(unit => unit.input)) * MAX_SUMMARY_RATIO;
+}
+
+/** 这些单元的估算合计（和 estimateTokens 一样，逐项相加）。 */
+function totalTokens(units: readonly IUnitShape[]): number {
+	let total = 0;
+	for (const unit of units) total += unit.tokens.other + unit.tokens.thinking;
+	return total;
+}
+
+/** 这些单元的估算，分成思考和其余两份（和 estimateSplit 一样）。 */
+function splitTokens(units: readonly IUnitShape[]): { other: number; thinking: number } {
+	let other = 0;
+	let thinking = 0;
+	for (const unit of units) {
+		other += unit.tokens.other;
+		thinking += unit.tokens.thinking;
+	}
+	return { other, thinking };
 }
 
 function percent(share: number): string {

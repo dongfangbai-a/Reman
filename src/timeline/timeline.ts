@@ -272,8 +272,35 @@ interface ITimelineRow {
 
 type IPlaceRow = Pick<ITimelineRow, 'request_id' | 'seen_request_id'>;
 
+/** 不进上下文的条目：记忆变动、删除记录、压缩记录，给使用者看的。拼上下文和算用量都不读它们。 */
+const NOT_IN_CONTEXT_SQL = "'memory_change', 'pruning', 'optimization'";
+
+/**
+ * 这条能不能按它的种类用（1 能，0 不能），和 toItem 的降级条件一一对应：payload 坏了（非法 JSON、null）或者缺了必填的字段。
+ * 坏 payload 先过 json_valid 再取字段，json_type 对不合法或没有的字段返回 NULL，比较结果是 NULL，COALESCE 成 0。
+ * 只取形状时用它在 SQL 里判断，省得为了分清降级而把内容读出来。
+ */
+const USABLE_SQL = `CASE
+	WHEN item.kind = 'model_output' THEN COALESCE(json_type(CASE WHEN item.payload_json IS NOT NULL AND json_valid(item.payload_json) THEN item.payload_json END, '$.type') = 'text', 0)
+	WHEN item.kind = 'tool_result' THEN COALESCE(
+		json_type(CASE WHEN item.payload_json IS NOT NULL AND json_valid(item.payload_json) THEN item.payload_json END, '$.callId') = 'text'
+		AND json_type(CASE WHEN item.payload_json IS NOT NULL AND json_valid(item.payload_json) THEN item.payload_json END, '$.name') = 'text'
+		AND json_type(CASE WHEN item.payload_json IS NOT NULL AND json_valid(item.payload_json) THEN item.payload_json END, '$.output') = 'text', 0)
+	ELSE 1
+END`;
+
+/** 在上下文里的条目只取形状时的一行：编号、种类、位置；摘要和说明另带 payload（要取锚点）。 */
+export interface IContextShapeRow {
+	readonly item_id: number;
+	readonly content_number: number;
+	readonly kind: ItemKind;
+	readonly request_id: number | null;
+	readonly seen_request_id: number | null;
+	readonly payload_json: string | null;
+}
+
 /** 条目在上下文里的位置：输出和工具结果是它所属的请求，收到的内容是第一次看到它的请求。 */
-function placeOf(row: IPlaceRow): IContextPlace {
+export function placeOf(row: IPlaceRow): IContextPlace {
 	return row.request_id !== null ? { requestId: row.request_id, reply: true } : { requestId: row.seen_request_id, reply: false };
 }
 
@@ -445,6 +472,13 @@ export class Timeline {
 		return row && this.toItem(row);
 	}
 
+	/** 成员时间线里的几条内容，按 ID 放在 Map 里，没有的不在里面。一次查询，不一条一条查。 */
+	getMany(memberId: string, itemIds: readonly number[]): Map<number, TimelineItem> {
+		if (itemIds.length === 0) return new Map();
+		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.item_id IN (SELECT value FROM json_each(?))`, memberId, JSON.stringify(itemIds));
+		return new Map(rows.map(row => [row.item_id, this.toItem(row)]));
+	}
+
 	appendSummary(memberId: string, summary: ISummary): number {
 		return this.append(memberId, [{ kind: 'summary', payload: summary }])[0]!;
 	}
@@ -551,14 +585,48 @@ export class Timeline {
 	 * 摘要和说明的位置按它们代替的最早那条内容查。
 	 */
 	inContext(memberId: string): { readonly item: TimelineItem; readonly place: IContextPlace }[] {
-		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.context_state = 'visible' ORDER BY item.item_id`, memberId);
+		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL}) ORDER BY item.item_id`, memberId);
 		return rows.map(row => {
 			const item = this.toItem(row);
 			if (item.kind !== 'summary' && item.kind !== 'omission') return { item, place: placeOf(row) };
 			const anchorContentNumber = item.kind === 'summary' ? item.summary.anchorContentNumber : item.omission.anchorContentNumber;
-			const anchor = this.db.get<IPlaceRow>('SELECT request_id, seen_request_id FROM timeline_items WHERE member_id = ? AND content_number = ?', memberId, anchorContentNumber);
-			return { item, place: anchor ? placeOf(anchor) : { requestId: null, reply: false } };
+			return { item, place: this.placeOfNumber(memberId, anchorContentNumber) };
 		});
+	}
+
+	/**
+	 * 在上下文里的条目的形状：只读编号、种类和位置，摘要、说明另带 payload 取锚点，不读其余内容。
+	 * 算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
+	 */
+	inContextShape(memberId: string): IContextShapeRow[] {
+		return this.db.all<IContextShapeRow>(`
+			SELECT item.item_id, item.content_number, item.kind, item.request_id, item.seen_request_id,
+				CASE WHEN item.kind IN ('summary', 'omission') THEN item.payload_json END AS payload_json
+			FROM timeline_items item
+			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL})
+			ORDER BY item.item_id
+		`, memberId);
+	}
+
+	/**
+	 * 这些条目能不能按它们的种类用：model_output 要有文字类型的 type，tool_result 要有文字类型的 callId、name、output。
+	 * 不满足时读出来会降级成一条「不可读」的变动说明（见 toItem），那时它不再是请求单元的一部分，而是收到的内容。
+	 * 要解析 payload，比只读形状贵得多（实测一个成员上下文里 5.8 MB，5 毫秒）：只查调用方还没认过的条目，结果由调用方记下来。
+	 */
+	usableKinds(memberId: string, itemIds: readonly number[]): Map<number, boolean> {
+		if (itemIds.length === 0) return new Map();
+		const rows = this.db.all<{ item_id: number; usable: number }>(`
+			SELECT item.item_id, ${USABLE_SQL} AS usable
+			FROM timeline_items item
+			WHERE item.member_id = ? AND item.item_id IN (SELECT value FROM json_each(?))
+		`, memberId, JSON.stringify(itemIds));
+		return new Map(rows.map(row => [row.item_id, row.usable === 1]));
+	}
+
+	/** 某个编号的条目在上下文里的位置：摘要和说明按它们代替的最早那条内容排，那条找不到时排在最后。 */
+	placeOfNumber(memberId: string, contentNumber: number): IContextPlace {
+		const anchor = this.db.get<IPlaceRow>('SELECT request_id, seen_request_id FROM timeline_items WHERE member_id = ? AND content_number = ?', memberId, contentNumber);
+		return anchor ? placeOf(anchor) : { requestId: null, reply: false };
 	}
 
 	/**
