@@ -2044,7 +2044,7 @@ test('模型报告的数字和估算对不上时不校准；换了模型也不�
 	// 不校准：还是上次报告的数字加上之后新增内容的估算，比按旧比值折算（估算的一半）大。
 	assert.ok(used() >= reported, `用量 ${used()}，上次报告 ${reported}（按旧比值折算会是 ${Math.round(whole() / 2)}）`);
 
-	// 比值超出范围（报告的是估算的十倍）同样不校准：压缩后回到整体估算。
+	// 比值超出范围（报告的是估算的十倍）同样不校准：没有压缩记录可折算，回到整体估算。
 	const second = new FakeModel();
 	const other = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: second });
 	const otherHuman = other.members.createHuman('张三');
@@ -2063,6 +2063,87 @@ test('模型报告的数字和估算对不上时不校准；换了模型也不�
 	const otherWhole = otherOptimizer.estimate(otherMember, otherContext.prefix(otherMember));
 	assert.ok(Math.abs(other.runs.contextUsage(otherHost.memberId).usedTokens - otherWhole) <= 2, `不校准时是整体估算：${other.runs.contextUsage(otherHost.memberId).usedTokens}，估算 ${otherWhole}`);
 	await other.close();
+	await runtime.close();
+});
+
+test('压缩之后、重启之前没有新的请求：按压缩记录折算，不回到全部估算（否则会误判成到了七成、反复压缩）', async t => {
+	const model = new FakeModel();
+	// 窗口 300k：七成是 210k。
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 300_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	/** 上游只按不含思考的内容计数（实测 minimax-m4 的行为）：思考占一大块时，估算明显高于它报告的实际。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	/** 一大段思考：约 45 万 token 的估算，上游不计。 */
+	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
+	model.script = (_, _index, request) => ({
+		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	// 60 条长消息：约 9 万 token 的估算，够手动压缩的历史门槛。
+	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+
+	// 压缩之后还没有新的回复请求：库里的回复请求都结束在压缩之前。清掉锚点模拟运行时重启。
+	optimizer['anchors'].delete(host.memberId);
+	const whole = optimizer.estimate(member(), context.prefix(member()));
+	const scaled = used();
+	// 按压缩记录折算：比值 = 压缩请求报告的实际 ÷ 压缩前的估算，乘上现在的估算；不低于去掉思考的估算。
+	assert.ok(scaled < whole * 0.4, `折算后 ${scaled} 应当明显低于全部估算 ${whole}`);
+	assert.ok(scaled >= optimizer.fixedTokens(member(), context.prefix(member())), `不低于去掉思考的估算：${scaled}`);
+	// 关键：不会误判成到了七成。全部估算超过七成（300k × 0.7 = 210k），折算后远低于它。
+	assert.ok(whole > 210_000, `全部估算应当超过七成：${whole}`);
+	assert.ok(scaled < 210_000, `折算后应当低于七成：${scaled}`);
+	assert.equal(runtime.runs['shouldOptimizeAfterRun'](host.memberId), false);
+
+	// 下一次请求完成之后有了新的锚点，回到按锚点校准。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '再来一句');
+	await runtime.runs.idle();
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'anchor');
+	assert.ok(used() < whole * 0.4);
+	await runtime.close();
+});
+
+test('压缩之后换了模型：不拿旧模型的比值折算，回到全部估算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 300_000 }, { model: 'other', contextWindow: 300_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	/** 上游只按不含思考的内容计数（实测 minimax-m4 的行为）。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
+	model.script = (_, _index, request) => ({
+		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+
+	// 同一个模型时按压缩记录折算（上一条用例验证过）；换成别的模型后不折算：旧模型的比值来自另一种计数方式。
+	optimizer['anchors'].delete(host.memberId);
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'scaled');
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(preview.calibrationBasis, 'estimate');
+	assert.equal(preview.calibratedTokens, preview.totalTokens);
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, optimizer.estimate(member(), context.prefix(member())));
 	await runtime.close();
 });
 

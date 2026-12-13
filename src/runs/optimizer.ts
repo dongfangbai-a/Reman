@@ -60,11 +60,12 @@ interface IAnchor {
 }
 
 /**
- * 一次用量是怎么算出来的：anchor 是按锚点校准（上次请求报告的实际 ÷ 估算）；
+ * 一次用量是怎么算出来的：anchor 是按内存里的锚点校准（上次请求报告的实际 ÷ 估算）；
  * record 是没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）时，
- * 按库里最近一次请求报告的实际加上之后新增的估算；estimate 是连库里的记录都不能用（没请求过、压缩之后），全部按估算。
+ * 按库里最近一次请求报告的实际加上之后新增的估算；scaled 是压缩之后、还没有新的请求（刚重启就压缩过）时，
+ * 按压缩请求报告的实际和压缩前后的估算折算；estimate 是连这些记录都没有（没请求过），全部按估算。
  */
-export type UsageBasis = 'anchor' | 'record' | 'estimate';
+export type UsageBasis = 'anchor' | 'record' | 'scaled' | 'estimate';
 
 export interface IMeasuredUsage {
 	readonly tokens: number;
@@ -218,7 +219,53 @@ export class Optimizer {
 		if (last && last.ended_at > this.optimizedAt(member.memberId)) {
 			return { tokens: last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id))), basis: 'record' };
 		}
+		// 压缩之后、还没有新的请求（运行时刚启动，内存里没有锚点，库里的回复请求又都结束在压缩之前）：
+		// 压缩请求自己报告过实际输入，压缩前后的估算也都记在压缩记录里，按它们的比值折算现在的估算。
+		// 不这样做的话会回到全部估算：实测一个成员重启后显示 1.5M，模型报告的实际约 41 万，偏高 3.7 倍，
+		// 每轮运行结束都误判成「到了七成」，陷入反复压缩。
+		const scaled = this.scaledAfterCompaction(member, units, prefix);
+		if (scaled !== null) return { tokens: scaled, basis: 'scaled' };
 		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
+	}
+
+	/**
+	 * 压缩之后、还没有新的请求时，按压缩记录折算出现在这次输入的用量：比值 = 压缩请求报告的实际 ÷ 压缩前的估算，
+	 * 乘上现在的估算。压缩记录里没有可用的数字（没压缩过、压缩出错了、模型没报告用量）时返回 null。
+	 * 比值超出 CALIBRATION_MIN..CALIBRATION_MAX 说明对不上，不折算。
+	 * 压缩是别的模型做的也不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍（锚点那条路同样挡着）。
+	 */
+	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[]): number | null {
+		const row = this.db.get<{ payload: string }>(`
+			SELECT payload_json AS payload FROM timeline_items
+			WHERE member_id = ? AND kind = 'optimization' AND json_extract(payload_json, '$.status') = 'completed'
+			ORDER BY item_id DESC LIMIT 1
+		`, member.memberId);
+		if (!row) return null;
+		let record: { estimate?: { before?: unknown; after?: unknown }; requests?: { requestId?: unknown; inputTokens?: unknown }[] } | undefined;
+		try {
+			record = JSON.parse(row.payload);
+		} catch {
+			return null;
+		}
+		// 压缩是哪个模型做的：按这次压缩的第一次请求判断（不合规重试、重新请求都在同一个模型上）。
+		// 和现在用的模型不是一个就不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍。
+		const firstRequestId = record?.requests?.[0]?.requestId;
+		const made = Number.isInteger(firstRequestId)
+			? this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequestId as number)
+			: undefined;
+		const current = modelKey(this.currentModel(member));
+		if (!current || !made || `${made.provider}/${made.model}` !== current) return null;
+		const before = record?.estimate?.before;
+		if (!Number.isFinite(before) || (before as number) < CALIBRATION_MIN_ESTIMATE) return null;
+		// 压缩请求报告的实际输入：取最后一次（不合规重试过的那次之后才是真正执行的那次）。
+		const real = record?.requests?.flatMap(request => Number.isFinite(request.inputTokens) ? [request.inputTokens as number] : []).at(-1);
+		if (real === undefined) return null;
+		const ratio = real / (before as number);
+		if (ratio < CALIBRATION_MIN || ratio > CALIBRATION_MAX) return null;
+		// 和锚点那条路一样：比值小于 1 时不低于其余内容的估算（压缩把思考压掉以后，单一比值会把剩下的也按平均折算）。
+		const fixed = this.fixedTokens(member, prefix);
+		const { other, thinking } = splitTokens(units);
+		return Math.max(0, Math.round(Math.max(ratio * (fixed + other + thinking), fixed + other)));
 	}
 
 	/**
