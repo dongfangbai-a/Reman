@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { ChevronRight, LoaderCircle } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
@@ -8,7 +8,7 @@ import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
-import type { CompactionCard, Row } from './rows.ts';
+import { liveOptimizationBlocks, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
@@ -94,9 +94,14 @@ function Retry({ retry }: { retry: IRecordRetry }) {
 	);
 }
 
-/** 进行中的压缩：转圈，第二次请求时写出来；展开看正在生成的思考。 */
-export function LiveOptimizationRow({ request, memberId, streamRequestId, open, onToggle, openedThinking }: {
+/**
+ * 进行中的压缩：转圈，第二次请求时写出来；展开看这一轮里已完成的请求（思考、输出方案、不合规的地方）和正在生成的思考。
+ * 已完成的请求来自运行时推来的活动，整轮结束前就有；正在进行的那一次只有流式思考。
+ */
+export function LiveOptimizationRow({ request, requests, memberId, streamRequestId, open, onToggle, openedThinking }: {
 	request: 1 | 2 | null;
+	/** 这一轮里已经完成的请求，按先后；正在进行的那一次不在里面。 */
+	requests: readonly IOptimizationRequestRecord[];
 	memberId: string;
 	/** 正在生成思考的压缩请求；还没收到思考时是 undefined。 */
 	streamRequestId: number | undefined;
@@ -107,13 +112,33 @@ export function LiveOptimizationRow({ request, memberId, streamRequestId, open, 
 	const title = (
 		<span className="flex min-w-0 items-center gap-1 text-accent">
 			<LoaderCircle size={12} className="shrink-0 animate-spin" />
-			<span className="truncate">正在整理上下文{request === 2 && ' · 第 2 次请求'}</span>
+			{/* 展开时每一块自己写着「第 N 次请求」，标题栏不再重复；收起时只有标题栏，写上正在第几次。 */}
+			<span className="truncate">正在整理上下文{!open && request === 2 && ' · 第 2 次请求'}</span>
 		</span>
 	);
+	const blocks = liveOptimizationBlocks(request, requests, streamRequestId);
+	// 这一轮不止一次请求时按「第 N 次请求」分开写并缩进，和结束后的记录一样。
+	const titled = request === 2 || blocks.length > 1;
 	return (
 		<Frame open={open} onToggle={onToggle} title={title}>
-			{streamRequestId !== undefined && <StreamThinking key={streamRequestId} memberId={memberId} requestId={streamRequestId} opened={openedThinking} />}
+			{blocks.map(block => (
+				<RequestBlock key={block.done?.requestId ?? `stream:${block.streamRequestId}`} number={block.number} titled={titled}>
+					{block.done
+						? <RequestSteps request={block.done} problems={block.rejected ? 'rejected' : 'pending'} openedThinking={openedThinking} />
+						: <StreamThinking memberId={memberId} requestId={block.streamRequestId} opened={openedThinking} />}
+				</RequestBlock>
+			))}
 		</Frame>
+	);
+}
+
+/** 一次请求的一块：只有一次请求时不写标题，有多次时写「第 N 次请求」并缩进。 */
+function RequestBlock({ number, titled, children }: { number: number; titled: boolean; children: ReactNode }) {
+	return (
+		<div>
+			{titled && <div className="py-0.5 text-xs text-fg-3">第 {number} 次请求</div>}
+			<div className={titled ? 'pl-4' : undefined}>{children}</div>
+		</div>
 	);
 }
 
@@ -141,8 +166,8 @@ function Frame({ open, onToggle, title, trailing, children }: { open: boolean; o
 	);
 }
 
-/** 不合规的地方怎么写：有下一次请求的，整份没执行；最后一次的，完成时是跳过的，出错时是没有能用的。 */
-type ProblemsKind = 'rejected' | 'skipped' | 'failed';
+/** 不合规的地方怎么写：有下一次请求的，整份没执行；最后一次的，完成时是跳过的，出错时是没有能用的；进行中还不知道结果。 */
+type ProblemsKind = 'rejected' | 'skipped' | 'failed' | 'pending';
 
 function problemsKind(optimization: IOptimization, index: number): ProblemsKind {
 	if (index < optimization.requests.length - 1) return 'rejected';
@@ -156,6 +181,7 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 		rejected: <span className="text-danger">{count} 处不合规，整份方案均未执行</span>,
 		skipped: <span className="text-warning">跳过 {count} 处不合规的操作</span>,
 		failed: <span className="text-danger">{count} 处不合规，未执行</span>,
+		pending: <span className="text-warning">{count} 处不合规</span>,
 	}[problems];
 	return (
 		<>
@@ -172,14 +198,21 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 }
 
 /** 输出：认得出方案时按操作的种类数，展开看格式化的原文；解析不了时展开看原文。 */
-function OutputStep({ output }: { output: string }) {
-	if (!output) return <Expandable label="输出为空" />;
+/** 输出的正文：解析和格式化放在这里，Expandable 收起时不挂载它，点开时才算。 */
+function OutputBody({ output }: { output: string }) {
 	const ops = proposalOps(output);
-	return (
-		<Expandable label={ops ? `输出方案：${opsText(ops)}` : '输出（无法解析）'}>
-			<Pre>{ops ? prettyJson(JSON.parse(output)) : output}</Pre>
-		</Expandable>
-	);
+	return <Pre>{ops ? prettyJson(JSON.parse(output)) : output}</Pre>;
+}
+
+function OutputStep({ output }: { output: string }) {
+	// 标签要数出操作的种类，得解析一次；同一份输出不每次重画都解析。
+	const label = useMemo(() => {
+		if (!output) return '输出为空';
+		const ops = proposalOps(output);
+		return ops ? `输出方案：${opsText(ops)}` : '输出（无法解析）';
+	}, [output]);
+	// 输出为空时没有正文可展开：给 undefined，不给空字符串——Expandable 按 children 是否为空判断能不能展开。
+	return <Expandable label={label}>{output ? <OutputBody output={output} /> : undefined}</Expandable>;
 }
 
 /** 这次压缩生效的卡片：更新了记忆、摘要、删掉了内容、放回了计划。 */

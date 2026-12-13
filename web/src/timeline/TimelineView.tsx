@@ -574,6 +574,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={LIVE_OPTIMIZATION_KEY} className={lastRow?.kind === 'optimization' ? 'mt-1.5' : gapAbove('optimization', lastRow?.kind)}>
 							<LiveOptimizationRow
 								request={optimizing.optimizationRequest}
+								requests={optimizing.optimizationRequests}
 								memberId={memberId}
 								streamRequestId={optimizationStream?.hasReasoning ? optimizationStream.requestId : undefined}
 								open={openRecords.has(LIVE_OPTIMIZATION_KEY)}

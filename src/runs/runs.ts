@@ -83,7 +83,8 @@ export interface IActivityCall {
  * 正在运行的成员在做什么：model 是在等模型回复（思考或写字），tools 是在执行工具，optimizing 是在整理上下文。
  * output 是请求模型时模型正在输出的那一项：思考、文字，或者工具调用和工具名；还没开始输出、模型服务不说、
  * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规、重新请求时是 2，
- * 不在整理上下文时是 null。since 是这一步开始的时间，开始输出另一项不算换了一步。
+ * 不在整理上下文时是 null。optimizationRequests 是整理上下文时已经完成的请求，按先后：进行中就能看到每次请求的思考、
+ * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。since 是这一步开始的时间，开始输出另一项不算换了一步。
  */
 export interface IMemberActivity {
 	readonly runStartedAt: number;
@@ -91,6 +92,7 @@ export interface IMemberActivity {
 	readonly calls: readonly IActivityCall[];
 	readonly output: ModelOutputStart | null;
 	readonly optimizationRequest: 1 | 2 | null;
+	readonly optimizationRequests: readonly IOptimizationRequestRecord[];
 	readonly since: number;
 }
 
@@ -527,7 +529,7 @@ export class Runs {
 		});
 		const startedAt = Date.now();
 		this.setActivity(memberId, {
-			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, since: startedAt,
+			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [], since: startedAt,
 		});
 		let status: RunStatus = 'completed';
 		let error: string | null = null;
@@ -765,7 +767,8 @@ export class Runs {
 		try {
 			const modelKey = `${model.provider.id}\n${model.entry.model}`;
 			for (const attempt of [1, 2] as const) {
-				this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt });
+				// 上一次请求不合规、重新请求：它已完成的经过和「第几次请求」一起带给网页端，不分两条活动发。
+				this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
 				const index = requests.length;
 				const retries: string[] = [];
 				let requestId = 0;
@@ -813,6 +816,8 @@ export class Runs {
 					this.completeRequest(requestId, response);
 					throw new ModelError('optimization', `压缩未给出可用的操作：${proposal.problems.slice(0, 3).join('；')}`, false);
 				}
+				// 这次请求的经过也推给网页端：核对关键词可能要分批读很多旧的原文，这段时间里它已经在显示。
+				this.publishOptimizationRequests(memberId, requests.slice());
 				// 摘要的关键词先核对好再执行：可能要分批读很多旧的原文，不放在事务里。
 				const verified = await this.optimizer.verifyKeywords(memberId, built, proposal, signal);
 				this.db.transaction(() => {
@@ -881,9 +886,25 @@ export class Runs {
 	}
 
 	/** 换到新的一步。 */
-	private changeActivity(memberId: string, change: Pick<IMemberActivity, 'phase' | 'calls'> & { readonly optimizationRequest?: 1 | 2 }): void {
+	private changeActivity(memberId: string, change: Pick<IMemberActivity, 'phase' | 'calls'> & {
+		readonly optimizationRequest?: 1 | 2;
+		readonly optimizationRequests?: readonly IOptimizationRequestRecord[];
+	}): void {
 		const current = this.activities.get(memberId);
-		if (current) this.setActivity(memberId, { ...current, ...change, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now() });
+		// 整理上下文时留着已完成的请求（重新请求时接着显示）；换到别的一步就清空。
+		if (current) this.setActivity(memberId, {
+			...current, ...change, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now(),
+			optimizationRequests: change.phase === 'optimizing' ? change.optimizationRequests ?? current.optimizationRequests : [],
+		});
+	}
+
+	/**
+	 * 整理上下文时把已完成的请求推给网页端：进行中就能看到每次请求的思考、输出和不合规的地方，不用等整轮结束。
+	 * 还是同一步，since 不变，网页端正在显示的流式思考才不会断。
+	 */
+	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
+		const current = this.activities.get(memberId);
+		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, optimizationRequests: requests });
 	}
 
 	/** 请求模型时模型开始输出另一项；重试时回到 null。还是同一步，这一步开始的时间不变。 */

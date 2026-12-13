@@ -5,7 +5,7 @@ import { promptText } from '../prompts/index.ts';
 import { addAi, memberOfRequest, memoryOf, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { distribute } from './optimizer.ts';
-import type { IContextUsageInfo } from './runs.ts';
+import type { IContextUsageInfo, IMemberActivity } from './runs.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import type { ContextBuilder } from './context.ts';
 import { estimateTokens } from './tokens.ts';
@@ -1475,7 +1475,8 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	const requestNumbers: (number | null)[] = [];
 	runtime.events.subscribe(({ event }) => {
 		if (event.type === 'run.delta' && event.memberId === host.memberId) deltas.push(`${event.kind}:${event.attempt}:${event.delta}`);
-		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing') requestNumbers.push(event.activity.optimizationRequest);
+		// 推送已完成的请求会再发一次活动，第几次请求没变；只在变了的时候记。
+		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing' && event.activity.optimizationRequest !== requestNumbers.at(-1)) requestNumbers.push(event.activity.optimizationRequest);
 	});
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
@@ -1505,6 +1506,81 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 		retries: ['模型服务返回 503'], inputTokens: 900, cachedTokens: 800, outputTokens: 30,
 	});
 	assert.deepEqual([second!.problems, second!.retries], [[], []]);
+	await runtime.close();
+});
+
+test('压缩进行中把已完成的请求推给网页端：第二次请求还在进行时，活动里带着第一次的思考、输出和不合规的地方；整轮结束后照旧写进压缩记录', async t => {
+	let compactions = 0;
+	let reached = () => {};
+	const reachedSecond = new Promise<void>(resolve => { reached = resolve; });
+	let release = () => {};
+	const released = new Promise<void>(resolve => { release = resolve; });
+	const client: IModelClient = {
+		async respond(request, _signal, onDelta) {
+			await Promise.resolve();
+			if (!request.textFormat) return { output: [], usage: undefined };
+			compactions++;
+			// 第一次的方案指向不存在的内容，带着不合规的地方再请求一次。
+			if (compactions === 1) {
+				const reasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: '先看旧内容' }], encrypted_content: '加密' };
+				return { output: [reasoning, ...proposal([{ op: 'prune', ids: [9999] }])], usage: { inputTokens: 900, cachedTokens: 800, outputTokens: 30 } };
+			}
+			// 第二次停在生成中，等断言完再放行。
+			onDelta('reasoning', '重新想');
+			reached();
+			await released;
+			return { output: proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]), usage: undefined };
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: client, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const activities: IMemberActivity[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type === 'member.activity' && event.memberId === host.memberId && event.activity) activities.push(event.activity);
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 33; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+
+	const before = activities.length;
+	runtime.runs.optimize(host.memberId);
+	await reachedSecond;
+
+	// 第二次请求还在进行：活动里带着第一次请求已完成的经过。
+	const live = runtime.runs.activity(host.memberId)!;
+	assert.equal(live.phase, 'optimizing');
+	assert.equal(live.optimizationRequest, 2);
+	assert.equal(live.optimizationRequests.length, 1);
+	const [first] = live.optimizationRequests;
+	assert.equal(first!.reasoning, '先看旧内容');
+	assert.equal(first!.output, JSON.stringify({ ops: [{ op: 'prune', ids: [9999] }] }));
+	assert.deepEqual(first!.problems, ['不存在内容编号 9999']);
+	assert.deepEqual(first!.retries, []);
+	assert.deepEqual([first!.inputTokens, first!.cachedTokens, first!.outputTokens], [900, 800, 30]);
+	// 这一轮到现在的活动：开始（还没发请求）、第 1 次请求、第 2 次请求。
+	const round = () => activities.slice(before).filter(activity => activity.phase === 'optimizing');
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2]);
+	// 「第 2 次请求」和第 1 次已完成的经过在同一条活动里，不分两条发：页面不会有一帧显示「第 2 次请求」却没有第 1 次。
+	const second = round().at(-1)!;
+	assert.equal(second.optimizationRequests.length, 1);
+	assert.equal(second.optimizationRequests[0]!.requestId, first!.requestId);
+	assert.equal(second.since, live.since);
+
+	release();
+	await runtime.runs.idle();
+	assert.equal(runtime.runs.activity(host.memberId), undefined);
+	// 第 2 次响应回来后又推了一次（带着两次已完成的请求）：还是同一步，since 不变，网页端正在显示的流式思考不会断。
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2, 2]);
+	assert.equal(round().at(-1)!.since, round().at(-2)!.since);
+	assert.equal(round().at(-1)!.optimizationRequests.length, 2);
+	// 结束后照旧写进压缩记录，两次请求都在。
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.status, 'completed');
+	assert.deepEqual(record.optimization.requests.map(request => request.reasoning), ['先看旧内容', '']);
 	await runtime.close();
 });
 
