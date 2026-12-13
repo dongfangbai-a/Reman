@@ -59,6 +59,18 @@ interface IAnchor {
 	readonly real: number;
 }
 
+/**
+ * 一次用量是怎么算出来的：anchor 是按锚点校准（上次请求报告的实际 ÷ 估算）；
+ * record 是没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）时，
+ * 按库里最近一次请求报告的实际加上之后新增的估算；estimate 是连库里的记录都不能用（没请求过、压缩之后），全部按估算。
+ */
+export type UsageBasis = 'anchor' | 'record' | 'estimate';
+
+export interface IMeasuredUsage {
+	readonly tokens: number;
+	readonly basis: UsageBasis;
+}
+
 /** 一个编号和它管着的内容：没调用工具的回复没有编号，跟着前面最近的编号。protected 是不能处理。 */
 interface IGroup<T extends IUnitShape = IUnitShape> {
 	readonly number: number;
@@ -146,12 +158,20 @@ export class Optimizer {
 	 * 压缩生效后也一样：估算变短多少，就按比值折算成实际变短多少，不用回到整体估算。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
 	 */
 	inputTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
+		return this.measure(member, prefix, units).tokens;
+	}
+
+	/**
+	 * 这份输入按上下文用量的口径是多少、怎么算出来的。预览用：和成员页的上下文环走同一条路（measure 的三条路都覆盖），
+	 * 两个页面显示同一个数。
+	 */
+	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
 		return this.measure(member, prefix, units);
 	}
 
 	/** 上下文用量和各部分的分布。各部分是估算，按比例分摊到 inputTokens 算出的输入上。 */
 	usage(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): IContextUsage {
-		const inputTokens = this.measure(member, prefix, units);
+		const inputTokens = this.measure(member, prefix, units).tokens;
 		const memorySection = this.context.memorySection(member.memberId);
 		const memory = memorySection ? estimateTokens([userMessage(memorySection)]) : 0;
 		const estimates: Record<ContextCategory, number> = {
@@ -170,7 +190,7 @@ export class Optimizer {
 		return { usedTokens: inputTokens, categories: distribute(estimates, inputTokens) };
 	}
 
-	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): number {
+	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
 		const anchor = this.anchors.get(member.memberId);
 		// 换了模型就不拿旧模型的比值来校准：它来自另一种计数方式。
 		if (anchor && anchor.model === modelKey(this.currentModel(member)) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
@@ -182,7 +202,7 @@ export class Optimizer {
 				// 估算没变时正好是模型报告的数字；压缩后估算变短，扣掉的也按同一个比值折算。
 				// 比值小于 1 时（上游少计）不低于其余内容的估算：它们一定被计入（实测文本的计数和估算差在 1% 到 3%）。
 				// 压缩把思考压掉以后，单一比值会把剩下那部分也按平均比值折算，低于实际；这里挡住。
-				return Math.max(0, Math.round(Math.max(ratio * now, fixed + other)));
+				return { tokens: Math.max(0, Math.round(Math.max(ratio * now, fixed + other))), basis: 'anchor' };
 			}
 		}
 		// 没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
@@ -196,9 +216,9 @@ export class Optimizer {
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
 		`, member.memberId);
 		if (last && last.ended_at > this.optimizedAt(member.memberId)) {
-			return last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id)));
+			return { tokens: last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id))), basis: 'record' };
 		}
-		return this.fixedTokens(member, prefix) + totalTokens(units);
+		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
 	}
 
 	/**
@@ -242,7 +262,7 @@ export class Optimizer {
 		const taskTokens = estimateTokens([developerMessage(this.taskText(member.memberId, groups.find(group => group.protected)?.number, false, summaryShare(open, contextWindow)))]);
 
 		let included = groups;
-		if (this.measure(member, prefix, units) + taskTokens > limit) {
+		if (this.measure(member, prefix, units).tokens + taskTokens > limit) {
 			let budget = limit - this.fixedTokens(member, prefix) - taskTokens;
 			included = [];
 			for (const group of groups) {

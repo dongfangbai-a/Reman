@@ -357,6 +357,48 @@ test('一次 append 多条内容时按顺序分配连续的内容编号', async 
 	await runtime.close();
 });
 
+test('上下文预览的合计带校准值：和上下文用量的口径一致；没请求过时等于各项估算的合计', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	// 模型只按不含思考的内容计数（实测 minimax-m4 的行为），思考占的比例不小：比值明显小于 1。
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	model.script = (_, _index, request) => ({ output: [think('rs_1'), say('好')], usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 } });
+	runtime.runs.start();
+
+	// 没请求过：没有锚点、库里也没有记录，全部按估算，两个合计相等。
+	const before = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(before.calibrationBasis, 'estimate');
+	assert.equal(before.calibratedTokens, before.totalTokens);
+
+	for (const text of ['一', '二']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	// 请求过之后：按锚点校准，校准值和上下文用量同一个数（同一个 measure）。
+	const after = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(after.calibrationBasis, 'anchor');
+	assert.equal(after.calibratedTokens, runtime.runs.contextUsage(host.memberId).usedTokens);
+	assert.ok(after.calibratedTokens < after.totalTokens, `校准后 ${after.calibratedTokens} 应当低于估算合计 ${after.totalTokens}`);
+
+	// 运行时刚启动、内存里没有锚点：按库里最近一次请求报告的实际加上新增的估算，仍和上下文用量同一个数。
+	const fresh = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const freshHost = addAi(fresh, '沈安', { directMessage: 'all' });
+	fresh.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 1, 2)`, freshHost.memberId);
+	const freshRun = fresh.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+	fresh.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', 'p', 'm', 0, 'completed', 5000, 1, 2)`, freshRun);
+	fresh.timeline.appendUserInput(freshHost.memberId, { text: '重启后新来的一条' });
+	const restarted = await fresh.runs.contextPreview(freshHost.memberId);
+	assert.equal(restarted.calibrationBasis, 'record');
+	assert.equal(restarted.calibratedTokens, fresh.runs.contextUsage(freshHost.memberId).usedTokens);
+	await fresh.close();
+	// 各项的估算没有变：仍是逐项按原始上下文算的。
+	assert.equal(after.totalTokens, after.toolsTokens + after.items.reduce((sum, item) => sum + item.tokens, 0));
+	await runtime.close();
+});
+
 test('上下文预览：私聊、群聊、外部事件的来源类型', async t => {
 	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
 	const human = runtime.members.createHuman('张三');

@@ -5,6 +5,8 @@
  */
 const IMAGE_PATCH_SIZE = 32;
 const IMAGE_UNKNOWN_TOKENS = 1944;
+/** data: 地址里 base64 部分至少这么长才按解码后的字节算：短的按原样算，差不了几个 token。 */
+const BASE64_MIN_LENGTH = 256;
 
 export function estimateTokens(items: readonly object[]): number {
 	return items.reduce((sum, item) => sum + estimateItemTokens(item), 0);
@@ -63,13 +65,30 @@ export function unitTokens(kind: 'incoming' | 'request' | 'summary' | 'omission'
 export function estimateItemTokens(item: object): number {
 	const record = item as Record<string, unknown>;
 	if (record['type'] === 'reasoning') return estimateReasoningTokens(record);
+	const urls = imageUrls(item);
 	const serialized = JSON.stringify(item);
-	let tokens = Math.floor(Buffer.byteLength(serialized, 'utf8') / 4);
-	for (const url of imageUrls(item)) {
+	// data: 地址里的 base64 按解码后的字节算：上游收的是二进制，不是编码后的文字。
+	// 每 4 个 base64 字符解出 3 个字节；算出来的差在累加里补上（解码后的字节数 − 原来的字符数）。
+	// 图片不这样算：它下面按尺寸估，两种算法不能叠在一张图片上。没有 data: 地址的项不跑正则。
+	const extra = serialized.includes(';base64,') ? base64Strings(serialized, urls).reduce((sum, encoded) => sum + Math.floor(encoded.length * 3 / 4) - encoded.length, 0) : 0;
+	let tokens = Math.floor(Buffer.byteLength(serialized, 'utf8') / 4) + Math.floor(extra / 4);
+	for (const url of urls) {
 		// 图片在 JSON 里是一长串 base64，换成按尺寸估算的值。
 		tokens += imageTokens(url) - Math.floor(Buffer.byteLength(url, 'utf8') / 4);
 	}
 	return Math.max(0, tokens);
+}
+
+/**
+ * 一段序列化后的 JSON 里 data: 地址的 base64 部分（逗号之后的），图片的地址除外。
+ * 只认写明了 `;base64,` 的地址：裸的 base64 串和普通文本在字符上分不开（'S'.repeat(1000) 也全是 base64 字符），
+ * 认错了会让长文本的估算低四分之一，压缩的判断跟着变，所以不猜。
+ */
+function base64Strings(serialized: string, images: readonly string[]): string[] {
+	// 图片的地址先从文本里拿掉：它另按尺寸估，不在这里算。
+	let text = serialized;
+	for (const url of images) text = text.split(JSON.stringify(url)).join('""');
+	return [...text.matchAll(/data:[^,"]{0,256};base64,([A-Za-z0-9+/=]+)/g)].map(match => match[1]!).filter(value => value.length >= BASE64_MIN_LENGTH);
 }
 
 function estimateReasoningTokens(item: Record<string, unknown>): number {

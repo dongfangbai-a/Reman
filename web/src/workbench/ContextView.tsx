@@ -32,7 +32,10 @@ export function ContextView({ memberId }: { memberId: string }) {
 					<span className="min-w-0 truncate">{memberName ? `· ${memberName}` : ''}</span>
 					{data && (
 						<>
-							<span className="min-w-0 truncate">· {model ? `${model} · ` : ''}约 {formatTokens(data.totalTokens)} token</span>
+							<span className="min-w-0 truncate" title={calibrationNote(data)}>
+								· {model ? `${model} · ` : ''}约 {formatTokens(data.calibratedTokens)} token
+								<span className="text-fg-3">（{CALIBRATION_LABELS[data.calibrationBasis]}）</span>
+							</span>
 							<span className="shrink-0 text-fg-3" title={fullTime(data.generatedAt)}>· 获取于 {shortTime(data.generatedAt)}</span>
 						</>
 					)}
@@ -69,6 +72,23 @@ export function ContextView({ memberId }: { memberId: string }) {
 			</div>
 		</div>
 	);
+}
+
+/**
+ * 合计是怎么算出来的：标在数字后面，悬停时写清楚。两个「按上次请求」只差两个字，标签上分不出来，
+ * 靠悬停：校准是按上次报告的实际 ÷ 估算折算之后的增减；记录是直接用上次报告的实际加新增的估算，不折算。
+ */
+const CALIBRATION_LABELS: Record<IContextPreview['calibrationBasis'], string> = {
+	anchor: '按上次请求校准',
+	record: '按上次请求',
+	estimate: '估算',
+};
+
+function calibrationNote(data: IContextPreview): string {
+	const total = `各项估算合计约 ${formatTokens(data.totalTokens)} token`;
+	if (data.calibrationBasis === 'anchor') return `按上次请求模型报告的实际输入校准（之后的增减按估算折算），约 ${formatTokens(data.calibratedTokens)} token，和成员页的上下文环同一个数；${total}`;
+	if (data.calibrationBasis === 'record') return `没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）：按库里上次请求报告的实际输入，加上之后新增内容的估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
+	return `没有可参照的实际输入，全部按估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
 }
 
 function ItemsSection({ items, snapshotKey }: { items: readonly IContextPreviewItem[]; snapshotKey: number }) {

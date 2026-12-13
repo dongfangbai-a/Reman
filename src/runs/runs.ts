@@ -454,8 +454,9 @@ export class Runs {
 			model = undefined;
 		}
 		await this.snapshots.waitForSandbox();
+		const prefix = this.context.prefix(member);
 		const built = this.context.build(memberId);
-		const input = this.context.input(this.context.prefix(member), built);
+		const input = this.context.input(prefix, built);
 		const kinds = this.context.inputKinds(built);
 		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
 		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
@@ -467,7 +468,9 @@ export class Runs {
 			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: member.reasoningEffort,
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
 		};
-		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, this.snapshots.current(member).tools);
+		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
+		const measured = this.optimizer.measured(member, prefix, built.units);
+		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, this.snapshots.current(member).tools, measured);
 	}
 
 	/** 上下文用量，以及现在能不能手动压缩。 */
