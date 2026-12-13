@@ -4,11 +4,11 @@ import { ModelError, type IModelClient, type IModelRequest, type IModelResponse,
 import { promptText } from '../prompts/index.ts';
 import { addAi, memberOfRequest, memoryOf, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
-import { distribute } from './optimizer.ts';
+import { distribute, type Optimizer } from './optimizer.ts';
 import type { IContextUsageInfo, IMemberActivity } from './runs.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import type { ContextBuilder } from './context.ts';
-import { estimateTokens } from './tokens.ts';
+import { estimateSplit, estimateTokens } from './tokens.ts';
 
 type Script = (memberId: string, index: number, request: IModelRequest) => IModelOutputItem[] | IModelResponse;
 
@@ -1108,9 +1108,11 @@ test('能处理的摘要超过上下文长度的四分之一时必须处理其�
 		numbers => [{ op: 'prune', ids: [numbers[1]] }],
 	];
 	// 看长消息的两次运行报告的输入不多；之后两次运行结束时都到了七成，各压缩一次。
+	// 模型报告的数字比估算多（这里是 1.1 到 2 倍），用量以它为准：压缩后按这个比值折算，第二次压缩要删掉第二条摘要
+	// （8,000 字）估算才少到七成以下。报告 75,000 时一轮只少 3,000 左右，还会再压一轮。
 	model.script = (_, _index, request) => request.textFormat
 		? proposal(proposals.shift()!(processable(request)))
-		: { output: [say('好')], usage: { inputTokens: describe(request.input).at(-1)!.includes('讨论') ? 1_000 : 75_000, cachedTokens: 0, outputTokens: 10 } };
+		: { output: [say('好')], usage: { inputTokens: describe(request.input).at(-1)!.includes('讨论') ? 1_000 : 72_000, cachedTokens: 0, outputTokens: 10 } };
 	runtime.runs.start();
 	for (const batch of [0, 1]) {
 		runtime.runs.pause(host.memberId);
@@ -1843,6 +1845,99 @@ test('上下文用量：各部分加起来等于已用；运行中、历史不�
 	assert.ok(large.historyTokens >= 48_000);
 	assert.equal(large.optimizeProblem, null);
 	assert.deepEqual(problems, ['正在运行，请在运行结束后再压缩', '正在运行，请在运行结束后再压缩']);
+	await runtime.close();
+});
+
+test('用量以模型报告的实际输入为准；上游不计思考时，压缩后不低于其余内容的估算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	/** 这个假模型现在会怎么数：其余内容按估算计，思考不计（实测 minimax-m4 就是这样）。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	/** 现在的上下文按这个假模型的口径是多少。 */
+	const countedNow = () => {
+		const current = member();
+		return optimizer.fixedTokens(current, context.prefix(current)) + estimateSplit(context.units(host.memberId).flatMap(unit => unit.input)).other;
+	};
+	model.script = (_, _index, request) => ({
+		output: [think('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	for (const text of ['一', '二', '三']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	// 用量跟着模型报告的数字走，不跟着估算走；思考占的比例稳定时，两者基本相等。
+	assert.ok(used() >= countedNow(), `用量 ${used()} 低于这个模型会数的 ${countedNow()}`);
+	assert.ok(used() <= countedNow() * 1.05, `用量 ${used()} 远高于这个模型会数的 ${countedNow()}`);
+
+	// 删掉全部思考（相当于压缩只压掉了思考）：单一比值会把剩下的内容也按平均比值折算，低于实际；用量以下界挡住，正好等于其余内容的估算。
+	const units = context.units(host.memberId);
+	const reasoning: number[] = [];
+	for (const unit of units) {
+		for (const item of unit.items) {
+			if (item.kind !== 'model_output') continue;
+			const row = runtime.db.get<{ payload: string }>('SELECT payload_json AS payload FROM timeline_items WHERE item_id = ?', item.itemId);
+			if (JSON.parse(row!.payload).type === 'reasoning') reasoning.push(item.itemId);
+		}
+	}
+	assert.ok(reasoning.length >= 3, `应当有几条思考：${reasoning.length}`);
+	runtime.timeline.setContextState(host.memberId, reasoning, 'pruned', null);
+	assert.equal(used(), countedNow());
+	await runtime.close();
+});
+
+test('模型报告的数字和估算对不上时不校准；换了模型也不拿旧模型的比值', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	const whole = () => optimizer.estimate(member(), context.prefix(member()));
+	let reported = 0;
+	// 这次报告的是估算的一半；之后换模型，比值不再作数。
+	model.script = (_, _index, request) => {
+		reported = Math.round((estimateTokens(request.input) + estimateTokens(request.tools)) / 2);
+		return { output: [say('好')], usage: { inputTokens: reported, cachedTokens: 0, outputTokens: 5 } };
+	};
+	runtime.runs.start();
+	for (const text of ['一', '二', '三']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	const units = context.units(host.memberId);
+	runtime.timeline.setContextState(host.memberId, units.slice(0, -2).flatMap(unit => unit.items.map(item => item.itemId)), 'pruned', null);
+	// 不校准：还是上次报告的数字加上之后新增内容的估算，比按旧比值折算（估算的一半）大。
+	assert.ok(used() >= reported, `用量 ${used()}，上次报告 ${reported}（按旧比值折算会是 ${Math.round(whole() / 2)}）`);
+
+	// 比值超出范围（报告的是估算的十倍）同样不校准：压缩后回到整体估算。
+	const second = new FakeModel();
+	const other = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: second });
+	const otherHuman = other.members.createHuman('张三');
+	const otherHost = addAi(other, '沈安');
+	const otherContext = (other.runs as unknown as { context: ContextBuilder }).context;
+	const otherOptimizer = (other.runs as unknown as { optimizer: Optimizer }).optimizer;
+	second.script = (_, _index, request) => ({
+		output: [say('好')],
+		usage: { inputTokens: (estimateTokens(request.input) + estimateTokens(request.tools)) * 10, cachedTokens: 0, outputTokens: 5 },
+	});
+	other.runs.start();
+	other.messages.send(otherHuman.memberId, { kind: 'direct', memberId: otherHost.memberId }, '一');
+	await other.runs.idle();
+	other.db.run('UPDATE member_states SET optimized_at = ? WHERE member_id = ?', Date.now(), otherHost.memberId);
+	const otherMember = other.members.require(otherHost.memberId);
+	const otherWhole = otherOptimizer.estimate(otherMember, otherContext.prefix(otherMember));
+	assert.ok(Math.abs(other.runs.contextUsage(otherHost.memberId).usedTokens - otherWhole) <= 2, `不校准时是整体估算：${other.runs.contextUsage(otherHost.memberId).usedTokens}，估算 ${otherWhole}`);
+	await other.close();
 	await runtime.close();
 });
 

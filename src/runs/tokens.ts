@@ -10,6 +10,21 @@ export function estimateTokens(items: readonly object[]): number {
 	return items.reduce((sum, item) => sum + estimateItemTokens(item), 0);
 }
 
+/**
+ * 一组输入的估算，分成「思考」和其余内容两份。上游对这两部分的计数可能差得多（有的不把思考摘要算进输入），
+ * 校准时分开算：其余内容按估算计，思考按比值折算（见 Optimizer.measure）。
+ */
+export function estimateSplit(items: readonly object[]): { readonly other: number; readonly thinking: number } {
+	let other = 0;
+	let thinking = 0;
+	for (const item of items) {
+		const tokens = estimateItemTokens(item);
+		if ((item as Record<string, unknown>)['type'] === 'reasoning') thinking += tokens;
+		else other += tokens;
+	}
+	return { other, thinking };
+}
+
 export function estimateItemTokens(item: object): number {
 	const record = item as Record<string, unknown>;
 	if (record['type'] === 'reasoning') return estimateReasoningTokens(record);

@@ -5,6 +5,7 @@ import { promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember } from '../members/members.ts';
 import type { Messages } from '../messages/messages.ts';
+import type { IModelRef } from '../models/config.ts';
 import { MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, type MemoryOperation } from '../members/memory.ts';
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
@@ -14,7 +15,7 @@ import { searchableItemText } from '../tools/chat/searchHistory.ts';
 import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
-import { estimateTokens } from './tokens.ts';
+import { estimateSplit, estimateTokens } from './tokens.ts';
 
 export interface IOptimizationRequest {
 	readonly input: object[];
@@ -50,6 +51,14 @@ export interface IContextUsage {
 	readonly categories: Readonly<Record<ContextCategory, number>>;
 }
 
+/** 校准用的锚点：一次完成的回复请求，同一份输入的估算和模型报告的实际输入 token。 */
+interface IAnchor {
+	/** 供应商 ID 和模型名；模型配置有误时没有锚点。 */
+	readonly model: string;
+	readonly estimate: number;
+	readonly real: number;
+}
+
 /** 一个编号和它管着的内容：没调用工具的回复没有编号，跟着前面最近的编号。protected 是不能处理。 */
 interface IGroup {
 	readonly number: number;
@@ -66,6 +75,14 @@ const RECENT_RATIO = 0.05;
 /** 能处理的摘要超过上下文长度的这个比例时，这次必须合并、精简或删掉其中一部分。 */
 const SUMMARY_SHARE_LIMIT = 0.25;
 const SNIPPET_LENGTH = 40;
+/**
+ * 校准比值（模型报告的实际输入 ÷ 同一份输入的估算）要在这个范围里才用来校准。
+ * 超出说明模型报告的数字和估算对不上，倍数关系不可信：这时不校准，仍按「实际加上之后新增的估算」算。
+ */
+const CALIBRATION_MIN = 0.1;
+const CALIBRATION_MAX = 3;
+/** 锚点的估算小于这个数时不校准：内容太少时比值只是噪声。 */
+const CALIBRATION_MIN_ESTIMATE = 1000;
 /** 每条摘要最多留几个关键词，每个关键词最长多少字符：再长就是整句话了。 */
 const MAX_KEYWORDS = 10;
 const MAX_KEYWORD_LENGTH = 64;
@@ -81,11 +98,16 @@ export class Optimizer {
 	private readonly memories: Memories;
 	private readonly messages: Messages;
 	private readonly plans: Plans;
+	private readonly currentModel: (member: IMember) => IModelRef | undefined;
 	private readonly recentRatio: number;
+	/** 每个成员最近一次完成的回复请求：同一份输入的估算，和模型报告的实际输入 token。用来校准之后的估算。 */
+	private readonly anchors = new Map<string, IAnchor>();
+	/** 刚发出、还没结束的回复请求：等模型报告用量。 */
+	private readonly pendingAnchors = new Map<string, { readonly model: string; readonly estimate: number }>();
 
 	constructor(
 		db: Database, timeline: Timeline, context: ContextBuilder, snapshots: ContextSnapshots, memories: Memories, messages: Messages, plans: Plans,
-		recentRatio = RECENT_RATIO,
+		currentModel: (member: IMember) => IModelRef | undefined, recentRatio = RECENT_RATIO,
 	) {
 		this.db = db;
 		this.timeline = timeline;
@@ -94,7 +116,24 @@ export class Optimizer {
 		this.snapshots = snapshots;
 		this.memories = memories;
 		this.plans = plans;
+		this.currentModel = currentModel;
 		this.recentRatio = recentRatio;
+	}
+
+	/**
+	 * 一次回复请求发出前记下这次输入的估算，请求结束后由 noteRequestEnd 填上模型报告的实际输入 token。
+	 * 不同模型、不同网关对同一份输入的计数差得多（有的不把思考摘要算进输入），用量以模型报告的数字为准，
+	 * 估算只用来算之后变了多少。两者的比值超出 CALIBRATION_MIN..CALIBRATION_MAX 时不校准，见 measure。
+	 */
+	noteRequestStart(memberId: string, model: IModelRef, estimate: number): void {
+		this.pendingAnchors.set(memberId, { model: `${model.provider}/${model.model}`, estimate });
+	}
+
+	/** 一次回复请求结束：报告了输入用量就成为新的锚点；没报告（出错、停止、模型不说）就丢掉这次，仍用上一次的。 */
+	noteRequestEnd(memberId: string, inputTokens: number | undefined): void {
+		const pending = this.pendingAnchors.get(memberId);
+		this.pendingAnchors.delete(memberId);
+		if (pending && inputTokens !== undefined) this.anchors.set(memberId, { ...pending, real: inputTokens });
 	}
 
 	/** 最近一次压缩生效的时间，没压缩过是 0。 */
@@ -103,8 +142,8 @@ export class Optimizer {
 	}
 
 	/**
-	 * 估算下一次请求的输入长度：上一次请求模型返回的实际输入 token，加上之后新增内容的估算。
-	 * 压缩生效后上一次的用量不再准确，改为整体估算（包括工具定义）。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
+	 * 下一次请求的输入长度：以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算）。
+	 * 压缩生效后也一样：估算变短多少，就按比值折算成实际变短多少，不用回到整体估算。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
 	 */
 	inputTokens(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): number {
 		return this.measure(member, prefix, units);
@@ -137,6 +176,22 @@ export class Optimizer {
 	}
 
 	private measure(member: IMember, prefix: readonly object[], units: readonly ContextUnit[]): number {
+		const anchor = this.anchors.get(member.memberId);
+		// 换了模型就不拿旧模型的比值来校准：它来自另一种计数方式。
+		if (anchor && anchor.model === modelKey(this.currentModel(member)) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
+			const ratio = anchor.real / anchor.estimate;
+			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
+				const fixed = this.fixedTokens(member, prefix);
+				const { other, thinking } = estimateSplit(units.flatMap(unit => unit.input));
+				const now = fixed + other + thinking;
+				// 估算没变时正好是模型报告的数字；压缩后估算变短，扣掉的也按同一个比值折算。
+				// 比值小于 1 时（上游少计）不低于其余内容的估算：它们一定被计入（实测文本的计数和估算差在 1% 到 3%）。
+				// 压缩把思考压掉以后，单一比值会把剩下那部分也按平均比值折算，低于实际；这里挡住。
+				return Math.max(0, Math.round(Math.max(ratio * now, fixed + other)));
+			}
+		}
+		// 没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
+		// 压缩之后那次请求的用量不能再当已知长度，整体估算。
 		// 最近的请求按运行、再按请求倒序找：一个成员同时只有一次运行，顺序和按请求 ID 排一样，沿着索引碰到第一条就停；
 		// 直接按请求 ID 排要先取出这个成员的全部请求再排序，请求越多越慢。下面找最后一次完成的回复请求也一样。
 		const last = this.db.get<{ input_tokens: number; seen_through_item_id: number; ended_at: number }>(`
@@ -645,5 +700,7 @@ export const JSON_OBJECT_FORMAT: Record<string, unknown> = { type: 'json_object'
 
 /** 方案的格式，总是写进任务说明：用 json_object 时只能靠它。 */
 
-
-
+/** 模型的标识：供应商 ID 和模型名。和 ContextSnapshots 里的写法一样。 */
+function modelKey(model: IModelRef | undefined): string | undefined {
+	return model && `${model.provider}/${model.model}`;
+}

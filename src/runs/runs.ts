@@ -574,7 +574,10 @@ export class Runs {
 			}
 			built ??= this.context.build(memberId);
 			const { seenThroughItemId } = built;
-			const input = this.context.input(this.context.prefix(member), built);
+			const prefix = this.context.prefix(member);
+			const input = this.context.input(prefix, built);
+			// 记下这次输入的估算，请求结束后和模型报告的实际输入一起作为校准的锚点（见 Optimizer.noteRequestStart）。
+			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, this.optimizer.estimate(member, prefix, built.units));
 			this.changeActivity(memberId, { phase: 'model', calls: [] });
 			// 这次请求看到的收到的内容在上下文里排在它前面（运行时设计第 5 部分「上下文里的先后」）。拼完以后才到的留到下一次请求。
 			const requestId = this.db.transaction(() => {
@@ -586,7 +589,13 @@ export class Runs {
 				...this.requestBase(member, model),
 				input: this.resources.materialize(input, model.entry.vision),
 				tools: this.snapshots.current(member).tools,
-			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output));
+			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
+				.catch(error => {
+					// 出错、停止：这次没有可用的锚点，丢掉，仍用上一次的。
+					this.optimizer.noteRequestEnd(memberId, undefined);
+					throw error;
+				});
+			this.optimizer.noteRequestEnd(memberId, response.usage?.inputTokens);
 			const itemIds = this.db.transaction(() => {
 				this.completeRequest(requestId, response);
 				// 没有实际产出的一轮也记下，给使用者看，记成没带回，组装上下文时不读。什么都没返回时记一条空文字，网页端才显示得出「空回复」。
