@@ -472,6 +472,68 @@ test('运行合计各次请求的 token；有请求报告缓存时合计缓存�
 		[1, 0, null, 0],
 		[2, 2100, 1000, 35],
 	]);
+	// 按结束时间取：只返回在这之后（含）结束的，按运行编号倒序，合计不变。
+	const [newest, older] = runtime.runs.list(host.memberId);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, older!.endedAt!).map(run => [run.requestCount, run.inputTokens, run.cachedTokens, run.outputTokens]), [
+		[1, 0, null, 0],
+		[2, 2100, 1000, 35],
+	]);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, newest!.endedAt! + 1), []);
+	await runtime.close();
+});
+
+test('运行中每次回复请求完成后推送这次运行的统计；进行中的运行不在按结束时间取的列表里', async t => {
+	let index = 0;
+	let human = '';
+	let requested = () => {};
+	let release = () => {};
+	const reached = new Promise<void>(resolve => { requested = resolve; });
+	const released = new Promise<void>(resolve => { release = resolve; });
+	// 第一次请求调用工具，完成后推一次统计；第二次请求停在生成中，等断言完再放行。
+	const client: IModelClient = {
+		async respond(_request: IModelRequest, _signal: AbortSignal, _onDelta: unknown, onOutput: OutputListener): Promise<IModelResponse> {
+			await Promise.resolve();
+			if (index++ === 0) return { output: [sendCall('c1', human, '好')], usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 30 } };
+			onOutput({ type: 'text' });
+			requested();
+			await released;
+			return { output: [say('好')], usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
+	human = runtime.members.createHuman('张三').memberId;
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	/** 统计没变就不记：换步骤、开始输出另一项也带着同一份统计。 */
+	const stats: (string | null)[] = [];
+	let latest: IMemberActivity | undefined;
+	let last: string | null | undefined;
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId) return;
+		const activity = event.activity;
+		const value = activity ? `${activity.run.requestCount}/${activity.run.inputTokens}/${activity.run.cachedTokens}/${activity.run.outputTokens}` : null;
+		if (value !== last) stats.push(value);
+		last = value;
+		if (activity) latest = activity;
+	});
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(host.memberId, { text: '回个好' });
+	await reached;
+
+	// 进行中：按结束时间取不到；不带这个条件时在列表里，状态是 running。
+	const [running] = runtime.runs.list(host.memberId);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, 0), []);
+	// 列表数的是这次运行的全部请求（正在进行的那一次也数），推送的是上一次请求完成时的合计：这一刻差一次请求。
+	assert.deepEqual([running!.status, running!.requestCount, running!.inputTokens], ['running', 2, 1000]);
+	// 活动里的统计和列表里这次运行的合计算法一样，开始时间也一样。
+	assert.deepEqual(latest!.run, {
+		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 1, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
+	});
+	// 运行开始（还没有请求）、第一次请求完成；第二次请求完成后、运行结束时各一次。
+	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30']);
+
+	release();
+	await runtime.runs.idle();
+	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30', '2/2100/1400/35', null]);
 	await runtime.close();
 });
 
@@ -567,7 +629,8 @@ test('运行中推送正在做什么：请求模型、执行工具（参数截�
 	runtime.timeline.appendUserInput(host.memberId, { text: '说点长的' });
 	await runtime.runs.idle();
 
-	assert.deepEqual(steps, ['model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'null']);
+	// 每次请求完成后多推一条（统计变了）：第一次请求完成在换到执行工具之前，第二次完成在运行结束之前。
+	assert.deepEqual(steps, ['model:', 'model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'model:', 'null']);
 	assert.equal(runtime.runs.activity(host.memberId), undefined);
 	await runtime.close();
 });
@@ -605,9 +668,10 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 	runtime.timeline.appendUserInput(host.memberId, { text: '发两条' });
 	await runtime.runs.idle();
 
-	assert.deepEqual(steps, ['model:', 'model:', 'model:reasoning', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:reasoning', 'null']);
-	// 第一次请求里开始输出的每一项，这一步开始的时间都和这次请求开始时一样。
-	assert.equal(new Set(since.slice(1, 7)).size, 1);
+	// 每次请求完成后多推一条（统计变了）：output 和 since 都和上一条一样。
+	assert.deepEqual(steps, ['model:', 'model:', 'model:reasoning', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:reasoning', 'model:reasoning', 'null']);
+	// 第一次请求里开始输出的每一项（请求完成后推的那条也算），这一步开始的时间都和这次请求开始时一样。
+	assert.equal(new Set(since.slice(1, 8)).size, 1);
 	await runtime.close();
 });
 
@@ -763,6 +827,13 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
 		await runtime.runs.idle();
 	};
+	/** 活动里这次运行请求了多少次（变了才记）。 */
+	const stats: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId || !event.activity) return;
+		const value = `${event.activity.run.runId}/${event.activity.run.requestCount}`;
+		if (value !== stats.at(-1)) stats.push(value);
+	});
 	const answer = [think('rs_1'), ...proposal([{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }])];
 	model.script = (_, index, request) => {
 		if (request.textFormat) return answer;
@@ -787,6 +858,9 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	// 编号和先后一致：摘要用代替的最早那条的编号；调用了工具的回复用这次回复第一项输出（调用，4）的编号，不用结果的（5）。
 	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 3]', '[内容编号 4]', '调用:send_message', '已发送']);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`), ['response/completed/4', 'response/completed/1']);
+	// 第二次运行：回复（1）、不合规的压缩请求（2）、重新请求的压缩请求（3）、回复（4）——每完成一次请求推一次，不等整轮结束。
+	const [secondRun] = runtime.runs.list(host.memberId);
+	assert.deepEqual(stats, ['1/0', '1/1', `${secondRun!.runId}/0`, `${secondRun!.runId}/1`, `${secondRun!.runId}/2`, `${secondRun!.runId}/3`, `${secondRun!.runId}/4`]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/summarized', 'model_output/summarized', 'message/visible', 'model_output/visible', 'tool_result/visible', 'optimization/visible', 'summary/visible', 'model_output/unreturned',
 	]);
@@ -1039,6 +1113,13 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	/** 活动里这次运行请求了多少次（变了才记）。 */
+	const stats: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId || !event.activity) return;
+		const count = String(event.activity.run.requestCount);
+		if (count !== stats.at(-1)) stats.push(count);
+	});
 	model.script = (_, index, request) => {
 		if (request.textFormat) return proposal([{ op: 'prune', ids: processable(request) }]);
 		// 第三次调用报告的输入到了七成：下一次请求前压缩。
@@ -1051,6 +1132,8 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	const [optimization] = model.requests.filter(request => request.textFormat);
 	const results = runtime.timeline.all(host.memberId).filter(item => item.kind === 'model_output').map(item => item.itemId);
 	const message = runtime.timeline.all(host.memberId).find(item => item.kind === 'message')!;
+	// 中途压缩的请求也属于这次运行：每完成一次请求（包括压缩请求）推一次统计，所以第五次请求完成时统计里已经有 5 次请求。
+	assert.deepEqual(stats, ['0', '1', '2', '3', '4', '5']);
 	// 第三步的结果没看过，第二步是最近看过的一组，都不能处理；消息和第一步能处理。
 	assert.deepEqual(processable(optimization!), [message.itemId, results[0]]);
 	assert.ok(taskOf(optimization!).includes(`- 内容编号 ${results[1]} 及排在其后的内容是最近的内容，本次不得处理。`));

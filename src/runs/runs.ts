@@ -36,6 +36,22 @@ export interface IRun {
 	readonly outputTokens: number;
 }
 
+/**
+ * 一次运行到现在为止的统计：请求次数和 token 合计，进行中的那次也包括在内。
+ * 每完成一次请求随活动推给网页端（见 IMemberActivity.run），时间线最后那行「运行中」用它；已结束的运行在运行列表里。
+ * 纯压缩运行不推：它没有「运行中」那一行，每次请求的用量在压缩记录里。
+ */
+export interface IRunStats {
+	readonly runId: number;
+	readonly kind: RunKind;
+	readonly startedAt: number;
+	readonly requestCount: number;
+	readonly inputTokens: number;
+	/** 输入里命中缓存的部分；没有一次请求报告过时是 null。 */
+	readonly cachedTokens: number | null;
+	readonly outputTokens: number;
+}
+
 export interface IContextUsageInfo extends IContextUsage {
 	readonly contextWindow: number;
 	/** 历史（收到的内容、工具调用、输出、摘要）合计，也就是能压缩的部分。 */
@@ -84,7 +100,8 @@ export interface IActivityCall {
  * output 是请求模型时模型正在输出的那一项：思考、文字，或者工具调用和工具名；还没开始输出、模型服务不说、
  * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规、重新请求时是 2，
  * 不在整理上下文时是 null。optimizationRequests 是整理上下文时已经完成的请求，按先后：进行中就能看到每次请求的思考、
- * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。since 是这一步开始的时间，开始输出另一项不算换了一步。
+ * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。run 是这次运行到现在为止的统计，每次请求完成时更新。
+ * since 是这一步开始的时间，开始输出另一项不算换了一步。
  */
 export interface IMemberActivity {
 	readonly runStartedAt: number;
@@ -93,6 +110,7 @@ export interface IMemberActivity {
 	readonly output: ModelOutputStart | null;
 	readonly optimizationRequest: 1 | 2 | null;
 	readonly optimizationRequests: readonly IOptimizationRequestRecord[];
+	readonly run: IRunStats;
 	readonly since: number;
 }
 
@@ -468,7 +486,12 @@ export class Runs {
 		return { contextWindow, ...usage, historyTokens, optimizeProblem };
 	}
 
-	list(memberId: string, limit = 50): IRun[] {
+	/**
+	 * 最近的运行。给了 endedAfter（毫秒）时只返回在这之后（含）结束的，进行中的不返回：
+	 * 网页端按时间线已加载的第一条内容取，运行不可能在第一条内容之前结束；进行中的那次由活动推送（见 IMemberActivity.run）。
+	 */
+	list(memberId: string, limit = 50, endedAfter?: number): IRun[] {
+		const ended = endedAfter === undefined ? '' : ' AND run.ended_at IS NOT NULL AND run.ended_at >= ?';
 		return this.db.all<{
 			run_id: number; member_id: string; kind: RunKind; status: RunStatus; error: string | null; started_at: number; ended_at: number | null; waited_ms: number;
 			request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number;
@@ -477,8 +500,8 @@ export class Runs {
 				COALESCE(SUM(request.input_tokens), 0) AS input_tokens, SUM(request.cached_tokens) AS cached_tokens,
 				COALESCE(SUM(request.output_tokens), 0) AS output_tokens
 			FROM runs run LEFT JOIN model_requests request ON request.run_id = run.run_id
-			WHERE run.member_id = ? GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
-		`, memberId, Math.min(Math.max(limit, 1), 200)).map(row => ({
+			WHERE run.member_id = ?${ended} GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
+		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(row => ({
 			runId: row.run_id, memberId: row.member_id, kind: row.kind, status: row.status, error: row.error,
 			startedAt: row.started_at, endedAt: row.ended_at, waitedMs: row.waited_ms,
 			requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
@@ -522,14 +545,16 @@ export class Runs {
 
 	private async execute(memberId: string, kind: RunKind, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<RunStatus> {
 		await Promise.resolve();
+		// 运行和活动写的是同一个开始时间：运行中那一行算出来的用时，和结束后那一行对得上。
+		const startedAt = Date.now();
 		const runId = this.db.transaction(() => {
-			const id = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, 'running', ?)`, memberId, kind, Date.now()).lastId;
+			const id = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, 'running', ?)`, memberId, kind, startedAt).lastId;
 			this.events.emit({ type: 'run.changed', memberId, runId: id });
 			return id;
 		});
-		const startedAt = Date.now();
 		this.setActivity(memberId, {
-			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [], since: startedAt,
+			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [],
+			run: this.runStats(runId, kind, startedAt), since: startedAt,
 		});
 		let status: RunStatus = 'completed';
 		let error: string | null = null;
@@ -603,6 +628,7 @@ export class Runs {
 				this.timeline.markSeen(memberId, seenThroughItemId);
 				return ids;
 			});
+			this.publishRunStats(memberId, runId);
 			// 每个调用在时间线里的条目：工具据此记下是哪次调用做的（如发出的消息）。
 			const callItems = new Map(response.output.flatMap((output, index) => output.type === 'function_call' ? [[output, itemIds[index]!] as const] : []));
 			const calls = [...callItems.keys()];
@@ -818,6 +844,8 @@ export class Runs {
 				};
 				if (proposal.problems.length > 0 && attempt === 1) {
 					this.completeRequest(requestId, response);
+					// 这次请求也完成了：统计跟着更新，不用等重新请求的那一次结束。
+					this.publishRunStats(memberId, runId);
 					input = this.optimizer.retryInput(built, response.output, proposal.problems);
 					continue;
 				}
@@ -835,6 +863,8 @@ export class Runs {
 					this.optimizer.apply(memberId, built, verified);
 					this.timeline.updateOptimization(memberId, itemId, record('completed', null, this.optimizer.estimate(member, this.context.prefix(member))));
 				});
+				// 回复运行中途的压缩：这次请求的 token 也算进这次运行，压缩完成时更新「运行中」那一行，不用等下一次请求。
+				this.publishRunStats(memberId, runId);
 				this.optimizeFailedAt.delete(memberId);
 				return;
 			}
@@ -914,6 +944,30 @@ export class Runs {
 	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
 		const current = this.activities.get(memberId);
 		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, optimizationRequests: requests });
+	}
+
+	/** 一次运行到现在为止的统计：请求次数和 token 合计，和运行列表里的算法一样。 */
+	private runStats(runId: number, kind: RunKind, startedAt: number): IRunStats {
+		const row = this.db.get<{ request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number }>(`
+			SELECT COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0) AS input_tokens, SUM(cached_tokens) AS cached_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens
+			FROM model_requests WHERE run_id = ?
+		`, runId)!;
+		return {
+			runId, kind, startedAt, requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
+		};
+	}
+
+	/**
+	 * 这次运行到现在为止的统计推给网页端：每次请求完成时更新「运行中」那一行。还是同一步，since 不变，
+	 * 网页端正在显示的流式思考才不会断。纯压缩运行不推：没有「运行中」那一行，每次请求的用量在 optimizationRequests 里。
+	 */
+	private publishRunStats(memberId: string, runId: number): void {
+		const current = this.activities.get(memberId);
+		if (current?.run.runId !== runId || current.run.kind !== 'response') return;
+		const run = this.runStats(runId, current.run.kind, current.runStartedAt);
+		// 没变就不推：模型没报告用量的请求完成后统计和上一次一样。
+		if (JSON.stringify(current.run) === JSON.stringify(run)) return;
+		this.setActivity(memberId, { ...current, run });
 	}
 
 	/** 请求模型时模型开始输出另一项；重试时回到 null。还是同一步，这一步开始的时间不变。 */

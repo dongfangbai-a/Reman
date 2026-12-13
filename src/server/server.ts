@@ -503,7 +503,7 @@ export class RuntimeServer {
 			return { usage: runs.usage({ memberId, since: queryNumber(url, 'since'), until: queryNumber(url, 'until'), groupBy }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
-			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'))),
+			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
 		}));
 		// 时间线：after 往后取，before 往前翻页。消息条目带上消息内容。已删除的成员的也能看。
 		this.route('GET', '/v1/members/:memberId/timeline', ({ memberId }, _, url) => {

@@ -4,7 +4,7 @@ import { queryKeys, refKey } from './keys.ts';
 import { clearStream, clearStreams, flushDeltas, patchTimeline, queueDelta, useStreams } from './member.ts';
 import { patchMemberOverview } from './queries.ts';
 import { applyPortableGitProgress, emitTerminalOutput } from './system.ts';
-import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRun, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
+import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
 
 type MessageCreatedEvent = Extract<RuntimeEvent, { type: 'message.created' }>;
 const messageListeners = new Set<(event: MessageCreatedEvent) => void>();
@@ -161,10 +161,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		invalidate(queryClient, queryKeys.contextUsage(event.memberId));
 		// 成员页的时间和最近的结果也跟着变。
 		patchMemberOverview(queryClient, [event.memberId]);
-		// 运行中的请求次数、token 跟着新内容更新：时间线最后那行「运行中」的统计。运行列表只在运行开始、结束时有事件。
-		if (queryClient.getQueryData<IRun[]>(queryKeys.runs(event.memberId))?.some(run => run.status === 'running')) {
-			invalidate(queryClient, queryKeys.runs(event.memberId));
-		}
+		// 运行列表不跟着动：已结束的运行不会因为新内容而变，进行中的统计由活动推来（请求完成时更新一次）。
 	},
 	'timeline.updated': (queryClient, event) => {
 		void patchTimeline(queryClient, event.memberId, event.itemIds);
@@ -175,6 +172,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		if (useStreams.getState().streams[event.memberId]?.runId === event.runId) {
 			void patchTimeline(queryClient, event.memberId).then(() => clearStream(event.memberId, event.runId));
 		}
+		// 运行的行要跟着变：键里带着时间线窗口（见 queryKeys.runs），不带第三项时这个成员所有窗口的运行列表都重新取。
 		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId));
 	},
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),

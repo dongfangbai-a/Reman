@@ -26,7 +26,7 @@ export type { CustomToolOrigin, ICustomToolInfo, ICustomToolIssue, ICustomToolsS
 export type { IConfigField } from '../../../src/customTools/definition.ts';
 export type { IAttachment } from '../../../src/messages/attachments.ts';
 export type { ConversationTarget, IConversationSummary, IMessage } from '../../../src/messages/messages.ts';
-export type { IContextUsageInfo, IRun } from '../../../src/runs/runs.ts';
+export type { IContextUsageInfo, IRun, IRunStats } from '../../../src/runs/runs.ts';
 export type { ContextInputKind } from '../../../src/runs/context.ts';
 export type { IContextPreview, IContextPreviewItem, IContextPreviewInput } from '../../../src/runs/contextPreview.ts';
 export type { ContextCategory } from '../../../src/runs/optimizer.ts';

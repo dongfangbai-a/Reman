@@ -16,10 +16,16 @@ export function useMemberStates() {
 	});
 }
 
-export function useRuns(memberId: string) {
+/**
+ * 成员已结束的运行：只取 endedAfter（毫秒）之后结束的，窗口外的运行行不用画；进行中的那次由活动推来。
+ * 窗口变了（往上翻了一页、回到最新）时先沿用同一个成员上一次的数据，运行的行不会闪一下；换了成员不沿用。
+ */
+export function useRuns(memberId: string, endedAfter: number, enabled: boolean) {
 	return useQuery({
-		queryKey: queryKeys.runs(memberId),
-		queryFn: async () => (await api<{ runs: IRun[] }>('GET', `/v1/members/${memberId}/runs?limit=200`)).runs,
+		queryKey: queryKeys.runs(memberId, endedAfter),
+		queryFn: async () => (await api<{ runs: IRun[] }>('GET', `/v1/members/${memberId}/runs?limit=200&endedAfter=${endedAfter}`)).runs,
+		enabled,
+		placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === memberId ? previous : undefined,
 	});
 }
 
