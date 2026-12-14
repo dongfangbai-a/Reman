@@ -601,8 +601,11 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	const [result] = taskResults(runtime, ai.memberId);
 	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[终端 ${terminalId()}，运行中，已等待 [5-9] 秒，等待已到时结束，此后终端 ${terminalId()} 的新输出不会再自动推送\\]$`));
 	assert.equal(result!.wakes, true);
-	// 中途读过的输出，结束时不再给一遍。
-	assert.equal(result!.output.includes('a2'), false);
+	// 中途读过的输出，结束时不再给一遍：a2 在这次调用或那次调用里读到过（shell 启动得慢时哪一次读到不确定），
+	// 两次加起来整行只出现一次。和上面那条用例一样按整行数，不按子串（提示符里可能带含 a2 的提交号）。
+	const given = `${lastResult(model.requests[1]!.input)}\n${lastResult(model.requests.at(-1)!.input)}\n${result!.output}`;
+	const count = given.split('\n').map(line => line.trim()).filter(line => line === 'a2').length;
+	assert.equal(count, 1);
 });
 
 test('已经有后台任务在等这个终端时，再带 background 调用也不产生第二个任务：搭上现有的等待', { skip: !isBash }, async t => {
