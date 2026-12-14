@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ModelError, type IModelClient, type IModelRequest, type IModelResponse, type OutputListener } from '../models/client.ts';
+import { promptText } from '../prompts/index.ts';
 import { addAi, memberOfRequest, memoryOf, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
-import { distribute } from './optimizer.ts';
-import type { IContextUsageInfo } from './runs.ts';
+import { distribute, type Optimizer } from './optimizer.ts';
+import type { IContextUsageInfo, IMemberActivity } from './runs.ts';
 import type { ContextSnapshots } from './snapshots.ts';
-import { estimateTokens } from './tokens.ts';
+import type { ContextBuilder } from './context.ts';
+import { estimateSplit, estimateTokens } from './tokens.ts';
 
 type Script = (memberId: string, index: number, request: IModelRequest) => IModelOutputItem[] | IModelResponse;
+
+const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
 
 /** 假的模型：按脚本返回输出，并记下每次请求。 */
 class FakeModel implements IModelClient {
@@ -174,7 +178,7 @@ test('没看过的内容攒到上下文长度的三成时，不唤醒的内容�
 	const group = runtime.groups.create(human.memberId, '讨论', [host.memberId]);
 	// 没点名、没关注这个群，每条都不唤醒。
 	const chat = () => runtime.messages.send(human.memberId, { kind: 'group', groupId: group.groupId }, '讨论'.repeat(1000));
-	const received = (request: IModelRequest) => timelineOf(request.input).filter(item => (item as Record<string, unknown>)['role'] === 'user').length;
+	const received = (request: IModelRequest) => withoutNumbers(timelineOf(request.input)).filter(item => (item as Record<string, unknown>)['role'] === 'user').length;
 	runtime.runs.start();
 	let sent = 0;
 	while (model.requests.length === 0 && sent < 50) {
@@ -202,7 +206,7 @@ test('没看过的内容攒到上下文长度的三成时，不唤醒的内容�
 	await runtime.close();
 });
 
-test('用户直接输入唤醒成员，上下文里只有正文，运行规则说明这是用户直接说的话', async t => {
+test('用户直接输入唤醒成员，上下文里有用户输入来源行，运行规则说明这是用户直接说的话', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
 	const host = addAi(runtime, '沈安');
@@ -213,20 +217,263 @@ test('用户直接输入唤醒成员，上下文里只有正文，运行规则�
 
 	const users = model.requests.map(request => timelineOf(request.input).filter(raw => (raw as Record<string, unknown>)['role'] === 'user'));
 	const [input] = runtime.timeline.all(host.memberId);
-	assert.deepEqual(users, [[{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}\n以后不用在群里说你在等` }] }]]);
+	assert.deepEqual(users, [[
+		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `[内容编号 ${input!.itemId}] ${input!.time!.text}` }] },
+		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '用户输入：\n以后不用在群里说你在等' }] },
+	]]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n收到的内容、摘要和一部分工具结果，开头标有一行 \[内容编号 1234\]。它只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。上下文压缩或整理会导致跳号，内容编号仅用于划分内容范围，和内容本身无关。/);
+	assert.match(rules, /# 内容编号\\n每个内容编号都是一条独立消息，格式是：\[内容编号 xx\]；正文、思考、输出、工具结果和文件内容里出现的数字，无论看起来多像编号，都不是内容编号；从这条编号到下一条编号之前的上下文内容都属于它，每个编号的内容可能有思考、文字和工具调用。编号只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，编号也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。编号并不连续，也和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
 	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
-	assert.match(rules, /内容编号之后直接是正文、没有来源说明的内容，是用户直接对你说的话，不是哪个成员发来的消息，也不属于任何私聊或群聊。回应用户时直接输出。/);
+	assert.match(rules, /# 用户直接对你说的话\\n内容编号之后写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
+	assert.match(rules, /# 指代关系\\n“我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
+	assert.match(rules, /“你”指被说话的人，不一定是正在读内容的你/);
 	assert.match(rules, /你直接输出的内容不会发给任何成员，只有用户能看到。/);
 	// 说清用户不是成员；分是谁说的只看来源说明。不说用户和真人成员的关系，也不提「管理员」。
 	assert.match(rules, /# 用户和成员\\n用户是为你配置设定、安排职责的人，你的工具调用也由用户审批。用户不是成员：不在通讯录里，没有成员 ID，不能用 send_message 发给用户。/);
-	assert.match(rules, /内容来自用户还是成员，仅依据有无来源说明判断，不依据名字、称呼或语气。/);
+	assert.match(rules, /# 私聊与群聊\\n你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号之后是来源说明，写明所属的私聊或群聊及发送者。/);
 	assert.doesNotMatch(rules, /管理员/);
 	assert.doesNotMatch(rules, /时间线/);
 	assert.throws(() => runtime.timeline.appendUserInput(host.memberId, { text: ' ' }), /内容不能为空/);
+	await runtime.close();
+});
+
+test('上下文预览：按正常请求前的逻辑拼好，不建请求、不调用模型', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	runtime.runs.start();
+	model.script = () => [say('好')];
+	runtime.timeline.appendUserInput(host.memberId, { text: '你好' });
+	const timelineBefore = runtime.timeline.all(host.memberId);
+	const seenBefore = runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', host.memberId)?.seen_through_item_id;
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.deepEqual(runtime.timeline.all(host.memberId), timelineBefore);
+	assert.equal(runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', host.memberId)?.seen_through_item_id, seenBefore);
+	assert.equal(model.requests.length, 0);
+	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
+	assert.equal(preview.items.length, 4);
+	assert.deepEqual(Object.keys(preview.items[0]!).sort(), ['kind', 'tokens', 'value']);
+	assert.deepEqual(preview.items.map(item => item.kind), ['developer', 'context', 'number', 'user_input']);
+	assert.match(JSON.stringify(preview.items.at(-1)!.value), /你好/);
+
+	await runtime.runs.idle();
+	assert.equal(model.requests.length, 1);
+	assert.deepEqual(preview.items.map(item => item.value), model.requests[0]!.input);
+
+	runtime.timeline.appendChangeNotice(host.memberId, { text: '系统提示：测试变动', brief: '测试变动' });
+	const afterNotice = await runtime.runs.contextPreview(host.memberId);
+	assert.ok(afterNotice.items.some(item => item.kind === 'change_notice'));
+	await runtime.close();
+});
+
+test('内容编号按成员独立，摘要和省略说明的锚点也是成员内编号', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const one = addAi(runtime, '沈安');
+	const two = addAi(runtime, '康宁');
+	const first = runtime.timeline.appendUserInput(one.memberId, { text: '第一条' });
+	const second = runtime.timeline.appendUserInput(one.memberId, { text: '第二条' });
+	const other = runtime.timeline.appendUserInput(two.memberId, { text: '另一个成员的第一条' });
+	assert.deepEqual([first.contentNumber, second.contentNumber, other.contentNumber], [1, 2, 1]);
+
+	runtime.timeline.appendSummary(one.memberId, {
+		text: '摘要', keywords: [], anchorContentNumber: first.contentNumber,
+		startTime: first.createdAt, endTime: first.createdAt, rangeText: '',
+		counts: { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 },
+	});
+	const omissionItemId = runtime.timeline.omit(one.memberId, [second]);
+	const summary = runtime.timeline.all(one.memberId).find(item => item.kind === 'summary')!;
+	const omission = runtime.timeline.get(one.memberId, omissionItemId)!;
+	assert.equal(summary.summary.anchorContentNumber, first.contentNumber);
+	assert.equal(omission.kind, 'omission');
+	if (omission.kind !== 'omission') throw new Error('应写入省略说明');
+	assert.equal(omission.omission.anchorContentNumber, second.contentNumber);
+	await runtime.close();
+});
+
+test('同一次调用的重复工具结果只带第一条', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 'function_call', call_id: 'c1', name: 'x', arguments: '{}' }]);
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: '第一条', isError: false });
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: '第二条', isError: false });
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	const outputs = preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output');
+	assert.equal(outputs.length, 1);
+	assert.match(String((outputs[0]!.value as Record<string, unknown>)['output']), /第一条/);
+	assert.doesNotMatch(String((outputs[0]!.value as Record<string, unknown>)['output']), /第二条/);
+	await runtime.close();
+});
+
+test('调用没有工具结果时补一条缺失说明', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 'function_call', call_id: 'c1', name: 'x', arguments: '{}' }]);
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	const outputs = preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output');
+	assert.equal(outputs.length, 1);
+	assert.ok(String((outputs[0]!.value as Record<string, unknown>)['output']).endsWith(promptText().toolNoResult));
+	await runtime.close();
+});
+
+test('坏 model_output 不会留下孤立的工具结果', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const ai = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", ai.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	const outputId = runtime.timeline.appendModelOutputs(ai.memberId, requestId, [{ type: 42 } as unknown as IModelOutputItem])[0]!;
+	runtime.db.run("UPDATE timeline_items SET context_state = 'visible' WHERE item_id = ?", outputId);
+	runtime.timeline.appendToolResult(ai.memberId, requestId, { callId: 'c1', name: 'x', output: 'r', isError: false });
+	const preview = await runtime.runs.contextPreview(ai.memberId);
+	assert.equal(preview.items.filter(item => (item.value as Record<string, unknown>)['type'] === 'function_call_output').length, 0);
+	await runtime.close();
+});
+
+test('一次 append 多条内容时按顺序分配连续的内容编号', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const host = addAi(runtime, '沈安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", host.memberId).lastId;
+	const requestId = runtime.db.run(
+		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)",
+		runId,
+	).lastId;
+	const itemIds = runtime.timeline.appendModelOutputs(host.memberId, requestId, [say('一'), say('二')]);
+	assert.deepEqual(itemIds.map(itemId => runtime.timeline.get(host.memberId, itemId)!.contentNumber), [1, 2]);
+	await runtime.close();
+});
+
+test('上下文预览的合计带校准值：和上下文用量的口径一致；没请求过时等于各项估算的合计', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	// 模型只按不含思考的内容计数（实测 minimax-m4 的行为），思考占的比例不小：比值明显小于 1。
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	model.script = (_, _index, request) => ({ output: [think('rs_1'), say('好')], usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 } });
+	runtime.runs.start();
+
+	// 没请求过：没有锚点、库里也没有记录，全部按估算，两个合计相等。
+	const before = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(before.calibrationBasis, 'estimate');
+	assert.equal(before.calibratedTokens, before.totalTokens);
+
+	for (const text of ['一', '二']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	// 请求过之后：按锚点校准，校准值和上下文用量同一个数（同一个 measure）。
+	const after = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(after.calibrationBasis, 'anchor');
+	assert.equal(after.calibratedTokens, runtime.runs.contextUsage(host.memberId).usedTokens);
+	assert.ok(after.calibratedTokens < after.totalTokens, `校准后 ${after.calibratedTokens} 应当低于估算合计 ${after.totalTokens}`);
+
+	// 运行时刚启动、内存里没有锚点：按库里最近一次请求报告的实际加上新增的估算，仍和上下文用量同一个数。
+	const fresh = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const freshHost = addAi(fresh, '沈安', { directMessage: 'all' });
+	fresh.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 1, 2)`, freshHost.memberId);
+	const freshRun = fresh.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+	// provider 和 model 写当前这个成员用的（testModels 是 test/fake）：换过模型、报告 0 的记录不能当基数。
+	fresh.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', 'test', 'fake', 0, 'completed', 5000, 1, 2)`, freshRun);
+	fresh.timeline.appendUserInput(freshHost.memberId, { text: '重启后新来的一条' });
+	const restarted = await fresh.runs.contextPreview(freshHost.memberId);
+	assert.equal(restarted.calibrationBasis, 'record');
+	assert.equal(restarted.calibratedTokens, fresh.runs.contextUsage(freshHost.memberId).usedTokens);
+	await fresh.close();
+	// 各项的估算没有变：仍是逐项按原始上下文算的。
+	assert.equal(after.totalTokens, after.toolsTokens + after.items.reduce((sum, item) => sum + item.tokens, 0));
+	await runtime.close();
+});
+
+test('上下文预览：私聊、群聊、外部事件的来源类型', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const group = runtime.groups.create(human.memberId, '讨论', [host.memberId]);
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '私聊');
+	runtime.messages.send(human.memberId, { kind: 'group', groupId: group.groupId }, '群聊');
+	runtime.timeline.appendExternalEvent(host.memberId, { source: '外部', meta: {}, text: '外部事件' }, false);
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const kinds = preview.items.map(item => item.kind);
+	assert.ok(kinds.includes('direct'), String(kinds));
+	assert.ok(kinds.includes('group'), String(kinds));
+	assert.ok(kinds.includes('external'), String(kinds));
+	await runtime.close();
+});
+
+test('上下文预览：压缩后的摘要和省略说明仍能对齐', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	const host = addAi(runtime, '沈安');
+	runtime.timeline.appendUserInput(host.memberId, { text: '第一条' });
+	runtime.timeline.appendUserInput(host.memberId, { text: '第二条' });
+	const [first, second] = runtime.timeline.all(host.memberId);
+	const summary = runtime.timeline.appendSummary(host.memberId, {
+		text: '摘要', keywords: [], anchorContentNumber: first!.contentNumber,
+		startTime: first!.createdAt, endTime: first!.createdAt, rangeText: '',
+		counts: { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 },
+	});
+	runtime.timeline.setContextState(host.memberId, [first!.itemId], 'summarized', summary);
+	runtime.timeline.omit(host.memberId, [second!]);
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.ok(preview.items.some(item => item.kind === 'summary'));
+	assert.ok(preview.items.some(item => item.kind === 'omission'));
+	await runtime.close();
+});
+
+test('上下文预览：图片按模型能不能看图处理，模型配置坏掉仍能返回', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: false }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const image = runtime.attachments.save('a.png', PNG);
+	runtime.timeline.appendUserInput(host.memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const serialized = JSON.stringify(preview.items);
+	assert.match(serialized, /不能看图，已省略/);
+	assert.doesNotMatch(serialized, /base64/);
+	assert.equal(model.requests.length, 0);
+	// 展示是“不能看图”，token 仍按 materialize 前的原始上下文估算，和圆环同口径。
+	assert.ok(preview.items.find(item => item.kind === 'user_input')!.tokens >= 1944);
+
+	const bad = addAi(runtime, '康宁', { model: { provider: 'test', name: 'missing' } });
+	const fallback = await runtime.runs.contextPreview(bad.memberId);
+	assert.ok(fallback.items.length >= 2);
+	assert.equal(fallback.params.model, 'missing');
+	assert.equal(typeof fallback.params.prompt_cache_key, 'string');
+	assert.ok((fallback.params.prompt_cache_key as string).length > 0);
+	await runtime.close();
+});
+
+test('上下文预览：视觉模型的图片只写成占位，不读图片内容', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: true }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const image = runtime.attachments.save('a.png', PNG);
+	runtime.timeline.appendUserInput(host.memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const serialized = JSON.stringify(preview.items);
+	assert.match(serialized, /\[图片 image\/png/);
+	assert.ok(preview.items.find(item => item.kind === 'user_input')!.tokens >= 1944);
+	assert.doesNotMatch(serialized, /base64/);
+	assert.equal(model.requests.length, 0);
 	await runtime.close();
 });
 
@@ -268,6 +515,68 @@ test('运行合计各次请求的 token；有请求报告缓存时合计缓存�
 		[1, 0, null, 0],
 		[2, 2100, 1000, 35],
 	]);
+	// 按结束时间取：只返回在这之后（含）结束的，按运行编号倒序，合计不变。
+	const [newest, older] = runtime.runs.list(host.memberId);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, older!.endedAt!).map(run => [run.requestCount, run.inputTokens, run.cachedTokens, run.outputTokens]), [
+		[1, 0, null, 0],
+		[2, 2100, 1000, 35],
+	]);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, newest!.endedAt! + 1), []);
+	await runtime.close();
+});
+
+test('运行中每次回复请求完成后推送这次运行的统计；进行中的运行不在按结束时间取的列表里', async t => {
+	let index = 0;
+	let human = '';
+	let requested = () => {};
+	let release = () => {};
+	const reached = new Promise<void>(resolve => { requested = resolve; });
+	const released = new Promise<void>(resolve => { release = resolve; });
+	// 第一次请求调用工具，完成后推一次统计；第二次请求停在生成中，等断言完再放行。
+	const client: IModelClient = {
+		async respond(_request: IModelRequest, _signal: AbortSignal, _onDelta: unknown, onOutput: OutputListener): Promise<IModelResponse> {
+			await Promise.resolve();
+			if (index++ === 0) return { output: [sendCall('c1', human, '好')], usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 30 } };
+			onOutput({ type: 'text' });
+			requested();
+			await released;
+			return { output: [say('好')], usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
+	human = runtime.members.createHuman('张三').memberId;
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	/** 统计没变就不记：换步骤、开始输出另一项也带着同一份统计。 */
+	const stats: (string | null)[] = [];
+	let latest: IMemberActivity | undefined;
+	let last: string | null | undefined;
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId) return;
+		const activity = event.activity;
+		const value = activity ? `${activity.run.requestCount}/${activity.run.inputTokens}/${activity.run.cachedTokens}/${activity.run.outputTokens}` : null;
+		if (value !== last) stats.push(value);
+		last = value;
+		if (activity) latest = activity;
+	});
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(host.memberId, { text: '回个好' });
+	await reached;
+
+	// 进行中：按结束时间取不到；不带这个条件时在列表里，状态是 running。
+	const [running] = runtime.runs.list(host.memberId);
+	assert.deepEqual(runtime.runs.list(host.memberId, 50, 0), []);
+	// 列表数的是这次运行的全部请求（正在进行的那一次也数），推送的是上一次请求完成时的合计：这一刻差一次请求。
+	assert.deepEqual([running!.status, running!.requestCount, running!.inputTokens], ['running', 2, 1000]);
+	// 活动里的统计和列表里这次运行的合计算法一样，开始时间也一样。
+	assert.deepEqual(latest!.run, {
+		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 1, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
+	});
+	// 运行开始（还没有请求）、第一次请求完成；第二次请求完成后、运行结束时各一次。
+	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30']);
+
+	release();
+	await runtime.runs.idle();
+	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30', '2/2100/1400/35', null]);
 	await runtime.close();
 });
 
@@ -363,7 +672,8 @@ test('运行中推送正在做什么：请求模型、执行工具（参数截�
 	runtime.timeline.appendUserInput(host.memberId, { text: '说点长的' });
 	await runtime.runs.idle();
 
-	assert.deepEqual(steps, ['model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'null']);
+	// 每次请求完成后多推一条（统计变了）：第一次请求完成在换到执行工具之前，第二次完成在运行结束之前。
+	assert.deepEqual(steps, ['model:', 'model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'model:', 'null']);
 	assert.equal(runtime.runs.activity(host.memberId), undefined);
 	await runtime.close();
 });
@@ -401,9 +711,10 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 	runtime.timeline.appendUserInput(host.memberId, { text: '发两条' });
 	await runtime.runs.idle();
 
-	assert.deepEqual(steps, ['model:', 'model:', 'model:reasoning', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:reasoning', 'null']);
-	// 第一次请求里开始输出的每一项，这一步开始的时间都和这次请求开始时一样。
-	assert.equal(new Set(since.slice(1, 7)).size, 1);
+	// 每次请求完成后多推一条（统计变了）：output 和 since 都和上一条一样。
+	assert.deepEqual(steps, ['model:', 'model:', 'model:reasoning', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:reasoning', 'model:reasoning', 'null']);
+	// 第一次请求里开始输出的每一项（请求完成后推的那条也算），这一步开始的时间都和这次请求开始时一样。
+	assert.equal(new Set(since.slice(1, 8)).size, 1);
 	await runtime.close();
 });
 
@@ -444,15 +755,20 @@ function proposal(ops: readonly object[]): IModelOutputItem[] {
 	return [say(JSON.stringify({ ops }))];
 }
 
-/** 上下文里每条内容的第一行：收到的内容和工具结果是编号（去掉编号后面带的时间），自己的输出不加编号。 */
+/** 第二次压缩请求里运行时指令的开头和结尾（中文提示词，见 src/prompts/zh.ts 的 compaction）。 */
+const RETRY_HEAD = '上次的输出存在以下不符合要求之处，整份方案均未执行：';
+const RETRY_TAIL = '请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。';
+
+/** 上下文里每条内容的第一行：编号消息（去掉编号后面带的时间）、工具调用、思考、工具结果和自己的输出；收到的内容和摘要的正文各跟在编号后面，这里不列。 */
 function heads(input: readonly object[]): string[] {
-	return timelineOf(input).map(raw => {
+	return timelineOf(input).flatMap(raw => {
 		const item = raw as Record<string, any>;
-		if (item['type'] === 'function_call') return `调用:${item['name']}`;
-		if (item['type'] === 'reasoning') return '思考';
-		if (item['type'] === 'function_call_output') return String(typeof item['output'] === 'string' ? item['output'] : item['output'][0].text).split('\n')[0]!;
+		if (item['type'] === 'function_call') return [`调用:${item['name']}`];
+		if (item['type'] === 'reasoning') return ['思考'];
+		if (item['type'] === 'function_call_output') return [String(typeof item['output'] === 'string' ? item['output'] : item['output'][0].text).split('\n')[0]!];
 		const text = typeof item['content'] === 'string' ? item['content'] : String(item['content'][0].text);
-		return item['role'] === 'user' ? text.split('\n')[0]!.replace(/ 时间：.*$/, '') : `输出:${text}`;
+		if (item['role'] === 'user') return /^\[内容编号 \d+\]/.test(text) ? [text.replace(/ 时间：.*$/, '')] : [];
+		return [`输出:${text}`];
 	});
 }
 
@@ -493,10 +809,13 @@ test('输入到了七成时压缩：运行结束时马上压缩；编号写在�
 	await fromHuman('订好了吗');
 
 	const [, second, optimization] = model.requests;
-	assert.equal(optimization!.toolChoice, 'none');
+	assert.equal(optimization!.toolChoice, undefined);
 	// 前面和正常请求一样（末尾的运行环境和通讯录每次重新生成），能命中缓存；没调用工具的回复没有编号，跟着前面的编号。
 	assert.deepEqual(optimization!.input.slice(0, second!.input.length - 2), second!.input.slice(0, -2));
-	assert.deepEqual(heads(optimization!.input), ['[内容编号 1]', `输出:${ORDER_REPLY}`, '[内容编号 3]', '输出:已订好', '【上下文压缩任务】本次不是正常对话，只输出压缩方案。']);
+	// 任务说明是运行时的指令（developer 角色），排在输入的最后一项；时间线部分和正常请求逐项相同。
+	assert.deepEqual(heads(optimization!.input), ['[内容编号 1]', `输出:${ORDER_REPLY}`, '[内容编号 3]', '输出:已订好']);
+	assert.equal((optimization!.input.at(-1) as any).role, 'developer');
+	assert.ok(taskOf(optimization!).startsWith('【上下文压缩任务】本次不是正常对话，只输出压缩方案。'));
 	// 没有没看过的内容，最近看过的一组（订好了吗和回答）不能处理。
 	assert.ok(taskOf(optimization!).includes('- 内容编号 3 及排在其后的内容是最近的内容，本次不得处理。'));
 	assert.doesNotMatch(taskOf(optimization!), /只提供了其中一部分/);
@@ -551,6 +870,13 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
 		await runtime.runs.idle();
 	};
+	/** 活动里这次运行请求了多少次（变了才记）。 */
+	const stats: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId || !event.activity) return;
+		const value = `${event.activity.run.runId}/${event.activity.run.requestCount}`;
+		if (value !== stats.at(-1)) stats.push(value);
+	});
 	const answer = [think('rs_1'), ...proposal([{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }])];
 	model.script = (_, index, request) => {
 		if (request.textFormat) return answer;
@@ -569,12 +895,15 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		// 思考和文字一起带回，和平时带回模型的输出一样：思考去掉 id。
 		{ type: 'reasoning', summary: [], encrypted_content: '加密的rs_1' },
 		...answer.slice(1),
-		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '上次的方案存在以下不符合要求之处，整份方案均未执行：\n- 内容编号 3 不在可处理范围内\n\n请修正后重新输出完整的方案。' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: '上次的输出存在以下不符合要求之处，整份方案均未执行：\n- 内容编号 3 不在可处理范围内\n\n请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。' }] },
 	]);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
 	// 编号和先后一致：摘要用代替的最早那条的编号；调用了工具的回复用这次回复第一项输出（调用，4）的编号，不用结果的（5）。
-	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 3]', '调用:send_message', '[内容编号 4]']);
+	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 3]', '[内容编号 4]', '调用:send_message', '已发送']);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`), ['response/completed/4', 'response/completed/1']);
+	// 第二次运行：回复（1）、不合规的压缩请求（2）、重新请求的压缩请求（3）、回复（4）——每完成一次请求推一次，不等整轮结束。
+	const [secondRun] = runtime.runs.list(host.memberId);
+	assert.deepEqual(stats, ['1/0', '1/1', `${secondRun!.runId}/0`, `${secondRun!.runId}/1`, `${secondRun!.runId}/2`, `${secondRun!.runId}/3`, `${secondRun!.runId}/4`]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/summarized', 'model_output/summarized', 'message/visible', 'model_output/visible', 'tool_result/visible', 'optimization/visible', 'summary/visible', 'model_output/unreturned',
 	]);
@@ -588,6 +917,21 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 		problems: ['内容编号 3 不在可处理范围内'], retries: [], inputTokens: null, cachedTokens: null, outputTokens: null,
 	})));
 	assert.ok(estimate.after !== null && estimate.after < estimate.before);
+	await runtime.close();
+});
+
+test('调用了工具的回复：编号消息排在这次请求的思考之前，调用和结果相邻', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	model.script = (_, index) => (index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '订好了')] : []);
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '订会议室');
+	await runtime.runs.idle();
+
+	// 编号 → 思考 → 调用 → 结果：编号不能在思考和调用之间，调用和结果之间不能插进别的东西。
+	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[内容编号 1]', '[内容编号 2]', '思考', '调用:send_message', '已发送']);
 	await runtime.close();
 });
 
@@ -610,7 +954,7 @@ test('压缩的输出只有思考、没有文字时，第二次请求不带回�
 	const [first, second] = model.requests.filter(request => request.textFormat);
 	assert.deepEqual(second!.input, [
 		...first!.input,
-		{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '上次的方案存在以下不符合要求之处，整份方案均未执行：\n- 输出不符合要求的 JSON 格式\n\n请修正后重新输出完整的方案。' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: '上次的输出存在以下不符合要求之处，整份方案均未执行：\n- 输出不符合要求的 JSON 格式\n\n请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。' }] },
 	]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'optimization/visible', 'pruning/visible',
@@ -651,12 +995,13 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 	const [optimization, retry] = model.requests.filter(request => request.textFormat);
 	assert.equal(memorySection(optimization!), '张三是产品经理');
 	assert.ok(taskOf(optimization!).includes('记忆的当前内容与开头「# 你的记忆」相同，共 7 字。'));
+	assert.equal((retry!.input.at(-1) as any).role, 'developer');
 	assert.equal((retry!.input.at(-1) as any).content[0].text, [
-		'上次的方案存在以下不符合要求之处，整份方案均未执行：',
+		RETRY_HEAD,
 		'- memory_replace「张三是设计师」：记忆中未找到 old_text 的原文，请对照最新全文修正后重试。',
 		`- memory_add「${'长'.repeat(40)}……」：修改后记忆共 6018 字，超过 6000 字上限`,
 		'',
-		'请修正后重新输出完整的方案。',
+		RETRY_TAIL,
 	].join('\n'));
 	assert.equal(runtime.memories.read(host.memberId), '张三是产品总监\n张三开会习惯订周五');
 	const change = runtime.timeline.all(host.memberId).find(item => item.kind === 'memory_change');
@@ -667,13 +1012,15 @@ test('压缩时整理记忆：按顺序检查，超过兜底或找不到原文�
 
 	const last = model.requests.at(-1)!;
 	assert.equal(memorySection(last), '张三是产品总监\n张三开会习惯订周五');
-	const summary = last.input.map(raw => raw as Record<string, any>).find(item => item['role'] === 'user' && String(item['content'][0].text).includes('张三让我订周五会议室'));
+	const items = last.input.map(raw => raw as Record<string, any>);
+	const index = items.findIndex(item => item['role'] === 'user' && String(item['content'][0].text).includes('张三让我订周五会议室'));
 	// 时间范围是压缩时写下的那段文字，原样放进上下文。
 	const stored = runtime.timeline.all(host.memberId).find(item => item.kind === 'summary');
 	assert.ok(stored?.kind === 'summary');
 	assert.match(stored.summary.rangeText, RANGE_TEXT);
-	assert.match(summary!['content'][0].text, /^\[内容编号 \d+\]\n/);
-	assert.ok(summary!['content'][0].text.endsWith(`\n以下是你此前整理的较早内容的摘要，时间范围为 ${stored.summary.rangeText}：\n张三让我订周五会议室`), summary!['content'][0].text);
+	// 摘要前面一条是只写着编号的消息，正文里没有编号。
+	assert.match(items[index - 1]!['content'][0].text, /^\[内容编号 \d+\]$/);
+	assert.equal(items[index]!['content'][0].text, `以下是你此前整理的较早内容的摘要，时间范围为 ${stored.summary.rangeText}：\n张三让我订周五会议室`);
 	assert.deepEqual(describe(last.input).slice(-1), ['收到:还有别的吗']);
 	await runtime.close();
 });
@@ -809,6 +1156,13 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	/** 活动里这次运行请求了多少次（变了才记）。 */
+	const stats: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== host.memberId || !event.activity) return;
+		const count = String(event.activity.run.requestCount);
+		if (count !== stats.at(-1)) stats.push(count);
+	});
 	model.script = (_, index, request) => {
 		if (request.textFormat) return proposal([{ op: 'prune', ids: processable(request) }]);
 		// 第三次调用报告的输入到了七成：下一次请求前压缩。
@@ -821,6 +1175,8 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	const [optimization] = model.requests.filter(request => request.textFormat);
 	const results = runtime.timeline.all(host.memberId).filter(item => item.kind === 'model_output').map(item => item.itemId);
 	const message = runtime.timeline.all(host.memberId).find(item => item.kind === 'message')!;
+	// 中途压缩的请求也属于这次运行：每完成一次请求（包括压缩请求）推一次统计，所以第五次请求完成时统计里已经有 5 次请求。
+	assert.deepEqual(stats, ['0', '1', '2', '3', '4', '5']);
 	// 第三步的结果没看过，第二步是最近看过的一组，都不能处理；消息和第一步能处理。
 	assert.deepEqual(processable(optimization!), [message.itemId, results[0]]);
 	assert.ok(taskOf(optimization!).includes(`- 内容编号 ${results[1]} 及排在其后的内容是最近的内容，本次不得处理。`));
@@ -853,7 +1209,9 @@ test('最近看过的内容按组往前算到上下文长度的 5%，跨过线�
 	// 往前：调用那一组，第 9、8 条还不到 5000，第 7 条跨过线，整条算进去。
 	assert.deepEqual(processable(optimization!), messages.slice(0, 7));
 	assert.ok(taskOf(optimization!).includes(`- 内容编号 ${messages[7]} 及排在其后的内容是最近的内容，本次不得处理。`));
-	assert.deepEqual(describe(optimization!.input).slice(-4, -1).map(text => text.split(':')[0]), ['调用', '结果', '输出']);
+	// 时间线部分以「调用、结果、输出」结尾，任务说明排在最后一项（describe 只看时间线部分）。
+	assert.deepEqual(describe(optimization!.input).slice(-3).map(text => text.split(':')[0]), ['调用', '结果', '输出']);
+	assert.equal((optimization!.input.at(-1) as any).role, 'developer');
 	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.contextState === 'pruned').length, 7);
 	await runtime.close();
 });
@@ -876,9 +1234,11 @@ test('能处理的摘要超过上下文长度的四分之一时必须处理其�
 		numbers => [{ op: 'prune', ids: [numbers[1]] }],
 	];
 	// 看长消息的两次运行报告的输入不多；之后两次运行结束时都到了七成，各压缩一次。
+	// 模型报告的数字比估算多（这里是 1.1 到 2 倍），用量以它为准：压缩后按这个比值折算，第二次压缩要删掉第二条摘要
+	// （8,000 字）估算才少到七成以下。报告 75,000 时一轮只少 3,000 左右，还会再压一轮。
 	model.script = (_, _index, request) => request.textFormat
 		? proposal(proposals.shift()!(processable(request)))
-		: { output: [say('好')], usage: { inputTokens: describe(request.input).at(-1)!.includes('讨论') ? 1_000 : 75_000, cachedTokens: 0, outputTokens: 10 } };
+		: { output: [say('好')], usage: { inputTokens: describe(request.input).at(-1)!.includes('讨论') ? 1_000 : 72_000, cachedTokens: 0, outputTokens: 10 } };
 	runtime.runs.start();
 	for (const batch of [0, 1]) {
 		runtime.runs.pause(host.memberId);
@@ -949,12 +1309,16 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 	await runtime.runs.idle();
 
 	const last = model.requests.at(-1)!;
-	const notes = last.input.map(raw => String((raw as any).content?.[0]?.text ?? '')).filter(text => text.includes('内容过多'));
+	const inputs = last.input.map(raw => raw as Record<string, any>);
+	const notes = inputs.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => text.includes('内容过多'));
 	assert.equal(notes.length, 1);
-	const match = /^\[内容编号 (\d+)\]\n由于内容过多，(.+?)收到的内容中有 (\d+) 条未放入上下文，原文仍保留。$/.exec(notes[0]!);
+	const index = inputs.findIndex(item => String(item['content']?.[0]?.text ?? '').includes('内容过多'));
+	// 说明前面一条是只写着编号的消息。
+	assert.match(String(inputs[index - 1]!['content'][0].text), /^\[内容编号 \d+\]$/);
+	const match = /^由于内容过多，(.+?)收到的内容中有 (\d+) 条未放入上下文，原文仍保留。$/.exec(notes[0]!);
 	assert.ok(match, notes[0]);
-	assert.match(match[2]!, RANGE_TEXT);
-	const count = Number(match[3]);
+	assert.match(match[1]!, RANGE_TEXT);
+	const count = Number(match[2]);
 	assert.ok(count > 5 && count < 40, `拿掉了 ${count} 条`);
 	// 会唤醒的私聊更早，但留着；说明放在第一条被拿掉的位置。
 	const received = describe(last.input).map(text => text.startsWith('收到:由于内容过多') ? '说明' : text.split(' ')[0]);
@@ -965,7 +1329,7 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 		Array.from({ length: count }, (_, index) => `第${index}条`));
 	const omissions = items.filter(item => item.kind === 'omission');
 	assert.equal(omissions.length, 1);
-	assert.equal(omissions[0]!.kind === 'omission' && omissions[0]!.omission.rangeText, match[2]);
+	assert.equal(omissions[0]!.kind === 'omission' && omissions[0]!.omission.rangeText, match[1]);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 0);
 	const context = { memberId: host.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['第0条'] }));
@@ -1171,8 +1535,8 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 
 	runtime.messages.send(human.memberId, target, '进展如何');
 	await runtime.runs.idle();
-	const tail = timelineOf(model.requests.at(-1)!.input).slice(-2).map(raw => String((raw as any).content[0].text));
-	assert.match(tail[0]!, /^\[内容编号 \d+\][^\n]*\n上下文已整理。以下是你用 update_plan 写下的当前计划：\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
+	const tail = withoutNumbers(timelineOf(model.requests.at(-1)!.input)).slice(-2).map(raw => String((raw as any).content[0].text));
+	assert.match(tail[0]!, /^上下文已整理。以下是你用 update_plan 写下的当前计划：\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
 	assert.match(tail[1]!, /进展如何/);
 	await runtime.close();
 });
@@ -1239,7 +1603,8 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	const requestNumbers: (number | null)[] = [];
 	runtime.events.subscribe(({ event }) => {
 		if (event.type === 'run.delta' && event.memberId === host.memberId) deltas.push(`${event.kind}:${event.attempt}:${event.delta}`);
-		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing') requestNumbers.push(event.activity.optimizationRequest);
+		// 推送已完成的请求会再发一次活动，第几次请求没变；只在变了的时候记。
+		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing' && event.activity.optimizationRequest !== requestNumbers.at(-1)) requestNumbers.push(event.activity.optimizationRequest);
 	});
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
@@ -1269,6 +1634,81 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 		retries: ['模型服务返回 503'], inputTokens: 900, cachedTokens: 800, outputTokens: 30,
 	});
 	assert.deepEqual([second!.problems, second!.retries], [[], []]);
+	await runtime.close();
+});
+
+test('压缩进行中把已完成的请求推给网页端：第二次请求还在进行时，活动里带着第一次的思考、输出和不合规的地方；整轮结束后照旧写进压缩记录', async t => {
+	let compactions = 0;
+	let reached = () => {};
+	const reachedSecond = new Promise<void>(resolve => { reached = resolve; });
+	let release = () => {};
+	const released = new Promise<void>(resolve => { release = resolve; });
+	const client: IModelClient = {
+		async respond(request, _signal, onDelta) {
+			await Promise.resolve();
+			if (!request.textFormat) return { output: [], usage: undefined };
+			compactions++;
+			// 第一次的方案指向不存在的内容，带着不合规的地方再请求一次。
+			if (compactions === 1) {
+				const reasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: '先看旧内容' }], encrypted_content: '加密' };
+				return { output: [reasoning, ...proposal([{ op: 'prune', ids: [9999] }])], usage: { inputTokens: 900, cachedTokens: 800, outputTokens: 30 } };
+			}
+			// 第二次停在生成中，等断言完再放行。
+			onDelta('reasoning', '重新想');
+			reached();
+			await released;
+			return { output: proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]), usage: undefined };
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: client, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const activities: IMemberActivity[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type === 'member.activity' && event.memberId === host.memberId && event.activity) activities.push(event.activity);
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 33; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+
+	const before = activities.length;
+	runtime.runs.optimize(host.memberId);
+	await reachedSecond;
+
+	// 第二次请求还在进行：活动里带着第一次请求已完成的经过。
+	const live = runtime.runs.activity(host.memberId)!;
+	assert.equal(live.phase, 'optimizing');
+	assert.equal(live.optimizationRequest, 2);
+	assert.equal(live.optimizationRequests.length, 1);
+	const [first] = live.optimizationRequests;
+	assert.equal(first!.reasoning, '先看旧内容');
+	assert.equal(first!.output, JSON.stringify({ ops: [{ op: 'prune', ids: [9999] }] }));
+	assert.deepEqual(first!.problems, ['不存在内容编号 9999']);
+	assert.deepEqual(first!.retries, []);
+	assert.deepEqual([first!.inputTokens, first!.cachedTokens, first!.outputTokens], [900, 800, 30]);
+	// 这一轮到现在的活动：开始（还没发请求）、第 1 次请求、第 2 次请求。
+	const round = () => activities.slice(before).filter(activity => activity.phase === 'optimizing');
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2]);
+	// 「第 2 次请求」和第 1 次已完成的经过在同一条活动里，不分两条发：页面不会有一帧显示「第 2 次请求」却没有第 1 次。
+	const second = round().at(-1)!;
+	assert.equal(second.optimizationRequests.length, 1);
+	assert.equal(second.optimizationRequests[0]!.requestId, first!.requestId);
+	assert.equal(second.since, live.since);
+
+	release();
+	await runtime.runs.idle();
+	assert.equal(runtime.runs.activity(host.memberId), undefined);
+	// 第 2 次响应回来后又推了一次（带着两次已完成的请求）：还是同一步，since 不变，网页端正在显示的流式思考不会断。
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2, 2]);
+	assert.equal(round().at(-1)!.since, round().at(-2)!.since);
+	assert.equal(round().at(-1)!.optimizationRequests.length, 2);
+	// 结束后照旧写进压缩记录，两次请求都在。
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.status, 'completed');
+	assert.deepEqual(record.optimization.requests.map(request => request.reasoning), ['先看旧内容', '']);
 	await runtime.close();
 });
 
@@ -1531,6 +1971,603 @@ test('上下文用量：各部分加起来等于已用；运行中、历史不�
 	assert.ok(large.historyTokens >= 48_000);
 	assert.equal(large.optimizeProblem, null);
 	assert.deepEqual(problems, ['正在运行，请在运行结束后再压缩', '正在运行，请在运行结束后再压缩']);
+	await runtime.close();
+});
+
+test('用量以模型报告的实际输入为准；上游不计思考时，压缩后不低于其余内容的估算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	/** 这个假模型现在会怎么数：其余内容按估算计，思考不计（实测 minimax-m4 就是这样）。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	/** 现在的上下文按这个假模型的口径是多少。 */
+	const countedNow = () => {
+		const current = member();
+		return optimizer.fixedTokens(current, context.prefix(current)) + estimateSplit(context.units(host.memberId).flatMap(unit => unit.input)).other;
+	};
+	model.script = (_, _index, request) => ({
+		output: [think('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	for (const text of ['一', '二', '三']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	// 用量跟着模型报告的数字走，不跟着估算走；思考占的比例稳定时，两者基本相等。
+	assert.ok(used() >= countedNow(), `用量 ${used()} 低于这个模型会数的 ${countedNow()}`);
+	assert.ok(used() <= countedNow() * 1.05, `用量 ${used()} 远高于这个模型会数的 ${countedNow()}`);
+
+	// 删掉全部思考（相当于压缩只压掉了思考）：单一比值会把剩下的内容也按平均比值折算，低于实际；用量以下界挡住，正好等于其余内容的估算。
+	const units = context.units(host.memberId);
+	const reasoning: number[] = [];
+	for (const unit of units) {
+		for (const item of unit.items) {
+			if (item.kind !== 'model_output') continue;
+			const row = runtime.db.get<{ payload: string }>('SELECT payload_json AS payload FROM timeline_items WHERE item_id = ?', item.itemId);
+			if (JSON.parse(row!.payload).type === 'reasoning') reasoning.push(item.itemId);
+		}
+	}
+	assert.ok(reasoning.length >= 3, `应当有几条思考：${reasoning.length}`);
+	runtime.timeline.setContextState(host.memberId, reasoning, 'pruned', null);
+	assert.equal(used(), countedNow());
+	await runtime.close();
+});
+
+test('模型报告的数字和估算对不上时不校准；换了模型也不拿旧模型的比值', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	const whole = () => optimizer.estimate(member(), context.prefix(member()));
+	let reported = 0;
+	// 这次报告的是估算的一半；之后换模型，比值不再作数。
+	model.script = (_, _index, request) => {
+		reported = Math.round((estimateTokens(request.input) + estimateTokens(request.tools)) / 2);
+		return { output: [say('好')], usage: { inputTokens: reported, cachedTokens: 0, outputTokens: 5 } };
+	};
+	runtime.runs.start();
+	for (const text of ['一', '二', '三']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	const units = context.units(host.memberId);
+	runtime.timeline.setContextState(host.memberId, units.slice(0, -2).flatMap(unit => unit.items.map(item => item.itemId)), 'pruned', null);
+	// 不校准：还是上次报告的数字加上之后新增内容的估算，比按旧比值折算（估算的一半）大。
+	assert.ok(used() >= reported, `用量 ${used()}，上次报告 ${reported}（按旧比值折算会是 ${Math.round(whole() / 2)}）`);
+
+	// 比值超出范围（报告的是估算的十倍）同样不校准：没有压缩记录可折算，回到整体估算。
+	const second = new FakeModel();
+	const other = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: second });
+	const otherHuman = other.members.createHuman('张三');
+	const otherHost = addAi(other, '沈安');
+	const otherContext = (other.runs as unknown as { context: ContextBuilder }).context;
+	const otherOptimizer = (other.runs as unknown as { optimizer: Optimizer }).optimizer;
+	second.script = (_, _index, request) => ({
+		output: [say('好')],
+		usage: { inputTokens: (estimateTokens(request.input) + estimateTokens(request.tools)) * 10, cachedTokens: 0, outputTokens: 5 },
+	});
+	other.runs.start();
+	other.messages.send(otherHuman.memberId, { kind: 'direct', memberId: otherHost.memberId }, '一');
+	await other.runs.idle();
+	other.db.run('UPDATE member_states SET optimized_at = ? WHERE member_id = ?', Date.now(), otherHost.memberId);
+	const otherMember = other.members.require(otherHost.memberId);
+	const otherWhole = otherOptimizer.estimate(otherMember, otherContext.prefix(otherMember));
+	assert.ok(Math.abs(other.runs.contextUsage(otherHost.memberId).usedTokens - otherWhole) <= 2, `不校准时是整体估算：${other.runs.contextUsage(otherHost.memberId).usedTokens}，估算 ${otherWhole}`);
+	await other.close();
+	await runtime.close();
+});
+
+test('按库里的记录算：只认当前模型做的请求，报告 0 的不当基数', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const whole = () => optimizer.estimate(member(), context.prefix(member()));
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+	runtime.runs.pause(host.memberId);
+
+	/** 把库里的回复请求改成指定的 provider、model 和报告的输入，再丢掉内存锚点（模拟重启）。 */
+	const rewrite = (provider: string, name: string, inputTokens: number | string) => {
+		runtime.db.run(`UPDATE model_requests SET provider = ?, model = ?, input_tokens = ? WHERE kind = 'response'`, provider, name, inputTokens);
+		optimizer['anchors'].delete(host.memberId);
+		runtime.db.run('UPDATE member_states SET optimized_at = 0 WHERE member_id = ?', host.memberId);
+	};
+	/** 再加一条更新的请求（别的模型做的），看挡板是不是只看「最近一条」而是「最近一条当前模型的」。 */
+	const addNewer = (provider: string, name: string, inputTokens: number | string) => {
+		runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 3, 4)`, host.memberId);
+		const runId = runtime.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+		runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', ?, ?, 0, 'completed', ?, 3, 4)`, runId, provider, name, inputTokens);
+	};
+	const clearNewer = () => runtime.db.run(`DELETE FROM model_requests WHERE started_at = 3`);
+	const basis = async () => (await runtime.runs.contextPreview(host.memberId)).calibrationBasis;
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+
+	// 当前模型做的、报告了输入：按记录算。这条请求之后没有新增单元（空回复记为 unreturned），所以正好是它报告的数字。
+	rewrite('test', 'fake', 5000);
+	const seen = runtime.db.get<{ seen: number }>("SELECT seen_through_item_id AS seen FROM model_requests WHERE kind = 'response' ORDER BY request_id DESC LIMIT 1")!.seen;
+	assert.equal(context.unitInfos(host.memberId).filter(unit => unit.itemIds.some(itemId => itemId > seen)).length, 0, '这次请求之后不该有新增的单元');
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+
+	// 别的模型做的：基数来自另一种计数方式，不能拿来当已知长度（偏低会漏掉该压缩的时机），回到全部估算。
+	rewrite('test', 'other', 5000);
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// 供应商不同、模型名相同：同样不是当前模型做的。
+	rewrite('other-provider', 'fake', 5000);
+	assert.equal(await basis(), 'estimate');
+
+	// 当前模型的旧请求 + 更新的别的模型请求：挡板不是只看「最近一条」，跳过新的、用旧的那条当前模型的记录。
+	rewrite('test', 'fake', 5000);
+	addNewer('test', 'other', 7000);
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+	clearNewer();
+
+	// 换回当前模型，但那次请求报告的是 0（有些网关在流式或出错路径上报 0）：基数成了 0，用量只剩新增的估算。
+	rewrite('test', 'fake', 0);
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// input_tokens 被手改成文本：SQLite 里 'abc' > 0 为真，WHERE 里要按存储类型筛掉，读出来再确认是数字。
+	rewrite('test', 'fake', 'abc');
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// 最新的那行是文本、更旧的一行是数字：筛选要在 WHERE 里做，否则最新那条坏行会遮住更旧的有效记录。
+	// 先把原来那条改成数字（旧行），再插一条更新的文本行。
+	rewrite('test', 'fake', 5000);
+	addNewer('test', 'fake', 'abc');
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+	clearNewer();
+	await runtime.close();
+});
+
+test('压缩之后、重启之前没有新的请求：按压缩记录折算，不回到全部估算（否则会误判成到了七成、反复压缩）', async t => {
+	const model = new FakeModel();
+	// 窗口 700k：七成是 490k，八成是 560k。整份估算（约 54 万）落在两者之间：超过七成会被判成要压缩，
+	// 又不到八成，压缩请求带得下全部内容、不走分段（分段的记录要用 partialTokens 当分母，见 scaledAfterCompaction）。
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 700_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+	/** 上游只按不含思考的内容计数（实测 minimax-m4 的行为）：思考占一大块时，估算明显高于它报告的实际。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	/** 一大段思考：约 45 万 token 的估算，上游不计。 */
+	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
+	model.script = (_, _index, request) => ({
+		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	// 60 条长消息：约 9 万 token 的估算，够手动压缩的历史门槛。
+	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+
+	// 压缩之后还没有新的回复请求：库里的回复请求都结束在压缩之前。清掉锚点模拟运行时重启。
+	optimizer['anchors'].delete(host.memberId);
+	const whole = optimizer.estimate(member(), context.prefix(member()));
+	const scaled = used();
+	// 按压缩记录折算：比值 = 压缩请求报告的实际 ÷ 压缩前的估算，乘上现在的估算；不低于去掉思考的估算。
+	assert.ok(scaled < whole * 0.4, `折算后 ${scaled} 应当明显低于全部估算 ${whole}`);
+	assert.ok(scaled >= optimizer.fixedTokens(member(), context.prefix(member())), `不低于去掉思考的估算：${scaled}`);
+	// 关键：不会误判成到了七成。全部估算超过七成（700k × 0.7 = 490k），折算后远低于它。
+	assert.ok(whole > 490_000, `全部估算应当超过七成：${whole}`);
+	assert.ok(scaled < 490_000, `折算后应当低于七成：${scaled}`);
+	assert.equal(runtime.runs['shouldOptimizeAfterRun'](host.memberId), false);
+
+	// 下一次请求完成之后有了新的锚点，回到按锚点校准。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '再来一句');
+	await runtime.runs.idle();
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'anchor');
+	assert.ok(used() < whole * 0.4);
+	await runtime.close();
+});
+
+test('压缩之后换了模型：不拿旧模型的比值折算，回到全部估算', async t => {
+	const model = new FakeModel();
+	// 窗口 700k：整份估算落在七成和八成之间，压缩不走分段。
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 700_000 }, { model: 'other', contextWindow: 700_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	/** 上游只按不含思考的内容计数（实测 minimax-m4 的行为）。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
+	model.script = (_, _index, request) => ({
+		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+
+	// 同一个模型时按压缩记录折算（上一条用例验证过）；换成别的模型后不折算：旧模型的比值来自另一种计数方式。
+	optimizer['anchors'].delete(host.memberId);
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'scaled');
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	assert.equal(preview.calibrationBasis, 'estimate');
+	assert.equal(preview.calibratedTokens, preview.totalTokens);
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, optimizer.estimate(member(), context.prefix(member())));
+	await runtime.close();
+});
+
+test('分段压缩的记录用带上来的那一份当分母：before 是整份上下文的估算，不能直接相除', async t => {
+	const model = new FakeModel();
+	// 窗口 200k：八成是 160k，整份估算（约 54 万）远超过它，压缩请求只带得动最早一段，走分段。
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	/** 上游只按不含思考的内容计数（实测 minimax-m4 的行为）。 */
+	const counted = (input: readonly object[], tools: readonly object[]) =>
+		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
+	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
+	model.script = (_, _index, request) => ({
+		output: request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [bigThink('rs_1'), say('好')],
+		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
+	});
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	// 运行结束时输入到了七成：运行时自己压缩一轮（不用手动压缩，那时要先判断有没有能处理的内容）。
+	await runtime.runs.idle();
+
+	// 这次压缩是分段的：记录里存着这次实际带上来的输入的估算，比整份上下文的估算小得多。
+	const row = runtime.db.get<{ payload: string }>("SELECT payload_json AS payload FROM timeline_items WHERE member_id = ? AND kind = 'optimization' AND json_extract(payload_json, '$.status') = 'completed' ORDER BY item_id DESC LIMIT 1", host.memberId)!;
+	const record = JSON.parse(row.payload);
+	const carried = record.partialTokens as number;
+	assert.ok(Number.isFinite(carried), `分段记录应当记下带上来的估算：${record.partialTokens}`);
+	assert.ok(carried < record.estimate.before * 0.5, `带上来的 ${carried} 应当远小于整份估算 ${record.estimate.before}`);
+	const real = record.requests.at(-1).inputTokens as number;
+
+	// 分子分母是同一份输入：拿 before 当分母会低估（实测比值 0.04–0.17），用 partialTokens 才对。
+	assert.ok(real / record.estimate.before < 0.2, `用 before 当分母会严重低估：${real / record.estimate.before}`);
+	const ratio = real / carried;
+	assert.ok(ratio >= 0.1 && ratio <= 3, `用带上来的估算当分母，比值应当在折算范围内：${ratio}`);
+
+	// 分段压缩之后重启：按 partialTokens 折算，不回到全部估算。
+	optimizer['anchors'].delete(host.memberId);
+	const whole = optimizer.estimate(member(), context.prefix(member()));
+	const floor = optimizer.fixedTokens(member(), context.prefix(member())) + context.unitInfos(host.memberId).reduce((sum, unit) => sum + unit.tokens.other, 0);
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'scaled');
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, Math.round(Math.max(ratio * whole, floor)));
+	await runtime.close();
+});
+
+test('压缩记录的分母：有 partialTokens 用它，没有就用 before', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+	runtime.runs.pause(host.memberId);
+
+	/** 写一条压缩记录：inputTokens 固定，partialTokens 给不给决定用哪个分母；压缩时间记在最后一条回复请求之后。 */
+	const write = (partialTokens: number | undefined) => {
+		const runId = runtime.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+		runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'optimization', 'test', 'fake', 0, 'completed', 40_000, 1, 2)`, runId);
+		const requestId = runtime.db.get<{ id: number }>('SELECT MAX(request_id) AS id FROM model_requests')!.id;
+		runtime.timeline.appendOptimization(host.memberId, {
+			trigger: 'manual', status: 'completed', error: null, startedAt: 1, endedAt: 2,
+			estimate: { before: 100_000, after: 90_000 },
+			requests: [{ requestId, reasoning: '', output: '{}', problems: [], retries: [], inputTokens: 150_000, cachedTokens: 0, outputTokens: 1 }],
+			...(partialTokens === undefined ? {} : { partialTokens }),
+		});
+		runtime.db.run('UPDATE member_states SET optimized_at = ? WHERE member_id = ?', Date.now() + 1000, host.memberId);
+		optimizer['anchors'].delete(host.memberId);
+	};
+	const clear = () => runtime.db.run("DELETE FROM timeline_items WHERE member_id = ? AND kind = 'optimization'", host.memberId);
+	const whole = optimizer.estimate(member(), context.prefix(member()));
+	/** 下界：去掉思考的估算（工具、开头和不是思考的项）。 */
+	const floor = optimizer.fixedTokens(member(), context.prefix(member())) + context.unitInfos(host.memberId).reduce((sum, unit) => sum + unit.tokens.other, 0);
+
+	// 比值都要大于 1：这个上下文没有思考项，whole 和下界相等，比值小于 1 时两个分母给出同一个数，测不出分母。
+	// 没有 partialTokens 的记录：用 before（100_000）当分母，比值 1.5。
+	write(undefined);
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'scaled');
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, Math.round(1.5 * whole));
+
+	// 带 partialTokens 的记录：用它（60_000）当分母，比值 2.5，不用 before。
+	clear();
+	write(60_000);
+	assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'scaled');
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, Math.round(2.5 * whole));
+	await runtime.close();
+});
+
+test('压缩记录是坏数据时不抛：非法 JSON、形状不对的合法 JSON 都跳过，用量照常算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+	runtime.runs.pause(host.memberId);
+
+	/** 直接写一行 optimization 条目：payload 原样写进库里。 */
+	const writeRaw = (payload: string) => {
+		runtime.db.run(
+			`INSERT INTO timeline_items (member_id, content_number, kind, payload_json, wakes, context_state, created_at) VALUES (?, (SELECT COALESCE(MAX(content_number), 0) + 1 FROM timeline_items WHERE member_id = ?), 'optimization', ?, 0, 'visible', ?)`,
+			host.memberId, host.memberId, payload, Date.now(),
+		);
+		runtime.db.run('UPDATE member_states SET optimized_at = ? WHERE member_id = ?', Date.now() + 1000, host.memberId);
+		optimizer['anchors'].delete(host.memberId);
+	};
+	const whole = () => optimizer.estimate(member(), context.prefix(member()));
+	const clear = () => runtime.db.run("DELETE FROM timeline_items WHERE member_id = ? AND kind = 'optimization'", host.memberId);
+
+	// 非法 JSON：SQL 里的 json_extract 遇到它会直接报错（不是返回 NULL），查询必须先过 json_valid。
+	// 迁移来的库里有这种行（migration.test.ts 造过），不能让整个成员的用量查询都抛。
+	for (const payload of [
+		'{"status":',
+		'{"status":"completed","estimate":{"before":100000},"requests":[{"requestId":1,"inputTokens":40000}]',
+		'',
+	]) {
+		clear();
+		writeRaw(payload);
+		assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, whole(), `非法 JSON 不该影响用量：${payload.slice(0, 30)}`);
+		assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'estimate');
+	}
+
+	// 合法 JSON 但形状不对：requests 不是数组、数组里是 null、estimate 不是对象、before 不是数字。
+	for (const payload of [
+		'{"status":"completed","estimate":{"before":100000},"requests":{}}',
+		'{"status":"completed","estimate":{"before":100000},"requests":[null]}',
+		'{"status":"completed","estimate":"x","requests":[{"requestId":1,"inputTokens":40000}]}',
+		'{"status":"completed","estimate":{"before":"x"},"requests":[{"requestId":1,"inputTokens":40000}]}',
+		'null',
+		'"x"',
+	]) {
+		clear();
+		writeRaw(payload);
+		assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, whole(), `形状不对不该影响用量：${payload.slice(0, 40)}`);
+		assert.equal((await runtime.runs.contextPreview(host.memberId)).calibrationBasis, 'estimate');
+	}
+	await runtime.close();
+});
+
+test('按形状取用量和拼一遍上下文结果一致；缓存只读新增的单元，离上下文的单元不留着；换模型后重算', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	/** 缓存里的单元和拼好的单元一一对应：顺序、种类、编号、条目、各项估算都一样。 */
+	const sameAsBuilt = () => {
+		const units = context.units(host.memberId);
+		const infos = context.unitInfos(host.memberId);
+		assert.equal(infos.length, units.length);
+		for (const [index, info] of infos.entries()) {
+			const unit = units[index]!;
+			assert.deepEqual([info.kind, info.number, info.requestId, info.itemIds], [unit.kind, unit.number, unit.requestId, unit.itemIds]);
+			assert.deepEqual(info.tokens, unit.tokens);
+		}
+		// 用量总数一样：缓存里的估算合计等于整体估算。
+		const whole = optimizer.estimate(member(), context.prefix(member()));
+		const cached = infos.reduce((sum, info) => sum + info.tokens.other + info.tokens.thinking, 0) + optimizer.fixedTokens(member(), context.prefix(member()));
+		assert.equal(cached, whole);
+		return units;
+	};
+	/** 读内容的次数：缓存里没有的单元才读。 */
+	let readCount = 0;
+	const original = context['readUnits'].bind(context);
+	context['readUnits'] = (...args: Parameters<typeof original>) => { readCount += args[1].length; return original(...args); };
+	const clearCache = () => context['unitCaches'].delete(host.memberId);
+	const cacheSize = () => context['unitCaches'].get(host.memberId)?.units.size ?? 0;
+
+	model.script = (_, index) => index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '好')] : [say('好')];
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+
+	// 冷缓存读全部，之后一条都不读。
+	clearCache();
+	readCount = 0;
+	const cold = context.unitInfos(host.memberId);
+	assert.equal(readCount, cold.length);
+	readCount = 0;
+	assert.equal(context.unitInfos(host.memberId).length, cold.length);
+	assert.equal(readCount, 0);
+	sameAsBuilt();
+
+	// 新增一条收到的内容：只读这一条。暂停着发：不然这条消息唤醒成员，运行时自己开始运行、算一次用量，新单元已经进了缓存。
+	runtime.runs.pause(host.memberId);
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '再来一句');
+	readCount = 0;
+	context.unitInfos(host.memberId);
+	assert.equal(readCount, 1);
+	sameAsBuilt();
+
+	// 删掉最早的一条：离上下文的单元不留在缓存里，缓存和上下文一样大。
+	const units = context.units(host.memberId);
+	runtime.timeline.setContextState(host.memberId, units[0]!.itemIds, 'pruned', null);
+	context.unitInfos(host.memberId);
+	assert.equal(cacheSize(), context.units(host.memberId).length);
+	sameAsBuilt();
+
+	// 换了模型：别的模型的思考按另一种方式带回，估算变了，缓存整体重算。
+	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'other' } } });
+	readCount = 0;
+	context.unitInfos(host.memberId);
+	assert.equal(readCount, context.units(host.memberId).length);
+	sameAsBuilt();
+	await runtime.close();
+});
+
+test('形状不对的输出和工具结果降级成「不可读」的说明，按收到的内容进上下文，不从上下文里悄悄消失', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const { context } = runtime.runs as unknown as { context: ContextBuilder };
+	const memberId = host.memberId;
+	// 直接写一行合法的 JSON、形状不对的输出：运行时认不出它，读出来降级成一条变动说明。工具结果缺 output，同样降级。
+	runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 1, 2)`, memberId);
+	const runId = runtime.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+	runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at, ended_at) VALUES (?, 'response', 'p', 'm', 0, 'completed', 1, 2)`, runId);
+	const requestId = runtime.db.get<{ id: number }>('SELECT MAX(request_id) AS id FROM model_requests')!.id;
+	runtime.db.transaction(() => {
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 1, 'model_output', ?, ?, 0, 'visible', 1)`,
+			memberId, requestId, JSON.stringify({ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' }));
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 2, 'model_output', ?, ?, 0, 'visible', 2)`,
+			memberId, requestId, JSON.stringify({ ok: true }));
+		runtime.db.run(`INSERT INTO timeline_items (member_id, content_number, kind, request_id, payload_json, wakes, context_state, created_at) VALUES (?, 3, 'tool_result', ?, ?, 0, 'visible', 3)`,
+			memberId, requestId, JSON.stringify({ callId: 'c1', name: 'shell' }));
+	});
+	// 好的那条和调用成对（结果降级了，补一条「没有结果」）；两条降级的各自作为收到的内容进上下文，带着编号和「不可读」的说明。
+	const shapes = () => context.unitInfos(memberId).map(info => `${info.kind}/${info.number}/${info.itemIds.join(',')}`);
+	assert.deepEqual(shapes(), ['request/1/1', 'incoming/2/2', 'incoming/3/3']);
+	// 判断结果记下来了：再取一次一条都不重查，结论不变。
+	const usable = context['unitCaches'].get(memberId)!.usable;
+	assert.deepEqual([...usable.entries()].sort(([left], [right]) => left - right), [[1, true], [2, false], [3, false]]);
+	const original = runtime.timeline.usableKinds.bind(runtime.timeline);
+	let checked = 0;
+	runtime.timeline.usableKinds = (...args: Parameters<typeof original>) => { checked += args[1].length; return original(...args); };
+	assert.deepEqual(shapes(), ['request/1/1', 'incoming/2/2', 'incoming/3/3']);
+	assert.equal(checked, 0);
+	// 查过的只留还在上下文里的：条目被删掉后不留着。
+	runtime.timeline.setContextState(memberId, [1], 'pruned', null);
+	context.unitInfos(memberId);
+	assert.deepEqual([...context['unitCaches'].get(memberId)!.usable.keys()], [2, 3]);
+	const texts = context.units(memberId).flatMap(unit => unit.input.flatMap(item => (item as { content?: { text?: string }[] }).content?.map(part => part.text ?? '') ?? []));
+	assert.equal(texts.filter(text => text.includes('[无法解析的历史内容]')).length, 2);
+	// 按形状取的和拼好的结果一致。
+	const units = context.units(memberId);
+	context.unitInfos(memberId).forEach((info, index) => assert.deepEqual(info.tokens, units[index]!.tokens));
+	await runtime.close();
+});
+
+test('上下文用量的分类：收到的内容连同它的编号消息一起算进「收到的内容」，编号消息不再被漏掉', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }]), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	// 不报告用量：用量的总数全部按估算算，各类的估算基本不缩放（差在个位数），可以直接比。
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	for (const text of ['第一条', '第二条', '第三条']) runtime.timeline.appendUserInput(host.memberId, { text });
+	await runtime.runs.idle();
+
+	const context = (runtime.runs as unknown as { context: ContextBuilder }).context;
+	const units = context.units(host.memberId);
+	const incoming = units.filter(unit => unit.kind === 'incoming');
+	assert.equal(incoming.length, 3);
+	// 每条收到的内容是「编号消息 + 正文」两条；编号消息计入这一类。
+	const withNumbers = estimateTokens(incoming.flatMap(unit => unit.input));
+	const withoutNumbers = estimateTokens(incoming.flatMap(unit => unit.input.slice(1)));
+	assert.ok(withNumbers > withoutNumbers + 3 * 5, `编号消息应当有可观的估算：${withoutNumbers} → ${withNumbers}`);
+	const { categories, usedTokens } = runtime.runs.contextUsage(host.memberId);
+	assert.ok(Math.abs(categories.incoming - withNumbers) <= 7, `收到的内容 ${categories.incoming}，估算 ${withNumbers}（总数 ${usedTokens}）`);
+	await runtime.close();
+});
+
+test('压缩时模型调用了工具：不合规说明写明工具名，第二次请求带回调用和「未执行」的说明并禁止工具，第二次给出合法方案就执行', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	// 第一次压缩模型调了工具（还带思考和一段说明文字），第二次才给出合法方案。
+	const firstAnswer = [think('rs_1'), say('我先看看上下文'), sendCall('c1', human.memberId, '订好了')];
+	model.script = (_, index, request) => {
+		if (request.textFormat) return model.requests.filter(item => item.textFormat).length === 1 ? firstAnswer : proposal([{ op: 'prune', ids: [1] }]);
+		// 第二次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组不能处理。
+		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
+	};
+	runtime.runs.start();
+	for (const text of [ORDER, '订好了吗']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+
+	const [first, second] = model.requests.filter(request => request.textFormat);
+	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
+	// 第一次的方案里有工具调用：整份不执行，报的是工具调用那条，写明工具名。
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.deepEqual(record.optimization.requests[0]!.problems, ['输出中调用了工具（send_message）；这个任务不得调用任何工具']);
+	// 第二次请求：思考、文字和工具调用一起带回，每个调用后面一条「未执行」的说明，最后是禁止工具的运行时指令。
+	assert.deepEqual(second!.input.slice(first!.input.length), [
+		{ type: 'reasoning', summary: [], encrypted_content: '加密的rs_1' },
+		...firstAnswer.slice(1),
+		{ type: 'function_call_output', call_id: 'c1', output: '上下文压缩任务不得调用工具，没有执行任何工具。' },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: `${RETRY_HEAD}\n- 输出中调用了工具（send_message）；这个任务不得调用任何工具\n\n${RETRY_TAIL}` }] },
+	]);
+	// 第二次合法：执行了删除。工具没有真的执行，也没有进时间线。
+	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
+		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'optimization/visible', 'pruning/visible',
+	]);
+	assert.equal(runtime.timeline.all(host.memberId).some(item => item.kind === 'tool_result'), false);
+	await runtime.close();
+});
+
+test('压缩时模型调用了工具，第二次仍然调用：整轮失败，上下文不动，记下两次的原因', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安');
+	const call = [sendCall('c1', human.memberId, '订好了')];
+	model.script = (_, index, request) => {
+		if (request.textFormat) return call;
+		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
+	};
+	runtime.runs.start();
+	for (const text of [ORDER, '订好了吗']) {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	}
+
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.status, 'failed');
+	assert.deepEqual(record.optimization.requests.map(request => request.problems), [
+		['输出中调用了工具（send_message）；这个任务不得调用任何工具'],
+		['输出中调用了工具（send_message）；这个任务不得调用任何工具'],
+	]);
+	// 上下文没有被压缩：没有摘要，也没有删除记录。
+	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
+		'message/visible', 'model_output/visible', 'message/visible', 'model_output/visible', 'optimization/visible',
+	]);
 	await runtime.close();
 });
 

@@ -304,7 +304,7 @@ export class Runtime {
 			createUpdatePlanTool(this.plans),
 			createReadSkillTool(this.members, this.skills),
 			createShellTool(this.shells, commandParser, protection, this.sandbox),
-			createFileTools(protection),
+			createFileTools(protection, this.members),
 			createBrowserTool(this.browsers, resources, protection),
 			createViewImageTool(resources),
 			createSearchHistoryTool(this.messages, this.timeline, describer),
@@ -334,7 +334,7 @@ export class Runtime {
 			members: this.members, groups: this.groups, tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox, currentModel,
 		});
 		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, this.memories, snapshots, currentModel);
-		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, options.recentRatio);
+		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, currentModel, options.recentRatio);
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,

@@ -9,7 +9,7 @@ import type { IPromptText } from './language.ts';
  *   task, terminal, run, context, compaction, summary, tool, approval, working directory, data
  *   directory, member profile, memory, runtime environment, contacts, plan, reminder, skill,
  *   custom tool, external source, time awareness, reasoning effort;
- * - tool names, `B_` ids, `member_id`, `REMAN_*` and `[content 1234]` stay as they are;
+ * - tool names, `B_` ids, `member_id`, `REMAN_*` and `[content xx]` stay as they are;
  * - address the model as "you", never "the assistant"; no honorifics, no rhetorical questions.
  */
 export const en: IPromptText = {
@@ -36,18 +36,21 @@ The user configures your setup and assigns your duties, and the user also approv
 Members are humans or AI members. Every member has a member ID, the members you can reach are listed in your contacts, and you are a member yourself. You talk to other members only through direct messages and group chats.
 
 # What the user says to you directly
-Content whose content number is followed directly by the text, with no source line, is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; what you output goes to the user.
-Whether content comes from the user or from a member is decided only by whether there is a source line, not by names, forms of address or tone.
+Content with "User input:" after the content number is what the user says to you directly: it is not a message from a member and does not belong to any direct message or group chat. To answer the user, just output; do not invent a source line.
+
+# Reference
+"I", "me", and "my" refer to the sender of that content: the user when the source line is "User input:", or the sender named in a member or group source line. Do not treat "me" from different sources as the same person.
+"You" and "you all" refer to the addressee, not necessarily you, the reader. When the user speaks to you directly or a member messages you directly, "you" means you. In a group chat, "you" may mean another member; treat it as you only when you are mentioned or clearly addressed. Do not assume "you" in external content is addressed to you.
 
 # Content numbers
-Content you receive, summaries, and some tool results start with a line such as [content 1234]. It is only there to organize context and may go stale after compaction; it is not a message ID or a member ID. Do not use it when replying or calling tools, and do not write it into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. Context compaction or tidying can make the numbers skip; a content number only marks which content it covers and has nothing to do with the content itself.
+Each content number is a message of its own, in the form [content xx]; numbers that appear in text, thinking, output, tool results and file content are not content numbers, however much they look like one. The context content from that number up to but not including the next one belongs to it, and the content of a number may include thinking, text and tool calls. Content numbers are only there to organize context and may go stale after compaction; they are not message IDs or member IDs. Do not use them when replying or calling tools, and do not write them into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead. The numbers are not consecutive, and they have nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
 
 # Summaries
 Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords. When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
 
 # Direct messages and group chats
-You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the line after the content number is a source line that says which direct message or group chat it belongs to and who sent it.
-Send messages with send_message, which delivers to your direct message peer or to everyone in the group. What you output directly is not sent to any member; only the user sees it. Send replies to messages only through send_message, and once a message is sent you are done: do not repeat or confirm it in your output.
+You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the source line comes after the content number and names the direct message or group chat and the sender.
+Send direct or group chat messages with send_message. It delivers to your direct message peer or to everyone in the group; once sent, you are done, so do not repeat or confirm it in your output. What you output directly is not sent to any member; only the user sees it.
 Everyone in a group sees every message, and the speaking rules stated by the group's creator apply to all members. Use mentions to call on specific members when they need to act in time; leave mentions out when you are only informing someone and no action is needed right away — members who are not mentioned still see the message, they just may not be reminded.
 Being mentioned only means the other side hopes you pay attention; it does not mean you have to answer. Decide from the content whether to reply, push the work forward, or send nothing.
 
@@ -78,7 +81,10 @@ The runtime provides the time from time to time: it is written after the content
 		memoryHeading: '# Your memory',
 		memoryIntro: 'This is what you wrote down yourself.',
 	},
-	number: (itemId: number) => `[content ${itemId}]`,
+	number: (contentNumber: number) => `[content ${contentNumber}]`,
+	unreadable: '[unreadable history]',
+	/** 用户直接说的话在内容编号下面的来源行。 */
+	userInputSource: 'User input:',
 	summaryHead: (rangeText: string) => `Here is a summary you made earlier of older content, covering ${rangeText}:`,
 	keywordsLine: (keywords: readonly string[]) => keywords.length > 0 ? `\nKeywords: ${keywords.join(', ')}` : '',
 	omission: (rangeText: string, count: number) => `Because there was too much content, ${count} items received in ${rangeText} were left out of context; the original text is still kept.`,
@@ -99,10 +105,11 @@ The runtime provides the time from time to time: it is written after the content
 	},
 	directory: {
 		heading: '# Contacts',
-		intro: 'For a group chat you follow, every new message reminds you to handle it; for a group chat you do not follow, only messages that mention you remind you, and other messages are handed to you the next time you run.',
+		intro: 'Contacts only indicate that you have permission to contact these members or group chats; they are not a recipient list for replying to the current content. Do not treat a listed member as the default recipient of the current reply. For a group chat you follow, every new message wakes you; for a group chat you do not follow, only messages that mention you wake you, and other messages are provided the next time you are woken.',
 		groupsHeading: '## Group chats',
 		directHeading: '## Members you can message directly',
 		none: 'None',
+		footer: 'The list above is the contact list, not a source line.',
 		listSeparator: ', ',
 		noteSeparator: ', ',
 		quote: (name: string) => `"${name}"`,
@@ -156,6 +163,7 @@ The runtime provides the time from time to time: it is written after the content
 		mentionSeparator: ', ',
 		actorUser: 'the user',
 		attachmentLine: (index: number, name: string, image: boolean, size: string, path: string) => `Attachment ${index}: ${name} (${image ? 'image, ' : ''}${size}), path ${path}`,
+		attachmentMissing: (index: number, name: string) => `Attachment ${index}: ${name} (content lost)`,
 	},
 
 	describeEvents: {
@@ -204,13 +212,11 @@ Goals:
 - A summary is memory for you to keep working with, not an overview for bystanders. Information that may later be needed to answer, decide, call tools, keep editing, verify results, or trace who is responsible must keep enough detail.
 - Keep the order of events, who is related to whom, key decisions and the reasons behind them, unfinished items, work in progress, and tool results likely to be used again directly.`,
 		operations: `Operations:
-- Use the content number at the start of the content to say which content to handle.
-- Your own thinking, text and tool calls carry no content number; handling a number handles them along with it:
-  - A number at the start of tool results covers all the tool calls issued in the same turn and their results, plus your thinking and text immediately before those calls;
-  - Thinking and text that issued no tool call belong to the nearest number before them; in a question and answer, for example, the question's number also covers your answer.
+- Use the content number at the start of the content to say which content to handle: the number is a message of its own, and the context content from it up to but not including the next number belongs to it, including but not limited to the thinking, text and tool calls in between; the task description at the end belongs to no number.
 - summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
 - prune: delete low-value content outright, keeping no summary.
 - The same content number may appear in only one operation.
+- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. A number that does not exist discards the whole plan.
 - The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:
@@ -224,11 +230,15 @@ Goals:
 - A plan you wrote with update_plan does not need its original text kept for the plan's sake: after compaction, unfinished plans are put back into the context.
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
-		output: `Output: output only one JSON object, with no other text, in the form {"ops": [operation, ...]}, containing at least one operation. Each operation is one of:
+		output: `Output: output only one JSON object, with no other text, in the form {"ops": [operation, ...]}, containing at least one operation. Do not call any tool: the plan is the only output. Each operation is one of:
 - {"op": "summarize", "ids": [number, ...], "summary": "summary text", "keywords": ["keyword", ...]}
 - {"op": "prune", "ids": [number, ...]}
 - {"op": "memory_add", "text": "content to add"}
 - {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}`,
+
+		toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
+		retryHead: 'The last attempt did not meet the requirements, and none of it was carried out:',
+		retryTail: 'Output the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.',
 
 		scope: {
 			boundary: (boundary: number) => `- Content numbered ${boundary} and after it is recent content and must not be handled this time.`,
@@ -246,6 +256,7 @@ Goals:
 		},
 		problems: {
 			invalidJson: 'The output is not the required JSON format',
+			toolCalled: (names: string) => `The output called tools (${names}); no tool may be called in this task`,
 			idsNeedNumbers: (op: string) => `${op}: ids must be content numbers`,
 			label: (numbers: string) => `Content numbers ${numbers}`,
 			notProcessable: (number: number) => `Content number ${number} is not in the range that may be handled`,
@@ -467,7 +478,7 @@ Goals:
 			errorPageRange: (pageCount: number) => `Page out of range: this PDF has ${pageCount} pages`,
 		},
 		sendMessage: {
-			description: 'Send a direct message to one member, or send a message in a group chat.',
+			description: 'Send a direct message to one member, or send a message in a group chat; do not use it to reply to user input.',
 			target: 'Member ID of the direct message peer (starts with M_), or a group chat ID (starts with G_)',
 			text: 'Message text; it may be empty when there are attachments',
 			mentions: 'Only for group chats: member IDs to mention; ["all"] mentions everyone. Writing a name in the text does not mention anyone; members who are not mentioned and do not follow the group are not reminded',

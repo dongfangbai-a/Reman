@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { IModelOutputItem, TimelineEntry } from '../api/types.ts';
-import { buildRows, reasoningText, reuseRows, type Row } from './rows.ts';
+import type { IModelOutputItem, IOptimizationRequestRecord, TimelineEntry } from '../api/types.ts';
+import { buildRows, liveOptimizationBlocks, reasoningText, reuseRows, type Row } from './rows.ts';
 
 let nextId = 1;
 
 function output(requestId: number, item: IModelOutputItem, contextState: 'visible' | 'unreturned' = 'visible'): TimelineEntry {
 	const itemId = nextId++;
-	return { kind: 'model_output', itemId, requestId, runId: 1, output: item, wakes: false, contextState, summaryItemId: null, createdAt: itemId };
+	return { kind: 'model_output', itemId, contentNumber: itemId, requestId, runId: 1, output: item, wakes: false, contextState, summaryItemId: null, createdAt: itemId };
 }
 
 const think = (text: string): IModelOutputItem => ({ type: 'reasoning', summary: [{ type: 'summary_text', text }] });
@@ -37,13 +37,13 @@ test('没有实际产出的一轮（运行时记成 unreturned）：思考、其
 
 function entry(fields: Record<string, unknown>): TimelineEntry {
 	const itemId = nextId++;
-	return { itemId, wakes: false, contextState: 'visible', summaryItemId: null, createdAt: itemId, ...fields } as unknown as TimelineEntry;
+	return { itemId, contentNumber: itemId, wakes: false, contextState: 'visible', summaryItemId: null, createdAt: itemId, ...fields } as unknown as TimelineEntry;
 }
 
 const counts = { summaries: 0, messages: 1, thinking: 0, outputs: 0, calls: 0, events: 0 };
 const record = () => entry({ kind: 'optimization', optimization: { trigger: 'manual', status: 'completed', error: null, startedAt: 0, endedAt: 0, estimate: { before: 2, after: 1 }, requests: [] } });
 const memory = () => entry({ kind: 'memory_change', change: { operations: [], length: 0 } });
-const summary = () => entry({ kind: 'summary', summary: { text: '摘要', anchorItemId: 1, startTime: 0, endTime: 0, rangeText: '', counts } });
+const summary = () => entry({ kind: 'summary', summary: { text: '摘要', anchorContentNumber: 1, startTime: 0, endTime: 0, rangeText: '', counts } });
 const pruning = () => entry({ kind: 'pruning', pruning: { counts } });
 const plan = () => entry({ kind: 'plan', plan: { items: [{ text: '订会议室', status: 'pending' }] } });
 
@@ -80,4 +80,30 @@ test('思考的文字：摘要优先，没有摘要时用 content 里的原文�
 	// 有的服务（如 gitee 上的 DeepSeek）把原文放在 content 里却标成 summary_text。
 	assert.equal(reasoningText({ type: 'reasoning', summary: [], content: [{ type: 'summary_text', text: '原文' }] }), '原文');
 	assert.equal(reasoningText({ type: 'reasoning', summary: [], encrypted_content: 'x' }), '');
+});
+
+test('进行中的压缩显示哪些块：已完成的请求按先后，加上正在生成思考的那一次；这次请求已经完成、记录推下来了，就不再画它的流式思考', () => {
+	const record = (requestId: number): IOptimizationRequestRecord => ({
+		requestId, reasoning: `思考${requestId}`, output: '{"ops":[]}', problems: [], retries: [], inputTokens: null, cachedTokens: null, outputTokens: null,
+	});
+	/** 每块写成「第几次/已完成的请求/流式思考/整份没执行」。 */
+	const shape = (request: 1 | 2 | null, requests: readonly IOptimizationRequestRecord[], streamRequestId: number | undefined) =>
+		liveOptimizationBlocks(request, requests, streamRequestId).map(block => [block.number, block.done?.requestId, block.streamRequestId, block.rejected]);
+
+	// 还没开始发请求：什么都不画。
+	assert.deepEqual(shape(null, [], undefined), []);
+	// 第 1 次请求生成中：只有流式思考。
+	assert.deepEqual(shape(1, [], 11), [[1, undefined, 11, false]]);
+	// 第 1 次不合规、正在重新请求：第 1 次已完成的经过（整份没执行）和第 2 次的流式思考都在。
+	assert.deepEqual(shape(2, [record(11)], 12), [[1, 11, undefined, true], [2, undefined, 12, false]]);
+	// 第 2 次也完成了、正在核对关键词：不再画它的流式思考，否则同一段思考出现两遍；它自己的不合规只写「不合规」，不说跳过。
+	assert.deepEqual(shape(2, [record(11), record(12)], 12), [[1, 11, undefined, true], [2, 12, undefined, false]]);
+	// 没有流式思考（模型没输出思考，或重连后流已清空）：只画已完成的请求。
+	assert.deepEqual(shape(2, [record(11)], undefined), [[1, 11, undefined, true]]);
+	// 第 1 次完成、正在核对关键词：单次请求也会重复，一样不再画流式思考。
+	assert.deepEqual(shape(1, [record(11)], 11), [[1, 11, undefined, false]]);
+	// 活动里还没写第几次请求、也没有已完成的请求，但已经有流式思考：按第 1 次算。
+	assert.deepEqual(shape(null, [], 11), [[1, undefined, 11, false]]);
+	// 活动里还没写第几次请求、已有完成的请求：流式块是下一次，已完成的都算「后面还有请求」，和流式块的编号口径一致。
+	assert.deepEqual(shape(null, [record(11)], 12), [[1, 11, undefined, true], [2, undefined, 12, false]]);
 });

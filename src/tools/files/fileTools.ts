@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, relative } from 'node:path';
+import { basename, dirname, relative } from 'node:path';
+import { parseDefinition } from '../../members/definition.ts';
 import { invalid } from '../../common/errors.ts';
 import { promptText } from '../../prompts/index.ts';
 import { contains, isInside, resolveToolPath } from '../paths.ts';
+import type { IMember } from '../../members/members.ts';
 import type { DataProtection } from '../protection.ts';
 import type { IBuiltinToolGroup, ITool, IToolContext } from '../tools.ts';
 import { formatWarning } from './formatCheck.ts';
@@ -23,7 +25,12 @@ interface IEdit {
  * 写文件和改文件：内容和原文都原样放在参数里，不用 diff 的前缀格式。每次调用一个文件，读当前内容、改、写回，同步执行，中间不让出：
  * 运行时只有一个进程，不同成员对同一个文件的修改一个接一个，后到的在前一次改完的内容上找原文。
  */
-export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
+/** 审批理由里要写成员现在实际生效的工作目录：按文件夹名（成员名）查。 */
+export interface IMemberLookup {
+	findByName(name: string): IMember | undefined;
+}
+
+export function createFileTools(protection: DataProtection, members: IMemberLookup): IBuiltinToolGroup {
 	const shared = {
 		group: FILES_GROUP,
 		defaultPolicy: 'auto',
@@ -33,8 +40,18 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 			return await isInside(context.workingDirectory, path) ? undefined : `工作目录以外：${path}`;
 		},
 		protectedReasons: async (context: IToolContext, args: Record<string, unknown>) => {
-			const touch = await protection.touch(targetPath(context, args));
-			return touch ? [touch.reason] : [];
+			const path = targetPath(context, args);
+			const touch = await protection.touch(path);
+			const reasons = touch ? [touch.reason] : [];
+			// 只有运行时的 member.json 需要看写入后的内容；其他文件不必先读一遍再等审批。
+			if (await protection.isMemberDefinition(path)) {
+				const content = nextContent(path, args);
+				if (content !== undefined) {
+					const workingDirectory = workingDirectoryReason(path, content, members.findByName(basename(dirname(path))));
+					if (workingDirectory) reasons.push(workingDirectory);
+				}
+			}
+			return [...new Set(reasons)];
 		},
 	} as const;
 
@@ -121,6 +138,37 @@ function targetPath(context: IToolContext, args: Record<string, unknown>): strin
 	const path = args['path'];
 	if (typeof path !== 'string') throw invalid(promptText().tools.files.errorPath);
 	return resolveToolPath(context.workingDirectory, path);
+}
+
+/** 这次写入后的完整内容；edit_file 按当前文件试改一次，改不了就交给执行时报错。 */
+function nextContent(path: string, args: Record<string, unknown>): string | undefined {
+	if (typeof args['content'] === 'string') return args['content'];
+	if (!existsSync(path)) return undefined;
+	try {
+		const original = readText(path);
+		const bom = bomOf(original);
+		const edits = parseEdits(args['edits']);
+		return bom + applyEdits(original.slice(bom.length), edits, usesCrlf(original) ? '\r\n' : '\n').text;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * member.json 里显式改了工作目录时，在审批理由里写出旧值和新值和权限后果；要写入运行时再拒绝的坏配置不在这里报。
+ * 旧值取成员现在实际生效的那个（member.workingDirectory），不取文件里的：成员文件省略这一项时保持库里的现有值，
+ * 所以「文件里没写、库里是 A」很常见，写 B 时理由要说清是从 A 改过来的；两者相同就不推理由（那是一次空操作）。
+ */
+function workingDirectoryReason(path: string, content: string, member: IMember | undefined): string | undefined {
+	const next = parseDefinition(content.replace(/^\uFEFF/, ''));
+	if (next.issues || next.definition?.workingDirectory === undefined) return undefined;
+	const value = next.definition.workingDirectory;
+	const previous = member?.workingDirectory ?? null;
+	if (previous === value) return undefined;
+	const folder = basename(dirname(path));
+	const label = (directory: string | null) => directory === null ? '默认目录' : directory;
+	const consequence = '批准后该目录下的普通文件写入不再逐次审批；若覆盖运行时数据，沙箱会失效';
+	return `把成员文件夹「${folder}」的工作目录从「${label(previous)}」改为「${label(value)}」；${consequence}`;
 }
 
 function parseEdits(value: unknown): IEdit[] {

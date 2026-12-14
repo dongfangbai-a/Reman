@@ -10,7 +10,7 @@ import { useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { setTimelineFollowing, useContextUsage, useMemberStates, usePendingApprovals, useRuns, useStreams, useStreamText, useTasks, useTimeline } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
-import type { IMember, IMemberFolderState, IMemberState } from '../api/types.ts';
+import type { IMember, IMemberFolderState, IMemberState, IRunStats } from '../api/types.ts';
 import { OPTIMIZING, useStep, type IStep } from '../chat/activity.tsx';
 import { DropHint, useFileDrop, type IComposerHandle } from '../chat/Composer.tsx';
 import { DirectoryPill } from '../chat/DirectoryPill.tsx';
@@ -140,7 +140,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					{!member.deleted && (usage.data || usage.isPending) && (
 						<>
 							<span className="text-fg-3">·</span>
-							{usage.data ? <ContextRing usage={usage.data} /> : <span className="size-6 shrink-0" />}
+							{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
 						</>
 					)}
 				</span>
@@ -175,7 +175,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
 					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
-					<Button className="shrink-0" onClick={() => void act('retry')}>重试</Button>
+					<TextButton tone="danger" className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}
@@ -266,7 +266,13 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const timeline = useTimeline(memberId);
 	/** 往上翻着看历史时后面新来的太多，没有接着取：末尾不接运行中的内容，往下滚到末尾时接着取。 */
 	const hasNewer = timeline.data?.hasNewer ?? false;
-	const runs = useRuns(memberId);
+	const entries = timeline.data?.items ?? [];
+	/**
+	 * 已结束的运行按窗口取：只取第一条内容之后结束的（buildRows 也只画这些）；进行中的那次由活动推来。
+	 * 时间线已经取到头（没有更早的内容）时取全部：这时画的是全部已结束的运行，包括在第一条内容之前结束的。
+	 */
+	const complete = timeline.data !== undefined && !timeline.data.hasOlder;
+	const runs = useRuns(memberId, complete ? 0 : entries[0]?.createdAt ?? 0, timeline.data !== undefined);
 	const tasks = useTasks(memberId);
 	const approvals = usePendingApprovals();
 	// 只订阅流式输出的样子，内容由显示它的组件订阅：每来一段增量不重画整条时间线。
@@ -274,11 +280,10 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		const current = store.streams[memberId];
 		return current && { requestId: current.requestId, optimizingSince: current.optimizingSince, hasText: current.text !== '', hasReasoning: current.reasoning !== '' };
 	}));
-	const entries = timeline.data?.items ?? [];
 
 	// 内容没变的行沿用上一次的对象，行组件跳过重画：新增一条、成员状态变时只画变了的几行，往上翻页只画新的一页。
 	const previousRows = useRef<Row[]>([]);
-	const rows = useMemo(() => reuseRows(previousRows.current, buildRows(entries, runs.data ?? [], timeline.data ? !timeline.data.hasOlder : false, hasNewer)), [entries, runs.data, timeline.data, hasNewer]);
+	const rows = useMemo(() => reuseRows(previousRows.current, buildRows(entries, runs.data ?? [], complete, hasNewer)), [entries, runs.data, complete, hasNewer]);
 	useLayoutEffect(() => {
 		previousRows.current = rows;
 	}, [rows]);
@@ -286,9 +291,27 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	/** 底部浮着的审批卡片多高：「回到底部」放在它上面。 */
 	const [dockHeight, setDockHeight] = useState(0);
 	const taskByCall = useMemo(() => new Map((tasks.data ?? []).map(task => [`${task.runId}:${task.callId}`, task])), [tasks.data]);
-	const runningRunId = runs.data?.find(run => run.status === 'running')?.runId;
+	/**
+	 * 进行中的那次运行：统计随活动推来，每完成一次请求更新一次。
+	 * 活动结束到运行列表刷新之间留着最后一次推来的统计：「运行中」那一行原地换成「运行结束」那一行，不会先消失一下。
+	 * 运行列表换窗口时先沿用上一次的数据（见 useRuns），那时还不算刷新好：等到新数据到了、运行的行画出来了才去掉。
+	 * 在渲染里改状态：两份数据都到了的那一次渲染就要把「运行中」去掉，晚一步会两行同时出现。
+	 */
+	const [lastRun, setLastRun] = useState<{ memberId: string; run: IRunStats } | null>(null);
+	const activityRun = state?.activity?.run;
+	if (activityRun) {
+		if (lastRun?.run !== activityRun) setLastRun({ memberId, run: activityRun });
+	} else if (lastRun && (lastRun.memberId !== memberId || (!runs.isPlaceholderData && (
+		// 重取失败：运行的行不会自己出现，不能一直显示「运行中」。
+		runs.isError
+		|| runs.data?.some(run => run.runId === lastRun.run.runId && run.endedAt !== null)
+	)))) {
+		setLastRun(null);
+	}
+	const currentRun = activityRun ?? (lastRun?.memberId === memberId ? lastRun.run : undefined);
+	const runningRunId = currentRun?.runId;
 	/** 进行中的回复运行：时间线最后一行写「运行中」和统计，结束时原地换成运行结束的分隔线。 */
-	const liveRun = member.deleted || hasNewer ? undefined : runs.data?.find(run => run.status === 'running' && run.kind === 'response');
+	const liveRun = member.deleted || hasNewer || currentRun?.kind !== 'response' ? undefined : currentRun;
 	const latestFailed = state?.status === 'failed' || state?.status === 'interrupted' ? runs.data?.find(run => run.kind === 'response' && run.status !== 'running')?.runId : undefined;
 	// 压缩请求的思考在压缩记录里，不算在过程里。
 	const visibleStream = stream && !hasNewer && stream.optimizingSince === null && !entries.some(entry => 'requestId' in entry && entry.requestId === stream.requestId) ? stream : undefined;
@@ -403,7 +426,8 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		if (!element) return;
 		if (restoring.current) {
 			// 运行的行也要在，等两份数据都到了再定位；位置那一段已经不在缓存里时回到底部。
-			if (!timeline.data || !runs.data) return;
+			// 换窗口时运行列表先沿用上一次的数据（见 useRuns），那一份不算到：运行的行还按旧窗口画，定位会偏。
+			if (!timeline.data || !runs.data || runs.isPlaceholderData) return;
 			if (restoreScroll(element, restoring.current)) {
 				setShowJump(true);
 				lastTop.current = element.scrollTop;
@@ -574,6 +598,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={LIVE_OPTIMIZATION_KEY} className={lastRow?.kind === 'optimization' ? 'mt-1.5' : gapAbove('optimization', lastRow?.kind)}>
 							<LiveOptimizationRow
 								request={optimizing.optimizationRequest}
+								requests={optimizing.optimizationRequests}
 								memberId={memberId}
 								streamRequestId={optimizationStream?.hasReasoning ? optimizationStream.requestId : undefined}
 								open={openRecords.has(LIVE_OPTIMIZATION_KEY)}

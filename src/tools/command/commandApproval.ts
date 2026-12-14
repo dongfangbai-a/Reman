@@ -90,6 +90,9 @@ class Checker {
 			}
 			const touch = await this.options.protection.touch(path);
 			if (touch && (kind === 'write' || touch.kind === 'sensitive')) this.protectedReasons.add(touch.reason);
+			if (kind === 'write' && await this.options.protection.isMemberDefinition(path)) {
+				this.protectedReasons.add(`修改 member.json 可能改变工作目录和免审批写入范围：${path}`);
+			}
 		}
 	}
 

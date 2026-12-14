@@ -12,6 +12,7 @@ import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, IBuiltContext } from './context.ts';
+import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
 import { JSON_OBJECT_FORMAT, outputText, reasoningText, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 
@@ -28,6 +29,22 @@ export interface IRun {
 	readonly endedAt: number | null;
 	/** 只在等审批的毫秒数，用时是结束减开始再减掉它。见设计文档「运行用时」。 */
 	readonly waitedMs: number;
+	readonly requestCount: number;
+	readonly inputTokens: number;
+	/** 输入里命中缓存的部分；没有一次请求报告过时是 null。 */
+	readonly cachedTokens: number | null;
+	readonly outputTokens: number;
+}
+
+/**
+ * 一次运行到现在为止的统计：请求次数和 token 合计，进行中的那次也包括在内。
+ * 每完成一次请求随活动推给网页端（见 IMemberActivity.run），时间线最后那行「运行中」用它；已结束的运行在运行列表里。
+ * 纯压缩运行不推：它没有「运行中」那一行，每次请求的用量在压缩记录里。
+ */
+export interface IRunStats {
+	readonly runId: number;
+	readonly kind: RunKind;
+	readonly startedAt: number;
 	readonly requestCount: number;
 	readonly inputTokens: number;
 	/** 输入里命中缓存的部分；没有一次请求报告过时是 null。 */
@@ -82,7 +99,9 @@ export interface IActivityCall {
  * 正在运行的成员在做什么：model 是在等模型回复（思考或写字），tools 是在执行工具，optimizing 是在整理上下文。
  * output 是请求模型时模型正在输出的那一项：思考、文字，或者工具调用和工具名；还没开始输出、模型服务不说、
  * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规、重新请求时是 2，
- * 不在整理上下文时是 null。since 是这一步开始的时间，开始输出另一项不算换了一步。
+ * 不在整理上下文时是 null。optimizationRequests 是整理上下文时已经完成的请求，按先后：进行中就能看到每次请求的思考、
+ * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。run 是这次运行到现在为止的统计，每次请求完成时更新。
+ * since 是这一步开始的时间，开始输出另一项不算换了一步。
  */
 export interface IMemberActivity {
 	readonly runStartedAt: number;
@@ -90,6 +109,8 @@ export interface IMemberActivity {
 	readonly calls: readonly IActivityCall[];
 	readonly output: ModelOutputStart | null;
 	readonly optimizationRequest: 1 | 2 | null;
+	readonly optimizationRequests: readonly IOptimizationRequestRecord[];
+	readonly run: IRunStats;
 	readonly since: number;
 }
 
@@ -415,12 +436,49 @@ export class Runs {
 		this.launch(memberId, 'optimization', (runId, signal) => this.optimizeManually(memberId, runId, signal));
 	}
 
+	/**
+	 * 现在如果请求一次，会发给上游的上下文。和正常请求前一样拼上下文和工具，
+	 * 但不建 model_requests、不写时间线、不调用上游；只用于网页端排查。
+	 * 沙箱还在检查时和请求前一样先等检查完，工具说明和参数才和请求一致（只等，不生成快照）。
+	 * 也不生成、不存下快照（正常请求前的 prepare 会）：缺快照时临时生成一份，否则压缩之后点开预览，
+	 * 会让下一次请求沿用预览这一刻的工具和运行环境。代价是换了模型、还没跑过时，这里看到的工具和运行环境
+	 * 还是上一份快照里的（下一次请求会重新生成）。
+	 */
+	async contextPreview(memberId: string): Promise<IContextPreview> {
+		const member = this.members.requireAi(memberId);
+		// 预览只拼上下文，不请求模型：模型配置不可用时也照常返回；model 和 prompt_cache_key 仍按成员保留。
+		let model: IResolvedModel | undefined;
+		try {
+			model = this.models.resolve(member.model);
+		} catch {
+			model = undefined;
+		}
+		await this.snapshots.waitForSandbox();
+		const prefix = this.context.prefix(member);
+		const built = this.context.build(memberId);
+		const input = this.context.input(prefix, built);
+		const kinds = this.context.inputKinds(built);
+		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
+		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
+		const previewInput = this.resources.describe(input, model?.entry.vision);
+		// 占位只影响页面上的展示；token 估算仍用原始上下文，和上下文用量同一口径。
+		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: input[index]! }));
+		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
+		const requestBase = model ? this.requestBase(member, model) : {
+			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: member.reasoningEffort,
+			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
+		};
+		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
+		const measured = this.optimizer.measured(member, prefix, built.units);
+		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, this.snapshots.current(member).tools, measured);
+	}
+
 	/** 上下文用量，以及现在能不能手动压缩。 */
 	contextUsage(memberId: string): IContextUsageInfo {
 		const member = this.members.requireAi(memberId);
 		const contextWindow = this.contextWindow(member);
-		// 用量和能不能压缩看的是同一份上下文，拼一次。
-		const units = this.context.units(memberId);
+		// 用量和能不能压缩看的是同一份上下文：只要每个单元的估算，不拼输入（见 ContextBuilder.unitInfos）。
+		const units = this.context.unitInfos(memberId);
 		const usage = this.optimizer.usage(member, this.context.prefix(member), units);
 		const { incoming, toolCalls, outputs, summaries } = usage.categories;
 		const historyTokens = incoming + toolCalls + outputs + summaries;
@@ -431,7 +489,12 @@ export class Runs {
 		return { contextWindow, ...usage, historyTokens, optimizeProblem };
 	}
 
-	list(memberId: string, limit = 50): IRun[] {
+	/**
+	 * 最近的运行。给了 endedAfter（毫秒）时只返回在这之后（含）结束的，进行中的不返回：
+	 * 网页端按时间线已加载的第一条内容取，运行不可能在第一条内容之前结束；进行中的那次由活动推送（见 IMemberActivity.run）。
+	 */
+	list(memberId: string, limit = 50, endedAfter?: number): IRun[] {
+		const ended = endedAfter === undefined ? '' : ' AND run.ended_at IS NOT NULL AND run.ended_at >= ?';
 		return this.db.all<{
 			run_id: number; member_id: string; kind: RunKind; status: RunStatus; error: string | null; started_at: number; ended_at: number | null; waited_ms: number;
 			request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number;
@@ -440,8 +503,8 @@ export class Runs {
 				COALESCE(SUM(request.input_tokens), 0) AS input_tokens, SUM(request.cached_tokens) AS cached_tokens,
 				COALESCE(SUM(request.output_tokens), 0) AS output_tokens
 			FROM runs run LEFT JOIN model_requests request ON request.run_id = run.run_id
-			WHERE run.member_id = ? GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
-		`, memberId, Math.min(Math.max(limit, 1), 200)).map(row => ({
+			WHERE run.member_id = ?${ended} GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
+		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(row => ({
 			runId: row.run_id, memberId: row.member_id, kind: row.kind, status: row.status, error: row.error,
 			startedAt: row.started_at, endedAt: row.ended_at, waitedMs: row.waited_ms,
 			requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
@@ -485,14 +548,16 @@ export class Runs {
 
 	private async execute(memberId: string, kind: RunKind, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<RunStatus> {
 		await Promise.resolve();
+		// 运行和活动写的是同一个开始时间：运行中那一行算出来的用时，和结束后那一行对得上。
+		const startedAt = Date.now();
 		const runId = this.db.transaction(() => {
-			const id = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, 'running', ?)`, memberId, kind, Date.now()).lastId;
+			const id = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, 'running', ?)`, memberId, kind, startedAt).lastId;
 			this.events.emit({ type: 'run.changed', memberId, runId: id });
 			return id;
 		});
-		const startedAt = Date.now();
 		this.setActivity(memberId, {
-			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, since: startedAt,
+			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [],
+			run: this.runStats(runId, kind, startedAt), since: startedAt,
 		});
 		let status: RunStatus = 'completed';
 		let error: string | null = null;
@@ -537,7 +602,10 @@ export class Runs {
 			}
 			built ??= this.context.build(memberId);
 			const { seenThroughItemId } = built;
-			const input = this.context.input(this.context.prefix(member), built);
+			const prefix = this.context.prefix(member);
+			const input = this.context.input(prefix, built);
+			// 记下这次输入的估算，请求结束后和模型报告的实际输入一起作为校准的锚点（见 Optimizer.noteRequestStart）。
+			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, this.optimizer.estimate(member, prefix, built.units));
 			this.changeActivity(memberId, { phase: 'model', calls: [] });
 			// 这次请求看到的收到的内容在上下文里排在它前面（运行时设计第 5 部分「上下文里的先后」）。拼完以后才到的留到下一次请求。
 			const requestId = this.db.transaction(() => {
@@ -549,7 +617,13 @@ export class Runs {
 				...this.requestBase(member, model),
 				input: this.resources.materialize(input, model.entry.vision),
 				tools: this.snapshots.current(member).tools,
-			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output));
+			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
+				.catch(error => {
+					// 出错、停止：这次没有可用的锚点，丢掉，仍用上一次的。
+					this.optimizer.noteRequestEnd(memberId, undefined);
+					throw error;
+				});
+			this.optimizer.noteRequestEnd(memberId, response.usage?.inputTokens);
 			const itemIds = this.db.transaction(() => {
 				this.completeRequest(requestId, response);
 				// 没有实际产出的一轮也记下，给使用者看，记成没带回，组装上下文时不读。什么都没返回时记一条空文字，网页端才显示得出「空回复」。
@@ -557,6 +631,7 @@ export class Runs {
 				this.timeline.markSeen(memberId, seenThroughItemId);
 				return ids;
 			});
+			this.publishRunStats(memberId, runId);
 			// 每个调用在时间线里的条目：工具据此记下是哪次调用做的（如发出的消息）。
 			const callItems = new Map(response.output.flatMap((output, index) => output.type === 'function_call' ? [[output, itemIds[index]!] as const] : []));
 			const calls = [...callItems.keys()];
@@ -723,6 +798,8 @@ export class Runs {
 		const requests: IOptimizationRequestRecord[] = [];
 		const record = (status: IOptimization['status'], error: string | null, after: number | null): IOptimization => ({
 			trigger, status, error, startedAt, endedAt: Date.now(), estimate: { before, after }, requests,
+			// 只在分段时写：不是分段的记录不带这一项，形状和以前一样。
+			...(built.partialTokens !== undefined ? { partialTokens: built.partialTokens } : {}),
 		});
 		let input = built.input;
 		// 这次请求已经推送出来的思考：请求中途出错、停止时记下这部分；自动重试会从头再来。
@@ -730,7 +807,8 @@ export class Runs {
 		try {
 			const modelKey = `${model.provider.id}\n${model.entry.model}`;
 			for (const attempt of [1, 2] as const) {
-				this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt });
+				// 上一次请求不合规、重新请求：它已完成的经过和「第几次请求」一起带给网页端，不分两条活动发。
+				this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
 				const index = requests.length;
 				const retries: string[] = [];
 				let requestId = 0;
@@ -745,8 +823,9 @@ export class Runs {
 							...this.requestBase(member, model),
 							input: this.resources.materialize(input, model.entry.vision),
 							// 和正常请求保持一样的工具列表，前面的内容一致，才有机会命中缓存。
+							// 不带 tool_choice：不同模型供应商的处理不同，设置none时，有些供应商会把工具定义直接剔除，导致压缩时无法命中缓存。
+							// 模型可能因此真的调用工具，那时输出不是 JSON，校验会判不合规再请求一次。
 							tools: this.snapshots.current(member).tools,
-							toolChoice: 'none',
 							textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat,
 						}, (kind, delta, tryNumber) => {
 							// 输出的是方案的 JSON，生成中看没有意义，只推思考。
@@ -770,6 +849,8 @@ export class Runs {
 				};
 				if (proposal.problems.length > 0 && attempt === 1) {
 					this.completeRequest(requestId, response);
+					// 这次请求也完成了：统计跟着更新，不用等重新请求的那一次结束。
+					this.publishRunStats(memberId, runId);
 					input = this.optimizer.retryInput(built, response.output, proposal.problems);
 					continue;
 				}
@@ -777,6 +858,8 @@ export class Runs {
 					this.completeRequest(requestId, response);
 					throw new ModelError('optimization', `压缩未给出可用的操作：${proposal.problems.slice(0, 3).join('；')}`, false);
 				}
+				// 这次请求的经过也推给网页端：核对关键词可能要分批读很多旧的原文，这段时间里它已经在显示。
+				this.publishOptimizationRequests(memberId, requests.slice());
 				// 摘要的关键词先核对好再执行：可能要分批读很多旧的原文，不放在事务里。
 				const verified = await this.optimizer.verifyKeywords(memberId, built, proposal, signal);
 				this.db.transaction(() => {
@@ -785,6 +868,8 @@ export class Runs {
 					this.optimizer.apply(memberId, built, verified);
 					this.timeline.updateOptimization(memberId, itemId, record('completed', null, this.optimizer.estimate(member, this.context.prefix(member))));
 				});
+				// 回复运行中途的压缩：这次请求的 token 也算进这次运行，压缩完成时更新「运行中」那一行，不用等下一次请求。
+				this.publishRunStats(memberId, runId);
 				this.optimizeFailedAt.delete(memberId);
 				return;
 			}
@@ -810,7 +895,7 @@ export class Runs {
 			return false;
 		}
 		const max = windowOf(model);
-		const units = this.context.units(memberId);
+		const units = this.context.unitInfos(memberId);
 		return this.optimizer.inputTokens(member, this.context.prefix(member), units) >= max * OPTIMIZE_RATIO
 			&& this.optimizer.canOptimize(memberId, max, units);
 	}
@@ -845,9 +930,49 @@ export class Runs {
 	}
 
 	/** 换到新的一步。 */
-	private changeActivity(memberId: string, change: Pick<IMemberActivity, 'phase' | 'calls'> & { readonly optimizationRequest?: 1 | 2 }): void {
+	private changeActivity(memberId: string, change: Pick<IMemberActivity, 'phase' | 'calls'> & {
+		readonly optimizationRequest?: 1 | 2;
+		readonly optimizationRequests?: readonly IOptimizationRequestRecord[];
+	}): void {
 		const current = this.activities.get(memberId);
-		if (current) this.setActivity(memberId, { ...current, ...change, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now() });
+		// 整理上下文时留着已完成的请求（重新请求时接着显示）；换到别的一步就清空。
+		if (current) this.setActivity(memberId, {
+			...current, ...change, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now(),
+			optimizationRequests: change.phase === 'optimizing' ? change.optimizationRequests ?? current.optimizationRequests : [],
+		});
+	}
+
+	/**
+	 * 整理上下文时把已完成的请求推给网页端：进行中就能看到每次请求的思考、输出和不合规的地方，不用等整轮结束。
+	 * 还是同一步，since 不变，网页端正在显示的流式思考才不会断。
+	 */
+	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
+		const current = this.activities.get(memberId);
+		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, optimizationRequests: requests });
+	}
+
+	/** 一次运行到现在为止的统计：请求次数和 token 合计，和运行列表里的算法一样。 */
+	private runStats(runId: number, kind: RunKind, startedAt: number): IRunStats {
+		const row = this.db.get<{ request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number }>(`
+			SELECT COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0) AS input_tokens, SUM(cached_tokens) AS cached_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens
+			FROM model_requests WHERE run_id = ?
+		`, runId)!;
+		return {
+			runId, kind, startedAt, requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
+		};
+	}
+
+	/**
+	 * 这次运行到现在为止的统计推给网页端：每次请求完成时更新「运行中」那一行。还是同一步，since 不变，
+	 * 网页端正在显示的流式思考才不会断。纯压缩运行不推：没有「运行中」那一行，每次请求的用量在 optimizationRequests 里。
+	 */
+	private publishRunStats(memberId: string, runId: number): void {
+		const current = this.activities.get(memberId);
+		if (current?.run.runId !== runId || current.run.kind !== 'response') return;
+		const run = this.runStats(runId, current.run.kind, current.runStartedAt);
+		// 没变就不推：模型没报告用量的请求完成后统计和上一次一样。
+		if (JSON.stringify(current.run) === JSON.stringify(run)) return;
+		this.setActivity(memberId, { ...current, run });
 	}
 
 	/** 请求模型时模型开始输出另一项；重试时回到 null。还是同一步，这一步开始的时间不变。 */

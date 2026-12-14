@@ -36,14 +36,14 @@
 | `GET /v1/members` | 全部成员，包括已删除的（`deletedAt` 不为 `null`）和彻底删除的（`purged` 为 `true`，对话里显示发送者用）。已删除的 AI 成员带 `deletion`：删除时解散的群聊、退出的群聊、暂停的定时数 |
 | `GET /v1/members/:memberId` | 一个成员 |
 | `POST /v1/members` | 新建成员，见下 |
-| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变 |
+| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
 | `GET /v1/members/:memberId/memory` | AI 成员的记忆：`{ memory, limit }`，`memory` 是 `memory.md` 的内容（没有时是空字符串），`limit` 是上限字数 |
 | `PUT /v1/members/:memberId/memory` | `{ "memory": "..." }` 替换记忆，空字符串删掉 `memory.md`；会刷新成员上下文开头的记忆。返回和 GET 一样 |
 | `GET /v1/members/:memberId/plan` | AI 成员的计划：`{ items, updatedAt }`，`items` 每项 `{ text, status }`，按成员写的顺序，`status` 是 `pending`、`in_progress` 或 `completed`；`updatedAt` 是最近一次更新的时间。没有更新过时 `items` 是空列表、`updatedAt` 是 `null`；清空过、或全部完成后自动清空了时 `items` 是空列表，所以不会出现全部是 `completed` 的计划。计划只由成员用 `update_plan` 更新，用户只能清空（见下一行） |
 | `DELETE /v1/members/:memberId/plan` | 清空 AI 成员的计划，返回清空后的计划（写法同上，`items` 是空列表）。计划不为空时，在成员的时间线末尾追加一条变动说明「用户清空了你的计划。」，不唤醒成员；本来就是空的时不做什么。成员忘了更新计划时用 |
 | `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null }`：只改 `member.json` 里的模型和思考强度，其他字段原样保留；`null` 表示用默认模型、不指定思考强度。从下一次运行开始生效 |
 | `PUT /v1/members/:memberId/description` | 真人的备注：`{ "description": "..." }`，空字符串清空。AI 成员的备注在 `member.json` 里 |
-| `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，`null` 表示用默认工作目录 |
+| `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，绝对路径在 Windows 上只认本地盘符路径（如 `C:\project`），不支持网络路径和设备前缀；`null` 表示用默认工作目录；同时写回 `member.json`。成员文件夹缺少 `member.json` 时返回 404，`member.json` 本身有错时返回 400 |
 | `PUT /v1/members/:memberId/avatar` | 换头像，请求体是 png、jpg、webp 或 gif 图片 |
 | `DELETE /v1/members/:memberId/avatar` | 删除头像 |
 | `GET /v1/members/:memberId/avatar` | 取头像：成员文件夹里的头像文件；已删除的成员没有 |
@@ -57,13 +57,14 @@
 新建成员 `POST /v1/members`：
 
 - 真人：`{ "type": "human", "name": "..." }`。
-- AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
+- AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。`workingDirectory` 必须是绝对路径（Windows 上只认本地盘符路径，如 `C:\project`，不支持网络路径和设备前缀），也可以写在 `definition` 里；最外层写了时以最外层为准。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
 
 成员数据里：
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
+- `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。
 - `workingDirectoryProblem`：指定的工作目录不存在、不是文件夹或无法访问时写明原因（每次取成员数据时检查），否则是 `null`。
 
 ## 工具和审批方式
@@ -107,11 +108,12 @@
 | `POST /v1/members/:memberId/pause` | 暂停 |
 | `POST /v1/members/:memberId/resume` | 恢复 |
 | `POST /v1/members/:memberId/retry` | 出错停止、运行中断后接着运行：重新处理没看过的内容，停在工具结果上的接着请求模型 |
-| `GET /v1/members/:memberId/runs?limit=` | 最近的运行：状态、原因、开始和结束时间、请求次数和 token 合计（运行中的是到现在为止的合计，网页端时间线最后那行「运行中」用它）；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」 |
-| `GET /v1/members/:memberId/timeline` | 时间线，按先后排：默认从头取；`after=<条目 ID>` 取这条之后的，`before=<条目 ID>` 取这条之前最近的一页；`limit` 每页条数，默认 100，最多 500。消息条目带上消息内容，模型输出和工具结果带上所属运行。摘要（`summary`）的 `summary.counts` 是它代替了哪些内容，压缩时的删除记录（`kind` 是 `pruning`）的 `pruning.counts` 是这次删掉了哪些内容，都按种类数：`summaries`、`messages`、`thinking`、`outputs`、`calls`、`events`（种类见运行时设计第 5 部分「压缩」）。摘要的 `summary.rangeText`、没放进上下文的内容的说明（`kind` 是 `omission`）的 `omission.rangeText` 是上下文里写的时间范围，如 `2026-11-01 10:02 到 2026-11-01 11:40（America/Chicago，UTC-06:00）`，写下时按当时的时区定下，之后不改；`startTime`、`endTime` 是两端的时刻。压缩后放回的计划说明（`kind` 是 `plan`）的 `plan.items` 是当时的计划，写法和 `GET /v1/members/:memberId/plan` 的 `items` 一样。压缩记录（`kind` 是 `optimization`）见下。每个条目的 `contextState` 是它在不在上下文里：`visible` 在上下文里，`summarized` 被摘要代替，`pruned` 被删掉，`omitted` 没看过的内容太多时拿出了上下文，`unreturned` 是没有实际产出、没带回上下文的一轮（见运行时设计第 5 部分「上下文里的先后」）。收到的内容带着时间时有 `time`：`{ text, at, timeZone, full }`，`text` 是上下文里内容编号后面的那段（如 `时间：2026-11-05 14:23`），`at` 是写下的时刻，`full` 是不是完整的时间（带星期、时区和偏移）；不带时没有这一项，见运行时设计第 5 部分「时间」 |
+| `GET /v1/members/:memberId/runs?limit=&endedAfter=` | 最近的运行：状态、原因、开始和结束时间、请求次数和 token 合计；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」。给了 `endedAfter`（毫秒，含）时只返回在这之后结束的，进行中的不返回：网页端按时间线已加载的第一条内容取，进行中的那次运行的统计在 `member.activity` 的 `run` 里 |
+| `GET /v1/members/:memberId/timeline` | 时间线，按先后排：默认从头取；`after=<条目 ID>` 取这条之后的，`before=<条目 ID>` 取这条之前最近的一页；`limit` 每页条数，默认 100，最多 500。消息条目带上消息内容，模型输出和工具结果带上所属运行。摘要（`summary`）的 `summary.counts` 是它代替了哪些内容，压缩时的删除记录（`kind` 是 `pruning`）的 `pruning.counts` 是这次删掉了哪些内容，都按种类数：`summaries`、`messages`、`thinking`、`outputs`、`calls`、`events`（种类见运行时设计第 5 部分「压缩」）。摘要的 `summary.rangeText`、没放进上下文的内容的说明（`kind` 是 `omission`）的 `omission.rangeText` 是上下文里写的时间范围，如 `2026-11-01 10:02 到 2026-11-01 11:40（America/Chicago，UTC-06:00）`，写下时按当时的时区定下，之后不改；`startTime`、`endTime` 是两端的时刻。压缩后放回的计划说明（`kind` 是 `plan`）的 `plan.items` 是当时的计划，写法和 `GET /v1/members/:memberId/plan` 的 `items` 一样。压缩记录（`kind` 是 `optimization`）见下。每个条目有全局唯一的 `itemId`，还有按成员从 1 开始递增的 `contentNumber`；上下文里的内容编号、摘要锚点和压缩方案用 `contentNumber`，分页仍用 `itemId`。每个条目的 `contextState` 是它在不在上下文里：`visible` 在上下文里，`summarized` 被摘要代替，`pruned` 被删掉，`omitted` 没看过的内容太多时拿出了上下文，`unreturned` 是没有实际产出、没带回上下文的一轮（见运行时设计第 5 部分「上下文里的先后」）。收到的内容带着时间时有 `time`：`{ text, at, timeZone, full }`，`text` 是上下文里内容编号后面的那段（如 `时间：2026-11-05 14:23`），`at` 是写下的时刻，`full` 是不是完整的时间（带星期、时区和偏移）；不带时没有这一项，见运行时设计第 5 部分「时间」 |
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
-| `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件 |
-| `GET /v1/members/:memberId/context` | 上下文用量，见下 |
+| `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件；附件内容已丢失（资源文件读不到）时返回 404 |
+| `GET /v1/members/:memberId/context` | 上下文用量，见下。只读在上下文里的条目的形状，每个单元的估算有缓存：运行时不为每次查询重读全部内容 |
+| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 是和 `tools` 一一对应的每个工具的估算 token，`toolsTokens` 是它们的合计，token 仍按处理前的原始上下文估算；`totalTokens` 是各项估算的合计，`calibratedTokens` 是按上下文用量的口径算出来的合计（和成员页的上下文环同一条路、同一个数），`calibrationBasis` 说明它是怎么算的：`anchor` 按上次请求模型报告的实际输入校准，`record` 没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）、按库里最近一次请求报告的实际加上之后新增内容的估算，`scaled` 压缩之后还没有新的请求、按压缩时那次请求报告的实际和压缩前后的估算折算（压缩是别的模型做的不折算），`estimate` 没有可参照的实际输入、全部按估算（这时两个合计相等）；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
 | `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
 | `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
@@ -122,7 +124,7 @@
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
 - `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，都可以重试。
-- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规、带着不合规的地方重新请求时是 `2`）。不在运行时是 `null`。
+- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规、带着不合规的地方重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
 
@@ -137,6 +139,7 @@
 - `status`：`completed` 完成、`failed` 出错、`stopped` 停止；`error` 是出错、停止的原因，完成时是 `null`。
 - `startedAt`、`endedAt`：开始和结束的时间。
 - `estimate`：整理前后的估算，`before` 和 `after`（token），前后都按全部内容估算；出错、停止时 `after` 是 `null`。
+- `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
 - `requests`：每次请求一项，按先后，最多两项。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；请求中途出错、停止的是已经推送出来的部分）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时第一次的是整份没执行的原因，第二次的是跳过的操作（`status` 是 `failed` 时是一个都用不上的原因）；`retries` 自动重试过的错误，按先后（服务不支持 `json_schema`、改用 `json_object` 重新请求的也在里面）；`inputTokens`、`cachedTokens`、`outputTokens`，没报告时是 `null`。
 
 直接对成员说话 `POST /v1/members/:memberId/timeline`：
@@ -148,7 +151,7 @@
 上下文用量 `GET /v1/members/:memberId/context` 返回 `{ context }`：
 
 - `contextWindow`：上下文长度。
-- `usedTokens`：下一次请求的输入。是上次请求模型报告的实际输入加上之后新内容的估算；没请求过或压缩过时全部估算。
+- `usedTokens`：下一次请求的输入。以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算），压缩之后也一样，不回到整体估算。校准比值小于 1 时不低于其余内容（去掉思考）的估算：实测模型对这部分内容的计数和估算差在 1% 到 3%，压缩把思考压掉以后单一比值会低估。模型报告的数字和估算对不上（比值超出 0.1 到 3）、刚启动时没有可用的校准比值，改按库里的记录算：库里有当前模型做的、压缩之后完成的回复请求（报告 0 的不算），就用它报告的实际输入加上之后新增内容的估算——这一路只算新增的单元，之后前缀的变化（记忆、成员设定、工具定义、通讯录）不计入：前缀增长（加工具、记忆变长）时偏低，缩小（删工具、缩短记忆）后偏高；偏低不是无害的：请求前的压缩判断用同一个数，实际超过窗口时会以「上下文过长」失败，而它又不会自动压缩，要等到有一次装得下的请求给出新的锚点，或用户手动压缩、减工具；没有、而最近一条成功的压缩记录在，就用压缩请求报告的实际输入 ÷ 这次请求输入的估算折算（记录里有 `partialTokens` 就用它，否则用 `estimate.before`；压缩是别的模型做的、或者压缩记录不完整时不折算）；这些都不成立时才全部按估算。旧的分段记录没有 `partialTokens`，只能拿 `estimate.before` 当分母：分子分母不是同一份输入，会低估一次（`shouldOptimizeAfterRun` 判否、`ensureRoom` 的守卫偏松），下一次压缩写出 `partialTokens` 或任意一次成功的回复请求给出锚点后恢复。
 - `categories`：各部分的用量，按估算的比例分摊，加起来等于 `usedTokens`。`system` 规则、成员设定、运行环境和通讯录；`tools` 工具定义；`memory` 记忆；`incoming` 收到的内容；`toolCalls` 工具调用和结果；`outputs` 输出的文字和思考；`summaries` 摘要。
 - `historyTokens`：后四项的合计，也就是能压缩的部分。
 - `optimizeProblem`：现在不能手动压缩的原因，能压缩时是 `null`。
@@ -411,7 +414,7 @@
 | 类型 | 说明 |
 |---|---|
 | `run.delta` | 模型流式输出的增量（`memberId`、`runId`、`requestId`、`attempt`、`kind` 是 `text` 或 `reasoning`、`delta`）。`attempt` 是这次请求的第几次尝试，从 1 开始：自动重试时模型从头输出，`attempt` 变了就从头接。这次请求的输出进入时间线后，时间线条目的 `requestId` 和它相同。压缩请求只推 `reasoning`，压缩结束后它在压缩记录的 `requests` 里，`requestId` 相同 |
-| `member.activity` | 正在运行的成员换了一步，或者请求模型时开始输出另一项（`memberId`、`activity`，运行结束时是 `null`） |
+| `member.activity` | 正在运行的成员换了一步，或者请求模型时开始输出另一项、一次请求完成时更新这次运行的统计（`memberId`、`activity`，运行结束时是 `null`） |
 | `terminal.output` | 终端的原始输出（`terminalId`、`seq`、`data`）。前端拿屏幕快照后，丢掉序号不大于快照的增量 |
 | `call.output` | 执行中的 `shell` 调用有新输出（`memberId`、`runId`、`callId`），每个调用每秒最多一次。只说有新输出，不带内容，要看时用 `GET /v1/runs/:runId/calls/:callId/output` 取。做成增量不占编号：长命令一直在输出，占编号会很快挤掉补发用的缓冲 |
 | `portableGit.progress` | PortableGit 的下载进度（`receivedBytes`、`totalBytes`） |

@@ -56,13 +56,15 @@ export const queryKeys = {
 	externalLog: (date: string, source: string) => ['external', 'log', date, source] as const,
 	browserBlocklist: ['browserBlocklist'] as const,
 	timeline: (memberId: string) => ['timeline', memberId] as const,
-	runs: (memberId: string) => ['runs', memberId] as const,
+	/** endedAfter：只取在这之后（毫秒）结束的运行；不带第三项时是这个成员所有窗口的运行列表。 */
+	runs: (memberId: string, endedAfter?: number) => endedAfter === undefined ? ['runs', memberId] as const : ['runs', memberId, endedAfter] as const,
 	tasks: (memberId: string) => ['tasks', memberId] as const,
 	callOutput: (runId: number, callId: string) => ['callOutput', runId, callId] as const,
 	reminders: (memberId: string) => ['reminders', memberId] as const,
 	memory: (memberId: string) => ['memory', memberId] as const,
 	plan: (memberId: string) => ['plan', memberId] as const,
 	contextUsage: (memberId: string) => ['contextUsage', memberId] as const,
+	contextPreview: (memberId: string) => ['contextPreview', memberId] as const,
 	// since 不传（全部）用 'all'，和 0（1970 年以来的全部）分开。
 	usage: (groupBy: string, since: number | undefined) => ['usage', groupBy, since ?? 'all'] as const,
 	approvals: ['approvals'] as const,

@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
-import { Check, CircleAlert, Download, FileText, LoaderCircle, X } from 'lucide-react';
+import { Download, FileText, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { IAttachment, IMessage, IMember } from '../api/types.ts';
 import { clockTime, formatSize, fullTime, shortTime } from '../lib/format.ts';
@@ -163,13 +163,10 @@ export function Attachments({ attachments, small = false, className }: { attachm
 function FileAttachment({ attachment }: { attachment: IAttachmentView }) {
 	const { state, download } = useAttachmentDownload(attachment.url, attachment.name, attachment.path);
 	const preview = attachment.path !== undefined && canPreviewAttachment(attachment.mimeType);
-	const downloadLabel = state === 'downloading' ? `正在下载 ${attachment.name}` : state === 'failed' ? `重新下载 ${attachment.name}` : state === 'downloaded' ? `再次下载 ${attachment.name}` : `下载 ${attachment.name}`;
+	const downloadLabel = state === 'downloaded' ? `再次下载 ${attachment.name}` : `下载 ${attachment.name}`;
 	const mainLabel = preview ? `在工作台打开 ${attachment.name}` : downloadLabel;
 	return (
-		<div className={clsx(
-			'group/file flex w-60 items-stretch rounded-lg border bg-raised transition-colors',
-			state === 'failed' ? 'border-danger/40 hover:border-danger/70' : state === 'downloading' ? 'border-accent/40' : 'border-line hover:border-line-strong',
-		)}>
+		<div className="group/file flex w-60 items-stretch rounded-lg border border-line bg-raised transition-colors hover:border-line-strong">
 			<button
 				type="button"
 				onClick={() => preview ? openFile(attachment.path!) : download()}
@@ -180,36 +177,24 @@ function FileAttachment({ attachment }: { attachment: IAttachmentView }) {
 				<span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-pane text-fg-2"><FileText size={18} aria-hidden /></span>
 				<span className="min-w-0 flex-1">
 					<FileName name={attachment.name} className="text-[13px]" />
-					<span className="mt-0.5 flex items-center gap-1 text-xs text-fg-3" aria-live="polite">
+					{/* 这行在 w-60 的卡片里只有约 136px 宽：不折行，再长就会画出卡片边框，所以文案要短、不要在这里加图标。 */}
+					<span className="mt-0.5 flex items-center gap-1 whitespace-nowrap text-xs text-fg-3" aria-live="polite">
 						<span>{formatSize(attachment.size)}</span>
-						{state === 'downloading'
-							? <><span>·</span><span className="text-accent">下载中…</span></>
-							: state === 'failed'
-								? <><span>·</span><span className="text-danger">{preview ? '下载失败，点右侧重试' : '下载失败，点击重试'}</span></>
-								: state === 'downloaded' && <>
-									<span>·</span>
-									<span className="flex items-center gap-0.5 text-success"><Check size={12} aria-hidden />已下载过</span>
-								</>}
+						{state === 'downloaded' && <>
+							<span>·</span>
+							<span>已下载</span>
+						</>}
 					</span>
 				</span>
 			</button>
 			<button
 				type="button"
 				onClick={download}
-				disabled={state === 'downloading'}
-				aria-busy={state === 'downloading'}
 				aria-label={downloadLabel}
 				title={downloadLabel}
-				className={clsx(
-					'flex w-9 shrink-0 items-center justify-center rounded-r-lg border-l border-line transition-colors hover:bg-hover disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-accent',
-					state === 'failed' ? 'text-danger' : state === 'downloading' ? 'text-accent' : 'text-fg-3 hover:text-accent',
-				)}
+				className="flex w-9 shrink-0 items-center justify-center rounded-r-lg border-l border-line text-fg-3 transition-colors hover:bg-hover hover:text-accent focus-visible:outline-2 focus-visible:outline-accent"
 			>
-				{state === 'downloading'
-					? <LoaderCircle size={16} className="animate-spin" aria-hidden />
-					: state === 'failed'
-						? <CircleAlert size={16} aria-hidden />
-						: <Download size={16} aria-hidden />}
+				<Download size={16} aria-hidden />
 			</button>
 		</div>
 	);
@@ -248,24 +233,16 @@ export function ImageViewer({ url, name, download = true, path, children }: { ur
 					</Dialog.Close>
 					{download
 						? <div className="flex max-w-[90vw] items-center gap-2 text-[13px] text-white/80">
-							<span className="max-w-[60vw] truncate">{name}</span>
+							<span className="min-w-0 max-w-[60vw] truncate">{name}</span>
 							<span className="text-white/30">·</span>
 							<button
 								type="button"
 								onClick={link.download}
-								disabled={link.state === 'downloading'}
-								aria-busy={link.state === 'downloading'}
-								aria-label={link.state === 'downloaded' ? `再次下载 ${name}` : link.state === 'failed' ? `重新下载 ${name}` : `下载 ${name}`}
-								title={link.state === 'downloaded' ? '已下载过，点击再次下载' : link.state === 'failed' ? '下载失败，点击重试' : `下载 ${name}`}
-								className={clsx('inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-wait', link.state === 'failed' && 'text-danger')}
+								aria-label={link.state === 'downloaded' ? `已下载 ${name}，再次下载` : `下载 ${name}`}
+								title={link.state === 'downloaded' ? '已下载，点击再次下载' : `下载 ${name}`}
+								className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white"
 							>
-								{link.state === 'downloading'
-									? <><LoaderCircle size={13} className="animate-spin" aria-hidden />下载中…</>
-									: link.state === 'downloaded'
-										? <><Check size={13} className="text-success" aria-hidden />已下载过</>
-										: link.state === 'failed'
-											? <><CircleAlert size={13} aria-hidden />下载失败，点击重试</>
-											: <><Download size={13} aria-hidden />下载</>}
+								<Download size={13} aria-hidden />{link.state === 'downloaded' ? '已下载' : '下载'}
 							</button>
 						</div>
 						: <span className="text-[13px] text-white/80">{name}</span>}

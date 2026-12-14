@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Check, CircleAlert, Code, Download, Eye, FileText, LoaderCircle, RotateCw } from 'lucide-react';
+import { CircleAlert, Code, Download, Eye, FileText, LoaderCircle, RotateCw } from 'lucide-react';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../api/client.ts';
 import type { ILocalFileInfo } from '../api/types.ts';
@@ -49,7 +49,7 @@ export function FileView({ path }: { path: string }) {
 	const failed = info.isError || contentError;
 	const downloadUrl = file?.kind === 'file' ? fileContentUrl(path, { download: true }) : undefined;
 	const download = useAttachmentDownload(downloadUrl, file?.name ?? '', path);
-	const downloadLabel = download.state === 'downloading' ? `正在下载 ${file?.name ?? ''}` : download.state === 'failed' ? '下载失败，点击重试' : download.state === 'downloaded' ? '已下载过，点击再次下载' : `下载 ${file?.name ?? ''}`;
+	const downloadLabel = download.state === 'downloaded' ? '已下载，点击再次下载' : `下载 ${file?.name ?? ''}`;
 	const renderable = file?.mime === 'text/markdown' || file?.mime === 'text/html' || file?.mime === 'application/xhtml+xml';
 	const directory = directoryOf(path);
 	return (
@@ -82,18 +82,10 @@ export function FileView({ path }: { path: string }) {
 					{!showLoading && file?.kind === 'file' && (
 						<IconButton
 							label={downloadLabel}
-							className={clsx('size-6', download.state === 'failed' ? 'text-danger' : download.state === 'downloading' ? 'text-accent' : download.state === 'downloaded' ? 'text-success' : undefined)}
+							className={clsx('size-6', download.state === 'downloaded' && 'text-fg-3')}
 							onClick={download.download}
-							disabled={download.state === 'downloading'}
-							aria-busy={download.state === 'downloading'}
 						>
-							{download.state === 'downloading'
-								? <LoaderCircle size={14} className="animate-spin" />
-								: download.state === 'failed'
-									? <CircleAlert size={14} />
-									: download.state === 'downloaded'
-										? <Check size={14} />
-										: <Download size={14} />}
+							<Download size={14} />
 						</IconButton>
 					)}
 				</div>

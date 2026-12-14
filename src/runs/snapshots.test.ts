@@ -91,6 +91,28 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	await runtime.close();
 });
 
+test('上下文预览不生成、不存下快照：之后改了工具，下一次请求仍用新的', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const host = addAi(runtime, '沈安');
+	const configure = configurer(runtime, host.memberId);
+	runtime.runs.start();
+	model.script = () => [say('好')];
+
+	// 还没有快照时（刚启动、压缩之后都是这种状态）打开预览：不能顺手生成并存下，否则下一次请求会沿用这一刻的工具。
+	await runtime.runs.contextPreview(host.memberId);
+	configure([], ['browser']);
+	runtime.timeline.appendUserInput(host.memberId, { text: '你好' });
+	await runtime.runs.idle();
+
+	const [request] = model.requests;
+	assert.ok(request!.tools.every(tool => tool.name !== 'browser'), request!.tools.map(tool => tool.name).join('、'));
+	assert.deepEqual(notices(runtime, host.memberId), []);
+	// 沙箱检查结束后，预览的工具列表和请求实际带的一样（预览等沙箱检查，不会给出「没有沙箱」那版说明）。
+	assert.deepEqual((await runtime.runs.contextPreview(host.memberId)).tools, request!.tools);
+	await runtime.close();
+});
+
 test('换了模型或压缩之后重新生成快照，不追加说明', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'a', contextWindow: 100_000 }, { model: 'b', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
@@ -133,14 +155,20 @@ test('换了模型或压缩之后重新生成快照，不追加说明', async t 
 const FULL_TIME = /^时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）$/;
 const MINUTE_TIME = /^时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 
-/** 请求里张三私聊来的每条消息：正文和编号后面带的时间（没带时是 undefined）。 */
+/** 请求里张三私聊来的每条消息：正文和它前面那条编号消息里带的时间（没带时是 undefined）。 */
 function received(request: IModelRequest): [string, string | undefined][] {
-	return request.input.flatMap(raw => {
+	const found: [string, string | undefined][] = [];
+	let time: string | undefined;
+	for (const raw of request.input) {
 		const item = raw as Record<string, any>;
-		if (item['role'] !== 'user' || !Array.isArray(item['content'])) return [];
-		const match = /^\[内容编号 \d+\](?: (时间：[^\n]*))?\n张三\(\w+\) 私聊你：\n([\s\S]*)$/.exec(String(item['content'][0].text));
-		return match ? [[match[2]!, match[1]]] : [];
-	});
+		if (item['role'] !== 'user' || !Array.isArray(item['content'])) continue;
+		const text = String(item['content'][0].text);
+		const number = /^\[内容编号 \d+\](?: (时间：[^\n]*))?$/.exec(text);
+		if (number) { time = number[1]; continue; }
+		const body = /^张三\(\w+\) 私聊你：\n([\s\S]*)$/.exec(text);
+		if (body) found.push([body[1]!, time]);
+	}
+	return found;
 }
 
 test('时间：收到的内容写在编号后面；新成员收到第一条时写完整的，离最晚的一条满 10 分钟写到分钟的，换了一天写完整的；连着调用工具、运行开始时不写；写下的留在原处', async t => {
@@ -273,11 +301,12 @@ test('开头：身份和规则是开发者消息，成员设定到通讯录是�
 	await runtime.runs.idle();
 
 	const input = model.requests[0]!.input as Record<string, any>[];
-	assert.deepEqual([input[0]!['role'], input[1]!['role'], input[2]!['role'], input.length], ['developer', 'user', 'user', 3]);
+	assert.deepEqual([input[0]!['role'], input[1]!['role'], input[2]!['role'], input[3]!['role'], input.length], ['developer', 'user', 'user', 'user', 4]);
 	assert.match(openingOf(input), /^# 成员设定\n[\s\S]*你负责订会议室。\n\n# 你的记忆\n[\s\S]*张三喜欢周五开会\n\n# 运行环境\n- 操作系统：[\s\S]*\n\n# 通讯录\n/);
 	assert.doesNotMatch(openingOf(input), /时间/);
-	// 时间写在内容编号那一行的后面，不另占一条。
-	assert.match(input[2]!['content'][0].text, /^\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）\n[\s\S]*在吗$/);
+	// 编号是一条单独的消息，时间写在编号后面；正文是下一条。
+	assert.match(input[2]!['content'][0].text, /^\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）$/);
+	assert.match(input[3]!['content'][0].text, /^[\s\S]*在吗$/);
 	await runtime.close();
 });
 
@@ -300,7 +329,7 @@ test('通讯录：每个群写群名和 ID、创建者、关注没有，下一�
 	const opening = openingOf(model.requests[0]!.input);
 	assert.equal(opening.slice(opening.indexOf('# 通讯录')), [
 		'# 通讯录',
-		'已关注的群聊中，每条新消息都会提醒你处理；未关注的群聊中，只有点名你的消息会提醒你，其他消息不单独提醒，这些消息在你下次处理时一并提供。',
+		'通讯录只表示你有主动联系这些成员或群聊的权限，不是回复当前内容的收件人名单；不要把列出的成员当作当前回复的默认收件人。关注的群聊中，每次有新消息系统会主动唤醒你；未关注的群聊中，只有点名你的消息会唤醒你；其他消息会在你下次被唤醒时一并提供。',
 		'',
 		'## 群聊',
 		`- 「项目组」(${theirs.groupId})，创建者：张三(${human.memberId}，真人)，未关注`,
@@ -310,6 +339,8 @@ test('通讯录：每个群写群名和 ID、创建者、关注没有，下一�
 		'',
 		'## 可私聊的成员',
 		`- 张三(${human.memberId}，真人)`,
+		'',
+		'以上是通讯录，不是消息来源。',
 	].join('\n'));
 	await runtime.close();
 });

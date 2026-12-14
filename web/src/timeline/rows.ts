@@ -1,4 +1,4 @@
-import type { ContextState, IModelOutputItem, IRun, TimelineEntry } from '../api/types.ts';
+import type { ContextState, IModelOutputItem, IOptimizationRequestRecord, IRun, TimelineEntry } from '../api/types.ts';
 
 type Entry<K extends TimelineEntry['kind']> = Extract<TimelineEntry, { kind: K }>;
 export type ModelOutputEntry = Entry<'model_output'>;
@@ -16,6 +16,31 @@ export type Step =
 
 /** 压缩生效时写下的卡片：对记忆的修改、摘要、删除记录，以及压缩后放回的计划。 */
 export type CompactionCard = Entry<'memory_change' | 'summary' | 'pruning' | 'plan'>;
+
+/**
+ * 进行中的压缩里的一块：一次已完成的请求（思考、输出方案、不合规的地方），或者正在生成思考的那一次。
+ * rejected：后面还有请求，这次整份方案没执行；否则是这一轮的最后一次，还在核对关键词、可能出错或被暂停。
+ */
+export type LiveOptimizationBlock =
+	| { readonly number: number; readonly rejected: boolean; readonly done: IOptimizationRequestRecord; readonly streamRequestId?: undefined }
+	| { readonly number: number; readonly rejected: false; readonly done?: undefined; readonly streamRequestId: number };
+
+/**
+ * 进行中的压缩显示哪些块：这一轮里已完成的请求按先后，加上正在生成思考的那一次。
+ * 这次请求已经完成、记录推下来了，就不再画它的流式思考——否则同一段思考会出现两遍（流式内容要到整轮结束才清掉）。
+ * request 是正在进行的是第几次请求；活动里还没写时（刚开始那一瞬）是 null。
+ */
+export function liveOptimizationBlocks(
+	request: 1 | 2 | null, requests: readonly IOptimizationRequestRecord[], streamRequestId: number | undefined,
+): LiveOptimizationBlock[] {
+	// 正在进行的是第几次请求：活动里还没写时（刚开始那一瞬）按已完成的次数往后算。判「后面还有没有请求」和给流式块编号都用它，两处口径一致。
+	const current = request ?? requests.length + 1;
+	const blocks: LiveOptimizationBlock[] = requests.map((done, index) => ({ number: index + 1, done, rejected: index + 1 < current }));
+	if (streamRequestId !== undefined && !requests.some(done => done.requestId === streamRequestId)) {
+		blocks.push({ number: current, rejected: false, streamRequestId });
+	}
+	return blocks;
+}
 
 /** 发出的消息：send_message 的调用和结果。 */
 export type SentRow = { readonly kind: 'sent'; readonly key: string; readonly call: ModelOutputEntry; readonly result: ToolResultEntry | undefined };

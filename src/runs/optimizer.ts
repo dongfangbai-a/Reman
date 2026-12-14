@@ -5,13 +5,14 @@ import { promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember } from '../members/members.ts';
 import type { Messages } from '../messages/messages.ts';
+import type { IModelRef } from '../models/config.ts';
 import { MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, type MemoryOperation } from '../members/memory.ts';
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
 import { hasVisibleOutput, messageText, type IModelOutputItem, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
-import { replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit } from './context.ts';
+import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens } from './tokens.ts';
@@ -25,6 +26,11 @@ export interface IOptimizationRequest {
 	readonly numbers: ReadonlySet<number>;
 	/** 分段压缩：放不下全部内容，这次按先后只带了最早的一段，这是其中能处理的内容的估算。不分段时是 undefined。 */
 	readonly chunkTokens: number | undefined;
+	/**
+	 * 分段压缩时，这次请求实际带上来的输入的估算（工具定义、开头、带上来的内容和任务说明）。
+	 * 压缩请求报告的实际输入只对应这一份，和整份上下文的估算不能相除；不分段时是 undefined。
+	 */
+	readonly partialTokens: number | undefined;
 	/** 能处理的摘要占上下文长度的比例超过了上限，这次必须处理其中一部分；没超过时是 undefined。 */
 	readonly summaryShare: number | undefined;
 }
@@ -50,10 +56,31 @@ export interface IContextUsage {
 	readonly categories: Readonly<Record<ContextCategory, number>>;
 }
 
+/** 校准用的锚点：一次完成的回复请求，同一份输入的估算和模型报告的实际输入 token。 */
+interface IAnchor {
+	/** 供应商 ID 和模型名；模型配置有误时没有锚点。 */
+	readonly model: string;
+	readonly estimate: number;
+	readonly real: number;
+}
+
+/**
+ * 一次用量是怎么算出来的：anchor 是按内存里的锚点校准（上次请求报告的实际 ÷ 估算）；
+ * record 是没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）时，
+ * 按库里最近一次请求报告的实际加上之后新增的估算；scaled 是压缩之后、还没有新的请求（刚重启就压缩过）时，
+ * 按压缩请求报告的实际和压缩前后的估算折算；estimate 是连这些记录都没有（没请求过），全部按估算。
+ */
+export type UsageBasis = 'anchor' | 'record' | 'scaled' | 'estimate';
+
+export interface IMeasuredUsage {
+	readonly tokens: number;
+	readonly basis: UsageBasis;
+}
+
 /** 一个编号和它管着的内容：没调用工具的回复没有编号，跟着前面最近的编号。protected 是不能处理。 */
-interface IGroup {
+interface IGroup<T extends IUnitShape = IUnitShape> {
 	readonly number: number;
-	readonly units: ContextUnit[];
+	readonly units: T[];
 	protected: boolean;
 }
 
@@ -66,6 +93,14 @@ const RECENT_RATIO = 0.05;
 /** 能处理的摘要超过上下文长度的这个比例时，这次必须合并、精简或删掉其中一部分。 */
 const SUMMARY_SHARE_LIMIT = 0.25;
 const SNIPPET_LENGTH = 40;
+/**
+ * 校准比值（模型报告的实际输入 ÷ 同一份输入的估算）要在这个范围里才用来校准。
+ * 超出说明模型报告的数字和估算对不上，倍数关系不可信：这时不校准，仍按「实际加上之后新增的估算」算。
+ */
+const CALIBRATION_MIN = 0.1;
+const CALIBRATION_MAX = 3;
+/** 锚点的估算小于这个数时不校准：内容太少时比值只是噪声。 */
+const CALIBRATION_MIN_ESTIMATE = 1000;
 /** 每条摘要最多留几个关键词，每个关键词最长多少字符：再长就是整句话了。 */
 const MAX_KEYWORDS = 10;
 const MAX_KEYWORD_LENGTH = 64;
@@ -81,11 +116,16 @@ export class Optimizer {
 	private readonly memories: Memories;
 	private readonly messages: Messages;
 	private readonly plans: Plans;
+	private readonly currentModel: (member: IMember) => IModelRef | undefined;
 	private readonly recentRatio: number;
+	/** 每个成员最近一次完成的回复请求：同一份输入的估算，和模型报告的实际输入 token。用来校准之后的估算。 */
+	private readonly anchors = new Map<string, IAnchor>();
+	/** 刚发出、还没结束的回复请求：等模型报告用量。 */
+	private readonly pendingAnchors = new Map<string, { readonly model: string; readonly estimate: number }>();
 
 	constructor(
 		db: Database, timeline: Timeline, context: ContextBuilder, snapshots: ContextSnapshots, memories: Memories, messages: Messages, plans: Plans,
-		recentRatio = RECENT_RATIO,
+		currentModel: (member: IMember) => IModelRef | undefined, recentRatio = RECENT_RATIO,
 	) {
 		this.db = db;
 		this.timeline = timeline;
@@ -94,7 +134,25 @@ export class Optimizer {
 		this.snapshots = snapshots;
 		this.memories = memories;
 		this.plans = plans;
+		this.currentModel = currentModel;
 		this.recentRatio = recentRatio;
+	}
+
+	/**
+	 * 一次回复请求发出前记下这次输入的估算，请求结束后由 noteRequestEnd 填上模型报告的实际输入 token。
+	 * 不同模型、不同网关对同一份输入的计数差得多（有的不把思考摘要算进输入），用量以模型报告的数字为准，
+	 * 估算只用来算之后变了多少。两者的比值超出 CALIBRATION_MIN..CALIBRATION_MAX 时不校准，见 measure。
+	 */
+	noteRequestStart(memberId: string, model: IModelRef, estimate: number): void {
+		this.pendingAnchors.set(memberId, { model: `${model.provider}/${model.model}`, estimate });
+	}
+
+	/** 一次回复请求结束：报告了输入用量就成为新的锚点；没报告（出错、停止、模型不说）就丢掉这次，仍用上一次的。 */
+	noteRequestEnd(memberId: string, inputTokens: number | undefined): void {
+		const pending = this.pendingAnchors.get(memberId);
+		this.pendingAnchors.delete(memberId);
+		// 报告 0 的不当锚点（有些网关在流式或出错路径上报 0）：它会覆盖掉上一个可用的锚点，把用量推到库里记录或全部估算。
+		if (pending && inputTokens !== undefined && inputTokens > 0) this.anchors.set(memberId, { ...pending, real: inputTokens });
 	}
 
 	/** 最近一次压缩生效的时间，没压缩过是 0。 */
@@ -103,16 +161,24 @@ export class Optimizer {
 	}
 
 	/**
-	 * 估算下一次请求的输入长度：上一次请求模型返回的实际输入 token，加上之后新增内容的估算。
-	 * 压缩生效后上一次的用量不再准确，改为整体估算（包括工具定义）。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
+	 * 下一次请求的输入长度：以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算）。
+	 * 压缩生效后也一样：估算变短多少，就按比值折算成实际变短多少，不用回到整体估算。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
 	 */
-	inputTokens(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): number {
+	inputTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
+		return this.measure(member, prefix, units).tokens;
+	}
+
+	/**
+	 * 这份输入按上下文用量的口径是多少、怎么算出来的。预览用：和成员页的上下文环走同一条路（measure 的三条路都覆盖），
+	 * 两个页面显示同一个数。
+	 */
+	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
 		return this.measure(member, prefix, units);
 	}
 
 	/** 上下文用量和各部分的分布。各部分是估算，按比例分摊到 inputTokens 算出的输入上。 */
-	usage(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): IContextUsage {
-		const inputTokens = this.measure(member, prefix, units);
+	usage(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): IContextUsage {
+		const inputTokens = this.measure(member, prefix, units).tokens;
 		const memorySection = this.context.memorySection(member.memberId);
 		const memory = memorySection ? estimateTokens([userMessage(memorySection)]) : 0;
 		const estimates: Record<ContextCategory, number> = {
@@ -121,40 +187,122 @@ export class Optimizer {
 			memory,
 			incoming: 0, toolCalls: 0, outputs: 0, summaries: 0,
 		};
+		// 各部分用每个单元拼输入时算好的估算（见 unitTokens），这里不再重新估一遍。
 		for (const unit of units) {
-			if (unit.kind === 'incoming') estimates.incoming += estimateTokens(unit.input);
-			else if (unit.kind === 'summary' || unit.kind === 'omission') estimates.summaries += estimateTokens(unit.input);
-			else {
-				for (const item of unit.input) {
-					const type = (item as Record<string, unknown>)['type'];
-					estimates[type === 'function_call' || type === 'function_call_output' ? 'toolCalls' : 'outputs'] += estimateTokens([item]);
-				}
-			}
+			estimates.incoming += unit.tokens.incoming;
+			estimates.summaries += unit.tokens.summaries;
+			estimates.toolCalls += unit.tokens.toolCalls;
+			estimates.outputs += unit.tokens.outputs;
 		}
 		return { usedTokens: inputTokens, categories: distribute(estimates, inputTokens) };
 	}
 
-	private measure(member: IMember, prefix: readonly object[], units: readonly ContextUnit[]): number {
+	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
+		const anchor = this.anchors.get(member.memberId);
+		// 三条路都要和当前模型比。currentModel 每次调用都要重读 models.json 并解密 key，这里只取一次，三条路看到的也是同一个模型。
+		const current = this.currentModel(member);
+		// 换了模型就不拿旧模型的比值来校准：它来自另一种计数方式。
+		if (anchor && anchor.model === modelKey(current) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
+			const ratio = anchor.real / anchor.estimate;
+			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
+				const fixed = this.fixedTokens(member, prefix);
+				const { other, thinking } = splitTokens(units);
+				const now = fixed + other + thinking;
+				// 估算没变时正好是模型报告的数字；压缩后估算变短，扣掉的也按同一个比值折算。
+				// 比值小于 1 时（上游少计）不低于其余内容的估算：它们一定被计入（实测文本的计数和估算差在 1% 到 3%）。
+				// 压缩把思考压掉以后，单一比值会把剩下那部分也按平均比值折算，低于实际；这里挡住。
+				return { tokens: Math.max(0, Math.round(Math.max(ratio * now, fixed + other))), basis: 'anchor' };
+			}
+		}
+		// 没有可用的锚点（运行时刚启动、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
+		// 只认当前模型做的请求：换了模型就不拿旧模型报的数字当基数（它来自另一种计数方式，偏低会漏掉该压缩的时机），
+		// 和锚点、压缩记录折算两条路的挡板一致。报告 0 的也不要：有些网关在流式或出错路径上报 0，基数就成了 0。
+		// 压缩之后那次请求的用量不能再当已知长度，整体估算。
 		// 最近的请求按运行、再按请求倒序找：一个成员同时只有一次运行，顺序和按请求 ID 排一样，沿着索引碰到第一条就停；
 		// 直接按请求 ID 排要先取出这个成员的全部请求再排序，请求越多越慢。下面找最后一次完成的回复请求也一样。
-		const last = this.db.get<{ input_tokens: number; seen_through_item_id: number; ended_at: number }>(`
+		// 切回老模型后的第一个窗口里，这条查询要往前扫过中间那些别的模型的请求，有一次当前模型的请求后恢复。
+		// input_tokens > 0 挡不住被手改成文本的行（SQLite 里 'abc' > 0 为真），要在 WHERE 里按存储类型筛掉：
+		// 只在取出来之后判断的话，最新的一条是文本时就会停在那里，更旧的有效记录被遮住。integer 和 real 都要（库里的数字是 real）。
+		const last = current ? this.db.get<{ input_tokens: number; seen_through_item_id: number; ended_at: number }>(`
 			SELECT request.input_tokens, request.seen_through_item_id, request.ended_at FROM model_requests request
 			JOIN runs run ON run.run_id = request.run_id
-			WHERE run.member_id = ? AND request.kind = 'response' AND request.status = 'completed' AND request.input_tokens IS NOT NULL
+			WHERE run.member_id = ? AND request.kind = 'response' AND request.status = 'completed' AND request.input_tokens > 0
+				AND typeof(request.input_tokens) IN ('integer', 'real')
+				AND request.provider = ? AND request.model = ?
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
-		`, member.memberId);
-		if (last && last.ended_at > this.optimizedAt(member.memberId)) {
-			return last.input_tokens + estimateTokens(units.filter(unit => unit.items.some(item => item.itemId > last.seen_through_item_id)).flatMap(unit => unit.input));
+		`, member.memberId, current.provider, current.model) : undefined;
+		if (last && Number.isFinite(last.input_tokens) && last.ended_at > this.optimizedAt(member.memberId)) {
+			return { tokens: last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id))), basis: 'record' };
 		}
-		return this.fixedTokens(member, prefix) + estimateTokens(units.flatMap(unit => unit.input));
+		// 压缩之后、还没有新的请求（运行时刚启动，内存里没有锚点，库里的回复请求又都结束在压缩之前）：
+		// 压缩请求自己报告过实际输入，压缩前后的估算也都记在压缩记录里，按它们的比值折算现在的估算。
+		// 不这样做的话会回到全部估算：实测一个成员重启后显示 1.5M，模型报告的实际约 41 万，偏高 3.7 倍，
+		// 每轮运行结束都误判成「到了七成」，陷入反复压缩。
+		const scaled = this.scaledAfterCompaction(member, units, prefix, current);
+		if (scaled !== null) return { tokens: scaled, basis: 'scaled' };
+		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
+	}
+
+	/**
+	 * 压缩之后、还没有新的请求时，按压缩记录折算出现在这次输入的用量：比值 = 压缩请求报告的实际 ÷ 压缩前的估算，
+	 * 乘上现在的估算。压缩记录里没有可用的数字（没压缩过、压缩出错了、模型没报告用量）时返回 null。
+	 * 比值超出 CALIBRATION_MIN..CALIBRATION_MAX 说明对不上，不折算。
+	 * 压缩是别的模型做的也不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍（锚点那条路同样挡着）。
+	 */
+	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[], current: IModelRef | undefined): number | null {
+		// json_extract 遇到非法 JSON 会直接报错（不是返回 NULL），所以先过 json_valid：一条坏 payload 不能让整个成员的用量查询都抛。
+		const row = this.db.get<{ payload: string }>(`
+			SELECT payload_json AS payload FROM timeline_items
+			WHERE member_id = ? AND kind = 'optimization'
+				AND json_extract(CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json) THEN payload_json END, '$.status') = 'completed'
+			ORDER BY item_id DESC LIMIT 1
+		`, member.memberId);
+		if (!row) return null;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(row.payload);
+		} catch {
+			return null;
+		}
+		// 合法 JSON 但形状不对的记录（旧数据、手改过）同样不能用：下面每一处读取都按「可能是别的形状」处理。
+		const record = parsed && typeof parsed === 'object' ? parsed as { estimate?: unknown; requests?: unknown; partialTokens?: unknown } : undefined;
+		const estimate = record?.estimate && typeof record.estimate === 'object' ? record.estimate as { before?: unknown } : undefined;
+		const requests = Array.isArray(record?.requests)
+			? record.requests.filter((request): request is { requestId?: unknown; inputTokens?: unknown } => !!request && typeof request === 'object')
+			: [];
+		if (requests.length === 0) return null;
+		// 压缩是哪个模型做的：按这次压缩的第一次请求判断（不合规重试、重新请求都在同一个模型上）。
+		// 和现在用的模型不是一个就不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍。
+		const firstRequestId = requests[0]!.requestId;
+		const made = Number.isInteger(firstRequestId)
+			? this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequestId as number)
+			: undefined;
+		const key = modelKey(current);
+		if (!key || !made || `${made.provider}/${made.model}` !== key) return null;
+		// 分母要和压缩请求报告的实际输入是同一份输入：不分段时是整份上下文的估算（before），
+		// 分段时请求只带了最早一段，用记录里存的那一份（partialTokens）。
+		// 旧的分段记录没有这一项，只能拿 before 当分母：分子分母不是同一份输入，会低估一次，下次压缩或回复请求后恢复。
+		// 严格说分子（requests.at(-1)）在不合规重试过时是 retryInput，比 partialTokens 大，比值偏高，方向安全。
+		const partial = record?.partialTokens;
+		const denominator = partial === undefined ? estimate?.before : partial;
+		if (!Number.isFinite(denominator) || (denominator as number) < CALIBRATION_MIN_ESTIMATE) return null;
+		// 压缩请求报告的实际输入：取最后一次（不合规重试过的那次之后才是真正执行的那次）。
+		const real = requests.flatMap(request => Number.isFinite(request.inputTokens) ? [request.inputTokens as number] : []).at(-1);
+		if (real === undefined) return null;
+		const ratio = real / (denominator as number);
+		if (ratio < CALIBRATION_MIN || ratio > CALIBRATION_MAX) return null;
+		// 和锚点那条路一样：比值小于 1 时不低于其余内容的估算（压缩把思考压掉以后，单一比值会把剩下的也按平均折算）。
+		const fixed = this.fixedTokens(member, prefix);
+		const { other, thinking } = splitTokens(units);
+		return Math.max(0, Math.round(Math.max(ratio * (fixed + other + thinking), fixed + other)));
 	}
 
 	/**
 	 * 全部按估算算的输入长度，不用模型报告的用量。比较压缩前后有没有变短时用它：实际用量和估算可能差得多，
 	 * 拿压缩前的实际用量和压缩后的估算比，变短了也会被当成没变短。
 	 */
-	estimate(member: IMember, prefix: readonly object[], units: readonly ContextUnit[] = this.context.units(member.memberId)): number {
-		return this.fixedTokens(member, prefix) + estimateTokens(units.flatMap(unit => unit.input));
+	estimate(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
+		return this.fixedTokens(member, prefix) + totalTokens(units);
 	}
 
 	/** 每次请求都有的固定内容的估算：工具定义，开头的规则、设定、记忆、运行环境和通讯录。 */
@@ -163,12 +311,12 @@ export class Optimizer {
 	}
 
 	/** 有没有可以压缩的内容：最近的内容以外还有别的。 */
-	canOptimize(memberId: string, contextWindow: number, units: readonly ContextUnit[] = this.context.units(memberId)): boolean {
+	canOptimize(memberId: string, contextWindow: number, units: readonly IUnitShape[] = this.context.unitInfos(memberId)): boolean {
 		return this.groups(memberId, units, contextWindow).some(group => !group.protected);
 	}
 
 	/** 按编号分组，标出不能处理的最近的内容。界线每次按当时算：成员看到了哪里，最后一次完成的回复请求是哪次。 */
-	private groups(memberId: string, units: readonly ContextUnit[], contextWindow: number): IGroup[] {
+	private groups<T extends IUnitShape>(memberId: string, units: readonly T[], contextWindow: number): IGroup<T>[] {
 		const seenThrough = this.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', memberId)?.seen_through_item_id ?? 0;
 		const lastRequestId = this.db.get<{ request_id: number }>(`
 			SELECT request.request_id FROM model_requests request JOIN runs run ON run.run_id = request.run_id
@@ -187,10 +335,10 @@ export class Optimizer {
 		const open = groups.filter(group => !group.protected);
 		if (open.length === 0) return undefined;
 		const limit = contextWindow * REQUEST_RATIO;
-		const taskTokens = estimateTokens([userMessage(this.taskText(member.memberId, groups.find(group => group.protected)?.number, false, summaryShare(open, contextWindow)))]);
+		const taskTokens = estimateTokens([developerMessage(this.taskText(member.memberId, groups.find(group => group.protected)?.number, false, summaryShare(open, contextWindow)))]);
 
 		let included = groups;
-		if (this.measure(member, prefix, units) + taskTokens > limit) {
+		if (this.measure(member, prefix, units).tokens + taskTokens > limit) {
 			let budget = limit - this.fixedTokens(member, prefix) - taskTokens;
 			included = [];
 			for (const group of groups) {
@@ -203,12 +351,17 @@ export class Optimizer {
 		const processable = included.filter(group => !group.protected);
 		const share = summaryShare(processable, contextWindow);
 		const task = this.taskText(member.memberId, included.find(group => group.protected)?.number, partial, share);
+		// 任务说明是运行时的指令，用 developer 角色：上下文里用户说过的话同样是 user 消息，任务不能和它们同级。
+		// 位置必须在末尾：缓存按前缀匹配，挪到开头就全失效了。
+		const carried = partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input);
 		return {
-			input: [...prefix, ...partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input), userMessage(task)],
+			input: [...prefix, ...carried, developerMessage(task)],
 			textFormat: OUTPUT_FORMAT,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			numbers: new Set(groups.map(group => group.number)),
 			chunkTokens: partial ? processable.reduce((sum, group) => sum + tokensOf(group), 0) : undefined,
+			// 分段时记下这次实际带上来的输入的估算：折算时的分母要和请求报告的实际是同一份输入。
+			partialTokens: partial ? this.fixedTokens(member, prefix) + estimateTokens([...carried, developerMessage(task)]) : undefined,
 			summaryShare: share,
 		};
 	}
@@ -218,6 +371,12 @@ export class Optimizer {
 	 * 可以暂时超过上限，但不能超过兜底。摘要合计的长度、要不要处理旧摘要按整份方案检查。
 	 */
 	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[]): ICheckedProposal {
+		// 压缩不执行工具：模型调了工具说明它没在做压缩任务，方案按未产出处理，不从跑偏的回答里挑操作执行。
+		const calls = output.filter(item => item.type === 'function_call');
+		if (calls.length > 0) {
+			const names = [...new Set(calls.map(item => String(item['name'] ?? '?')))].join(promptText().compaction.problems.listSeparator);
+			return { context: [], memory: [], problems: [promptText().compaction.problems.toolCalled(names)] };
+		}
 		let ops: unknown;
 		try {
 			ops = (JSON.parse(outputText(output)) as { ops?: unknown } | null)?.ops;
@@ -298,14 +457,23 @@ export class Optimizer {
 
 	/**
 	 * 第二次请求的输入：第一次的请求，加上模型这次的输出和不合规的地方。输出和平时带回模型的输出一样：思考和文字一起带回，
-	 * 压缩请求带着工具定义，有的服务要求这样的请求产出的思考在后续请求里一起带回；没有文字时都不带。只在这次压缩里用，不进时间线。
+	 * 压缩请求带着工具定义，有的服务要求这样的请求产出的思考在后续请求里一起带回；没有文字时都不带。
+	 * 模型调用了工具时，调用也带回，每个调用后面补一条说明：压缩不执行工具，没有结果。让它看到「调了工具但被拒绝」，下一轮才老实输出方案。
+	 * 最后是运行时的指令（developer 角色）：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。
+	 * 只在这次压缩里用，不进时间线。
 	 */
 	retryInput(request: IOptimizationRequest, output: readonly IModelOutputItem[], problems: readonly string[]): object[] {
 		const replayed = output.filter(item => item.type === 'reasoning' || item.type === 'message');
+		const calls = output.filter(item => item.type === 'function_call');
+		const replay = [
+			...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
+			...calls.map(replayOutput),
+			...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: promptText().compaction.toolNotRun })),
+		];
 		return [
 			...request.input,
-			...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
-			userMessage(['上次的方案存在以下不符合要求之处，整份方案均未执行：', ...problems.map(problem => `- ${problem}`), '', '请修正后重新输出完整的方案。'].join('\n')),
+			...replay,
+			developerMessage([promptText().compaction.retryHead, ...problems.map(problem => `- ${problem}`), '', promptText().compaction.retryTail].join('\n')),
 		];
 	}
 
@@ -349,7 +517,7 @@ export class Optimizer {
 					pruned.push(countContent(items));
 				} else {
 					const summaryItemId = this.timeline.appendSummary(memberId, {
-						text: operation.summary, keywords: operation.keywords, anchorItemId: anchorOf(units[0]!), ...timeRange(units), counts: countContent(items),
+						text: operation.summary, keywords: operation.keywords, anchorContentNumber: anchorOf(units[0]!), ...timeRange(units), counts: countContent(items),
 					});
 					this.timeline.setContextState(memberId, itemIds, 'summarized', summaryItemId);
 					this.timeline.repointSummarized(memberId, oldSummaryIds, summaryItemId);
@@ -440,11 +608,11 @@ export class Optimizer {
  * 所以最近看过的一组总在里面。没看过的是：最后一次完成的回复请求（lastRequestId）调用了工具时，这次的调用和结果
  * （之后还没有请求看到结果），以及 seenThrough 以后收到的内容。它们排在最后：碰到第一组没看过的，后面的都没看过。
  */
-function groupUnits(units: readonly ContextUnit[], seenThrough: number, lastRequestId: number, recentTokens: number): IGroup[] {
-	const unseen = (unit: ContextUnit) => (unit.kind === 'request' && unit.requestId === lastRequestId && unit.number !== null)
-		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && unit.items[0].itemId > seenThrough);
-	const groups: IGroup[] = [];
-	let leading: ContextUnit[] = [];
+function groupUnits<T extends IUnitShape>(units: readonly T[], seenThrough: number, lastRequestId: number, recentTokens: number): IGroup<T>[] {
+	const unseen = (unit: IUnitShape) => (unit.kind === 'request' && unit.requestId === lastRequestId && unit.number !== null)
+		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && unit.itemIds[0]! > seenThrough);
+	const groups: IGroup<T>[] = [];
+	let leading: T[] = [];
 	let closed = false;
 	for (const unit of units) {
 		closed ||= unseen(unit);
@@ -470,21 +638,20 @@ function groupUnits(units: readonly ContextUnit[], seenThrough: number, lastRequ
 }
 
 function tokensOf(group: IGroup): number {
-	return estimateTokens(group.units.flatMap(unit => unit.input));
+	return totalTokens(group.units);
 }
 
 /** 这些组里的摘要占上下文长度的比例，超过上限时返回它，没超过时是 undefined。 */
 function summaryShare(groups: readonly IGroup[], contextWindow: number): number | undefined {
-	const tokens = estimateTokens(groups.flatMap(group => group.units.filter(unit => unit.kind === 'summary').flatMap(unit => unit.input)));
+	const tokens = totalTokens(groups.flatMap(group => group.units.filter(unit => unit.kind === 'summary')));
 	const share = tokens / contextWindow;
 	return share > SUMMARY_SHARE_LIMIT ? share : undefined;
 }
 
 /** 摘要排在它代替的最早那条内容的位置：代替的是摘要或说明时，用它们自己的位置。 */
 function anchorOf(unit: ContextUnit): number {
-	if (unit.kind === 'summary') return unit.items[0].summary.anchorItemId;
-	if (unit.kind === 'omission') return unit.items[0].omission.anchorItemId;
-	return unit.items[0]!.itemId;
+	if (unit.kind === 'summary' || unit.kind === 'omission') return unit.number;
+	return unit.items[0]!.contentNumber;
 }
 
 /** 一组内容的时间范围，和上下文里写的范围（按现在的时区写下，之后不改）；其中的摘要和说明按它们自己记下的时刻算。 */
@@ -503,8 +670,26 @@ function timeRange(units: readonly ContextUnit[]): { startTime: number; endTime:
  */
 function shrinks(summaries: readonly { text: string; keywords: readonly string[]; units: readonly ContextUnit[] }[], replaced: readonly ContextUnit[]): boolean {
 	if (summaries.length === 0) return true;
-	const written = estimateTokens(summaries.map(summary => summaryMessage({ text: summary.text, keywords: summary.keywords, ...timeRange(summary.units) }, 0)));
+	const written = estimateTokens(summaries.flatMap(summary => summaryMessage({ text: summary.text, keywords: summary.keywords, ...timeRange(summary.units) }, 0)));
 	return written < estimateTokens(replaced.flatMap(unit => unit.input)) * MAX_SUMMARY_RATIO;
+}
+
+/** 这些单元的估算合计（和 estimateTokens 一样，逐项相加）。 */
+function totalTokens(units: readonly IUnitShape[]): number {
+	let total = 0;
+	for (const unit of units) total += unit.tokens.other + unit.tokens.thinking;
+	return total;
+}
+
+/** 这些单元的估算，分成思考和其余两份（和 estimateSplit 一样）。 */
+function splitTokens(units: readonly IUnitShape[]): { other: number; thinking: number } {
+	let other = 0;
+	let thinking = 0;
+	for (const unit of units) {
+		other += unit.tokens.other;
+		thinking += unit.tokens.thinking;
+	}
+	return { other, thinking };
 }
 
 function percent(share: number): string {
@@ -627,5 +812,7 @@ export const JSON_OBJECT_FORMAT: Record<string, unknown> = { type: 'json_object'
 
 /** 方案的格式，总是写进任务说明：用 json_object 时只能靠它。 */
 
-
-
+/** 模型的标识：供应商 ID 和模型名。和 ContextSnapshots 里的写法一样。 */
+function modelKey(model: IModelRef | undefined): string | undefined {
+	return model && `${model.provider}/${model.model}`;
+}

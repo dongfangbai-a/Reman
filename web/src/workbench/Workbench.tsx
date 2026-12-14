@@ -1,8 +1,10 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ChevronDown, Copy, FileText, GitBranch, LoaderCircle, Maximize2, Minimize2, Pencil, Plus, X } from 'lucide-react';
+import { ChevronDown, Copy, FileText, GitBranch, LoaderCircle, Maximize2, Minimize2, Pencil, Plus, ScrollText, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type RefObject } from 'react';
 import { api } from '../api/client.ts';
+import { queryKeys } from '../api/keys.ts';
 import { useTasks } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import { useOutputtingTerminals, useTerminals } from '../api/system.ts';
@@ -10,7 +12,7 @@ import type { IMember, ITerminalInfo } from '../api/types.ts';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { copyText } from '../lib/clipboard.ts';
 import { useIsPhone } from '../lib/media.ts';
-import { usePreferences, type IOpenFile, type IOpenRepository, type IOpenTaskList } from '../stores.ts';
+import { usePreferences, type IOpenContext, type IOpenFile, type IOpenRepository, type IOpenTaskList } from '../stores.ts';
 import { TasksView } from '../tasks/TaskList.tsx';
 import { CloseTerminal, NewTerminalDialog, TerminalDetail, terminalStatus, TerminalTabLabel } from '../terminals/TerminalDetail.tsx';
 import { Avatar } from '../ui/Avatar.tsx';
@@ -22,12 +24,14 @@ import { PointMenu, useMenuTrigger, type IPoint } from '../ui/PointMenu.tsx';
 import { FileView } from './FileView.tsx';
 import { GitView } from './GitView.tsx';
 import { directoryOf, fileName } from './paths.ts';
-import { closeFile, closeGit, closeTasks, fileTab, gitTab, markTerminalSeen, renameTerminal, tasksTab, terminalTab, useTabFlash, useUnseenTerminals } from './tabs.ts';
+import { closeContext, closeFile, closeGit, closeTasks, contextTab, fileTab, gitTab, markTerminalSeen, renameTerminal, tasksTab, terminalTab, useTabFlash, useUnseenTerminals } from './tabs.ts';
+import { ContextView } from './ContextView.tsx';
 
-/** 工作台里的一个标签：终端、文件、某个成员的后台任务或某个仓库的 Git。addedAt 是新建、打开的时间，没拖过的按它排。 */
+/** 工作台里的一个标签：终端、文件、某个成员的上下文预览或后台任务、某个仓库的 Git。addedAt 是新建、打开的时间，没拖过的按它排。 */
 type Item =
 	| { readonly kind: 'terminal'; readonly key: string; readonly addedAt: number; readonly terminal: ITerminalInfo }
 	| { readonly kind: 'file'; readonly key: string; readonly addedAt: number; readonly path: string }
+	| { readonly kind: 'context'; readonly key: string; readonly addedAt: number; readonly memberId: string }
 	| { readonly kind: 'tasks'; readonly key: string; readonly addedAt: number; readonly memberId: string }
 	| { readonly kind: 'git'; readonly key: string; readonly addedAt: number; readonly root: string };
 
@@ -39,14 +43,16 @@ export function Workbench() {
 	const order = usePreferences(state => state.workbenchOrder);
 	const files = usePreferences(state => state.openFiles);
 	const taskLists = usePreferences(state => state.openTaskLists);
+	const contexts = usePreferences(state => state.openContexts);
 	const repositories = usePreferences(state => state.openRepositories);
 	const names = usePreferences(state => state.terminalNames);
 	const maximized = usePreferences(state => state.workbenchMaximized);
 	const set = usePreferences(state => state.set);
+	const queryClient = useQueryClient();
 	const phone = useIsPhone();
 	const [creating, setCreating] = useState(false);
 	const [closing, setClosing] = useState<ITerminalInfo>();
-	const items = sortItems(terminals.data ?? [], files, taskLists, repositories, order);
+	const items = sortItems(terminals.data ?? [], files, taskLists, contexts, repositories, order);
 	const selected = items.find(item => item.key === tab) ?? items[0];
 	const memberById = new Map((members.data ?? []).map(member => [member.memberId, member]));
 	const select = (key: string) => set({ workbenchTab: key });
@@ -57,6 +63,7 @@ export function Workbench() {
 			if (item.terminal.status === 'running') setClosing(item.terminal);
 			else void closeTerminal(item.terminal).catch(() => undefined);
 		} else if (item.kind === 'file') closeFile(item.path);
+		else if (item.kind === 'context') closeContextTab(queryClient, item.memberId);
 		else if (item.kind === 'git') closeGit(item.root);
 		else closeTasks(item.memberId);
 	};
@@ -78,7 +85,8 @@ export function Workbench() {
 		if (!members.data) return;
 		const alive = new Set(members.data.filter(member => !member.purged).map(member => member.memberId));
 		for (const list of taskLists) if (!alive.has(list.memberId)) closeTasks(list.memberId);
-	}, [members.data, taskLists]);
+		for (const context of contexts) if (!alive.has(context.memberId)) closeContextTab(queryClient, context.memberId);
+	}, [queryClient, members.data, taskLists, contexts]);
 
 	// 终端关掉、运行时重启后没了时，它的名字一起删掉。
 	useEffect(() => {
@@ -109,7 +117,8 @@ export function Workbench() {
 								<MenuItem key={item.key} onSelect={() => select(item.key)} className={clsx(item.key === selected?.key && 'font-medium', item.kind === 'terminal' && item.terminal.status === 'exited' && 'text-fg-3')}>
 									{item.kind === 'terminal' ? <TerminalMenuLabel terminal={item.terminal} creator={item.terminal.createdBy ? memberById.get(item.terminal.createdBy) : undefined} outputting={isOutputting(item.terminal, outputting)} name={names[item.terminal.terminalId]} />
 										: item.kind === 'file' ? <FileMenuLabel path={item.path} /> : item.kind === 'git' ? <GitMenuLabel root={item.root} />
-											: <TasksLabel memberId={item.memberId} member={memberById.get(item.memberId)} />}
+											: item.kind === 'context' ? <ContextLabel member={memberById.get(item.memberId)} />
+												: <TasksLabel memberId={item.memberId} member={memberById.get(item.memberId)} />}
 								</MenuItem>
 							))}
 						</MenuContent>
@@ -132,6 +141,7 @@ export function Workbench() {
 				<ErrorBoundary key={selected.key} title="该标签页出错" action={{ label: '关闭该标签页', onClick: () => close(selected) }} className="min-h-0 flex-1">
 					{selected.kind === 'terminal' && <TerminalDetail terminal={selected.terminal} memberById={memberById} />}
 					{selected.kind === 'file' && <FileView path={selected.path} />}
+					{selected.kind === 'context' && <ContextView memberId={selected.memberId} />}
 					{selected.kind === 'tasks' && <TasksView memberId={selected.memberId} />}
 					{selected.kind === 'git' && <GitView root={selected.root} />}
 				</ErrorBoundary>
@@ -194,6 +204,17 @@ function GitMenuLabel({ root }: { root: string }) {
 	);
 }
 
+/** 上下文预览标签：说明这是上下文，后面是一个成员的名字；名字太长截断，悬停看全名。 */
+function ContextLabel({ member }: { member: IMember | undefined }) {
+	return (
+		<>
+			<ScrollText size={14} className="shrink-0 text-fg-3" />
+			<span className="shrink-0">上下文 ·</span>
+			<span className="max-w-28 truncate" title={member?.name}>{member?.name ?? '未知成员'}</span>
+		</>
+	);
+}
+
 /**
  * 后台任务标签：成员的小头像和「后台任务 · 名字」，只有头像时颜色相近、同姓的成员容易认错；名字太长截断，悬停看全名。
  * 有运行中的任务时转圈。
@@ -210,11 +231,18 @@ function TasksLabel({ memberId, member }: { memberId: string; member: IMember | 
 	);
 }
 
+/** 关掉上下文预览标签，并清掉这份快照：关掉再打开要重新取；切标签不经过这里，继续用内存里的快照。 */
+function closeContextTab(queryClient: QueryClient, memberId: string): void {
+	closeContext(memberId);
+	queryClient.removeQueries({ queryKey: queryKeys.contextPreview(memberId) });
+}
+
 /** 拖过的在前、按拖的顺序；没拖过的按新建、打开的先后排在后面。 */
-function sortItems(terminals: readonly ITerminalInfo[], files: readonly IOpenFile[], taskLists: readonly IOpenTaskList[], repositories: readonly IOpenRepository[], order: readonly string[]): Item[] {
+function sortItems(terminals: readonly ITerminalInfo[], files: readonly IOpenFile[], taskLists: readonly IOpenTaskList[], contexts: readonly IOpenContext[], repositories: readonly IOpenRepository[], order: readonly string[]): Item[] {
 	const items: Item[] = [
 		...terminals.map(terminal => ({ kind: 'terminal' as const, key: terminalTab(terminal.terminalId), addedAt: terminal.createdAt, terminal })),
 		...files.map(file => ({ kind: 'file' as const, key: fileTab(file.path), addedAt: file.openedAt, path: file.path })),
+		...contexts.map(context => ({ kind: 'context' as const, key: contextTab(context.memberId), addedAt: context.openedAt, memberId: context.memberId })),
 		...taskLists.map(list => ({ kind: 'tasks' as const, key: tasksTab(list.memberId), addedAt: list.openedAt, memberId: list.memberId })),
 		...repositories.map(repository => ({ kind: 'git' as const, key: gitTab(repository.root), addedAt: repository.openedAt, root: repository.root })),
 	];
@@ -270,7 +298,7 @@ function Tabs({ items, selectedKey, memberById, names, onCloseExited, onSelect, 
 					<Tab
 						key={item.key}
 						item={item}
-						creator={item.kind === 'terminal' && item.terminal.createdBy ? memberById.get(item.terminal.createdBy) : item.kind === 'tasks' ? memberById.get(item.memberId) : undefined}
+						creator={item.kind === 'terminal' && item.terminal.createdBy ? memberById.get(item.terminal.createdBy) : item.kind === 'tasks' || item.kind === 'context' ? memberById.get(item.memberId) : undefined}
 						selected={item.key === selectedKey}
 						unseen={item.kind === 'terminal' && unseen.has(item.terminal.terminalId)}
 						outputting={item.kind === 'terminal' && isOutputting(item.terminal, outputting)}
@@ -300,7 +328,7 @@ function Tabs({ items, selectedKey, memberById, names, onCloseExited, onSelect, 
 				<PointMenu point={menu?.point} onClose={() => setMenu(undefined)}>
 					{menuPath !== undefined
 						? <MenuItem onSelect={() => void copyText(menuPath)}><Copy size={15} />复制路径</MenuItem>
-						: menu?.item.kind === 'tasks' ? null : <>
+						: menu?.item.kind === 'tasks' || menu?.item.kind === 'context' ? null : <>
 							<MenuItem onSelect={() => menu && setRenaming(menu.item.key)}><Pencil size={15} />重命名</MenuItem>
 							<MenuItem onSelect={() => menu?.item.kind === 'terminal' && void copyText(menu.item.terminal.terminalId)}><Copy size={15} />复制终端 ID</MenuItem>
 						</>}
@@ -396,11 +424,11 @@ function Tab({ item, creator, selected, unseen, outputting, name, renaming, onRe
 	const terminal = item.kind === 'terminal' ? item.terminal : undefined;
 	const exited = terminal?.status === 'exited';
 	const mine = !!terminal && !exited && terminal.controller === 'user';
-	const closeLabel = terminal ? '关闭终端' : item.kind === 'file' ? '关闭文件' : item.kind === 'git' ? '关闭 Git' : '关闭后台任务';
+	const closeLabel = terminal ? '关闭终端' : item.kind === 'file' ? '关闭文件' : item.kind === 'git' ? '关闭 Git' : item.kind === 'context' ? '关闭上下文预览' : '关闭后台任务';
 	return (
 		<div
 			draggable={!renaming}
-			title={terminal ? `${name ? `${terminal.terminalId}\n` : ''}${terminal.cwd}\n${terminal.title} · ${terminalStatus(terminal)}` : item.kind === 'file' ? item.path : item.kind === 'git' ? `Git 仓库：${item.root}` : `${creator?.name ?? '未知成员'}的后台任务`}
+			title={terminal ? `${name ? `${terminal.terminalId}\n` : ''}${terminal.cwd}\n${terminal.title} · ${terminalStatus(terminal)}` : item.kind === 'file' ? item.path : item.kind === 'git' ? `Git 仓库：${item.root}` : item.kind === 'context' ? `${creator?.name ?? '未知成员'}的上下文预览` : `${creator?.name ?? '未知成员'}的后台任务`}
 			onDragStart={onDragStart}
 			onDragOver={onDragOver}
 			onDrop={onDrop}
@@ -423,7 +451,7 @@ function Tab({ item, creator, selected, unseen, outputting, name, renaming, onRe
 						<FileText size={14} className="shrink-0 text-fg-3" />
 						<span className="max-w-40 truncate">{fileName(item.path)}</span>
 					</>
-				) : item.kind === 'git' ? <GitTabLabel root={item.root} /> : item.kind === 'tasks' && <TasksLabel memberId={item.memberId} member={creator} />}
+				) : item.kind === 'git' ? <GitTabLabel root={item.root} /> : item.kind === 'context' ? <ContextLabel member={creator} /> : item.kind === 'tasks' && <TasksLabel memberId={item.memberId} member={creator} />}
 				{outputting && <OutputDot />}
 				{unseen && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-label="新终端" />}
 				{!unseen && terminal && !exited && terminal.takeoverRequests.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-label="请你接管" />}

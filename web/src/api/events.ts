@@ -4,7 +4,7 @@ import { queryKeys, refKey } from './keys.ts';
 import { clearStream, clearStreams, flushDeltas, patchTimeline, queueDelta, useStreams } from './member.ts';
 import { patchMemberOverview } from './queries.ts';
 import { applyPortableGitProgress, emitTerminalOutput } from './system.ts';
-import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRun, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
+import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
 
 type MessageCreatedEvent = Extract<RuntimeEvent, { type: 'message.created' }>;
 const messageListeners = new Set<(event: MessageCreatedEvent) => void>();
@@ -22,7 +22,7 @@ const RECONNECT_MS = 3000;
 
 /**
  * 订阅运行时的事件流，按事件让对应的查询失效。断开后自动重连，运行时从最后收到的事件接着补发；
- * 运行时重启过（epoch 变了）或补不回来时，运行时发 resync，这时才全部重新拉取。
+ * 运行时重启过（epoch 变了）或补不回来时，运行时发 resync，这时才重新拉取；上下文预览是固定快照，不跟着重新取。
  * 增量不补发，重连时另外处理：成员在做的事和流式输出，运行时连上时先发一遍现在的（流式输出是到目前为止的全部），所以先清掉已有的流式内容再接；
  * 下载进度、执行中命令的输出重新取（见 reconnected）；终端画面自己看连接状态，重连后重新取快照。
  */
@@ -48,7 +48,7 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 				timer = window.setTimeout(open, RECONNECT_MS);
 			}
 		};
-		source.addEventListener('resync', () => void queryClient.invalidateQueries());
+		source.addEventListener('resync', () => invalidateAllExceptContextPreview(queryClient));
 		source.addEventListener('run.delta', message => {
 			const event = JSON.parse(message.data) as IRunDeltaEvent;
 			queueDelta(event, queryClient.getQueryData<Map<string, IMemberState>>(queryKeys.memberStates)?.get(event.memberId)?.activity);
@@ -85,14 +85,14 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 /**
  * 重连上了：有编号的事件运行时会补发，不用重新拉取；只处理只靠增量推送、断开期间补不回来的。
  * 流式内容清掉，运行时连上时会先发一遍到目前为止的全部；下载进度、执行中命令的输出重新取。
- * resumed 是重连时说了收到哪里：还没收到过有编号的事件就断了时说不了，运行时不补发也不发 resync，只能全部重新拉取。
+ * resumed 是重连时说了收到哪里：还没收到过有编号的事件就断了时说不了，运行时不补发也不发 resync，只能重新拉取；上下文预览仍然不重新取。
  */
 export function reconnected(queryClient: QueryClient, resumed: boolean): void {
 	clearStreams();
 	if (resumed) {
 		invalidate(queryClient, queryKeys.portableGit, ['callOutput']);
 	} else {
-		void queryClient.invalidateQueries();
+		invalidateAllExceptContextPreview(queryClient);
 	}
 }
 
@@ -103,6 +103,11 @@ function applyActivity(queryClient: QueryClient, event: IMemberActivityEvent): v
 		if (!states || !state) return states;
 		return new Map(states).set(event.memberId, { ...state, activity: event.activity });
 	});
+}
+
+/** 全部重新拉取，除了上下文预览：它是固定快照，只有整页刷新或预览里的刷新按钮才重新取。 */
+function invalidateAllExceptContextPreview(queryClient: QueryClient): void {
+	void queryClient.invalidateQueries({ predicate: query => query.queryKey[0] !== 'contextPreview' });
 }
 
 function invalidate(queryClient: QueryClient, ...keys: QueryKey[]): void {
@@ -156,10 +161,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		invalidate(queryClient, queryKeys.contextUsage(event.memberId));
 		// 成员页的时间和最近的结果也跟着变。
 		patchMemberOverview(queryClient, [event.memberId]);
-		// 运行中的请求次数、token 跟着新内容更新：时间线最后那行「运行中」的统计。运行列表只在运行开始、结束时有事件。
-		if (queryClient.getQueryData<IRun[]>(queryKeys.runs(event.memberId))?.some(run => run.status === 'running')) {
-			invalidate(queryClient, queryKeys.runs(event.memberId));
-		}
+		// 运行列表不跟着动：已结束的运行不会因为新内容而变，进行中的统计由活动推来（请求完成时更新一次）。
 	},
 	'timeline.updated': (queryClient, event) => {
 		void patchTimeline(queryClient, event.memberId, event.itemIds);
@@ -170,6 +172,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		if (useStreams.getState().streams[event.memberId]?.runId === event.runId) {
 			void patchTimeline(queryClient, event.memberId).then(() => clearStream(event.memberId, event.runId));
 		}
+		// 运行的行要跟着变：键里带着时间线窗口（见 queryKeys.runs），不带第三项时这个成员所有窗口的运行列表都重新取。
 		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId));
 	},
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),

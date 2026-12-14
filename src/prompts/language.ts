@@ -72,7 +72,11 @@ export interface IPromptText {
 		memoryIntro: string;
 	};
 	/** 内容编号这一行的标签，例如 [内容编号 1234]。 */
-	number(itemId: number): string;
+	number(contentNumber: number): string;
+	/** 时间线里的旧 payload 解析不了时的占位。 */
+	unreadable: string;
+	/** 用户直接说的话在内容编号下面的来源行。 */
+	userInputSource: string;
 	/** 摘要开头一句，后面接原摘要正文。 */
 	summaryHead(rangeText: string): string;
 	/** 摘要末尾的关键词：整行，含开头的换行；没有关键词时是空串。 */
@@ -105,6 +109,8 @@ export interface IPromptText {
 		groupsHeading: string;
 		directHeading: string;
 		none: string;
+		/** 通讯录列表末尾的说明，避免紧挨着的下一条内容被误认成来源行。 */
+		footer: string;
 		listSeparator: string;
 		noteSeparator: string;
 		quote(name: string): string;
@@ -155,6 +161,7 @@ export interface IPromptText {
 		mentionSeparator: string;
 		actorUser: string;
 		attachmentLine(index: number, name: string, image: boolean, size: string, path: string): string;
+		attachmentMissing(index: number, name: string): string;
 	};
 	/** 群聊事件、后台任务、定时、终端事件的说法。 */
 	describeEvents: {
@@ -201,6 +208,11 @@ export interface IPromptText {
 		operations: string;
 		principles: string;
 		output: string;
+		/** 压缩不执行工具：第二次请求里给每个工具调用配的说明。 */
+		toolNotRun: string;
+		/** 第二次请求里运行时指令的开头和结尾：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。 */
+		retryHead: string;
+		retryTail: string;
 		scope: {
 			boundary(boundary: number): string;
 			leftOut: string;
@@ -218,6 +230,7 @@ export interface IPromptText {
 		/** 校验压缩方案时回给模型的问题说明。 */
 		problems: {
 			invalidJson: string;
+			toolCalled(names: string): string;
 			idsNeedNumbers(op: string): string;
 			label(numbers: string): string;
 			notProcessable(number: number): string;

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { errorMessage } from './common/errors.ts';
 import { Secrets } from './common/secrets.ts';
 import { defaultDataDirectory, runtimeDirectories } from './dataDirectory.ts';
 import { DataDirectoryLock } from './database/lock.ts';
@@ -31,22 +32,31 @@ async function main(): Promise<void> {
 	const models = ModelConfig.fromFile(join(dataDirectory, 'models.json'), secrets);
 	models.encryptKeys();
 	const token = accessToken(join(dataDirectory, TOKEN_FILE));
-	const runtime = new Runtime(join(dataDirectory, 'runtime.sqlite'), {
-		dataDirectory,
-		...directories,
-		models,
-		secrets,
-		toolDefaultsPath: join(dataDirectory, 'tool-defaults.json'),
-		skillDefaultsPath: join(dataDirectory, 'skill-defaults.json'),
-		browserBlocklistPath: join(dataDirectory, 'browser-blocklist.json'),
-		mcpPath: join(dataDirectory, 'mcp.json'),
-		customToolsConfigPath: join(dataDirectory, 'custom-tools.json'),
-		sandboxSettingsPath: join(dataDirectory, 'sandbox.json'),
-		terminalSettingsPath: join(dataDirectory, 'terminals.json'),
-		remoteSettingsPath: join(dataDirectory, 'remote.json'),
-		cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
-		accessToken: token,
-	});
+	let runtime: Runtime;
+	try {
+		runtime = new Runtime(join(dataDirectory, 'runtime.sqlite'), {
+			dataDirectory,
+			...directories,
+			models,
+			secrets,
+			toolDefaultsPath: join(dataDirectory, 'tool-defaults.json'),
+			skillDefaultsPath: join(dataDirectory, 'skill-defaults.json'),
+			browserBlocklistPath: join(dataDirectory, 'browser-blocklist.json'),
+			mcpPath: join(dataDirectory, 'mcp.json'),
+			customToolsConfigPath: join(dataDirectory, 'custom-tools.json'),
+			sandboxSettingsPath: join(dataDirectory, 'sandbox.json'),
+			terminalSettingsPath: join(dataDirectory, 'terminals.json'),
+			remoteSettingsPath: join(dataDirectory, 'remote.json'),
+			cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
+			accessToken: token,
+		});
+	} catch (error) {
+		lock.release();
+		console.error(`打开数据目录失败：${errorMessage(error)}`);
+		console.error(`数据库文件：${join(dataDirectory, 'runtime.sqlite')}；执行过迁移时备份在 runtime.sqlite.bak`);
+		process.exitCode = 1;
+		return;
+	}
 	// 只在桌面客户端首次启动时创建内置成员；评测、脚本和直接 npm start 都不播种。
 	if (process.env['REMAN_DESKTOP'] === '1') {
 		try {

@@ -36,7 +36,7 @@ export class Describer {
 		return promptText().describe.externalSource(event.source, externalBody(event.meta, event.text));
 	}
 
-	/** 用户在时间线里直接说的话：只有正文，没有来源说明；附件和消息一样每个一行。 */
+	/** 用户在时间线里直接说的话：正文和附件；来源行在拼上下文时加。 */
 	userInput(input: IUserInput): string {
 		return this.withAttachments(undefined, input.text, input.attachments).text;
 	}
@@ -191,6 +191,7 @@ function messageBody(message: IMessage): string {
 
 /** 附件那一行：文件名、是不是图片、大小和本地路径。index 从 0 算。 */
 function attachmentLine(attachment: IAttachment, index: number): string {
+	if (!attachment.path) return promptText().describe.attachmentMissing(index + 1, attachment.name);
 	return promptText().describe.attachmentLine(index + 1, attachment.name, attachment.kind === 'image', formatSize(attachment.size), attachment.path);
 }
 

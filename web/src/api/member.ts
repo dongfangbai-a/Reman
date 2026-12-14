@@ -3,7 +3,7 @@ import { useCallback } from 'react';
 import { create } from 'zustand';
 import { api, ApiError } from './client.ts';
 import { queryKeys } from './keys.ts';
-import type { IApproval, ICodeCall, IContextUsageInfo, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
+import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
 
 const TIMELINE_PAGE = 100;
 /** 刷新时一次往后取多少条。 */
@@ -16,10 +16,16 @@ export function useMemberStates() {
 	});
 }
 
-export function useRuns(memberId: string) {
+/**
+ * 成员已结束的运行：只取 endedAfter（毫秒）之后结束的，窗口外的运行行不用画；进行中的那次由活动推来。
+ * 窗口变了（往上翻了一页、回到最新）时先沿用同一个成员上一次的数据，运行的行不会闪一下；换了成员不沿用。
+ */
+export function useRuns(memberId: string, endedAfter: number, enabled: boolean) {
 	return useQuery({
-		queryKey: queryKeys.runs(memberId),
-		queryFn: async () => (await api<{ runs: IRun[] }>('GET', `/v1/members/${memberId}/runs?limit=200`)).runs,
+		queryKey: queryKeys.runs(memberId, endedAfter),
+		queryFn: async () => (await api<{ runs: IRun[] }>('GET', `/v1/members/${memberId}/runs?limit=200&endedAfter=${endedAfter}`)).runs,
+		enabled,
+		placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === memberId ? previous : undefined,
 	});
 }
 
@@ -64,6 +70,22 @@ export function useContextUsage(memberId: string, enabled: boolean) {
 		queryKey: queryKeys.contextUsage(memberId),
 		queryFn: async () => (await api<{ context: IContextUsageInfo }>('GET', `/v1/members/${memberId}/context`)).context,
 		enabled,
+	});
+}
+
+/** 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。 */
+export function useContextPreview(memberId: string, enabled: boolean) {
+	return useQuery({
+		queryKey: queryKeys.contextPreview(memberId),
+		queryFn: async () => (await api<{ preview: IContextPreview }>('GET', `/v1/members/${memberId}/context/preview`)).preview,
+		enabled,
+		// 预览是一份固定快照：第一次打开、关掉再打开、整页刷新或点刷新按钮时取；
+		// 在工作台里切标签、断线重连、运行时 resync 都沿用内存里的这一份。
+		staleTime: Infinity,
+		gcTime: Infinity,
+		refetchOnWindowFocus: false,
+		refetchOnReconnect: false,
+		refetchOnMount: false,
 	});
 }
 

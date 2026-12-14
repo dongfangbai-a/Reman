@@ -99,8 +99,14 @@ test('同一行没变时下一次读不再给一遍：转后台时通知和结�
 	const { runtime, first, terminal } = setup(t);
 	// 光标停在 a1 这一行上（a1 后面没有换行）。再读一次时这一行没变，不该重复给：转后台时通知读完、
 	// 后台任务的结果接着读，共用成员的读游标，重复给的话成员会看到两遍同一段。
-	const created = await terminal(first.memberId, { input: `bash -c 'printf a1; sleep 30'\n` });
+	let created = await terminal(first.memberId, { input: `bash -c 'printf a1; sleep 30'\n` });
 	const terminalId = /\[终端 (T_\w+)/.exec(created)![1]!;
+	// 负载高时 shell 启动得慢，a1 可能晚于这里 1 秒的 idle 窗口才输出（下面那条用例的注释也写了这点）。
+	// 接着读到它出现为止：后面「再读一次不该重复给」才有东西可测。
+	// 每次等一个 1 秒的 idle 窗口；上限 10 秒足够跨过慢启动，再多只会把「a1 没出现」变成挂住等超时。
+	for (let index = 0; index < 10 && !outputLines(created).includes('a1'); index++) {
+		created = await terminal(first.memberId, { terminal_id: terminalId });
+	}
 	assert.ok(outputLines(created).includes('a1'), created);
 	assert.equal((await runtime.terminals.readNow(terminalId, first.memberId, 'new')).output, '');
 	// 新的一行照常给，不带上刚才那一行。

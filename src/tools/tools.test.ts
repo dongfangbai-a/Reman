@@ -475,7 +475,7 @@ test('审批终端时选了「这个终端里都允许」：之后这个成员�
 	const { runtime, ai, send } = setup(t, model, {});
 	// 终端开着时进程不会退出，断言失败也要关掉；终端不开在临时目录里，免得终端还没结束时删不掉。
 	t.after(() => runtime.close());
-	runtime.members.setWorkingDirectory(ai.memberId, process.cwd());
+	runtime.memberFolders.setWorkingDirectory(ai.memberId, process.cwd());
 	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['terminal'] } });
 	runtime.events.subscribe(({ event }) => {
 		if (event.type !== 'approval.changed') return;
@@ -501,7 +501,7 @@ test('审批终端时选了「这个终端里都允许」：之后这个成员�
 /** 给成员开终端工具、不用审批，终端开在仓库目录里（不开在临时目录里，免得终端还没结束时删不掉）。断言失败也要关掉终端，不然进程不退出。 */
 function useTerminal(t: TestContext, runtime: Runtime, memberId: string): void {
 	t.after(() => runtime.close());
-	runtime.members.setWorkingDirectory(memberId, process.cwd());
+	runtime.memberFolders.setWorkingDirectory(memberId, process.cwd());
 	runtime.memberFolders.update(memberId, { definition: { tools: ['terminal'] } });
 	runtime.tools.setPolicy(memberId, 'terminal', 'allow');
 }
@@ -601,8 +601,11 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	const [result] = taskResults(runtime, ai.memberId);
 	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[终端 ${terminalId()}，运行中，已等待 [5-9] 秒，等待已到时结束，此后终端 ${terminalId()} 的新输出不会再自动推送\\]$`));
 	assert.equal(result!.wakes, true);
-	// 中途读过的输出，结束时不再给一遍。
-	assert.equal(result!.output.includes('a2'), false);
+	// 中途读过的输出，结束时不再给一遍：a2 在这次调用或那次调用里读到过（shell 启动得慢时哪一次读到不确定），
+	// 两次加起来整行只出现一次。和上面那条用例一样按整行数，不按子串（提示符里可能带含 a2 的提交号）。
+	const given = `${lastResult(model.requests[1]!.input)}\n${lastResult(model.requests.at(-1)!.input)}\n${result!.output}`;
+	const count = given.split('\n').map(line => line.trim()).filter(line => line === 'a2').length;
+	assert.equal(count, 1);
 });
 
 test('已经有后台任务在等这个终端时，再带 background 调用也不产生第二个任务：搭上现有的等待', { skip: !isBash }, async t => {
@@ -752,7 +755,7 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 	const before = new Runtime(databasePath, options);
 	const human = before.members.createHuman('张三');
 	const ai = addAi(before, '沈安', { tools: ['terminal'] });
-	before.members.setWorkingDirectory(ai.memberId, process.cwd());
+	before.memberFolders.setWorkingDirectory(ai.memberId, process.cwd());
 	before.tools.setPolicy(ai.memberId, 'terminal', 'allow');
 	model.script = [[call('c1', 'terminal', { background: true, idle_ms: 1_000 })]];
 	before.runs.start();
@@ -1171,7 +1174,7 @@ test('write_file 和 edit_file：覆盖已有文件要明说；几处按顺序�
 test('edit_file：两次调用同时改同一个文件的不同处，两处修改都在', async t => {
 	const workspace = temporaryDirectory(t);
 	writeFileSync(join(workspace, 'a.txt'), 'one\ntwo\nthree\n');
-	const edit = createFileTools(new DataProtection()).tools.find(tool => tool.name === 'edit_file')!;
+	const edit = createFileTools(new DataProtection(), { findByName: () => undefined }).tools.find(tool => tool.name === 'edit_file')!;
 	const context = { memberId: 'M_TEST', workingDirectory: workspace } as IToolContext;
 	const results = await Promise.all([
 		edit.execute(context, { path: 'a.txt', edits: [{ old_text: 'one', new_text: 'ONE' }] }),
@@ -1186,7 +1189,7 @@ test('write_file 和 edit_file：保留 BOM；换行混用时只动改到的行'
 	const workspace = temporaryDirectory(t);
 	writeFileSync(join(workspace, 'a.txt'), BOM + 'one\ntwo\r\nthree\n');
 	writeFileSync(join(workspace, 'b.txt'), BOM + 'old\r\n');
-	const [write, edit] = createFileTools(new DataProtection()).tools;
+	const [write, edit] = createFileTools(new DataProtection(), { findByName: () => undefined }).tools;
 	const context = { memberId: 'M_TEST', workingDirectory: workspace } as IToolContext;
 	await edit!.execute(context, { path: 'a.txt', edits: [{ old_text: 'one', new_text: 'ONE' }] });
 	assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), BOM + 'ONE\ntwo\r\nthree\n');
@@ -1283,6 +1286,63 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 	assert.ok(existsSync(join(data, 'skills', 'notes', 'more.md')));
 	// 工具列表写明哪些工具的「不用审批」仍有例外。
 	assert.deepEqual(runtime.tools.list(ai.memberId).filter(tool => tool.protectsData).map(tool => tool.name).sort(), ['custom:pdf', 'files', 'send_message', 'shell', 'terminal']);
+	await runtime.close();
+});
+
+test('改 member.json 的工作目录时，审批理由写明旧值和新值', async t => {
+	const model = new FakeModel();
+	const data = temporaryDirectory(t);
+	const { runtime, ai, send } = setup(t, model, {
+		dataDirectory: data, membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'), workspacesDirectory: join(data, 'workspaces'),
+	});
+	const target = join(data, 'project');
+	const next = join(data, 'next');
+	mkdirSync(target, { recursive: true });
+	mkdirSync(next, { recursive: true });
+	let reasons: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'approval.changed') return;
+		for (const item of runtime.approvals.list({ pendingOnly: true })) {
+			reasons = [...reasons, ...item.protectedReasons];
+			runtime.approvals.approve(item.approvalId);
+		}
+	});
+	const memberJson = join(data, 'members', '沈安', 'member.json');
+	model.script = [
+		[call('c1', 'write_file', { path: memberJson, content: JSON.stringify({ workingDirectory: target }), overwrite: true })],
+		[],
+	];
+	runtime.runs.start();
+	send('改工作目录');
+	await runtime.runs.idle();
+
+	assert.ok(reasons.some(reason => reason.includes('工作目录') && reason.includes(target)), reasons.join('；'));
+	assert.ok(reasons.some(reason => reason.includes('不再逐次审批')), reasons.join('；'));
+	runtime.memberFolders.sync();
+	assert.equal(runtime.members.require(ai.memberId).workingDirectory, target);
+
+	model.script[2] = [call('c2', 'edit_file', { path: memberJson, edits: [{ old_text: JSON.stringify(target).slice(1, -1), new_text: JSON.stringify(next).slice(1, -1) }] })];
+	model.script[3] = [];
+	send('改到另一个目录');
+	await runtime.runs.idle();
+	assert.ok(reasons.some(reason => reason.includes('从') && reason.includes(next)), reasons.join('；'));
+	runtime.memberFolders.sync();
+	assert.equal(runtime.members.require(ai.memberId).workingDirectory, next);
+
+	// Windows 上文件名不区分大小写：写 Member.JSON 也要在审批理由里说清工作目录的变化。
+	if (process.platform === 'win32') {
+		const third = join(data, 'third');
+		mkdirSync(third, { recursive: true });
+		const before = reasons.length;
+		model.script[4] = [call('c3', 'write_file', { path: join(data, 'members', '沈安', 'Member.JSON'), content: JSON.stringify({ workingDirectory: third }), overwrite: true })];
+		model.script[5] = [];
+		send('换个大小写再改');
+		await runtime.runs.idle();
+		const added = reasons.slice(before);
+		assert.ok(added.some(reason => reason.includes('工作目录') && reason.includes(third)), added.join('；'));
+		runtime.memberFolders.sync();
+		assert.equal(runtime.members.require(ai.memberId).workingDirectory, third);
+	}
 	await runtime.close();
 });
 
@@ -1568,11 +1628,14 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '看附件', [], [image.attachmentId, file.attachmentId]);
 	await runtime.runs.idle();
 
-	const received = (timelineOf(model.requests[0]!.input) as Record<string, any>[]).find(item => item['role'] === 'user')!;
+	const items = timelineOf(model.requests[0]!.input) as Record<string, any>[];
 	const [message] = runtime.timeline.all(ai.memberId);
-	// 新成员收到的第一条内容带完整的时间，写在编号后面。
+	// 编号是一条单独的消息；新成员收到的第一条内容带完整的时间，写在编号后面。
+	const number = items.find(item => item['role'] === 'user' && /^\[内容编号 \d+\]/.test(String(item['content'][0].text)))!;
+	assert.equal(number['content'][0].text, `[内容编号 ${message!.itemId}] ${message!.time!.text}`);
+	const received = items.find(item => item['role'] === 'user' && String(item['content'][0].text).includes('看附件'))!;
 	assert.deepEqual(received['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22)), [
-		`[内容编号 ${message!.itemId}] ${message!.time!.text}\n张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
+		`张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
 		'data:image/png;base64,',
 		`附件 2：doc.pdf（${file.size} B），路径 ${file.path}`,
 	]);
@@ -1584,7 +1647,7 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	await runtime.close();
 });
 
-test('时间线里直接说话带附件：上下文里正文后面每个附件一行，图片跟在后面，没有来源说明；查历史也带上附件', async t => {
+test('时间线里直接说话带附件：上下文里来源行下面写正文，每个附件一行，图片跟在后面；查历史也带上附件', async t => {
 	const model = new FakeModel();
 	const config = testModels([{ model: 'fake', vision: true }]);
 	const { runtime, ai } = setup(t, model, { models: config });
@@ -1595,19 +1658,46 @@ test('时间线里直接说话带附件：上下文里正文后面每个附件�
 	runtime.timeline.appendUserInput(ai.memberId, { text: '', attachmentIds: [file.attachmentId] });
 	await runtime.runs.idle();
 
-	const inputs = (timelineOf(model.requests[0]!.input) as Record<string, any>[]).filter(item => item['role'] === 'user').slice(-2);
-	// 第一条带完整的时间，写在编号后面；紧接着的第二条不带。
+	const timeline = timelineOf(model.requests[0]!.input) as Record<string, any>[];
+	const inputs = (withoutNumbers(timeline) as Record<string, any>[]).filter(item => item['role'] === 'user').slice(-2);
+	// 编号各是一条单独的消息：第一条带完整的时间，写在编号后面；紧接着的第二条不带。
 	const [first, second] = runtime.timeline.all(ai.memberId);
 	assert.equal(second!.time, undefined);
-	// 编号下面直接是正文；只有附件时，编号下面就是附件。
+	assert.deepEqual(timeline.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => /^\[内容编号 \d+\]/.test(text)), [
+		`[内容编号 ${first!.itemId}] ${first!.time!.text}`, `[内容编号 ${second!.itemId}]`,
+	]);
+	// 编号后面先是来源行，再是正文；只有附件时，来源行下面就是附件。
 	assert.deepEqual(inputs.map(input => input['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22))), [
-		[`[内容编号 ${first!.itemId}] ${first!.time!.text}\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
-		[`[内容编号 ${second!.itemId}]\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`用户输入：\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
 	]);
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	leaveContext(runtime, ai.memberId);
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['看看这两个'] }));
-	assert.ok(output.includes(`看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`), output);
+	assert.ok(output.includes(`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`), output);
+	await runtime.close();
+});
+
+test('上下文里的编号用成员内 contentNumber，不是全局 itemId', async t => {
+	const model = new FakeModel();
+	const { runtime, ai } = setup(t, model, {});
+	const other = addAi(runtime, '另一个');
+	// 另一个成员先写，让后面这个成员的 itemId 和 contentNumber 不相等。
+	runtime.timeline.appendUserInput(other.memberId, { text: '别人的第一条' });
+	runtime.timeline.appendUserInput(ai.memberId, { text: '我的第一条' });
+	runtime.runs.start();
+	await runtime.runs.idle();
+	const request = model.requests.find(item => JSON.stringify(item.input).includes('我的第一条'));
+	assert.ok(request);
+	const items = timelineOf(request.input).map(raw => raw as Record<string, any>);
+	const index = items.findIndex(item => {
+		const content = item['content'];
+		return Array.isArray(content) && typeof content[0]?.['text'] === 'string' && content[0]['text'].includes('我的第一条');
+	});
+	assert.ok(index > 0);
+	// 正文前面一条是只写着编号的消息：成员内的第一条是 1，全局的 itemId 更大。
+	assert.match(items[index - 1]!['content'][0]['text'], /^\[内容编号 1\]( 时间：[^\n]*)?$/);
+	assert.match(items[index]!['content'][0]['text'], /^用户输入：\n我的第一条/);
 	await runtime.close();
 });
 

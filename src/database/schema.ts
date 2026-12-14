@@ -1,5 +1,5 @@
-/** 表结构版本。版本对不上时直接清空重建；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 37;
+/** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
+export const SCHEMA_VERSION = 38;
 
 export const SCHEMA_SQL = `
 CREATE TABLE members (
@@ -144,6 +144,8 @@ CREATE INDEX model_requests_run_idx ON model_requests (run_id, request_id);
 
 CREATE TABLE timeline_items (
 	item_id INTEGER PRIMARY KEY,
+	-- 成员内的内容编号：从 1 开始，按 item_id 顺序递增；给模型看的编号和压缩方案都用它。
+	content_number INTEGER NOT NULL,
 	member_id TEXT NOT NULL REFERENCES members(member_id),
 	kind TEXT NOT NULL CHECK (kind IN ('message', 'group_event', 'model_output', 'tool_result', 'task_result', 'terminal_event', 'external_event', 'user_input', 'reminder', 'summary', 'omission', 'memory_change', 'pruning', 'optimization', 'change_notice', 'plan')),
 	message_id INTEGER REFERENCES messages(message_id),
@@ -168,6 +170,7 @@ CREATE TABLE timeline_items (
 );
 
 CREATE INDEX timeline_items_member_idx ON timeline_items (member_id, item_id);
+CREATE UNIQUE INDEX timeline_items_content_number_idx ON timeline_items (member_id, content_number);
 -- 拼上下文只读在上下文里的条目；还没有位置的收到的内容，请求发出时记上位置。条件和 Timeline 里的查询写法一致才用得上。
 CREATE INDEX timeline_items_context_idx ON timeline_items (member_id, item_id) WHERE context_state = 'visible';
 CREATE INDEX timeline_items_unplaced_idx ON timeline_items (member_id, item_id) WHERE seen_request_id IS NULL AND request_id IS NULL;

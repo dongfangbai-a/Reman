@@ -7,7 +7,7 @@ export type Theme = 'system' | 'light' | 'dark';
 export type MessageNotifications = 'off' | 'mentions' | 'all';
 /** 成员页的类型筛选。 */
 export type MemberFilter = 'all' | 'ai' | 'human';
-/** 成员页的排序：按名字，最新创建（新建的在前），最早创建（先建的在前）。 */
+/** 成员页的排序：按名字，最新创建（新建的在前，默认），最早创建（先建的在前）。 */
 export type MemberSort = 'name' | 'newest' | 'oldest';
 
 /** 一个对话的草稿：文字和点名。附件另放在 draftAttachments 的持久化 store 里。 */
@@ -23,6 +23,12 @@ export interface IOpenFile {
 }
 
 export interface IOpenTaskList {
+	readonly memberId: string;
+	readonly openedAt: number;
+}
+
+/** 工作台里开着的一个上下文预览标签。 */
+export interface IOpenContext {
 	readonly memberId: string;
 	readonly openedAt: number;
 }
@@ -60,6 +66,8 @@ interface IPreferences {
 	openFiles: readonly IOpenFile[];
 	/** 工作台里开着的后台任务标签：哪个成员的、打开的时间。 */
 	openTaskLists: readonly IOpenTaskList[];
+	/** 工作台里开着的上下文预览标签。 */
+	openContexts: readonly IOpenContext[];
 	/** 工作台里开着的 Git 标签：哪个仓库、打开的时间。 */
 	openRepositories: readonly IOpenRepository[];
 	/** 你给终端起的名字，按终端 ID 记，只在这个浏览器里有效；终端没了就删掉。 */
@@ -107,13 +115,15 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	workbenchOrder: [],
 	openFiles: [],
 	openTaskLists: [],
+	openContexts: [],
 	openRepositories: [],
 	terminalNames: {},
 	perspectiveId: undefined,
 	membersPath: undefined,
 	perspectiveConversations: {},
 	memberFilter: 'all',
-	memberSort: 'name',
+	// 用户明确要求成员页默认按最新创建排序。
+	memberSort: 'newest',
 	collapsedSections: [],
 	overviewCollapsed: [],
 	deletedOpen: false,

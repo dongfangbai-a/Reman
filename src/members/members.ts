@@ -1,12 +1,12 @@
 import { statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
 import { invalid, notFound } from '../common/errors.ts';
 import { newId, wrongKind } from '../common/ids.ts';
 import { assertMemberName, memberDescriptionProblem } from '../common/names.ts';
 import type { Database } from '../database/database.ts';
 import type { IModelRef } from '../models/config.ts';
-import { ruleNames, type IMemberDefinition } from './definition.ts';
+import { isAbsoluteWorkingDirectory, ruleNames, workingDirectoryProblem, type IMemberDefinition } from './definition.ts';
 import { DEFAULT_MAX_TERMINALS } from '../terminals/limits.ts';
 
 /** human 是真人，ai 是 AI 成员。 */
@@ -101,6 +101,8 @@ export interface IAiDefinition {
 	readonly skills: readonly string[] | null;
 	/** 头像文件的版本（大小和修改时间）；没有头像时为 null。 */
 	readonly avatar: string | null;
+	/** 省略表示保持现有工作目录；null 表示恢复默认目录。 */
+	readonly workingDirectory?: string | null;
 	/** 按运行时的格式重写的 member.json。 */
 	readonly definitionJson: string;
 }
@@ -138,7 +140,7 @@ function directoryProblem(path: string): string | null {
 /** 检查工作目录：空表示用默认目录，否则必须是绝对路径。 */
 export function checkWorkingDirectory(workingDirectory: string | null | undefined): string | null {
 	const directory = workingDirectory?.trim() || null;
-	if (directory !== null && !isAbsolute(directory)) throw invalid('工作目录必须是绝对路径');
+	if (directory !== null && !isAbsoluteWorkingDirectory(directory)) throw invalid(`工作目录${workingDirectoryProblem()}`);
 	return directory;
 }
 
@@ -225,26 +227,28 @@ export class Members {
 			const row = memberId === undefined ? undefined : this.db.get<IMemberRow>(`${SELECT_MEMBER} WHERE member.member_id = ?`, memberId);
 			const existing = row && this.toMember(row);
 			const skillsJson = definition.skills === null ? null : JSON.stringify(definition.skills);
+			const workingDirectory = definition.workingDirectory === undefined ? existing?.workingDirectory ?? null : definition.workingDirectory;
 			// 技能比较成员文件里写的，不比较用上默认技能以后的。
-			if (existing && row.skills_json === skillsJson && row.definition_json === definition.definitionJson && sameDefinition(existing, definition)) {
+			if (existing && row.skills_json === skillsJson && row.definition_json === definition.definitionJson && sameDefinition(existing, definition)
+				&& existing.workingDirectory === workingDirectory) {
 				return existing.memberId;
 			}
 			const id = existing?.memberId ?? this.newMemberId();
 			const values = [
 				definition.description, definition.prompt, definition.model?.provider ?? null, definition.model?.model ?? null, definition.reasoningEffort,
-				definition.tools === null ? null : JSON.stringify(definition.tools), skillsJson, definition.definitionJson, definition.avatar,
+				definition.tools === null ? null : JSON.stringify(definition.tools), skillsJson, definition.definitionJson, definition.avatar, workingDirectory,
 			];
 			if (existing) {
 				this.db.run(`
 					UPDATE members SET description = ?, prompt = ?, model_provider = ?, model = ?, reasoning_effort = ?,
-						tools_json = ?, skills_json = ?, definition_json = ?, avatar_hash = ?
+						tools_json = ?, skills_json = ?, definition_json = ?, avatar_hash = ?, working_directory = ?
 					WHERE member_id = ?
 				`, ...values, id);
 			} else {
 				this.db.run(`
 					INSERT INTO members (description, prompt, model_provider, model, reasoning_effort, tools_json, skills_json,
-						definition_json, avatar_hash, member_id, name, type, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)
+						definition_json, avatar_hash, working_directory, member_id, name, type, created_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)
 				`, ...values, id, name, Date.now());
 				this.db.run('INSERT INTO member_states (member_id) VALUES (?)', id);
 			}
@@ -345,17 +349,6 @@ export class Members {
 	private deletionRecord(memberId: string): IDeletionRecord {
 		const json = this.db.get<{ deletion_json: string | null }>('SELECT deletion_json FROM members WHERE member_id = ?', memberId)?.deletion_json;
 		return json ? JSON.parse(json) as IDeletionRecord : { dissolved: [], left: [] };
-	}
-
-	/** 工作目录只能由用户设置，不在成员文件夹里。 */
-	setWorkingDirectory(memberId: string, workingDirectory: string | null): IMember {
-		const directory = checkWorkingDirectory(workingDirectory);
-		return this.db.transaction(() => {
-			this.requireAi(memberId);
-			this.db.run('UPDATE members SET working_directory = ? WHERE member_id = ?', directory, memberId);
-			this.events.emit({ type: 'member.changed', memberId });
-			return this.require(memberId);
-		});
 	}
 
 	/** 只改暂停标记；中止正在进行的运行由 Runs 负责。 */

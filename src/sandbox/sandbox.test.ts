@@ -16,7 +16,7 @@ test('沙箱的配置：只能写工作目录，读不到令牌、浏览器的�
 	const config = sandboxConfig(workingDirectory, directories, []);
 	assert.deepEqual(config.filesystem.allowWrite, [workingDirectory]);
 	// 浏览器的数据是目录，末尾带分隔符。
-	assert.deepEqual(config.filesystem.denyRead, ['access-token', 'runtime.json', 'secret-key', 'browsers', 'runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm']
+	assert.deepEqual(config.filesystem.denyRead, ['access-token', 'runtime.json', 'secret-key', 'browsers', 'runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak']
 		.map(name => join(data, name) + (name === 'browsers' ? sep : '')));
 	assert.equal(dataOverlap(workingDirectory, directories), undefined);
 	assert.equal(dataOverlap(join(data, 'members', '林舟'), directories), '工作目录位于运行时的数据目录中');

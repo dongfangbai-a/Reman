@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
@@ -519,6 +519,13 @@ test('新建 AI 成员时一次给出工具、审批方式和工作目录；有�
 	});
 	assert.equal((await create({ toolPolicies: { shell: '随便' } })).status, 400);
 	assert.equal((await create({ workingDirectory: '相对路径' })).status, 400);
+	if (process.platform === 'win32') {
+		for (const wrong of ['/project', '\\\\server\\share\\project', '//server/share/project', '\\\\?\\C:\\project']) {
+			const response = await create({ workingDirectory: wrong });
+			assert.equal(response.status, 400, wrong);
+			assert.match((await response.json() as { error: { message: string } }).error.message, /网络路径|当前盘符|设备前缀/, wrong);
+		}
+	}
 	assert.equal(runtime.members.findByName('沈安'), undefined);
 
 	const { member } = await (await create({ toolPolicies: { shell: 'ask' }, workingDirectory: homedir() })).json() as { member: { memberId: string; workingDirectory: string } };
@@ -526,6 +533,43 @@ test('新建 AI 成员时一次给出工具、审批方式和工作目录；有�
 	const list = runtime.tools.list(member.memberId);
 	assert.equal(list.find(tool => tool.name === 'shell')!.policy, 'ask');
 	assert.equal(list.find(tool => tool.name === 'files')!.enabled, false);
+});
+
+test('新建成员的位置、外层覆盖 definition；改 files 写回工作目录；working-directory 的失败情形', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const create = (name: string, body: object) => fetch(`${base}/v1/members`, {
+		method: 'POST', headers, body: JSON.stringify({ type: 'ai', name, ...body }),
+	});
+	const first = join(runtime.members.workspacesDirectory, 'first');
+	const second = join(runtime.members.workspacesDirectory, 'second');
+	mkdirSync(first, { recursive: true });
+	mkdirSync(second, { recursive: true });
+
+	const { member: byDefinition } = await (await create('沈安', { definition: { workingDirectory: first } })).json() as { member: { memberId: string; workingDirectory: string } };
+	assert.equal(byDefinition.workingDirectory, first);
+	assert.equal((JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')) as { workingDirectory: string }).workingDirectory, first);
+
+	const { member: outerWins } = await (await create('李安', { definition: { workingDirectory: first }, workingDirectory: second })).json() as { member: { memberId: string; workingDirectory: string } };
+	assert.equal(outerWins.workingDirectory, second);
+	assert.equal((JSON.parse(readFileSync(join(runtime.memberFolders.directory, '李安', 'member.json'), 'utf8')) as { workingDirectory: string }).workingDirectory, second);
+
+	const files = (body: object) => fetch(`${base}/v1/members/${byDefinition.memberId}/files`, { method: 'PUT', headers, body: JSON.stringify(body) });
+	assert.equal((await files({ definition: { workingDirectory: null }, prompt: '审查' })).status, 200);
+	assert.equal(runtime.members.require(byDefinition.memberId).workingDirectory, null);
+	assert.equal((JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')) as { workingDirectory: null }).workingDirectory, null);
+
+	const memberJson = join(runtime.memberFolders.directory, '沈安', 'member.json');
+	writeFileSync(memberJson, '{"foo":1}');
+	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 400);
+	rmSync(memberJson);
+	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 404);
 });
 
 test('新成员的工具默认设置：存在文件里，新建时写明；改之前还在用默认值的成员先记下当前设置，不跟着变', async t => {
@@ -812,6 +856,50 @@ test('前端新建终端：不填起始目录时用用户目录，一开始由�
 	const { terminal } = await response.json() as { terminal: { terminalId: string; cwd: string; createdBy: string | null; controller: string } };
 	runtime.terminals.close(terminal.terminalId, 'user');
 	assert.deepEqual([terminal.cwd, terminal.createdBy, terminal.controller], [homedir(), null, 'user']);
+});
+
+test('上下文预览接口：拼出现在会发给上游的内容，不建请求', async t => {
+	const runtime = testRuntime(t, { models: testModels() });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '沈安');
+	const response = await fetch(`${base}/v1/members/${ai.memberId}/context/preview`, { headers: { Authorization: 'Bearer secret' } });
+	assert.equal(response.status, 200);
+	const { preview } = await response.json() as { preview: { items: { kind: string; tokens: number }[]; tools: unknown[]; toolTokens: number[]; toolsTokens: number; totalTokens: number; memberName: string; generatedAt: number; params: { model?: string } } };
+	assert.ok(preview.items.length >= 2);
+	assert.equal(preview.toolTokens.length, preview.tools.length);
+	assert.equal(preview.toolTokens.reduce((sum, tokens) => sum + tokens, 0), preview.toolsTokens);
+	assert.equal(preview.totalTokens, preview.toolsTokens + preview.items.reduce((sum, item) => sum + item.tokens, 0));
+	assert.ok(preview.toolTokens.every(tokens => tokens > 0));
+	assert.deepEqual(preview.items.slice(0, 2).map(item => item.kind), ['developer', 'context']);
+	assert.equal(preview.memberName, '沈安');
+	assert.ok(preview.generatedAt > 0);
+	assert.equal(preview.params.model, 'fake');
+	assert.equal('provider' in preview, false);
+	assert.equal('model' in preview, false);
+	assert.equal(JSON.stringify(preview).includes('apiKey'), false);
+	assert.equal(runtime.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM model_requests')!.count, 0);
+});
+
+test('上下文预览：模型配置不可用也返回上下文，不报 500', async t => {
+	const runtime = testRuntime(t, { models: testModels() });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '康宁', { model: { provider: 'test', name: 'missing' } });
+	const response = await fetch(`${base}/v1/members/${ai.memberId}/context/preview`, { headers: { Authorization: 'Bearer secret' } });
+	assert.equal(response.status, 200);
+	const { preview } = await response.json() as { preview: { items: unknown[]; params: { model?: string; prompt_cache_key?: string } } };
+	assert.ok(preview.items.length >= 2);
+	assert.equal(preview.params.model, 'missing');
+	assert.equal(typeof preview.params.prompt_cache_key, 'string');
 });
 
 test('搜索消息和取单条消息的接口', async t => {

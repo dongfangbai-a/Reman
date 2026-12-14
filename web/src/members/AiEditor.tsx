@@ -155,8 +155,8 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 				for (const [name, tool] of Object.entries(form.tools)) {
 					if (base.tools[name]?.policy !== tool.policy) await api('PUT', `/v1/members/${member.memberId}/tools/${name}`, { policy: tool.policy });
 				}
-				if (directoryValue(form) !== directoryValue(base)) {
-					await api('PUT', `/v1/members/${member.memberId}/working-directory`, { workingDirectory: directoryValue(form) });
+				if (directoryValue(form) === null && directoryValue(base) !== null) {
+					await api('PUT', `/v1/members/${member.memberId}/working-directory`, { workingDirectory: null });
 				}
 				setBase(form);
 				setStale(false);

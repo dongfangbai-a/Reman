@@ -175,13 +175,17 @@ export class RuntimeServer {
 			if (type !== 'ai') throw invalid('成员类型只能是 human 或 ai');
 			const policies = Object.entries(stringRecord(body, 'toolPolicies')) as [string, ToolPolicy][];
 			for (const [toolName, policy] of policies) tools.checkPolicy(toolName, policy);
-			const workingDirectory = checkWorkingDirectory(nullable(body, 'workingDirectory'));
-			let member = memberFolders.create(string(body, 'name'), memberFiles(body));
+			const hasWorkingDirectory = 'workingDirectory' in body;
+			const workingDirectory = hasWorkingDirectory ? checkWorkingDirectory(nullable(body, 'workingDirectory')) : undefined;
+			const files = memberFiles(body);
+			let member = memberFolders.create(string(body, 'name'), files);
 			// 没给的工具设置和技能按现在的默认记下来，以后改默认设置不影响它。
 			this.runtime.pinToolSettings([member.memberId]);
 			this.runtime.pinSkills([member.memberId]);
 			for (const [toolName, policy] of policies) tools.setPolicy(member.memberId, toolName, policy);
-			if (workingDirectory) member = members.setWorkingDirectory(member.memberId, workingDirectory);
+			if (hasWorkingDirectory && (files.definition?.workingDirectory ?? null) !== (workingDirectory ?? null)) {
+				member = memberFolders.setWorkingDirectory(member.memberId, workingDirectory ?? null);
+			}
 			return { member: members.get(member.memberId)! };
 		});
 		this.route('GET', '/v1/members/:memberId', ({ memberId }) => ({ member: members.get(memberId!) ?? throwNotFound(`成员不存在：${memberId}`) }));
@@ -213,7 +217,7 @@ export class RuntimeServer {
 			member: members.setHumanDescription(memberId!, string(body, 'description')),
 		}));
 		this.route('PUT', '/v1/members/:memberId/working-directory', ({ memberId }, body) => ({
-			member: members.setWorkingDirectory(memberId!, nullable(body, 'workingDirectory') ?? null),
+			member: memberFolders.setWorkingDirectory(memberId!, nullable(body, 'workingDirectory') ?? null),
 		}));
 		// 换头像：请求体是图片内容。
 		this.route('PUT', '/v1/members/:memberId/avatar', ({ memberId }, _, __, raw) => ({ member: memberFolders.setAvatar(memberId!, raw) }), true);
@@ -488,6 +492,8 @@ export class RuntimeServer {
 		}));
 		this.route('POST', '/v1/members/:memberId/optimize', ({ memberId }) => (runs.optimize(memberId!), {}));
 		this.route('GET', '/v1/members/:memberId/context', ({ memberId }) => ({ context: runs.contextUsage(memberId!) }));
+		// 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。
+		this.route('GET', '/v1/members/:memberId/context/preview', async ({ memberId }) => ({ preview: await runs.contextPreview(memberId!) }));
 		// 模型用量：上游返回的真实 token，可以只看某个成员、某段时间（毫秒时间戳，含头不含尾），按模型或按成员分组。
 		this.route('GET', '/v1/usage', (_, __, url) => {
 			const memberId = url.searchParams.get('memberId') ?? undefined;
@@ -497,7 +503,7 @@ export class RuntimeServer {
 			return { usage: runs.usage({ memberId, since: queryNumber(url, 'since'), until: queryNumber(url, 'until'), groupBy }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
-			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'))),
+			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
 		}));
 		// 时间线：after 往后取，before 往前翻页。消息条目带上消息内容。已删除的成员的也能看。
 		this.route('GET', '/v1/members/:memberId/timeline', ({ memberId }, _, url) => {
@@ -515,6 +521,7 @@ export class RuntimeServer {
 			const item = timeline.get(memberId!, pathNumber(itemId!));
 			if (item?.kind !== 'user_input') throw notFound(`时间线中不存在该条用户输入：${itemId}`);
 			const attachment = item.input.attachments[pathNumber(index!)] ?? throwNotFound(`附件不存在：${index}`);
+			if (!attachment.path) throw notFound(`附件内容已丢失：${index}`);
 			return new FileReply(attachment.path, attachment.mimeType);
 		});
 		this.route('GET', '/v1/members/:memberId/conversations', ({ memberId }) => ({ conversations: messages.conversations(memberId!) }));

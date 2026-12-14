@@ -110,6 +110,26 @@ test('命令的自动判断：一行一条命令和预期结果', async t => {
 	assert.deepEqual(CASES.map(([command], index) => [command, results[index]]), CASES);
 });
 
+test('shell 写 member.json 时提醒工作目录和免审批范围；别的项目里的同名文件不提醒', async t => {
+	const data = temporaryDirectory(t);
+	const workingDirectory = join(data, 'workspaces', 'M_1');
+	mkdirSync(workingDirectory, { recursive: true });
+	const protection = new DataProtection({
+		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
+		eventRoutesDirectory: join(data, 'event-routes'), customToolsDirectory: join(data, 'custom-tools'),
+	});
+	const member = await checkCommand(parser, bash, 'echo x > ../../members/林舟/member.json', { directory: workingDirectory, workingDirectory, protection });
+	assert.ok(member.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), member.protectedReasons.join('；'));
+	// Windows 和 macOS 上文件名不区分大小写，换个大小写也要提醒；Linux 上 Member.JSON 是另一个文件，不提醒。
+	const insensitive = process.platform === 'win32' || process.platform === 'darwin';
+	const upper = await checkCommand(parser, bash, 'echo x > ../../members/林舟/Member.JSON', { directory: workingDirectory, workingDirectory, protection });
+	assert.equal(upper.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), insensitive, upper.protectedReasons.join('；'));
+	// 工作目录里别的项目的 member.json 不会改变任何成员的工作目录。
+	const other = await checkCommand(parser, bash, 'echo x > node_modules/some-package/member.json', { directory: workingDirectory, workingDirectory, protection });
+	assert.deepEqual(other.protectedReasons, []);
+	assert.deepEqual(other.reasons, []);
+});
+
 test('通配符的基路径保留同一段里的字面前缀', () => {
 	assert.equal(wildcardBase('/section[1]'), '/section');
 	assert.equal(wildcardBase('a/b[1]/c'), 'a/b');

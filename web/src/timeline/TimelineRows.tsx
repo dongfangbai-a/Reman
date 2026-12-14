@@ -5,7 +5,7 @@ import { Link } from 'react-router';
 import { api } from '../api/client.ts';
 import { conversationPath, refTarget } from '../api/keys.ts';
 import { useGroup } from '../api/queries.ts';
-import type { ContextState, IContentCounts, IMember, IRun, TimelineEntry } from '../api/types.ts';
+import type { ContextState, IContentCounts, IMember, IRun, IRunStats, TimelineEntry } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { attachmentLabel, Attachments, attachmentViews, Mentions, type IAttachmentView } from '../chat/MessageItem.tsx';
 import { errorMessage } from '../lib/errors.ts';
@@ -375,7 +375,7 @@ export function RunRow({ run, canRetry }: { run: IRun; canRetry: boolean }) {
  * 用时和结束那一行一样不算等审批的时间：waiting 时停住。打开时已经在等的，从 waitStart（最早的那个待审批）算起；
  * 打开之前等过的不知道，会算进去，结束时以那一行为准。
  */
-export function LiveRunRow({ run, waiting, waitStart }: { run: IRun; waiting: boolean; waitStart: number | undefined }) {
+export function LiveRunRow({ run, waiting, waitStart }: { run: IRunStats; waiting: boolean; waitStart: number | undefined }) {
 	const [now, setNow] = useState(Date.now);
 	useEffect(() => {
 		const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -410,7 +410,7 @@ function RunLine({ text, failed = false, shimmer = false }: { text: string; fail
 }
 
 /** 运行的统计：用时（elapsed，不算只在等审批的时间；undefined 时不写）、请求次数、token 和缓存命中率。 */
-function runStats(run: IRun, elapsed: number | undefined): string {
+function runStats(run: IRunStats, elapsed: number | undefined): string {
 	const cache = run.cachedTokens !== null && run.inputTokens > 0 ? ` · 缓存 ${(run.cachedTokens / run.inputTokens * 100).toFixed(1)}%` : '';
 	const time = elapsed === undefined ? '' : `用时 ${elapsedText(elapsed)} · `;
 	return `${time}${run.requestCount} 次请求 · 输入 ${formatTokens(run.inputTokens)}${cache} · 输出 ${formatTokens(run.outputTokens)}`;

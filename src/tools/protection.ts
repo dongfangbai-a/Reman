@@ -1,12 +1,12 @@
 import { realpath } from 'node:fs/promises';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { contains } from './paths.ts';
 
 /** 数据目录里读也要审批的：令牌和密钥；成员浏览器的数据（cookie 和网站的登录状态）；数据库（所有对话）。沙箱里读不到。 */
 const SENSITIVE: readonly { readonly name: string; readonly reason: string; readonly directory?: true }[] = [
 	...['access-token', 'runtime.json', 'secret-key'].map(name => ({ name, reason: '涉及运行时的令牌和密钥' })),
 	{ name: 'browsers', reason: '涉及成员浏览器的数据', directory: true },
-	...['runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm'].map(name => ({ name, reason: '涉及全部对话数据' })),
+	...['runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak'].map(name => ({ name, reason: '涉及全部对话数据' })),
 ];
 
 /** 数据目录里读也要审批的文件和目录，目录的末尾带分隔符（srt 给还不存在的路径建占位时，按这个建成目录）。 */
@@ -62,6 +62,19 @@ export class DataProtection {
 	/** 本机文件网址或路径是不是在受保护的数据范围里（包括敏感文件，不包括 git 的钩子和配置）。 */
 	async isProtected(path: string): Promise<boolean> {
 		return await this.dataTouch(path) !== undefined;
+	}
+
+	/**
+	 * 这个路径是不是运行时某个成员文件夹里的 member.json。别的项目里同名的文件不算：改它们不会改变任何成员的工作目录。
+	 * 文件名是否忽略大小写跟文件系统走：Windows 和 macOS 默认不区分，Linux 区分。
+	 */
+	async isMemberDefinition(path: string): Promise<boolean> {
+		if (!this.directories) return false;
+		const insensitive = process.platform === 'win32' || process.platform === 'darwin';
+		if ((insensitive ? basename(path).toLowerCase() : basename(path)) !== 'member.json') return false;
+		if (contains(this.directories.membersDirectory, path)) return true;
+		this.real ??= realDirectories(this.directories);
+		return contains((await this.real).membersDirectory, await realPath(path));
 	}
 
 	private async dataTouch(path: string): Promise<IDataTouch | undefined> {
