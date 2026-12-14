@@ -151,7 +151,8 @@ export class Optimizer {
 	noteRequestEnd(memberId: string, inputTokens: number | undefined): void {
 		const pending = this.pendingAnchors.get(memberId);
 		this.pendingAnchors.delete(memberId);
-		if (pending && inputTokens !== undefined) this.anchors.set(memberId, { ...pending, real: inputTokens });
+		// 报告 0 的不当锚点（有些网关在流式或出错路径上报 0）：它会覆盖掉上一个可用的锚点，把用量推到库里记录或全部估算。
+		if (pending && inputTokens !== undefined && inputTokens > 0) this.anchors.set(memberId, { ...pending, real: inputTokens });
 	}
 
 	/** 最近一次压缩生效的时间，没压缩过是 0。 */
@@ -198,8 +199,10 @@ export class Optimizer {
 
 	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
 		const anchor = this.anchors.get(member.memberId);
+		// 三条路都要和当前模型比。currentModel 每次调用都要重读 models.json 并解密 key，这里只取一次，三条路看到的也是同一个模型。
+		const current = this.currentModel(member);
 		// 换了模型就不拿旧模型的比值来校准：它来自另一种计数方式。
-		if (anchor && anchor.model === modelKey(this.currentModel(member)) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
+		if (anchor && anchor.model === modelKey(current) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
 			const ratio = anchor.real / anchor.estimate;
 			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
 				const fixed = this.fixedTokens(member, prefix);
@@ -211,24 +214,31 @@ export class Optimizer {
 				return { tokens: Math.max(0, Math.round(Math.max(ratio * now, fixed + other))), basis: 'anchor' };
 			}
 		}
-		// 没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
+		// 没有可用的锚点（运行时刚启动、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
+		// 只认当前模型做的请求：换了模型就不拿旧模型报的数字当基数（它来自另一种计数方式，偏低会漏掉该压缩的时机），
+		// 和锚点、压缩记录折算两条路的挡板一致。报告 0 的也不要：有些网关在流式或出错路径上报 0，基数就成了 0。
 		// 压缩之后那次请求的用量不能再当已知长度，整体估算。
 		// 最近的请求按运行、再按请求倒序找：一个成员同时只有一次运行，顺序和按请求 ID 排一样，沿着索引碰到第一条就停；
 		// 直接按请求 ID 排要先取出这个成员的全部请求再排序，请求越多越慢。下面找最后一次完成的回复请求也一样。
-		const last = this.db.get<{ input_tokens: number; seen_through_item_id: number; ended_at: number }>(`
+		// 切回老模型后的第一个窗口里，这条查询要往前扫过中间那些别的模型的请求，有一次当前模型的请求后恢复。
+		// input_tokens > 0 挡不住被手改成文本的行（SQLite 里 'abc' > 0 为真），要在 WHERE 里按存储类型筛掉：
+		// 只在取出来之后判断的话，最新的一条是文本时就会停在那里，更旧的有效记录被遮住。integer 和 real 都要（库里的数字是 real）。
+		const last = current ? this.db.get<{ input_tokens: number; seen_through_item_id: number; ended_at: number }>(`
 			SELECT request.input_tokens, request.seen_through_item_id, request.ended_at FROM model_requests request
 			JOIN runs run ON run.run_id = request.run_id
-			WHERE run.member_id = ? AND request.kind = 'response' AND request.status = 'completed' AND request.input_tokens IS NOT NULL
+			WHERE run.member_id = ? AND request.kind = 'response' AND request.status = 'completed' AND request.input_tokens > 0
+				AND typeof(request.input_tokens) IN ('integer', 'real')
+				AND request.provider = ? AND request.model = ?
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
-		`, member.memberId);
-		if (last && last.ended_at > this.optimizedAt(member.memberId)) {
+		`, member.memberId, current.provider, current.model) : undefined;
+		if (last && Number.isFinite(last.input_tokens) && last.ended_at > this.optimizedAt(member.memberId)) {
 			return { tokens: last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id))), basis: 'record' };
 		}
 		// 压缩之后、还没有新的请求（运行时刚启动，内存里没有锚点，库里的回复请求又都结束在压缩之前）：
 		// 压缩请求自己报告过实际输入，压缩前后的估算也都记在压缩记录里，按它们的比值折算现在的估算。
 		// 不这样做的话会回到全部估算：实测一个成员重启后显示 1.5M，模型报告的实际约 41 万，偏高 3.7 倍，
 		// 每轮运行结束都误判成「到了七成」，陷入反复压缩。
-		const scaled = this.scaledAfterCompaction(member, units, prefix);
+		const scaled = this.scaledAfterCompaction(member, units, prefix, current);
 		if (scaled !== null) return { tokens: scaled, basis: 'scaled' };
 		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
 	}
@@ -239,7 +249,7 @@ export class Optimizer {
 	 * 比值超出 CALIBRATION_MIN..CALIBRATION_MAX 说明对不上，不折算。
 	 * 压缩是别的模型做的也不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍（锚点那条路同样挡着）。
 	 */
-	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[]): number | null {
+	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[], current: IModelRef | undefined): number | null {
 		// json_extract 遇到非法 JSON 会直接报错（不是返回 NULL），所以先过 json_valid：一条坏 payload 不能让整个成员的用量查询都抛。
 		const row = this.db.get<{ payload: string }>(`
 			SELECT payload_json AS payload FROM timeline_items
@@ -267,8 +277,8 @@ export class Optimizer {
 		const made = Number.isInteger(firstRequestId)
 			? this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequestId as number)
 			: undefined;
-		const current = modelKey(this.currentModel(member));
-		if (!current || !made || `${made.provider}/${made.model}` !== current) return null;
+		const key = modelKey(current);
+		if (!key || !made || `${made.provider}/${made.model}` !== key) return null;
 		// 分母要和压缩请求报告的实际输入是同一份输入：不分段时是整份上下文的估算（before），
 		// 分段时请求只带了最早一段，用记录里存的那一份（partialTokens）。
 		// 旧的分段记录没有这一项，只能拿 before 当分母：分子分母不是同一份输入，会低估一次，下次压缩或回复请求后恢复。

@@ -388,7 +388,8 @@ test('上下文预览的合计带校准值：和上下文用量的口径一致�
 	const freshHost = addAi(fresh, '沈安', { directMessage: 'all' });
 	fresh.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 1, 2)`, freshHost.memberId);
 	const freshRun = fresh.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
-	fresh.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', 'p', 'm', 0, 'completed', 5000, 1, 2)`, freshRun);
+	// provider 和 model 写当前这个成员用的（testModels 是 test/fake）：换过模型、报告 0 的记录不能当基数。
+	fresh.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', 'test', 'fake', 0, 'completed', 5000, 1, 2)`, freshRun);
 	fresh.timeline.appendUserInput(freshHost.memberId, { text: '重启后新来的一条' });
 	const restarted = await fresh.runs.contextPreview(freshHost.memberId);
 	assert.equal(restarted.calibrationBasis, 'record');
@@ -2063,6 +2064,78 @@ test('模型报告的数字和估算对不上时不校准；换了模型也不�
 	const otherWhole = otherOptimizer.estimate(otherMember, otherContext.prefix(otherMember));
 	assert.ok(Math.abs(other.runs.contextUsage(otherHost.memberId).usedTokens - otherWhole) <= 2, `不校准时是整体估算：${other.runs.contextUsage(otherHost.memberId).usedTokens}，估算 ${otherWhole}`);
 	await other.close();
+	await runtime.close();
+});
+
+test('按库里的记录算：只认当前模型做的请求，报告 0 的不当基数', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 1_000_000 }, { model: 'other', contextWindow: 1_000_000 }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { directMessage: 'all' });
+	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
+	const member = () => runtime.members.require(host.memberId);
+	const whole = () => optimizer.estimate(member(), context.prefix(member()));
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
+	await runtime.runs.idle();
+	runtime.runs.pause(host.memberId);
+
+	/** 把库里的回复请求改成指定的 provider、model 和报告的输入，再丢掉内存锚点（模拟重启）。 */
+	const rewrite = (provider: string, name: string, inputTokens: number | string) => {
+		runtime.db.run(`UPDATE model_requests SET provider = ?, model = ?, input_tokens = ? WHERE kind = 'response'`, provider, name, inputTokens);
+		optimizer['anchors'].delete(host.memberId);
+		runtime.db.run('UPDATE member_states SET optimized_at = 0 WHERE member_id = ?', host.memberId);
+	};
+	/** 再加一条更新的请求（别的模型做的），看挡板是不是只看「最近一条」而是「最近一条当前模型的」。 */
+	const addNewer = (provider: string, name: string, inputTokens: number | string) => {
+		runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'completed', 3, 4)`, host.memberId);
+		const runId = runtime.db.get<{ id: number }>('SELECT MAX(run_id) AS id FROM runs')!.id;
+		runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, started_at, ended_at) VALUES (?, 'response', ?, ?, 0, 'completed', ?, 3, 4)`, runId, provider, name, inputTokens);
+	};
+	const clearNewer = () => runtime.db.run(`DELETE FROM model_requests WHERE started_at = 3`);
+	const basis = async () => (await runtime.runs.contextPreview(host.memberId)).calibrationBasis;
+	const used = () => runtime.runs.contextUsage(host.memberId).usedTokens;
+
+	// 当前模型做的、报告了输入：按记录算。这条请求之后没有新增单元（空回复记为 unreturned），所以正好是它报告的数字。
+	rewrite('test', 'fake', 5000);
+	const seen = runtime.db.get<{ seen: number }>("SELECT seen_through_item_id AS seen FROM model_requests WHERE kind = 'response' ORDER BY request_id DESC LIMIT 1")!.seen;
+	assert.equal(context.unitInfos(host.memberId).filter(unit => unit.itemIds.some(itemId => itemId > seen)).length, 0, '这次请求之后不该有新增的单元');
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+
+	// 别的模型做的：基数来自另一种计数方式，不能拿来当已知长度（偏低会漏掉该压缩的时机），回到全部估算。
+	rewrite('test', 'other', 5000);
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// 供应商不同、模型名相同：同样不是当前模型做的。
+	rewrite('other-provider', 'fake', 5000);
+	assert.equal(await basis(), 'estimate');
+
+	// 当前模型的旧请求 + 更新的别的模型请求：挡板不是只看「最近一条」，跳过新的、用旧的那条当前模型的记录。
+	rewrite('test', 'fake', 5000);
+	addNewer('test', 'other', 7000);
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+	clearNewer();
+
+	// 换回当前模型，但那次请求报告的是 0（有些网关在流式或出错路径上报 0）：基数成了 0，用量只剩新增的估算。
+	rewrite('test', 'fake', 0);
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// input_tokens 被手改成文本：SQLite 里 'abc' > 0 为真，WHERE 里要按存储类型筛掉，读出来再确认是数字。
+	rewrite('test', 'fake', 'abc');
+	assert.equal(await basis(), 'estimate');
+	assert.equal(used(), whole());
+
+	// 最新的那行是文本、更旧的一行是数字：筛选要在 WHERE 里做，否则最新那条坏行会遮住更旧的有效记录。
+	// 先把原来那条改成数字（旧行），再插一条更新的文本行。
+	rewrite('test', 'fake', 5000);
+	addNewer('test', 'fake', 'abc');
+	assert.equal(await basis(), 'record');
+	assert.equal(used(), 5000);
+	clearNewer();
 	await runtime.close();
 });
 
