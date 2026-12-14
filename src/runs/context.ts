@@ -273,6 +273,9 @@ export class ContextBuilder {
 		const present = new Set(requested.map(row => row.item_id));
 		for (const itemId of cache.usable.keys()) if (!present.has(itemId)) cache.usable.delete(itemId);
 
+		// 摘要和说明按它们代替的最早那条内容排：锚点对应的位置一次查完，不一条一条查。
+		const places = this.timeline.placeOfNumbers(memberId, rows.filter(row => row.kind === 'summary' || row.kind === 'omission').map(row => anchorNumber(row.payload_json, row.content_number)));
+
 		const placed: IPlacedUnit[] = [];
 		const requests = new Map<number, { itemIds: number[]; place: IContextPlace; firstNumber: number }>();
 		for (const row of rows) {
@@ -284,7 +287,8 @@ export class ContextBuilder {
 				const anchor = anchorNumber(row.payload_json, row.content_number);
 				placed.push({
 					kind: row.kind, number: anchor, requestId: null, itemIds: [row.item_id],
-					place: this.timeline.placeOfNumber(memberId, anchor), at: anchor, before: true, foreign: false, runId: 0,
+					// placeOfNumbers 给每个查过的编号都放了位置（查不到时是「排在最后」），这里一定有。
+					place: places.get(anchor)!, at: anchor, before: true, foreign: false, runId: 0,
 				});
 			} else {
 				placed.push({

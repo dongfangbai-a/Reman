@@ -2,11 +2,13 @@
  * 估算输入 token：普通内容按 JSON 的 UTF-8 字节数 / 4；
  * 有加密内容的思考按加密内容字节数 / 8；图片按 32×32 的小块数，读不出尺寸时按固定值。
  * 只用来估算「上次请求之后新增的内容」和压缩后的整体长度，已知的部分用模型返回的实际用量。
+ *
+ * 二进制内容不按解码后的字节算：上下文里的图片一律是 resource: 引用，图片内容到发请求前才换成 data: 地址，
+ * 而这里估算的是换之前的那一份（见 ContextBuilder.readUnits）；attachments 表里带着类型和大小，
+ * 真要按二进制估就从那里取，不用在序列化后的文本里找 base64 的特征。
  */
 const IMAGE_PATCH_SIZE = 32;
 const IMAGE_UNKNOWN_TOKENS = 1944;
-/** data: 地址里 base64 部分至少这么长才按解码后的字节算：短的按原样算，差不了几个 token。 */
-const BASE64_MIN_LENGTH = 256;
 
 export function estimateTokens(items: readonly object[]): number {
 	return items.reduce((sum, item) => sum + estimateItemTokens(item), 0);
@@ -67,28 +69,12 @@ export function estimateItemTokens(item: object): number {
 	if (record['type'] === 'reasoning') return estimateReasoningTokens(record);
 	const urls = imageUrls(item);
 	const serialized = JSON.stringify(item);
-	// data: 地址里的 base64 按解码后的字节算：上游收的是二进制，不是编码后的文字。
-	// 每 4 个 base64 字符解出 3 个字节；算出来的差在累加里补上（解码后的字节数 − 原来的字符数）。
-	// 图片不这样算：它下面按尺寸估，两种算法不能叠在一张图片上。没有 data: 地址的项不跑正则。
-	const extra = serialized.includes(';base64,') ? base64Strings(serialized, urls).reduce((sum, encoded) => sum + Math.floor(encoded.length * 3 / 4) - encoded.length, 0) : 0;
-	let tokens = Math.floor(Buffer.byteLength(serialized, 'utf8') / 4) + Math.floor(extra / 4);
+	let tokens = Math.floor(Buffer.byteLength(serialized, 'utf8') / 4);
 	for (const url of urls) {
 		// 图片在 JSON 里是一长串 base64，换成按尺寸估算的值。
 		tokens += imageTokens(url) - Math.floor(Buffer.byteLength(url, 'utf8') / 4);
 	}
 	return Math.max(0, tokens);
-}
-
-/**
- * 一段序列化后的 JSON 里 data: 地址的 base64 部分（逗号之后的），图片的地址除外。
- * 只认写明了 `;base64,` 的地址：裸的 base64 串和普通文本在字符上分不开（'S'.repeat(1000) 也全是 base64 字符），
- * 认错了会让长文本的估算低四分之一，压缩的判断跟着变，所以不猜。
- */
-function base64Strings(serialized: string, images: readonly string[]): string[] {
-	// 图片的地址先从文本里拿掉：它另按尺寸估，不在这里算。
-	let text = serialized;
-	for (const url of images) text = text.split(JSON.stringify(url)).join('""');
-	return [...text.matchAll(/data:[^,"]{0,256};base64,([A-Za-z0-9+/=]+)/g)].map(match => match[1]!).filter(value => value.length >= BASE64_MIN_LENGTH);
 }
 
 function estimateReasoningTokens(item: Record<string, unknown>): number {

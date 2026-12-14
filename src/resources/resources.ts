@@ -16,8 +16,11 @@ const RESOURCE_URL_PREFIX = 'resource:';
 
 /** 模型不能看图时，上下文里的图片换成这句说明。预览也用这一句，两边不能各写一种说法。 */
 const IMAGE_OMITTED = '[图片：当前模型不能看图，已省略]';
-/** 资源文件没了时的说明。 */
-const IMAGE_MISSING = '[图片：文件已不存在]';
+/**
+ * 资源读不出图片时的说明。dataUrl 返回 undefined 有三种来源：路径不合法、读文件失败、认不出图片格式，
+ * 「文件已不存在」只覆盖了第二种，文件在但格式不认识时模型会被误导。
+ */
+const IMAGE_MISSING = '[图片：文件读不了或不是支持的图片格式]';
 
 /**
  * 资源文件名的长度。比 ID 长：ID 生成时能查重、撞了就重新抽，资源的名字由内容定，撞了只能加长。
@@ -130,10 +133,13 @@ export class Resources {
 	}
 
 	/**
-	 * 预览用：和 materialize 同一套判定，但不读图片内容、不产生 base64，只写成占位。
+	 * 预览用：和 materialize 同一套判定，但不读全文件、不产生 base64，只写成占位。
 	 * 只有资源引用按模型能不能看图处理（materialize 也一样）：别的 input_image 真实请求原样发出去，这里也原样留着，
 	 * 只把图片内容本身抹成占位。预览要回答的是「哪些图会发出去、多大」，不需要把图片读出来再抹掉：
 	 * 图多时省下的是整个文件的读取和 base64 编码。vision 未知（模型配置不可用）时写成资源 ID，不替成员猜。
+	 *
+	 * 认格式要读文件：工具结果的图片是「<内容哈希>.<扩展名>」，类型就在名字里；但附件是「attachments/<内容哈希>/<原文件名>」，
+	 * 文件名是用户给的、不能用来认格式（photo.txt 里装 PNG 是合法的）。所以每个资源开一次、读开头 16 字节、再 stat 一次大小。
 	 */
 	describe(input: readonly object[], vision?: boolean): object[] {
 		const visit = (value: unknown): unknown => {

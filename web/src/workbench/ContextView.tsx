@@ -225,6 +225,16 @@ function textOf(record: Record<string, unknown>): string {
 	return oneLine(rawTextOf(record));
 }
 
+/**
+ * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[图片 image/png，12.3 KB]」
+ * 这样一段文字，直接用；外链（以及理论上才有的 data: 地址）只写「[图片]」，不把 base64 带到页面上。
+ * 占位的格式由 resources.test.ts 钉住：以「[图片」开头。
+ */
+function imageText(part: Record<string, unknown>): string {
+	const url = part['image_url'];
+	return typeof url === 'string' && url.startsWith('[图片') ? url : '[图片]';
+}
+
 function rawTextOf(record: Record<string, unknown>, max = 1200): string {
 	const content = record['content'] ?? record['summary'];
 	if (typeof content === 'string') return content.slice(0, max);
@@ -235,7 +245,7 @@ function rawTextOf(record: Record<string, unknown>, max = 1200): string {
 	for (const part of content) {
 		const text = typeof part === 'string' ? part : part && typeof part === 'object' && typeof (part as Record<string, unknown>)['text'] === 'string'
 			? String((part as Record<string, unknown>)['text'])
-			: part && typeof part === 'object' && (part as Record<string, unknown>)['type'] === 'input_image' ? '[图片]' : '';
+			: part && typeof part === 'object' && (part as Record<string, unknown>)['type'] === 'input_image' ? imageText(part as Record<string, unknown>) : '';
 		if (!text) continue;
 		const room = max - used;
 		if (room <= 0) break;

@@ -615,10 +615,21 @@ export class Timeline {
 		return new Map(rows.map(row => [row.item_id, row.usable === 1]));
 	}
 
-	/** 某个编号的条目在上下文里的位置：摘要和说明按它们代替的最早那条内容排，那条找不到时排在最后。 */
-	placeOfNumber(memberId: string, contentNumber: number): IContextPlace {
-		const anchor = this.db.get<IPlaceRow>('SELECT request_id, seen_request_id FROM timeline_items WHERE member_id = ? AND content_number = ?', memberId, contentNumber);
-		return anchor ? placeOf(anchor) : { requestId: null, reply: false };
+	/**
+	 * 这几个编号的条目在上下文里的位置，按编号给出：摘要和说明按它们代替的最早那条内容排，那条找不到时排在最后。
+	 * 一次查完：拼上下文时摘要和说明各有几条，逐条查会多出同样多条查询。
+	 */
+	placeOfNumbers(memberId: string, contentNumbers: readonly number[]): Map<number, IContextPlace> {
+		const places = new Map<number, IContextPlace>();
+		if (contentNumbers.length === 0) return places;
+		const unique = [...new Set(contentNumbers)];
+		const rows = this.db.all<IPlaceRow & { content_number: number }>(`
+			SELECT content_number, request_id, seen_request_id FROM timeline_items
+			WHERE member_id = ? AND content_number IN (SELECT value FROM json_each(?))
+		`, memberId, JSON.stringify(unique));
+		for (const row of rows) places.set(row.content_number, placeOf(row));
+		for (const number of unique) if (!places.has(number)) places.set(number, { requestId: null, reply: false });
+		return places;
 	}
 
 	/**

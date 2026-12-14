@@ -17,23 +17,14 @@ test('普通内容的估算不变：按序列化后的字节数 / 4', () => {
 	assert.equal(estimateItemTokens(short), plain(short));
 });
 
-test('data: 地址里的 base64 按解码后的字节算：3000 字节算 750 token，不是 1000', () => {
-	// 前缀和逗号之前的部分原样算，逗号之后按解码后的字节算。
-	const dataUrl = { type: 'input_file', file_data: `data:application/pdf;base64,${BINARY}` };
-	assert.equal(plain(dataUrl), 1016);
-	assert.equal(estimateItemTokens(dataUrl), 766);
-	// 一段里两个地址各算各的，不会只算一个或算两遍。
-	const both = { type: 'function_call_output', call_id: 'c1', output: [`data:application/pdf;base64,${BINARY}`, `data:text/plain;base64,${BINARY}`] };
-	assert.equal(estimateItemTokens(both), plain(both) - 2 * 250);
-	// 短的地址按原样算。
-	const short = { type: 'input_file', file_data: 'data:text/plain;base64,aGVsbG8=' };
-	assert.equal(estimateItemTokens(short), plain(short));
-});
-
-test('裸的 base64 串和重复的文本不按二进制算：字符上分不开，认错了长文本的估算会低四分之一', () => {
+test('不按 base64 特征改估算：裸串、data: 地址和重复的文本都按序列化后的字节算', () => {
+	// 上下文里的图片是 resource: 引用，内容到发请求前才换成 data: 地址；这里估的是换之前的那一份。
+	// 真要按二进制估，从 attachments 表的类型和大小取，不在序列化后的文本里找特征。
 	const raw = { type: 'function_call_output', call_id: 'c1', output: BINARY };
 	assert.equal(estimateItemTokens(raw), plain(raw));
-	// 'S'.repeat(160_000) 全是 base64 字符：压缩用例里的长摘要就是这种。
+	const dataUrl = { type: 'input_file', file_data: `data:application/pdf;base64,${BINARY}` };
+	assert.equal(estimateItemTokens(dataUrl), plain(dataUrl));
+	// 'S'.repeat(160_000) 全是 base64 字符：压缩用例里的长摘要就是这种，认错了估算会低四分之一。
 	const repeated = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'S'.repeat(160_000) }] };
 	assert.equal(estimateItemTokens(repeated), plain(repeated));
 });
