@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import clsx from 'clsx';
 import { ChevronRight, Download, RotateCw, ScrollText } from 'lucide-react';
-import { downloadBlob } from '../chat/downloads.ts';
+import { downloadBlob, markDownloaded, useDownloaded } from '../chat/downloads.ts';
 import { useContextPreview } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import type { ContextInputKind, IContextPreview, IContextPreviewItem } from '../api/types.ts';
@@ -21,8 +21,9 @@ export function ContextView({ memberId }: { memberId: string }) {
 	const data = preview.data;
 	const memberName = data?.memberName || member?.name;
 	const model = data && typeof data.params.model === 'string' ? data.params.model : '';
-	const [downloadedAt, setDownloadedAt] = useState<number>();
-	const downloaded = data !== undefined && downloadedAt === data.generatedAt;
+	// 点过下载的快照记在 sessionStorage 里（和附件同一个地方）：切走标签再回来还记得，重新拼过的快照按新的一份算。
+	const downloadKey = data ? `context:${memberId}:${data.generatedAt}` : undefined;
+	const downloaded = useDownloaded(downloadKey);
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-pane px-3 py-1.5 text-xs">
@@ -46,9 +47,9 @@ export function ContextView({ memberId }: { memberId: string }) {
 						label={downloaded ? '已开始下载（不代表保存成功），再次下载上下文' : '下载上下文'}
 						className={clsx('size-6', downloaded && 'text-fg-3')}
 						onClick={() => {
-							if (!data) return;
+							if (!data || !downloadKey) return;
 							downloadContext(data);
-							setDownloadedAt(data.generatedAt);
+							markDownloaded(downloadKey);
 						}}
 						disabled={!data}
 					>
