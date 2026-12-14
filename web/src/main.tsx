@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';
 import { App } from './App.tsx';
 import { DesktopTitleBar } from './desktop/DesktopTitleBar.tsx';
+import { guardDesktopFileDrop } from './desktop/fileDrop.ts';
+import { isDesktop } from './desktop/platform.ts';
 import './index.css';
 import { trackDevicePixel } from './lib/devicePixel.ts';
 import { ErrorBoundary } from './ui/ErrorBoundary.tsx';
@@ -16,6 +18,8 @@ const queryClient = new QueryClient({
 });
 
 trackDevicePixel();
+// 桌面壳里文件落在输入框以外不该把文件打开、链接拖进来不该让窗口跳走；浏览器里拖到别处本来就什么都不发生，不用管。
+if (isDesktop()) guardDesktopFileDrop();
 
 createRoot(document.getElementById('root')!).render(
 	<StrictMode>
