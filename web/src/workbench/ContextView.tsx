@@ -25,7 +25,8 @@ export function ContextView({ memberId }: { memberId: string }) {
 	const downloadKey = data ? `context:${memberId}:${data.generatedAt}` : undefined;
 	const downloaded = useDownloaded(downloadKey);
 	return (
-		<div className="flex h-full min-h-0 flex-col">
+		// @container：下面的头部按这个容器的宽度决定显示多少（工作台可以拖窄）。
+		<div className="@container flex h-full min-h-0 flex-col">
 			<div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-pane px-3 py-1.5 text-xs">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5 text-fg-2">
 					<ScrollText size={14} className="shrink-0 text-fg-3" />
@@ -33,11 +34,15 @@ export function ContextView({ memberId }: { memberId: string }) {
 					<span className="min-w-0 truncate">{memberName ? `· ${memberName}` : ''}</span>
 					{data && (
 						<>
-							<span className="min-w-0 truncate" title={calibrationNote(data)}>
-								· {model ? `${model} · ` : ''}约 {formatTokens(data.calibratedTokens)} token
+							{/* 工作台最窄 360px（layout/panes.ts 的 WIDE_WIDTH.min）。这一行放不下时先保住合计和标注：
+							    模型名挪到末尾、够宽才显示，时间最宽才显示，都收在 title 里。
+							    阈值按实测定：模型名约 160px，360px 时留给这一行只有 170px；时间一出来多 77px，640 以下会挤掉标注。 */}
+							<span className="min-w-0 truncate" title={`${model ? `${model}；` : ''}${calibrationNote(data)}；获取于 ${fullTime(data.generatedAt)}`}>
+								· 约 {formatTokens(data.calibratedTokens)} token
 								<span className="text-fg-3">（{CALIBRATION_LABELS[data.calibrationBasis]}）</span>
+								{model && <span className="hidden text-fg-3 @min-[36rem]:inline"> · {model}</span>}
 							</span>
-							<span className="shrink-0 text-fg-3" title={fullTime(data.generatedAt)}>· 获取于 {shortTime(data.generatedAt)}</span>
+							<span className="hidden shrink-0 text-fg-3 @min-[40rem]:inline" title={fullTime(data.generatedAt)}>· 获取于 {shortTime(data.generatedAt)}</span>
 						</>
 					)}
 				</div>
@@ -267,7 +272,7 @@ function PreviewRow({ label, meta, trailing, line, value }: { label: string; met
 	const [open, setOpen] = useState(false);
 	return (
 		<details className="group overflow-hidden rounded-md border border-line bg-raised [content-visibility:auto] [contain-intrinsic-size:auto_3rem]" onToggle={event => setOpen(event.currentTarget.open)}>
-			<summary className="flex cursor-pointer list-none items-stretch gap-2 pr-2.5 text-[13px] hover:bg-hover">
+			<summary className="flex cursor-pointer list-none items-stretch gap-2 pr-2.5 text-[13px] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent">
 				<span aria-hidden className={`w-0.5 shrink-0 ${line}`} />
 				<span className="flex min-w-0 flex-1 items-center gap-2 py-2 pl-3">
 					<ChevronRight size={14} className="shrink-0 text-fg-3 transition-transform group-open:rotate-90" />
@@ -306,7 +311,7 @@ function fileTime(at: number): string {
 
 function Summary({ label, detail }: { label: string; detail: string }) {
 	return (
-		<summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[13px] hover:bg-hover">
+		<summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[13px] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent">
 			<ChevronRight size={14} className="shrink-0 text-fg-3 transition-transform group-open:rotate-90" />
 			<span className="font-medium">{label}</span>
 			<span className="text-xs text-fg-3">{detail}</span>

@@ -1174,7 +1174,7 @@ test('write_file 和 edit_file：覆盖已有文件要明说；几处按顺序�
 test('edit_file：两次调用同时改同一个文件的不同处，两处修改都在', async t => {
 	const workspace = temporaryDirectory(t);
 	writeFileSync(join(workspace, 'a.txt'), 'one\ntwo\nthree\n');
-	const edit = createFileTools(new DataProtection()).tools.find(tool => tool.name === 'edit_file')!;
+	const edit = createFileTools(new DataProtection(), { findByName: () => undefined }).tools.find(tool => tool.name === 'edit_file')!;
 	const context = { memberId: 'M_TEST', workingDirectory: workspace } as IToolContext;
 	const results = await Promise.all([
 		edit.execute(context, { path: 'a.txt', edits: [{ old_text: 'one', new_text: 'ONE' }] }),
@@ -1189,7 +1189,7 @@ test('write_file 和 edit_file：保留 BOM；换行混用时只动改到的行'
 	const workspace = temporaryDirectory(t);
 	writeFileSync(join(workspace, 'a.txt'), BOM + 'one\ntwo\r\nthree\n');
 	writeFileSync(join(workspace, 'b.txt'), BOM + 'old\r\n');
-	const [write, edit] = createFileTools(new DataProtection()).tools;
+	const [write, edit] = createFileTools(new DataProtection(), { findByName: () => undefined }).tools;
 	const context = { memberId: 'M_TEST', workingDirectory: workspace } as IToolContext;
 	await edit!.execute(context, { path: 'a.txt', edits: [{ old_text: 'one', new_text: 'ONE' }] });
 	assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), BOM + 'ONE\ntwo\r\nthree\n');

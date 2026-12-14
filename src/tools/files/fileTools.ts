@@ -4,6 +4,7 @@ import { parseDefinition } from '../../members/definition.ts';
 import { invalid } from '../../common/errors.ts';
 import { promptText } from '../../prompts/index.ts';
 import { contains, isInside, resolveToolPath } from '../paths.ts';
+import type { IMember } from '../../members/members.ts';
 import type { DataProtection } from '../protection.ts';
 import type { IBuiltinToolGroup, ITool, IToolContext } from '../tools.ts';
 import { formatWarning } from './formatCheck.ts';
@@ -24,7 +25,12 @@ interface IEdit {
  * 写文件和改文件：内容和原文都原样放在参数里，不用 diff 的前缀格式。每次调用一个文件，读当前内容、改、写回，同步执行，中间不让出：
  * 运行时只有一个进程，不同成员对同一个文件的修改一个接一个，后到的在前一次改完的内容上找原文。
  */
-export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
+/** 审批理由里要写成员现在实际生效的工作目录：按文件夹名（成员名）查。 */
+export interface IMemberLookup {
+	findByName(name: string): IMember | undefined;
+}
+
+export function createFileTools(protection: DataProtection, members: IMemberLookup): IBuiltinToolGroup {
 	const shared = {
 		group: FILES_GROUP,
 		defaultPolicy: 'auto',
@@ -41,7 +47,7 @@ export function createFileTools(protection: DataProtection): IBuiltinToolGroup {
 			if (await protection.isMemberDefinition(path)) {
 				const content = nextContent(path, args);
 				if (content !== undefined) {
-					const workingDirectory = workingDirectoryReason(path, content);
+					const workingDirectory = workingDirectoryReason(path, content, members.findByName(basename(dirname(path))));
 					if (workingDirectory) reasons.push(workingDirectory);
 				}
 			}
@@ -148,25 +154,21 @@ function nextContent(path: string, args: Record<string, unknown>): string | unde
 	}
 }
 
-/** member.json 里显式改了工作目录时，在审批理由里写出旧值和新值和权限后果；要写入运行时再拒绝的坏配置不在这里报。 */
-function workingDirectoryReason(path: string, content: string): string | undefined {
+/**
+ * member.json 里显式改了工作目录时，在审批理由里写出旧值和新值和权限后果；要写入运行时再拒绝的坏配置不在这里报。
+ * 旧值取成员现在实际生效的那个（member.workingDirectory），不取文件里的：成员文件省略这一项时保持库里的现有值，
+ * 所以「文件里没写、库里是 A」很常见，写 B 时理由要说清是从 A 改过来的；两者相同就不推理由（那是一次空操作）。
+ */
+function workingDirectoryReason(path: string, content: string, member: IMember | undefined): string | undefined {
 	const next = parseDefinition(content.replace(/^\uFEFF/, ''));
 	if (next.issues || next.definition?.workingDirectory === undefined) return undefined;
 	const value = next.definition.workingDirectory;
-	let previous: string | null | undefined;
-	try {
-		const old = parseDefinition(readText(path).replace(/^\uFEFF/, ''));
-		if (!old.issues) previous = old.definition?.workingDirectory;
-	} catch {
-		previous = undefined;
-	}
+	const previous = member?.workingDirectory ?? null;
 	if (previous === value) return undefined;
 	const folder = basename(dirname(path));
-	const label = (directory: string | null | undefined) => directory === null || directory === undefined ? '默认目录' : directory;
+	const label = (directory: string | null) => directory === null ? '默认目录' : directory;
 	const consequence = '批准后该目录下的普通文件写入不再逐次审批；若覆盖运行时数据，沙箱会失效';
-	return previous === undefined
-		? `把成员文件夹「${folder}」的工作目录设为「${label(value)}」；${consequence}`
-		: `把成员文件夹「${folder}」的工作目录从「${label(previous)}」改为「${label(value)}」；${consequence}`;
+	return `把成员文件夹「${folder}」的工作目录从「${label(previous)}」改为「${label(value)}」；${consequence}`;
 }
 
 function parseEdits(value: unknown): IEdit[] {

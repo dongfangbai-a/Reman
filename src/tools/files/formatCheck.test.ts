@@ -16,7 +16,7 @@ const BACKSLASH = String.fromCharCode(92);
 /** 在临时工作目录里拿 write_file 和 edit_file。 */
 function setup(t: Parameters<typeof temporaryDirectory>[0]) {
 	const workspace = temporaryDirectory(t);
-	const [write, edit] = createFileTools(new DataProtection()).tools;
+	const [write, edit] = createFileTools(new DataProtection(), { findByName: () => undefined }).tools;
 	const context = { memberId: 'M_TEST', workingDirectory: workspace } as IToolContext;
 	return { workspace, write: write!, edit: edit!, context };
 }

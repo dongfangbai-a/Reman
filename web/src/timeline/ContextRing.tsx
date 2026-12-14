@@ -91,7 +91,7 @@ export function ContextRing({ memberId, usage }: { memberId: string; usage: ICon
 								title="在工作台查看发给上游的上下文"
 								aria-label="在工作台查看发给上游的上下文"
 								onClick={() => { setOpen(false); openContext(memberId); }}
-								className="inline-flex size-5 items-center justify-center rounded text-fg-3 outline-none hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+								className="inline-flex size-6 items-center justify-center rounded text-fg-3 outline-none hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
 							>
 								<ScrollText size={13} />
 							</button>

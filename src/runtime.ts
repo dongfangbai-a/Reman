@@ -304,7 +304,7 @@ export class Runtime {
 			createUpdatePlanTool(this.plans),
 			createReadSkillTool(this.members, this.skills),
 			createShellTool(this.shells, commandParser, protection, this.sandbox),
-			createFileTools(protection),
+			createFileTools(protection, this.members),
 			createBrowserTool(this.browsers, resources, protection),
 			createViewImageTool(resources),
 			createSearchHistoryTool(this.messages, this.timeline, describer),
