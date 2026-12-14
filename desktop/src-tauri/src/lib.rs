@@ -443,13 +443,13 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 			match event {
 				DownloadEvent::Requested { url, destination } => {
 					let name = destination.file_name().and_then(|value| value.to_str()).unwrap_or("下载").to_string();
-					download_names.remember(&url.to_string(), &name);
+					download_names.remember(url.as_ref(), &name);
 					let _ = webview.emit("desktop-download", DesktopDownloadStatus {
 						state: "downloading".to_string(), name, path: None,
 					});
 				}
 				DownloadEvent::Finished { url, path, success } => {
-					let name = download_names.take(&url.to_string())
+					let name = download_names.take(url.as_ref())
 						.or_else(|| path.as_ref().and_then(|value| value.file_name()).and_then(|value| value.to_str()).map(|value| value.to_string()))
 						.unwrap_or_else(|| "下载".to_string());
 					let _ = webview.emit("desktop-download", DesktopDownloadStatus {

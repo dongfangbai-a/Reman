@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
-import { Check, Download, FileText, X } from 'lucide-react';
+import { Download, FileText, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { IAttachment, IMessage, IMember } from '../api/types.ts';
 import { clockTime, formatSize, fullTime, shortTime } from '../lib/format.ts';
@@ -177,11 +177,12 @@ function FileAttachment({ attachment }: { attachment: IAttachmentView }) {
 				<span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-pane text-fg-2"><FileText size={18} aria-hidden /></span>
 				<span className="min-w-0 flex-1">
 					<FileName name={attachment.name} className="text-[13px]" />
-					<span className="mt-0.5 flex items-center gap-1 text-xs text-fg-3" aria-live="polite">
+					{/* 这行在 w-60 的卡片里只有约 136px 宽：不折行，再长就会画出卡片边框，所以文案要短、不要在这里加图标。 */}
+					<span className="mt-0.5 flex items-center gap-1 whitespace-nowrap text-xs text-fg-3" aria-live="polite">
 						<span>{formatSize(attachment.size)}</span>
 						{state === 'downloaded' && <>
 							<span>·</span>
-							<span className="flex items-center gap-0.5 text-success"><Check size={12} aria-hidden />下载过</span>
+							<span title="不代表保存成功">已开始下载</span>
 						</>}
 					</span>
 				</span>
@@ -232,18 +233,16 @@ export function ImageViewer({ url, name, download = true, path, children }: { ur
 					</Dialog.Close>
 					{download
 						? <div className="flex max-w-[90vw] items-center gap-2 text-[13px] text-white/80">
-							<span className="max-w-[60vw] truncate">{name}</span>
+							<span className="min-w-0 max-w-[60vw] truncate">{name}</span>
 							<span className="text-white/30">·</span>
 							<button
 								type="button"
 								onClick={link.download}
-								aria-label={link.state === 'downloaded' ? `再次下载 ${name}` : `下载 ${name}`}
-								title={link.state === 'downloaded' ? '下载过，点击再次下载' : `下载 ${name}`}
-								className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white"
+								aria-label={link.state === 'downloaded' ? `已开始下载 ${name}，再次下载` : `下载 ${name}`}
+								title={link.state === 'downloaded' ? '已开始下载（不代表保存成功），点击再次下载' : `下载 ${name}`}
+								className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white"
 							>
-								{link.state === 'downloaded'
-									? <><Check size={13} className="text-success" aria-hidden />下载过</>
-									: <><Download size={13} aria-hidden />下载</>}
+								<Download size={13} aria-hidden />{link.state === 'downloaded' ? '已开始下载' : '下载'}
 							</button>
 						</div>
 						: <span className="text-[13px] text-white/80">{name}</span>}

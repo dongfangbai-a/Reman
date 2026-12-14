@@ -798,6 +798,8 @@ export class Runs {
 		const requests: IOptimizationRequestRecord[] = [];
 		const record = (status: IOptimization['status'], error: string | null, after: number | null): IOptimization => ({
 			trigger, status, error, startedAt, endedAt: Date.now(), estimate: { before, after }, requests,
+			// 只在分段时写：不是分段的记录不带这一项，形状和以前一样。
+			...(built.partialTokens !== undefined ? { partialTokens: built.partialTokens } : {}),
 		});
 		let input = built.input;
 		// 这次请求已经推送出来的思考：请求中途出错、停止时记下这部分；自动重试会从头再来。

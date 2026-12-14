@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import clsx from 'clsx';
-import { Check, ChevronRight, Download, RotateCw, ScrollText } from 'lucide-react';
+import { ChevronRight, Download, RotateCw, ScrollText } from 'lucide-react';
 import { downloadBlob } from '../chat/downloads.ts';
 import { useContextPreview } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
@@ -43,8 +43,8 @@ export function ContextView({ memberId }: { memberId: string }) {
 				<div className="flex shrink-0 items-center gap-0.5">
 					{preview.isFetching && <span className="mr-1 text-fg-3" role="status">正在拼上下文…</span>}
 					<IconButton
-						label={downloaded ? '下载过，再次下载上下文' : '下载上下文'}
-						className={clsx('size-6', downloaded && 'text-success')}
+						label={downloaded ? '已开始下载（不代表保存成功），再次下载上下文' : '下载上下文'}
+						className={clsx('size-6', downloaded && 'text-fg-3')}
 						onClick={() => {
 							if (!data) return;
 							downloadContext(data);
@@ -52,7 +52,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 						}}
 						disabled={!data}
 					>
-						{downloaded ? <Check size={14} /> : <Download size={14} />}
+						<Download size={14} />
 					</IconButton>
 					<IconButton label="重新拼上下文" className="size-6" onClick={() => void preview.refetch()}>
 						<RotateCw size={14} className={preview.isFetching ? 'animate-spin' : undefined} />

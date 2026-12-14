@@ -120,9 +120,10 @@ test('shell 写 member.json 时提醒工作目录和免审批范围；别的项�
 	});
 	const member = await checkCommand(parser, bash, 'echo x > ../../members/林舟/member.json', { directory: workingDirectory, workingDirectory, protection });
 	assert.ok(member.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), member.protectedReasons.join('；'));
-	// Windows 上文件名不区分大小写，换个大小写也要提醒。
+	// Windows 和 macOS 上文件名不区分大小写，换个大小写也要提醒；Linux 上 Member.JSON 是另一个文件，不提醒。
+	const insensitive = process.platform === 'win32' || process.platform === 'darwin';
 	const upper = await checkCommand(parser, bash, 'echo x > ../../members/林舟/Member.JSON', { directory: workingDirectory, workingDirectory, protection });
-	assert.ok(upper.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), upper.protectedReasons.join('；'));
+	assert.equal(upper.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), insensitive, upper.protectedReasons.join('；'));
 	// 工作目录里别的项目的 member.json 不会改变任何成员的工作目录。
 	const other = await checkCommand(parser, bash, 'echo x > node_modules/some-package/member.json', { directory: workingDirectory, workingDirectory, protection });
 	assert.deepEqual(other.protectedReasons, []);

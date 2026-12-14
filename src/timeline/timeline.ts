@@ -163,6 +163,12 @@ export interface IOptimization {
 	readonly endedAt: number;
 	readonly estimate: { readonly before: number; readonly after: number | null };
 	readonly requests: readonly IOptimizationRequestRecord[];
+	/**
+	 * 分段压缩：上下文大到一次带不下，压缩请求只带了最早的一段，这时记下这次实际带上来的输入的估算。
+	 * 压缩请求报告的实际输入只对应这一份，和 estimate.before（整份上下文的估算）不能相除。
+	 * 不分段时没有这一项。旧的分段记录也没有，这时折算会拿 estimate.before 当分母（低估一次），下次压缩或回复请求后恢复。
+	 */
+	readonly partialTokens?: number;
 }
 
 /**

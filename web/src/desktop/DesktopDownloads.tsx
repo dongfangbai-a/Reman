@@ -73,15 +73,16 @@ export function DesktopDownloads() {
 	const activate = () => openRecent();
 
 	const folderTitle = notice ? `打开下载文件夹（最近下载：${notice.name}）` : '打开下载文件夹';
+	// WebView2 把 404、403 的响应体也当文件存下来并报成功，所以「已保存」只说存下了，不说内容对不对。
 	const label = notice?.state === 'downloading' ? `正在下载 ${notice.name}`
-		: notice?.state === 'downloaded' ? `${notice.name} 已下载`
+		: notice?.state === 'downloaded' ? `${notice.name} 已保存到下载目录`
 			: notice?.state === 'failed' ? '下载失败' : '';
 	const failed = notice?.state === 'failed';
 	// WebView 的下载事件不给失败原因，这里只写通用说明，不编具体原因。
 	const chipTitle = failed
 		? '下载失败；再点一次下载按钮可以重试'
 		: notice?.state === 'downloaded' && notice.path
-			? `在文件夹中显示 ${notice.name}`
+			? `${notice.name} 已保存到下载目录，在文件夹中显示`
 			: folderTitle;
 
 	return (

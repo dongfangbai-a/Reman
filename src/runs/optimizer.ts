@@ -26,6 +26,11 @@ export interface IOptimizationRequest {
 	readonly numbers: ReadonlySet<number>;
 	/** 分段压缩：放不下全部内容，这次按先后只带了最早的一段，这是其中能处理的内容的估算。不分段时是 undefined。 */
 	readonly chunkTokens: number | undefined;
+	/**
+	 * 分段压缩时，这次请求实际带上来的输入的估算（工具定义、开头、带上来的内容和任务说明）。
+	 * 压缩请求报告的实际输入只对应这一份，和整份上下文的估算不能相除；不分段时是 undefined。
+	 */
+	readonly partialTokens: number | undefined;
 	/** 能处理的摘要占上下文长度的比例超过了上限，这次必须处理其中一部分；没超过时是 undefined。 */
 	readonly summaryShare: number | undefined;
 }
@@ -235,32 +240,46 @@ export class Optimizer {
 	 * 压缩是别的模型做的也不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍（锚点那条路同样挡着）。
 	 */
 	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[]): number | null {
+		// json_extract 遇到非法 JSON 会直接报错（不是返回 NULL），所以先过 json_valid：一条坏 payload 不能让整个成员的用量查询都抛。
 		const row = this.db.get<{ payload: string }>(`
 			SELECT payload_json AS payload FROM timeline_items
-			WHERE member_id = ? AND kind = 'optimization' AND json_extract(payload_json, '$.status') = 'completed'
+			WHERE member_id = ? AND kind = 'optimization'
+				AND json_extract(CASE WHEN payload_json IS NOT NULL AND json_valid(payload_json) THEN payload_json END, '$.status') = 'completed'
 			ORDER BY item_id DESC LIMIT 1
 		`, member.memberId);
 		if (!row) return null;
-		let record: { estimate?: { before?: unknown; after?: unknown }; requests?: { requestId?: unknown; inputTokens?: unknown }[] } | undefined;
+		let parsed: unknown;
 		try {
-			record = JSON.parse(row.payload);
+			parsed = JSON.parse(row.payload);
 		} catch {
 			return null;
 		}
+		// 合法 JSON 但形状不对的记录（旧数据、手改过）同样不能用：下面每一处读取都按「可能是别的形状」处理。
+		const record = parsed && typeof parsed === 'object' ? parsed as { estimate?: unknown; requests?: unknown; partialTokens?: unknown } : undefined;
+		const estimate = record?.estimate && typeof record.estimate === 'object' ? record.estimate as { before?: unknown } : undefined;
+		const requests = Array.isArray(record?.requests)
+			? record.requests.filter((request): request is { requestId?: unknown; inputTokens?: unknown } => !!request && typeof request === 'object')
+			: [];
+		if (requests.length === 0) return null;
 		// 压缩是哪个模型做的：按这次压缩的第一次请求判断（不合规重试、重新请求都在同一个模型上）。
 		// 和现在用的模型不是一个就不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍。
-		const firstRequestId = record?.requests?.[0]?.requestId;
+		const firstRequestId = requests[0]!.requestId;
 		const made = Number.isInteger(firstRequestId)
 			? this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequestId as number)
 			: undefined;
 		const current = modelKey(this.currentModel(member));
 		if (!current || !made || `${made.provider}/${made.model}` !== current) return null;
-		const before = record?.estimate?.before;
-		if (!Number.isFinite(before) || (before as number) < CALIBRATION_MIN_ESTIMATE) return null;
+		// 分母要和压缩请求报告的实际输入是同一份输入：不分段时是整份上下文的估算（before），
+		// 分段时请求只带了最早一段，用记录里存的那一份（partialTokens）。
+		// 旧的分段记录没有这一项，只能拿 before 当分母：分子分母不是同一份输入，会低估一次，下次压缩或回复请求后恢复。
+		// 严格说分子（requests.at(-1)）在不合规重试过时是 retryInput，比 partialTokens 大，比值偏高，方向安全。
+		const partial = record?.partialTokens;
+		const denominator = partial === undefined ? estimate?.before : partial;
+		if (!Number.isFinite(denominator) || (denominator as number) < CALIBRATION_MIN_ESTIMATE) return null;
 		// 压缩请求报告的实际输入：取最后一次（不合规重试过的那次之后才是真正执行的那次）。
-		const real = record?.requests?.flatMap(request => Number.isFinite(request.inputTokens) ? [request.inputTokens as number] : []).at(-1);
+		const real = requests.flatMap(request => Number.isFinite(request.inputTokens) ? [request.inputTokens as number] : []).at(-1);
 		if (real === undefined) return null;
-		const ratio = real / (before as number);
+		const ratio = real / (denominator as number);
 		if (ratio < CALIBRATION_MIN || ratio > CALIBRATION_MAX) return null;
 		// 和锚点那条路一样：比值小于 1 时不低于其余内容的估算（压缩把思考压掉以后，单一比值会把剩下的也按平均折算）。
 		const fixed = this.fixedTokens(member, prefix);
@@ -324,12 +343,15 @@ export class Optimizer {
 		const task = this.taskText(member.memberId, included.find(group => group.protected)?.number, partial, share);
 		// 任务说明是运行时的指令，用 developer 角色：上下文里用户说过的话同样是 user 消息，任务不能和它们同级。
 		// 位置必须在末尾：缓存按前缀匹配，挪到开头就全失效了。
+		const carried = partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input);
 		return {
-			input: [...prefix, ...partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input), developerMessage(task)],
+			input: [...prefix, ...carried, developerMessage(task)],
 			textFormat: OUTPUT_FORMAT,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			numbers: new Set(groups.map(group => group.number)),
 			chunkTokens: partial ? processable.reduce((sum, group) => sum + tokensOf(group), 0) : undefined,
+			// 分段时记下这次实际带上来的输入的估算：折算时的分母要和请求报告的实际是同一份输入。
+			partialTokens: partial ? this.fixedTokens(member, prefix) + estimateTokens([...carried, developerMessage(task)]) : undefined,
 			summaryShare: share,
 		};
 	}

@@ -114,7 +114,8 @@ export function downloadFile(url: string, name: string): void {
 
 /**
  * 一个下载按钮的状态和动作。
- * 「下载过」只表示点过下载，不代表保存成功；下载器失败时自己提示，桌面端在标题栏显示。
+ * 点过之后显示「已开始下载」：只表示点过，不代表保存成功；下载器失败时自己提示，桌面端在标题栏显示。
+ * 浏览器里没有兜底：失败时这里照样显示，所以文案和图标都不暗示成功（不用对勾、不用 success 色）。
  */
 export function useAttachmentDownload(url: string | undefined, name: string, path?: string): {
 	readonly state: DownloadState;
