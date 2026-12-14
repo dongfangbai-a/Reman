@@ -49,7 +49,7 @@ export function FileView({ path }: { path: string }) {
 	const failed = info.isError || contentError;
 	const downloadUrl = file?.kind === 'file' ? fileContentUrl(path, { download: true }) : undefined;
 	const download = useAttachmentDownload(downloadUrl, file?.name ?? '', path);
-	const downloadLabel = download.state === 'downloaded' ? '已开始下载（不代表保存成功），点击再次下载' : `下载 ${file?.name ?? ''}`;
+	const downloadLabel = download.state === 'downloaded' ? '已下载，点击再次下载' : `下载 ${file?.name ?? ''}`;
 	const renderable = file?.mime === 'text/markdown' || file?.mime === 'text/html' || file?.mime === 'application/xhtml+xml';
 	const directory = directoryOf(path);
 	return (

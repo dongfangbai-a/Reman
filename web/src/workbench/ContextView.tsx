@@ -49,7 +49,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 				<div className="flex shrink-0 items-center gap-0.5">
 					{preview.isFetching && <span className="mr-1 text-fg-3" role="status">正在拼上下文…</span>}
 					<IconButton
-						label={downloaded ? '已开始下载（不代表保存成功），再次下载上下文' : '下载上下文'}
+						label={downloaded ? '已下载，再次下载上下文' : '下载上下文'}
 						className={clsx('size-6', downloaded && 'text-fg-3')}
 						onClick={() => {
 							if (!data || !downloadKey) return;

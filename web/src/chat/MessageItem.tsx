@@ -182,7 +182,7 @@ function FileAttachment({ attachment }: { attachment: IAttachmentView }) {
 						<span>{formatSize(attachment.size)}</span>
 						{state === 'downloaded' && <>
 							<span>·</span>
-							<span title="不代表保存成功">已开始下载</span>
+							<span>已下载</span>
 						</>}
 					</span>
 				</span>
@@ -238,11 +238,11 @@ export function ImageViewer({ url, name, download = true, path, children }: { ur
 							<button
 								type="button"
 								onClick={link.download}
-								aria-label={link.state === 'downloaded' ? `已开始下载 ${name}，再次下载` : `下载 ${name}`}
-								title={link.state === 'downloaded' ? '已开始下载（不代表保存成功），点击再次下载' : `下载 ${name}`}
+								aria-label={link.state === 'downloaded' ? `已下载 ${name}，再次下载` : `下载 ${name}`}
+								title={link.state === 'downloaded' ? '已下载，点击再次下载' : `下载 ${name}`}
 								className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-white"
 							>
-								<Download size={13} aria-hidden />{link.state === 'downloaded' ? '已开始下载' : '下载'}
+								<Download size={13} aria-hidden />{link.state === 'downloaded' ? '已下载' : '下载'}
 							</button>
 						</div>
 						: <span className="text-[13px] text-white/80">{name}</span>}
