@@ -54,16 +54,12 @@ npm start              # 默认 127.0.0.1:6001，--port 可改
 
 Reman 的前身是一个更早的实验性项目；那个项目里有一条没有走通的思路（一个成员多条并行上下文），复盘和遗留问题见 [PARALLEL_CONTEXT.md](PARALLEL_CONTEXT.md)。
 
-Reman 的开发从 10 月 31 日开始，功能开发在 11 月 11 日停止，前后 12 天。这么短，一方面是因为很多设计直接取自那个实验性项目，需要从零设计的部分不多，另一方面是写代码有 AI 辅助，实现速度快。之后 4 天主要做整理，以及和几个 agent 脚手架的基准对比（见 [BENCHMARKS.md](BENCHMARKS.md)）。
-
-所以它还很初期：主要功能能跑通，自己用下来效果不错，但边界情况、文档和工程细节都还有不少要补的地方。欢迎一起迭代维护。
-
 ## 交流
 
 - QQ 群：1136460980
-- 微信群：扫下面的码加入（12 月 13 日前有效）
+- 微信群：扫下面的码加入（12 月 22 日前有效）
 
-<img src="docs/screenshots/wechat-group.png" width="240" alt="Reman 微信交流群二维码">
+<img src="docs/screenshots/wechat-group.jpg" width="240" alt="Reman 微信交流群二维码">
 
 ## 文档
 
