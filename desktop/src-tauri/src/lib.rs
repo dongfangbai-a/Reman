@@ -430,6 +430,31 @@ fn update_file_path(version: &str) -> Result<PathBuf, String> {
 	Ok(directory.join(format!("Reman_{safe}_x64-setup.exe")))
 }
 
+/// 新窗口请求里可以交给系统默认浏览器打开的地址：只认 http 和 https；file:、javascript: 之类的协议不开。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn external_link(url: &Url) -> Option<&str> {
+	matches!(url.scheme(), "http" | "https").then(|| url.as_str())
+}
+
+/// 用系统默认浏览器打开外部链接；失败时不报错（点链接不应该让壳出错）。
+#[cfg(windows)]
+fn open_with_system_browser(url: &Url) {
+	use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+	let Some(link) = external_link(url) else { return };
+	let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+	let target: Vec<u16> = link.encode_utf16().chain(std::iter::once(0)).collect();
+	let result = unsafe {
+		ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+	};
+	// ShellExecuteW 的返回值大于 32 才算成功；失败时写一行日志，方便以后查是没调到还是系统拒绝打开。
+	if (result as isize) <= 32 {
+		log_startup(&format!("打开外部链接失败（返回 {}）：{link}", result as isize));
+	}
+}
+
+#[cfg(not(windows))]
+fn open_with_system_browser(_url: &Url) {}
+
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 	let download_names = Arc::new(DownloadNames::default());
 	WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -444,6 +469,12 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 		// 关掉后 WebView2 自己接收外部拖放，文件或链接落在输入框以外可能触发浏览器的默认动作（打开文件、跳转），
 		// 由网页端的 guardDesktopFileDrop 挡住。
 		.disable_drag_drop_handler()
+		// 网页里的外链（target="_blank" 或 window.open）在 WebView2 里是 NewWindowRequested。Tauri 的 OnNewWindow 默认是 Deny，
+		// wry 没拿到处理函数就直接 SetHandled(true) 吞掉，点了没反应。改成用系统默认浏览器打开，壳里不再开新窗口。
+		.on_new_window(|url, _features| {
+			open_with_system_browser(&url);
+			tauri::webview::NewWindowResponse::Deny
+		})
 		.on_download(move |webview, event| {
 			match event {
 				DownloadEvent::Requested { url, destination } => {
@@ -905,5 +936,16 @@ mod tests {
 			state: "failed".to_string(), name: "a.txt".to_string(), path: None,
 		}).unwrap();
 		assert_eq!(value["path"], serde_json::Value::Null);
+	}
+
+	#[test]
+	fn new_window_links_only_open_http_and_https() {
+		assert!(external_link(&Url::parse("https://github.com/dongfangbai-a/Reman/pull/40").unwrap()).is_some());
+		assert!(external_link(&Url::parse("http://127.0.0.1:6001/").unwrap()).is_some());
+		assert!(external_link(&Url::parse("HTTPS://EXAMPLE.COM/Path").unwrap()).is_some());
+		assert!(external_link(&Url::parse("file:///C:/Windows/win.ini").unwrap()).is_none());
+		assert!(external_link(&Url::parse("javascript:alert(1)").unwrap()).is_none());
+		assert!(external_link(&Url::parse("mailto:someone@example.com").unwrap()).is_none());
+		assert!(external_link(&Url::parse("about:blank").unwrap()).is_none());
 	}
 }

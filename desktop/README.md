@@ -91,6 +91,12 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 需要 WebView2 运行时 101.0.1210.39 以上，更老的版本上这个开关不起作用。
 
+## 网页链接
+
+网页端 `Markdown` 里的网址链接是 `<a target="_blank">`，在浏览器里是新标签页；在 WebView2 里 `target="_blank"` 和 `window.open` 都是 `NewWindowRequested`。Tauri 的 `OnNewWindow` 默认是 `Deny`，wry 没拿到处理函数就直接 `SetHandled(true)` 吞掉，所以在桌面壳里点链接没有任何反应。
+
+建窗口时用 `.on_new_window(...)` 接管：只把 `http`、`https` 链接交给系统默认浏览器打开（`ShellExecuteW` 的 `open`，其他协议不开），然后返回 `NewWindowResponse::Deny`，壳里不另开窗口。
+
 ## 自动更新
 
 更新清单地址为 GitHub Release 的 `latest.json`：
