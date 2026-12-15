@@ -5,7 +5,6 @@ import { api } from '../api/client.ts';
 import { queryKeys } from '../api/keys.ts';
 import { useMembers } from '../api/queries.ts';
 import { useTerminals } from '../api/system.ts';
-import type { IMemberSection } from '../api/types.ts';
 import { useSearchFocus } from '../chat/searchFocus.ts';
 import { isPhone, useIsPhone } from '../lib/media.ts';
 import { MemberList } from '../members/MemberList.tsx';
@@ -23,6 +22,7 @@ import { useUnseenTerminals } from '../workbench/tabs.ts';
 import { ConnectionBanner } from './ConnectionBanner.tsx';
 import { FunctionArea, FunctionPanel, type WideKind } from './FunctionArea.tsx';
 import { IconBar } from './IconBar.tsx';
+import { NoticeBanner } from './NoticeBanner.tsx';
 import { PanelToggles, togglesSpace, togglesWidth } from './PanelToggles.tsx';
 import { CENTER_MIN_WIDTH, fitPanes, ICON_BAR_WIDTH, LIST_WIDTH, type Page, pageOf, useWindowWidth, WIDE_WIDTH } from './panes.ts';
 import { ResizeHandle } from './ResizeHandle.tsx';
@@ -58,6 +58,7 @@ export function Shell() {
 	const content = (
 		<div className="flex h-full flex-col overflow-hidden pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
 			<ConnectionBanner />
+			<NoticeBanner />
 			<Panes page={panesPage} pathname={pathname} />
 			<MemberDialogs />
 		</div>
@@ -190,7 +191,7 @@ function MemberDialogs() {
 			return member ? <MemberSettingsDialog key={member.memberId} member={member} open onOpenChange={close} /> : null;
 		}
 		case 'newAi':
-			return <MemberSettingsDialog open onOpenChange={close} />;
+			return <MemberSettingsDialog key={dialog.directory ?? ''} open onOpenChange={close} directory={dialog.directory} onCreated={dialog.onCreated} />;
 		case 'newHuman':
 			return <NewHumanDialog open onOpenChange={close} />;
 		case 'newSection':
@@ -201,8 +202,8 @@ function MemberDialogs() {
 					title="新建分组"
 					submitLabel="新建"
 					onSubmit={async name => {
-						const { section } = await api<{ section: IMemberSection }>('POST', '/v1/member-sections', { name });
-						if (dialog.addMemberId) await api('PUT', `/v1/member-sections/${section.sectionId}`, { memberIds: [dialog.addMemberId] });
+						// 从成员的菜单里新建时，建好就把成员移进来（一个成员只在一个分组里）。
+						await api('POST', '/v1/member-sections', dialog.addMemberId ? { name, memberId: dialog.addMemberId } : { name });
 						await queryClient.invalidateQueries({ queryKey: queryKeys.memberSections });
 					}}
 				/>

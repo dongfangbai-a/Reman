@@ -34,6 +34,22 @@ export const EMPTY_FORM: IAiForm = {
 	customDirectory: false, workingDirectory: '',
 };
 
+/**
+ * 新建 AI 成员的空白表单：给了 directory（从路径分组的菜单打开）时，工作目录选「指定目录」并填好它。
+ */
+export function newMemberForm(directory?: string): IAiForm {
+	return directory ? { ...EMPTY_FORM, customDirectory: true, workingDirectory: directory } : EMPTY_FORM;
+}
+
+/**
+ * 新建时用户填过内容没有：只有推荐的名字、预填的目录、默认的工具和技能都不算，改了任何一项就算。
+ * 离开去设置页时据此决定要不要先确认放弃。tools、skills 是新建成员的默认工具和技能。
+ */
+export function newFormFilled(form: IAiForm, directory: string | undefined, tools: IAiForm['tools'], skills: readonly string[], suggestedName: string): boolean {
+	const pristine = { ...newMemberForm(directory), tools, skills };
+	return (form.name.trim() !== '' && form.name !== suggestedName) || !sameForm(form, pristine);
+}
+
 export function modelKey(provider: string, model: string): string {
 	return `${provider}\n${model}`;
 }

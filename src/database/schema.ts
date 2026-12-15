@@ -286,7 +286,7 @@ CREATE TABLE member_sections (
 	position INTEGER NOT NULL
 );
 
--- 一个成员可以在多个分组里；成员删除后照旧留着，恢复后还在原来的分组，彻底删除时去掉。
+-- 一个成员最多在一个分组里，由代码保证（没有唯一索引：旧库里的重复行要先清理）；成员删除后照旧留着，恢复后还在原来的分组，彻底删除时去掉。
 CREATE TABLE member_section_members (
 	section_id TEXT NOT NULL REFERENCES member_sections(section_id),
 	member_id TEXT NOT NULL REFERENCES members(member_id),
