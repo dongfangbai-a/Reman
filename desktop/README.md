@@ -81,6 +81,15 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - `REMAN_DESKTOP_DATA_DIR`：桌面壳使用的数据目录。
 - `REMAN_DESKTOP_RUNTIME_DIR`：运行时目录，默认是安装资源目录下的 `runtime/`。
 
+## 安装界面
+
+NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `bundle.windows.nsis` 配置定制：
+
+- 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
+- 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
+- 安装器和卸载器图标用 `icons/icon.ico`。
+- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
+
 ## 文件拖放
 
 建窗口时用 `.disable_drag_drop_handler()` 关掉了 Tauri 的拖放处理器。开着它时，Tauri 会把 WebView2 的拖放目标换成自己的（并把 `AllowExternalDrop` 设成 `false`），页面收不到 HTML5 的 `dragenter` / `dragover` / `drop`：拖文件进输入框、拖成员分组、拖工作台标签都会没有反应。

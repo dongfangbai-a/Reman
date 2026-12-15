@@ -27,11 +27,18 @@
     "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
     "resources": ["runtime/**/*"],
+    "copyright": "© 2026 东方白",
     "createUpdaterArtifacts": true,
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "template": "windows/installer.nsi"
+        "template": "windows/installer.nsi",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "windows/sidebar.bmp",
+        "headerImage": "windows/header.bmp"
       }
     }
   }
