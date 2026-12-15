@@ -7,14 +7,19 @@ import { INPUT_CLASS } from '../ui/Dialog.tsx';
 import { MemberNote } from '../ui/MemberNote.tsx';
 import { Highlighted, keywords, matchesAll } from '../ui/SearchBox.tsx';
 
-/** 多选成员：可以按名字和备注筛选，AI 在前。 */
-export function MemberPicker({ candidates, selected, onChange }: {
+/**
+ * 多选成员：可以按名字和备注筛选，AI 在前。左右两栏：左边已选，右边其他成员，点一下在两栏之间移动，
+ * 选中的成员不会从眼前跳走；容器窄于 20rem 时退回上下。showType：每行右侧显示 AI / 真人 标签，候选里只有 AI 时可以关掉。
+ */
+export function MemberPicker({ candidates, selected, onChange, showType = true }: {
 	candidates: readonly IMember[];
 	selected: readonly string[];
 	onChange: (selected: string[]) => void;
+	showType?: boolean;
 }) {
 	const [filter, setFilter] = useState('');
 	const words = keywords(filter);
+	const searching = words.length > 0;
 	const ordered = candidates
 		.filter(member => matchesAll(`${member.name} ${member.description}`, words))
 		.sort((left, right) => (left.type === right.type ? left.name.localeCompare(right.name, 'zh-CN') : left.type === 'ai' ? -1 : 1));
@@ -37,26 +42,28 @@ export function MemberPicker({ candidates, selected, onChange }: {
 				</span>
 				<Avatar member={member} size={22} />
 				<span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-					<span className="shrink-0"><Highlighted text={member.name} words={words} /></span>
+					<span className="min-w-0 truncate"><Highlighted text={member.name} words={words} /></span>
 					<MemberNote member={member}><Highlighted text={member.description} words={words} /></MemberNote>
 				</span>
-				<span className="text-xs text-fg-3">{member.type === 'ai' ? 'AI' : '真人'}</span>
+				{showType && <span className="shrink-0 text-xs text-fg-3">{member.type === 'ai' ? 'AI' : '真人'}</span>}
 			</button>
 		);
 	};
+	const column = (title: string, members: readonly IMember[], empty: string) => (
+		<div className="flex min-w-0 flex-col rounded-md border border-line">
+			<div className="shrink-0 bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">{title}</div>
+			<div className="min-h-0 max-h-64 overflow-y-auto">
+				{members.length === 0 && <div className="px-3 py-4 text-center text-[13px] text-fg-3">{empty}</div>}
+				{members.map(row)}
+			</div>
+		</div>
+	);
 	return (
-		<div>
+		<div className="@container">
 			<input value={filter} onChange={event => setFilter(event.target.value)} placeholder="搜索成员" className={INPUT_CLASS} />
-			<div className="mt-1.5 max-h-64 overflow-y-auto rounded-md border border-line">
-				{ordered.length === 0 && <div className="px-3 py-4 text-center text-[13px] text-fg-3">暂无可选的成员</div>}
-				{selected.length > 0 && (
-					<>
-						<div className="bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">已选 · {selected.length}</div>
-						{chosen.map(row)}
-						{others.length > 0 && <div className="border-t border-line bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">其他成员</div>}
-					</>
-				)}
-				{others.map(row)}
+			<div className="mt-1.5 grid grid-cols-1 gap-2 @min-[20rem]:grid-cols-2">
+				{column(`已选 · ${selected.length}`, chosen, selected.length === 0 ? '点击成员加入' : '没有匹配的已选成员')}
+				{column('其他成员', others, ordered.length === 0 ? (searching ? '没有匹配的成员' : '暂无可选的成员') : (searching ? '没有匹配的其他成员' : '没有其他成员'))}
 			</div>
 		</div>
 	);

@@ -514,7 +514,7 @@ function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note 
 					<div className="mt-2 text-xs text-fg-3">
 						{mode === 'allow' ? '白名单：只允许选中的 AI 成员' : '黑名单：选中的 AI 成员不允许，其他成员允许'}
 					</div>
-					<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} /></div>
+					<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} showType={false} /></div>
 				</>
 			)}
 			<div className="mt-1.5 text-xs text-fg-3">{note}</div>

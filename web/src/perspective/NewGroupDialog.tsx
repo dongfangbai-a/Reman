@@ -41,7 +41,7 @@ export function NewGroupDialog({ open, onOpenChange }: { open: boolean; onOpenCh
 		}
 	};
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} title="新建群聊" width="w-[460px]">
+		<Dialog open={open} onOpenChange={onOpenChange} title="新建群聊" width="w-[560px]">
 			<form onSubmit={event => void submit(event)} className="space-y-4">
 				<Field label="群名">
 					<input value={name} onChange={event => setName(event.target.value)} className={INPUT_CLASS} />
