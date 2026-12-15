@@ -308,6 +308,9 @@ export function MemberList() {
 				{menuMember && !menuMember.deleted && (
 					<>
 						<MenuItem onSelect={() => openMemberDialog({ kind: 'settings', memberId: menuMember.memberId })}><Settings size={15} />设置</MenuItem>
+						{menuMember.type === 'ai' && (
+							<MenuItem onSelect={() => openMemberDialog({ kind: 'newAi', templateMemberId: menuMember.memberId })}><UserPlus size={15} />以此成员为模板新建成员</MenuItem>
+						)}
 						<DropdownMenu.Sub>
 							<DropdownMenu.SubTrigger className={clsx(MENU_ITEM_CLASS, 'data-[state=open]:bg-hover')}>
 								<FolderInput size={15} /><span className="flex-1">移动到分组</span><ChevronRight size={14} className="text-fg-3" />

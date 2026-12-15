@@ -9,6 +9,8 @@ export type MemberDialog =
 		readonly kind: 'newAi';
 		/** 从路径分组的菜单打开时预填的工作目录；不给时用运行时分配的默认目录。填了照样可以改。 */
 		readonly directory?: string;
+		/** 以此成员为模板新建：表单预填它的配置（名字留空，由推荐名字填）。 */
+		readonly templateMemberId?: string;
 		/** 成员建好之后调用（新建失败时不会调）：从分组的菜单打开时用来把成员移进那个分组。 */
 		readonly onCreated?: (memberId: string) => Promise<void> | void;
 	}

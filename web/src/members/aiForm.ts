@@ -75,6 +75,21 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
 	};
 }
 
+/**
+ * 以此成员为模板新建时的表单：配置照抄模板成员，名字留空（由推荐名字填）。
+ * 工作目录：模板用的是运行时分配的默认目录（没指定，或指定的正是它自己的默认目录）时不复制，新成员用自己的默认目录；否则复制。
+ */
+export function templateForm(template: IMember, tools: readonly IToolInfo[] | undefined): IAiForm {
+	const copyDirectory = template.workingDirectory !== null && !sameDirectory(template.workingDirectory, template.defaultWorkingDirectory ?? '');
+	return { ...fromMember(template, tools), name: '', customDirectory: copyDirectory, workingDirectory: copyDirectory ? template.workingDirectory ?? '' : '' };
+}
+
+/** 两个目录是不是同一个：Windows 路径不分大小写，分隔符和末尾斜杠可能不一样。 */
+function sameDirectory(left: string, right: string): boolean {
+	const normalize = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+	return normalize(left) === normalize(right);
+}
+
 /** 表单里可设置的工具。 */
 export function toolsForm(tools: readonly IToolInfo[] | undefined): IAiForm['tools'] {
 	return Object.fromEntries((tools ?? []).filter(tool => tool.configurable).map(tool => [tool.name, { enabled: tool.enabled, policy: tool.policy }]));
