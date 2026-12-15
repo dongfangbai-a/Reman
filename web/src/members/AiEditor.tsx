@@ -19,7 +19,7 @@ import { MemberName } from '../ui/MemberName.tsx';
 import { AiTag } from '../ui/MemberNote.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { MAX_TERMINALS_PER_MEMBER } from '../../../src/terminals/limits.ts';
-import { RULE_LABELS, RULE_TITLES, directoryValue, fromMember, newFormFilled, newMemberForm, sameForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
+import { RULE_LABELS, RULE_TITLES, directoryValue, fromMember, newFormFilled, newMemberForm, sameForm, templateForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
 import { suggestMemberName } from './memberNames.ts';
 import { MemberPicker } from './MemberPicker.tsx';
 import { ModelSelects } from './ModelSelects.tsx';
@@ -37,7 +37,7 @@ export const NOTE_INPUT_CLASS = '-ml-2 mt-1 h-7 w-full max-w-xl rounded-md borde
  * 统一用「保存」：先写成员文件，再设审批方式和工作目录；新建时一次建好。
  * deleting：成员正在删除，不再请求它的工具和记忆。
  */
-export function AiEditor({ member, deleting = false, avatar, status, actions, notices, directory, onCreated, onDirtyChange, saveBarTarget, onClose }: {
+export function AiEditor({ member, deleting = false, avatar, status, actions, notices, directory, templateMemberId, onCreated, onDirtyChange, saveBarTarget, onClose }: {
 	member?: IMember;
 	deleting?: boolean;
 	/** 头部左边的头像，新建时没有。 */
@@ -50,6 +50,8 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 	notices?: ReactNode;
 	/** 新建时预填的工作目录（从路径分组的菜单打开）：选了「指定目录」并填好，照样可以改，也可以换回默认目录。 */
 	directory?: string;
+	/** 以此成员为模板新建：表单预填它的配置（名字留空，由推荐名字填）。 */
+	templateMemberId?: string;
 	/** 新建成功后调用（成员已经建好）：移入分组这类后续动作在这里做。调用方自己负责说明失败，这里不会把它当成新建失败。 */
 	onCreated?: (memberId: string) => Promise<void> | void;
 	/** 有没有没保存的修改，对话框关闭前确认用。 */
@@ -61,6 +63,7 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 }) {
 	const members = useMembers();
 	const tools = useTools(member?.memberId, !deleting);
+	const templateTools = useTools(templateMemberId, templateMemberId !== undefined);
 	const catalog = useToolCatalog(!member);
 	const skills = useSkills();
 	const memberFolders = useMemberFolders();
@@ -75,6 +78,16 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string>();
 	const savingRef = useRef(false);
+
+	// 以此成员为模板新建：模板成员和它的工具数据到了以后，把配置填进表单（名字保留推荐名字，没有时留给推荐名字填）。
+	const templateMember = templateMemberId === undefined ? undefined : members.data?.find(item => item.memberId === templateMemberId);
+	const template = useMemo(() => templateMember && templateTools.data ? templateForm(templateMember, templateTools.data) : undefined, [templateMember, templateTools.data]);
+	const templateFilled = useRef(false);
+	useEffect(() => {
+		if (member || !template || templateFilled.current) return;
+		templateFilled.current = true;
+		setForm(current => ({ ...current, ...template, name: current.name }));
+	}, [member, template]);
 
 	// 服务端的配置变了：表单没改过或已经和它一样就跟着更新；改过的保留，提示保存会覆盖。
 	const formRef = useRef(form);
@@ -97,14 +110,14 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 		if (!member && catalog.data) setForm(current => Object.keys(current.tools).length > 0 ? current : { ...current, tools: toolsForm(catalog.data) });
 	}, [member, catalog.data]);
 
-	// 新建时技能列表到了，按默认技能勾好；只填一次，之后都不勾也是用户选的。
+	// 新建时技能列表到了，按默认技能勾好；只填一次，之后都不勾也是用户选的。以此成员为模板新建、模板配置填进来了时技能用模板的。
 	const defaultSkills = useMemo(() => (skills.data ?? []).filter(skill => skill.defaultEnabled).map(skill => skill.name), [skills.data]);
 	const skillsFilled = useRef(false);
 	useEffect(() => {
-		if (member || !skills.data || skillsFilled.current) return;
+		if (member || template !== undefined || !skills.data || skillsFilled.current) return;
 		skillsFilled.current = true;
 		setForm(current => ({ ...current, skills: defaultSkills }));
-	}, [member, skills.data, defaultSkills]);
+	}, [member, template, skills.data, defaultSkills]);
 
 	// 推荐名字要避开现有成员、已删除成员（用它的名字新建会恢复那个成员）和成员文件夹的名字。
 	const nameInput = useRef<HTMLInputElement>(null);
@@ -248,26 +261,24 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 						<Row label="工作目录">
 							<WorkingDirectorySection form={form} update={update} member={member} />
 						</Row>
-						<Row label="私聊">
-							<MemberRuleSection
-								label="与其他 AI 成员私聊"
-								mode={form.dmMode}
-								memberIds={form.dmMemberIds}
-								onChange={(dmMode, dmMemberIds) => update({ dmMode, dmMemberIds })}
-								candidates={aiCandidates}
-								note="与其他 AI 成员私聊须双方均允许；真人与 AI 成员之间始终可以私聊。"
-							/>
-						</Row>
-						<Row label="群聊">
-							<MemberRuleSection
-								label="被其他 AI 成员邀请加入群聊"
-								mode={form.groupMode}
-								memberIds={form.groupMemberIds}
-								onChange={(groupMode, groupMemberIds) => update({ groupMode, groupMemberIds })}
-								candidates={aiCandidates}
-								note="允许哪些 AI 成员邀请该成员加入新群聊；真人成员的邀请不受此限制。"
-							/>
-						</Row>
+						<MemberRuleSection
+							title="私聊"
+							label="与其他 AI 成员私聊"
+							mode={form.dmMode}
+							memberIds={form.dmMemberIds}
+							onChange={(dmMode, dmMemberIds) => update({ dmMode, dmMemberIds })}
+							candidates={aiCandidates}
+							note="与其他 AI 成员私聊须双方均允许；真人与 AI 成员之间始终可以私聊。"
+						/>
+						<MemberRuleSection
+							title="群聊"
+							label="被其他 AI 成员邀请加入群聊"
+							mode={form.groupMode}
+							memberIds={form.groupMemberIds}
+							onChange={(groupMode, groupMemberIds) => update({ groupMode, groupMemberIds })}
+							candidates={aiCandidates}
+							note="允许哪些 AI 成员邀请该成员加入新群聊；真人成员的邀请不受此限制。"
+						/>
 						<Row label="时间感知" help="开启后，成员可从收到的内容中得知大致时间；切换仅影响此后收到的内容。">
 							<div className="pt-1.5">
 								<Switch checked={form.timeAwareness} label="时间感知" onChange={timeAwareness => update({ timeAwareness })} />
@@ -494,7 +505,9 @@ function ClearBrowserData({ memberId }: { memberId: string }) {
 	);
 }
 
-function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note }: {
+/** 私聊/群聊的白名单规则：第一行是标签和单选组（和其他行的内容左对齐），下面的成员选择器占满整行宽度。 */
+function MemberRuleSection({ title, label, mode, memberIds, onChange, candidates, note }: {
+	title: string;
 	label: string;
 	mode: MemberRuleMode;
 	memberIds: readonly string[];
@@ -502,19 +515,23 @@ function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note 
 	candidates: readonly IMember[];
 	note: string;
 }) {
+	const picker = mode === 'allow' || mode === 'deny';
 	return (
-		<div>
-			<div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={label}>
-				{(Object.keys(RULE_LABELS) as MemberRuleMode[]).map(item => (
-					<Choice key={item} checked={mode === item} title={RULE_TITLES[item]} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
-				))}
+		<div className="px-4 py-3">
+			<div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-start gap-3">
+				<div className="flex items-center gap-0.5 whitespace-nowrap pt-1.5 text-[13px] text-fg-2">{title}</div>
+				<div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={label}>
+					{(Object.keys(RULE_LABELS) as MemberRuleMode[]).map(item => (
+						<Choice key={item} checked={mode === item} title={RULE_TITLES[item]} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
+					))}
+				</div>
 			</div>
-			{(mode === 'allow' || mode === 'deny') && (
+			{picker && (
 				<>
 					<div className="mt-2 text-xs text-fg-3">
 						{mode === 'allow' ? '白名单：只允许选中的 AI 成员' : '黑名单：选中的 AI 成员不允许，其他成员允许'}
 					</div>
-					<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} /></div>
+					<div className="mt-2"><MemberPicker candidates={candidates} selected={memberIds} onChange={ids => onChange(mode, ids)} showType={false} /></div>
 				</>
 			)}
 			<div className="mt-1.5 text-xs text-fg-3">{note}</div>

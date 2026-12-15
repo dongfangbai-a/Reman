@@ -93,7 +93,7 @@ mod job {
 #[cfg(windows)]
 use job::Job;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct RuntimeInfo {
 	pid: u32,
 	port: u16,
@@ -142,6 +142,8 @@ struct RuntimeState {
 	#[cfg(windows)]
 	job: Mutex<Option<Job>>,
 	stopping: AtomicBool,
+	/** 正在运行的运行时：端口和 token。托盘里的「在浏览器中打开」用；没启动时是 None。 */
+	runtime: Mutex<Option<RuntimeInfo>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -430,6 +432,35 @@ fn update_file_path(version: &str) -> Result<PathBuf, String> {
 	Ok(directory.join(format!("Reman_{safe}_x64-setup.exe")))
 }
 
+/// 新窗口请求里可以交给系统默认浏览器打开的地址：只认 http 和 https；file:、javascript: 之类的协议不开。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn external_link(url: &Url) -> Option<&str> {
+	matches!(url.scheme(), "http" | "https").then(|| url.as_str())
+}
+
+/// 用系统默认浏览器打开外部链接。返回有没有打开成功（ShellExecuteW 返回值 > 32）；失败时写一行日志。
+#[cfg(windows)]
+fn open_with_system_browser(url: &Url) -> bool {
+	use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+	let Some(link) = external_link(url) else { return false };
+	let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+	let target: Vec<u16> = link.encode_utf16().chain(std::iter::once(0)).collect();
+	let result = unsafe {
+		ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+	};
+	// ShellExecuteW 的返回值大于 32 才算成功；失败时写一行日志，方便以后查是没调到还是系统拒绝打开。
+	let succeeded = (result as isize) > 32;
+	if !succeeded {
+		log_startup(&format!("打开外部链接失败（返回 {}）：{link}", result as isize));
+	}
+	succeeded
+}
+
+#[cfg(not(windows))]
+fn open_with_system_browser(_url: &Url) -> bool {
+	false
+}
+
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 	let download_names = Arc::new(DownloadNames::default());
 	WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -444,6 +475,12 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 		// 关掉后 WebView2 自己接收外部拖放，文件或链接落在输入框以外可能触发浏览器的默认动作（打开文件、跳转），
 		// 由网页端的 guardDesktopFileDrop 挡住。
 		.disable_drag_drop_handler()
+		// 网页里的外链（target="_blank" 或 window.open）在 WebView2 里是 NewWindowRequested。Tauri 的 OnNewWindow 默认是 Deny，
+		// wry 没拿到处理函数就直接 SetHandled(true) 吞掉，点了没反应。改成用系统默认浏览器打开，壳里不再开新窗口。
+		.on_new_window(|url, _features| {
+			open_with_system_browser(&url);
+			tauri::webview::NewWindowResponse::Deny
+		})
 		.on_download(move |webview, event| {
 			match event {
 				DownloadEvent::Requested { url, destination } => {
@@ -494,14 +531,16 @@ fn setup_window(app: &tauri::App) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 	let open = MenuItem::with_id(app, "open", "打开 Reman", true, None::<&str>)?;
+	let browser = MenuItem::with_id(app, "browser", "在浏览器中打开", true, None::<&str>)?;
 	let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-	let menu = Menu::with_items(app, &[&open, &quit_item])?;
+	let menu = Menu::with_items(app, &[&open, &browser, &quit_item])?;
 
 	let mut tray = TrayIconBuilder::with_id("reman-tray")
 		.menu(&menu)
 		.show_menu_on_left_click(false)
 		.on_menu_event(|app, event| match event.id().as_ref() {
 			"open" => reveal(app),
+			"browser" => open_in_browser(app),
 			"quit" => quit(app),
 			_ => {}
 		})
@@ -527,6 +566,31 @@ fn reveal(app: &AppHandle) {
 		let _ = window.unminimize();
 		let _ = window.show();
 		let _ = window.set_focus();
+	}
+}
+
+/// 运行时页面的地址：带端口和 token。主窗口导航和托盘的「在浏览器中打开」用同一个地址。
+fn runtime_url(runtime: &RuntimeInfo) -> String {
+	format!("http://127.0.0.1:{}/#token={}", runtime.port, runtime.token)
+}
+
+/// 托盘「在浏览器中打开」：把和主窗口同一个地址交给系统默认浏览器。令牌是可复用的，网页端会拿它换成 Cookie，
+/// 浏览器里的页面和桌面壳里的页面可以同时连同一个运行时。运行时没启动时只记一行日志。
+fn open_in_browser(app: &AppHandle) {
+	let runtime = app.state::<RuntimeState>().runtime.lock().ok().and_then(|slot| slot.clone());
+	let Some(runtime) = runtime else {
+		log_startup("在浏览器中打开：运行时还没启动");
+		return;
+	};
+	match Url::parse(&runtime_url(&runtime)) {
+		Ok(url) => {
+			if open_with_system_browser(&url) {
+				log_startup(&format!("在浏览器中打开：端口 {}", runtime.port));
+			} else {
+				log_startup(&format!("在浏览器中打开失败：端口 {}", runtime.port));
+			}
+		}
+		Err(error) => log_startup(&format!("在浏览器中打开失败：地址有误：{error}")),
 	}
 }
 
@@ -586,7 +650,7 @@ fn self_test_report(app: &AppHandle, ok: bool, message: &str, runtime: Option<&R
 }
 
 fn open_runtime(app: &AppHandle, runtime: RuntimeInfo, started: Instant) {
-	let url = format!("http://127.0.0.1:{}/#token={}", runtime.port, runtime.token);
+	let url = runtime_url(&runtime);
 	match Url::parse(&url) {
 		Ok(url) => {
 			let Some(window) = wait_for_window(app) else {
@@ -667,6 +731,9 @@ fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
 	}
 
 	let state = app.state::<RuntimeState>();
+	if let Ok(mut runtime_slot) = state.runtime.lock() {
+		*runtime_slot = None;
+	}
 	let mut slot = state.child.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
 	if let Some(mut old) = slot.take() {
 		let _ = old.kill();
@@ -699,7 +766,11 @@ fn start_runtime(app: &AppHandle, port: u16) -> Result<RuntimeInfo, String> {
 	}
 	drop(slot);
 
-	wait_for_runtime(app, pid, &data_dir)
+	let info = wait_for_runtime(app, pid, &data_dir)?;
+	if let Ok(mut runtime_slot) = state.runtime.lock() {
+		*runtime_slot = Some(info.clone());
+	}
+	Ok(info)
 }
 
 fn wait_for_runtime(
@@ -734,6 +805,9 @@ fn wait_for_runtime(
 
 fn stop_runtime(app: &AppHandle) {
 	let state = app.state::<RuntimeState>();
+	if let Ok(mut slot) = state.runtime.lock() {
+		*slot = None;
+	}
 	if let Ok(mut slot) = state.child.lock() {
 		if let Some(mut child) = slot.take() {
 			let _ = child.kill();
@@ -905,5 +979,25 @@ mod tests {
 			state: "failed".to_string(), name: "a.txt".to_string(), path: None,
 		}).unwrap();
 		assert_eq!(value["path"], serde_json::Value::Null);
+	}
+
+	#[test]
+	fn new_window_links_only_open_http_and_https() {
+		assert!(external_link(&Url::parse("https://github.com/dongfangbai-a/Reman/pull/40").unwrap()).is_some());
+		assert!(external_link(&Url::parse("http://127.0.0.1:6001/").unwrap()).is_some());
+		assert!(external_link(&Url::parse("HTTPS://EXAMPLE.COM/Path").unwrap()).is_some());
+		assert!(external_link(&Url::parse("file:///C:/Windows/win.ini").unwrap()).is_none());
+		assert!(external_link(&Url::parse("javascript:alert(1)").unwrap()).is_none());
+		assert!(external_link(&Url::parse("mailto:someone@example.com").unwrap()).is_none());
+		assert!(external_link(&Url::parse("about:blank").unwrap()).is_none());
+	}
+
+	#[test]
+	fn runtime_url_points_at_the_local_runtime_with_token() {
+		let runtime = RuntimeInfo { pid: 1, port: 57550, token: "abc-123".to_string() };
+		assert_eq!(runtime_url(&runtime), "http://127.0.0.1:57550/#token=abc-123");
+		// 真实的 token 是 base64url，里面可能带 - 和 _：用 Url 解析再取 fragment，原样回来。
+		let runtime = RuntimeInfo { pid: 1, port: 57550, token: "AbC-9_xY".to_string() };
+		assert_eq!(Url::parse(&runtime_url(&runtime)).unwrap().fragment(), Some("token=AbC-9_xY"));
 	}
 }

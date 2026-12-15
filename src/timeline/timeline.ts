@@ -280,6 +280,8 @@ type IPlaceRow = Pick<ITimelineRow, 'request_id' | 'seen_request_id'>;
 
 /** 不进上下文的条目：记忆变动、删除记录、压缩记录，给使用者看的。拼上下文和算用量都不读它们。 */
 const NOT_IN_CONTEXT_SQL = "'memory_change', 'pruning', 'optimization'";
+/** 压缩时写下的卡片：紧跟在 optimization 记录后面，和记录是一块，翻页时不切开。 */
+const COMPACTION_CARD_KINDS: ReadonlySet<string> = new Set(['memory_change', 'summary', 'pruning', 'plan']);
 
 /**
  * 这条能不能按它的种类用（1 能，0 不能），和 toItem 的降级条件一一对应：payload 坏了（非法 JSON、null）或者缺了必填的字段。
@@ -573,17 +575,62 @@ export class Timeline {
 		).map(row => this.toItem(row));
 	}
 
-	/** 按先后返回一段：给了 beforeItemId 时取它之前最近的一段，否则从 afterItemId 之后往后取。 */
+	/**
+	 * 按先后返回一段：给了 beforeItemId 时取它之前最近的一段，否则从 afterItemId 之后往后取。
+	 * 一次压缩写成一块（optimization 记录紧跟它的卡片：记忆修改、摘要、删除、放回的计划），页的边界落在块中间时
+	 * 把整块补齐，记录和卡片不分在两页（不然卡片先单独显示，翻到下一页又并进记录里，看着突然变样）。
+	 */
 	list(memberId: string, options: { readonly afterItemId?: number; readonly beforeItemId?: number; readonly limit?: number } = {}): TimelineItem[] {
 		const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
 		if (options.beforeItemId !== undefined) {
-			return this.db.all<ITimelineRow>(
+			const items = this.db.all<ITimelineRow>(
 				`${SELECT_ITEM} WHERE item.member_id = ? AND item.item_id < ? ORDER BY item.item_id DESC LIMIT ?`, memberId, options.beforeItemId, limit,
 			).reverse().map(row => this.toItem(row));
+			return this.withCompactionStart(memberId, items);
 		}
-		return this.db.all<ITimelineRow>(
+		const items = this.db.all<ITimelineRow>(
 			`${SELECT_ITEM} WHERE item.member_id = ? AND item.item_id > ? ORDER BY item.item_id LIMIT ?`, memberId, options.afterItemId ?? 0, limit,
 		).map(row => this.toItem(row));
+		return this.withCompactionEnd(memberId, items);
+	}
+
+	/** 页首落在一次压缩的卡片中间时，往前补齐到这次压缩的记录；往前找不到记录（不是压缩块）时原样返回。 */
+	private withCompactionStart(memberId: string, items: TimelineItem[]): TimelineItem[] {
+		const first = items[0];
+		if (!first || !COMPACTION_CARD_KINDS.has(first.kind)) return items;
+		const extra: TimelineItem[] = [];
+		for (let before = first.itemId; ;) {
+			const rows = this.db.all<ITimelineRow>(
+				`${SELECT_ITEM} WHERE item.member_id = ? AND item.item_id < ? ORDER BY item.item_id DESC LIMIT 100`, memberId, before,
+			);
+			if (rows.length === 0) return items;
+			for (const row of rows) {
+				const item = this.toItem(row);
+				if (item.kind === 'optimization') return [item, ...extra.reverse(), ...items];
+				if (!COMPACTION_CARD_KINDS.has(item.kind)) return items;
+				extra.push(item);
+			}
+			before = rows[rows.length - 1]!.item_id;
+		}
+	}
+
+	/** 页尾落在一次压缩的中间时，往后补齐到这块的末尾（最后一张卡片之后）。 */
+	private withCompactionEnd(memberId: string, items: TimelineItem[]): TimelineItem[] {
+		const last = items.at(-1);
+		if (!last || (last.kind !== 'optimization' && !COMPACTION_CARD_KINDS.has(last.kind))) return items;
+		const extra: TimelineItem[] = [];
+		for (let after = last.itemId; ;) {
+			const rows = this.db.all<ITimelineRow>(
+				`${SELECT_ITEM} WHERE item.member_id = ? AND item.item_id > ? ORDER BY item.item_id LIMIT 100`, memberId, after,
+			);
+			for (const row of rows) {
+				const item = this.toItem(row);
+				if (!COMPACTION_CARD_KINDS.has(item.kind)) return [...items, ...extra];
+				extra.push(item);
+			}
+			if (rows.length === 0) return [...items, ...extra];
+			after = rows[rows.length - 1]!.item_id;
+		}
 	}
 
 	/**

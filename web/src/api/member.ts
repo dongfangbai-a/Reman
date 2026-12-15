@@ -182,7 +182,8 @@ export function useTimeline(memberId: string) {
 		const existing = queryClient.getQueryData<ITimelineWindow>(key);
 		if (!existing?.hasOlder || existing.items.length === 0) return;
 		const older = await fetchTimeline(memberId, `before=${existing.items[0]!.itemId}&limit=${TIMELINE_PAGE}`);
-		queryClient.setQueryData<ITimelineWindow>(key, current => current && { ...current, items: [...older, ...current.items], hasOlder: older.length === TIMELINE_PAGE });
+		// 页的边界落在一次压缩中间时，运行时会把整块补齐，返回的会比 limit 多几条，所以用 >= 判断还有没有更早的。
+		queryClient.setQueryData<ITimelineWindow>(key, current => current && { ...current, items: [...older, ...current.items], hasOlder: older.length >= TIMELINE_PAGE });
 	}, [queryClient, memberId]);
 	/** 往下接着取一页；接上的都看过了，离开底部的位置跟着往后挪。 */
 	const loadNewer = useCallback(async () => {
@@ -191,7 +192,7 @@ export function useTimeline(memberId: string) {
 		const last = existing.items.at(-1)!.itemId;
 		const newer = await fetchTimeline(memberId, `after=${last}&limit=${TIMELINE_PAGE}`);
 		const window = queryClient.setQueryData<ITimelineWindow>(key, current => current && {
-			...current, items: [...current.items.filter(item => item.itemId <= last), ...newer], hasNewer: newer.length === TIMELINE_PAGE,
+			...current, items: [...current.items.filter(item => item.itemId <= last), ...newer], hasNewer: newer.length >= TIMELINE_PAGE,
 		});
 		const view = viewOf(memberId);
 		if (!view.following && window) views.set(memberId, { following: false, detachedAfter: window.items.at(-1)?.itemId ?? 0 });
@@ -205,7 +206,7 @@ export function useTimeline(memberId: string) {
 
 async function latestTimeline(memberId: string): Promise<ITimelineWindow> {
 	const items = await fetchTimeline(memberId, `before=${Number.MAX_SAFE_INTEGER}&limit=${TIMELINE_PAGE}`);
-	return { items, hasOlder: items.length === TIMELINE_PAGE, hasNewer: false };
+	return { items, hasOlder: items.length >= TIMELINE_PAGE, hasNewer: false };
 }
 
 /** 离开底部后还能接上多少条新来的。 */

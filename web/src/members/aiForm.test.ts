@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EMPTY_FORM, directoryValue, newFormFilled, newMemberForm, toDefinition, type IAiForm } from './aiForm.ts';
+import { DEFAULT_IDLE_COMPACTION } from '../../../src/members/idleCompaction.ts';
+import type { IMember, IToolInfo } from '../api/types.ts';
+import { EMPTY_FORM, directoryValue, newFormFilled, newMemberForm, templateForm, toDefinition, type IAiForm } from './aiForm.ts';
 
 /** 新建成员的默认工具和技能（工具和技能列表加载完之后表单里就是这些）。 */
 const defaults = { tools: { shell: { enabled: true, policy: 'allow' as const } }, skills: ['weekly-report'] };
@@ -48,4 +50,54 @@ test('预填的目录写进成员定义；换回默认目录时定义里没有�
 	const form = newMemberForm('E:\\work\\reman');
 	assert.equal(toDefinition(form, id => id).workingDirectory, 'E:\\work\\reman');
 	assert.equal(toDefinition({ ...form, customDirectory: false }, id => id).workingDirectory, undefined);
+});
+
+/** 模板成员：各配置都不是默认值。 */
+const template: IMember = {
+	memberId: 'M_A', name: '熊安', type: 'ai', description: '备注', directMessage: { mode: 'allow', memberIds: ['M_B'] }, groupInvite: { mode: 'deny', memberIds: ['M_C'] },
+	prompt: '提示词', model: { provider: 'local', model: 'auto' }, reasoningEffort: 'high', tools: ['shell'], skills: ['weekly-report'], timeAwareness: false,
+	maxTerminals: 5, idleCompaction: DEFAULT_IDLE_COMPACTION, avatar: null, workingDirectory: null, defaultWorkingDirectory: 'C:\\data\\workspaces\\M_A',
+	workingDirectoryProblem: null, paused: false, createdAt: 0, deleted: false, deletedAt: null, purged: false, deletion: null,
+};
+
+test('以此成员为模板新建：配置照抄，名字留空；自己的默认工作目录不复制，自定义的复制', () => {
+	// 没指定目录（用默认）：不复制，新成员用自己的默认目录。
+	const plain = templateForm(template, undefined);
+	assert.equal(plain.name, '');
+	assert.equal(plain.description, '备注');
+	assert.equal(plain.prompt, '提示词');
+	assert.equal(plain.model, 'local\nauto');
+	assert.equal(plain.reasoning, 'high');
+	assert.deepEqual(plain.dmMemberIds, ['M_B']);
+	assert.deepEqual(plain.groupMemberIds, ['M_C']);
+	assert.equal(plain.timeAwareness, false);
+	assert.equal(plain.maxTerminals, 5);
+	assert.equal(plain.customDirectory, false);
+	assert.equal(directoryValue(plain), null);
+
+	// 指定的就是自己的默认目录（大小写、分隔符、末尾斜杠不同）：也不复制。
+	const same = templateForm({ ...template, workingDirectory: 'c:/data/workspaces/m_a/' }, undefined);
+	assert.equal(same.customDirectory, false);
+	assert.equal(directoryValue(same), null);
+
+	// 自定义目录：复制。
+	const custom = templateForm({ ...template, workingDirectory: 'E:\\work\\reman' }, undefined);
+	assert.equal(custom.customDirectory, true);
+	assert.equal(directoryValue(custom), 'E:\\work\\reman');
+});
+
+test('以此成员为模板新建：工具的启用状态、审批方式和不存在的 MCP 组都带到表单', () => {
+	const tools = [
+		{ name: 'shell', configurable: true, enabled: true, policy: 'allow' },
+		{ name: 'browser', configurable: true, enabled: false, policy: 'ask' },
+		{ name: 'read_file', configurable: false, enabled: true, policy: 'ask' },
+	] as unknown as IToolInfo[];
+	const form = templateForm({ ...template, tools: ['shell', 'mcp:demo'] }, tools);
+	assert.deepEqual(form.tools, {
+		shell: { enabled: true, policy: 'allow' },
+		browser: { enabled: false, policy: 'ask' },
+		'mcp:demo': { enabled: true, policy: 'ask' },
+	});
+	// 保存时只写启用的，审批方式另外记。
+	assert.deepEqual(toDefinition(form, id => id).tools, ['mcp:demo', 'shell']);
 });

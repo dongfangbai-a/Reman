@@ -55,3 +55,47 @@ test('每种 kind 的最小合法 payload 都保持原 kind，不会被误降级
 	const placeholder = promptText().unreadable;
 	for (const item of items) assert.equal(JSON.stringify(item).includes(placeholder), false, `${item.kind} 不应被降级`);
 });
+
+test('翻页不把一次压缩的记录和卡片切开', t => {
+	const db = Database.open(':memory:', new EventHub());
+	const directory = temporaryDirectory(t);
+	const timeline = new Timeline(db, new EventHub(), new Attachments(db, new Resources(directory)));
+	t.after(() => db.close());
+	db.run("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
+	for (let index = 0; index < 10; index++) timeline.appendUserInput('M_A', { text: `前 ${index}` });
+	timeline.appendOptimization('M_A', { trigger: 'manual', status: 'completed', error: null, startedAt: 0, endedAt: 0, estimate: { before: 0, after: 0 }, requests: [] });
+	timeline.appendMemoryChange('M_A', { operations: [], length: 0 });
+	timeline.appendSummary('M_A', { text: '摘要', keywords: [], anchorContentNumber: 1, startTime: 0, endTime: 0, rangeText: '', counts });
+	timeline.appendPruning('M_A', { counts });
+	timeline.appendPlan('M_A', [{ text: '计划', status: 'pending' }]);
+	for (let index = 0; index < 10; index++) timeline.appendUserInput('M_A', { text: `后 ${index}` });
+	// 第 11–15 条是一次压缩：记录、记忆修改、摘要、删除、放回的计划。
+	assert.deepEqual(timeline.list('M_A', { afterItemId: 10, limit: 1 }).map(item => item.kind), ['optimization', 'memory_change', 'summary', 'pruning', 'plan']);
+	// 页首正好是最后一张卡片（计划）时也补到记录。
+	assert.deepEqual(timeline.list('M_A', { beforeItemId: 16, limit: 1 }).map(item => item.kind), ['optimization', 'memory_change', 'summary', 'pruning', 'plan']);
+	assert.deepEqual(timeline.list('M_A', { beforeItemId: 16, limit: 2 }).map(item => item.kind), ['optimization', 'memory_change', 'summary', 'pruning', 'plan']);
+	// 没落在压缩块里的页不多补。
+	assert.deepEqual(timeline.list('M_A', { beforeItemId: 10, limit: 3 }).map(item => item.kind), ['user_input', 'user_input', 'user_input']);
+	assert.deepEqual(timeline.list('M_A', { afterItemId: 15, limit: 2 }).map(item => item.kind), ['user_input', 'user_input']);
+});
+
+test('压缩块跨过 100 条时分批补齐', t => {
+	const db = Database.open(':memory:', new EventHub());
+	const directory = temporaryDirectory(t);
+	const timeline = new Timeline(db, new EventHub(), new Attachments(db, new Resources(directory)));
+	t.after(() => db.close());
+	db.run("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
+	for (let index = 0; index < 5; index++) timeline.appendUserInput('M_A', { text: `前 ${index}` });
+	timeline.appendOptimization('M_A', { trigger: 'manual', status: 'completed', error: null, startedAt: 0, endedAt: 0, estimate: { before: 0, after: 0 }, requests: [] });
+	for (let index = 0; index < 130; index++) timeline.appendSummary('M_A', { text: `摘要 ${index}`, keywords: [], anchorContentNumber: 1, startTime: 0, endTime: 0, rangeText: '', counts });
+	for (let index = 0; index < 5; index++) timeline.appendUserInput('M_A', { text: `后 ${index}` });
+	// 第 6 条是记录，7–136 是 130 张摘要卡片，137–141 是普通内容。
+	const older = timeline.list('M_A', { beforeItemId: 141, limit: 100 });
+	assert.equal(older[0]!.itemId, 6);
+	assert.equal(older[0]!.kind, 'optimization');
+	assert.equal(older.length, 135);
+	const newer = timeline.list('M_A', { afterItemId: 6, limit: 100 });
+	assert.equal(newer.length, 130);
+	assert.equal(newer.every(item => item.kind === 'summary'), true);
+	assert.equal(newer.at(-1)!.itemId, 136);
+});

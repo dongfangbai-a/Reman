@@ -191,7 +191,7 @@ function MemberDialogs() {
 			return member ? <MemberSettingsDialog key={member.memberId} member={member} open onOpenChange={close} /> : null;
 		}
 		case 'newAi':
-			return <MemberSettingsDialog key={dialog.directory ?? ''} open onOpenChange={close} directory={dialog.directory} onCreated={dialog.onCreated} />;
+			return <MemberSettingsDialog key={`${dialog.directory ?? ''}|${dialog.templateMemberId ?? ''}`} open onOpenChange={close} directory={dialog.directory} templateMemberId={dialog.templateMemberId} onCreated={dialog.onCreated} />;
 		case 'newHuman':
 			return <NewHumanDialog open onOpenChange={close} />;
 		case 'newSection':

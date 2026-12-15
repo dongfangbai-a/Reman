@@ -72,7 +72,7 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
-- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口和退出，日志目录和数据目录在帮助菜单里。要重启运行时，退出后重新打开。
+- 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、在浏览器中打开和退出：在浏览器中打开会把同一个地址 `http://127.0.0.1:{端口}/#token=…` 交给系统默认浏览器，令牌可复用，浏览器里的页面和桌面壳里的页面可以同时连同一个运行时。日志目录和数据目录在帮助菜单里。要重启运行时，退出后重新打开。
 - 运行时由桌面壳启动，使用系统分配的空闲端口。实际端口和 token 从数据目录的 `runtime.json` 读取。
 - 日志在数据目录的 `logs/desktop.log`。
 
@@ -80,6 +80,15 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 - `REMAN_DESKTOP_DATA_DIR`：桌面壳使用的数据目录。
 - `REMAN_DESKTOP_RUNTIME_DIR`：运行时目录，默认是安装资源目录下的 `runtime/`。
+
+## 安装界面
+
+NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `bundle.windows.nsis` 配置定制：
+
+- 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
+- 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
+- 安装器和卸载器图标用 `icons/icon.ico`。
+- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
 
 ## 文件拖放
 
@@ -90,6 +99,12 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 关掉后 WebView2 自己接收外部拖放（`AllowExternalDrop` 回到默认的允许），文件或链接落在输入框以外可能触发浏览器的默认动作（打开文件、跳到那个地址）。这一点按 Edge 的行为推断，没有在桌面壳里复现过；不管会不会发生，网页端 `web/src/desktop/fileDrop.ts` 都把它挡住（只在桌面壳里启用）：带文件或链接的 `dragover` / `drop` 在 window 的捕获阶段 `preventDefault()`。页面内部的拖拽只带 `text/plain`，不受影响。真正加附件的是输入框区域自己的 `useFileDrop`。
 
 需要 WebView2 运行时 101.0.1210.39 以上，更老的版本上这个开关不起作用。
+
+## 网页链接
+
+网页端 `Markdown` 里的网址链接是 `<a target="_blank">`，在浏览器里是新标签页；在 WebView2 里 `target="_blank"` 和 `window.open` 都是 `NewWindowRequested`。Tauri 的 `OnNewWindow` 默认是 `Deny`，wry 没拿到处理函数就直接 `SetHandled(true)` 吞掉，所以在桌面壳里点链接没有任何反应。
+
+建窗口时用 `.on_new_window(...)` 接管：只把 `http`、`https` 链接交给系统默认浏览器打开（`ShellExecuteW` 的 `open`，其他协议不开），然后返回 `NewWindowResponse::Deny`，壳里不另开窗口。
 
 ## 自动更新
 

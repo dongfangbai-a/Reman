@@ -173,7 +173,7 @@ function AddMembersDialog({ open, onOpenChange, candidates, busy, error, onAdd }
 }) {
 	const [selected, setSelected] = useState<string[]>([]);
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} title="添加成员" width="w-[460px]">
+		<Dialog open={open} onOpenChange={onOpenChange} title="添加成员" width="w-[560px]">
 			<MemberPicker candidates={candidates} selected={selected} onChange={setSelected} />
 			{error && <div className="mt-3 text-[13px] text-danger">{error}</div>}
 			<div className="mt-4 flex justify-end">
