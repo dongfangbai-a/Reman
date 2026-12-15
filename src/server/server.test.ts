@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
@@ -163,6 +163,46 @@ test('「还有没有活」的接口：空闲的成员是 settled，成员不存
 	assert.equal(waited.body.work.settled, true);
 	assert.equal((await request('/v1/members/M_NOPE0/work')).status, 404);
 	assert.equal((await request(`/v1/members/${ai.memberId}/work?quietMs=abc`)).status, 400);
+});
+
+test('缓存过期前整理的接口：查状态、改设置写回 member.json；写错时 400；真人不能设', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '沈安');
+	const human = runtime.members.createHuman('张三');
+	const call = async (method: string, memberId: string, body?: object) => {
+		const response = await fetch(`${base}/v1/members/${memberId}/idle-compaction`, {
+			method, headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body),
+		});
+		return { status: response.status, body: await response.json() as any };
+	};
+	const file = () => JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'));
+
+	// 运行时启动后还没运行过：没有机会。
+	const initial = await call('GET', ai.memberId);
+	assert.equal(initial.status, 200);
+	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+
+	const saved = await call('PUT', ai.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	assert.equal(saved.status, 200);
+	assert.deepEqual(saved.body.member.idleCompaction, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 350_000, idleMinutes: 30 } });
+	// 阈值和空闲时间可以不写。
+	const minimal = await call('PUT', ai.memberId, { enabled: true });
+	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+
+	const bad = await call('PUT', ai.memberId, { enabled: true, tokens: -1 });
+	assert.equal(bad.status, 400);
+	assert.match(bad.body.error.message, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/);
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+	assert.equal((await call('PUT', human.memberId, { enabled: true })).status, 400);
+	assert.equal((await call('GET', 'M_NOPE0')).status, 404);
 });
 
 test('更新重启确认：列出正在请求模型的成员，屏障暂停新运行，取消后恢复，旧快照不能确认', async t => {
@@ -952,7 +992,7 @@ test('已删除的成员：时间线还能取，头像跟着成员文件夹没�
 	assert.equal((await call('GET', `/v1/members/${ai.memberId}/timeline`)).status, 404);
 });
 
-test('成员页的分组：新建排在最后，名字不能为空、太长或重复；整个替换成员，去掉重复；调整先后要列全；删除分组不影响成员', async t => {
+test('成员页的分组：新建排在最后，名字不能为空、太长或重复；整个替换成员，去掉重复；移动到别的分组、移出；调整先后要列全；删除分组不影响成员；工作目录所在分组', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');
 	const base = `http://127.0.0.1:${await server.listen()}`;
@@ -962,10 +1002,12 @@ test('成员页的分组：新建排在最后，名字不能为空、太长或�
 	});
 	const human = runtime.members.createHuman('张三');
 	const ai = addAi(runtime, '沈安');
+	const other = addAi(runtime, '顾言', { workingDirectory: join(temporaryDirectory(t), '项目') });
 	const call = async (method: string, path: string, body?: object): Promise<{ status: number; json: any }> => {
 		const response = await fetch(`${base}${path}`, { method, headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
 		return { status: response.status, json: await response.json() };
 	};
+	const brief = (sections: { name: string; memberIds: string[] }[]) => sections.map(section => `${section.name}:${section.memberIds.join(',')}`);
 	let changes = 0;
 	runtime.events.subscribe(item => {
 		if (item.event.type === 'memberSections.changed') changes++;
@@ -980,24 +1022,60 @@ test('成员页的分组：新建排在最后，名字不能为空、太长或�
 	assert.equal((await call('POST', '/v1/member-sections', { name: 'project' })).status, 200);
 	assert.equal((await call('POST', '/v1/member-sections', { name: 'PROJECT' })).json.error.message, '已存在名为「PROJECT」的分组');
 
+	// 整个替换成员：列出的移进这个分组（从别的分组里去掉），重复的只算一次。
+	const moved = (await call('PUT', `/v1/member-sections/${second.sectionId}`, { memberIds: [ai.memberId] })).json.section;
+	assert.deepEqual(moved.memberIds, [ai.memberId]);
+	assert.deepEqual(brief((await call('GET', '/v1/member-sections')).json.sections), ['项目A:', '测试:' + ai.memberId, 'project:']);
 	const updated = (await call('PUT', `/v1/member-sections/${first.sectionId}`, { memberIds: [ai.memberId, human.memberId, ai.memberId] })).json.section;
 	assert.deepEqual(updated.memberIds, [ai.memberId, human.memberId]);
+	assert.deepEqual(brief((await call('GET', '/v1/member-sections')).json.sections), ['项目A:' + ai.memberId + ',' + human.memberId, '测试:', 'project:']);
 	assert.equal((await call('PUT', `/v1/member-sections/${first.sectionId}`, { memberIds: ['M_NOPE'] })).status, 404);
 	assert.equal((await call('PUT', `/v1/member-sections/${first.sectionId}`, { name: '项目一' })).json.section.memberIds.length, 2);
 	assert.equal((await call('PUT', `/v1/member-sections/${second.sectionId}`, { name: '项目一' })).status, 400);
 
+	// 移动：换成另一个分组，原来的分组里就没有它了；移出全部分组；已经在那里时不发事件。
+	changes = 0;
+	assert.deepEqual(brief((await call('PUT', `/v1/members/${ai.memberId}/section`, { sectionId: second.sectionId })).json.sections), ['项目一:' + human.memberId, '测试:' + ai.memberId, 'project:']);
+	assert.deepEqual(brief((await call('PUT', `/v1/members/${ai.memberId}/section`, { sectionId: second.sectionId })).json.sections), ['项目一:' + human.memberId, '测试:' + ai.memberId, 'project:']);
+	assert.equal(changes, 1);
+	assert.deepEqual(brief((await call('PUT', `/v1/members/${ai.memberId}/section`, { sectionId: null })).json.sections), ['项目一:' + human.memberId, '测试:', 'project:']);
+	assert.equal(changes, 2);
+	assert.equal((await call('PUT', `/v1/members/${ai.memberId}/section`, {})).status, 400);
+	assert.equal((await call('PUT', `/v1/members/${ai.memberId}/section`, { sectionId: 'L_NOPE' })).status, 404);
+	assert.equal((await call('PUT', '/v1/members/M_NOPE/section', { sectionId: second.sectionId })).status, 404);
+
+	// 新建时带成员：建好就在里面；成员原来在别的分组里时，原来的分组里不再有它。
+	await call('PUT', `/v1/members/${other.memberId}/section`, { sectionId: second.sectionId });
+	const third = (await call('POST', '/v1/member-sections', { name: '新分组', memberId: other.memberId })).json.section;
+	assert.deepEqual(third.memberIds, [other.memberId]);
+	assert.deepEqual(brief((await call('GET', '/v1/member-sections')).json.sections), ['项目一:' + human.memberId, '测试:', 'project:', '新分组:' + other.memberId]);
+	assert.equal((await call('POST', '/v1/member-sections', { name: '带不存在成员的分组', memberId: 'M_NOPE' })).status, 404);
+	assert.equal((await call('GET', '/v1/member-sections')).json.sections.length, 4);
+
+	// 工作目录所在分组：没有指定工作目录的成员不能移过去。
+	assert.equal((await call('POST', `/v1/members/${human.memberId}/workdir-section`)).status, 400);
+	assert.equal((await call('POST', `/v1/members/${ai.memberId}/workdir-section`)).json.error.message, '沈安 没有指定工作目录');
+	assert.equal((await call('POST', '/v1/members/M_NOPE/workdir-section')).status, 404);
+
 	const sections = (await call('GET', '/v1/member-sections')).json.sections;
-	assert.deepEqual(sections.map((section: { name: string }) => section.name), ['项目一', '测试', 'project']);
+	assert.deepEqual(sections.map((section: { name: string }) => section.name), ['项目一', '测试', 'project', '新分组']);
 	const ids = sections.map((section: { sectionId: string }) => section.sectionId);
 	assert.equal((await call('PUT', '/v1/member-section-order', { sectionIds: ids.slice(1) })).status, 400);
-	const ordered = (await call('PUT', '/v1/member-section-order', { sectionIds: [ids[2], ids[0], ids[1]] })).json.sections;
-	assert.deepEqual(ordered.map((section: { name: string }) => section.name), ['project', '项目一', '测试']);
+	const ordered = (await call('PUT', '/v1/member-section-order', { sectionIds: [ids[2], ids[0], ids[1], ids[3]] })).json.sections;
+	assert.deepEqual(ordered.map((section: { name: string }) => section.name), ['project', '项目一', '测试', '新分组']);
 
 	assert.equal((await call('DELETE', `/v1/member-sections/${first.sectionId}`)).status, 200);
-	assert.deepEqual((await call('GET', '/v1/member-sections')).json.sections.map((section: { name: string }) => section.name), ['project', '测试']);
-	assert.equal(runtime.members.list().length, 2);
+	assert.deepEqual((await call('GET', '/v1/member-sections')).json.sections.map((section: { name: string }) => section.name), ['project', '测试', '新分组']);
+	assert.equal(runtime.members.list().length, 3);
 	assert.equal((await call('DELETE', `/v1/member-sections/${first.sectionId}`)).status, 404);
-	assert.equal(changes, 7);
+
+	// 工作目录所在分组：指定了工作目录的成员移过去，分组不存在时新建、排在最后；已经在里面时什么都不改。
+	const workdir = (await call('POST', `/v1/members/${other.memberId}/workdir-section`)).json.sections;
+	assert.deepEqual(brief(workdir), ['project:', '测试:', '新分组:', `${other.workingDirectory}:${other.memberId}`]);
+	assert.deepEqual((await call('POST', `/v1/members/${other.memberId}/workdir-section`)).json.sections, workdir);
+	// 同一个目录的另一种写法（末尾多了分隔符）也是同一个分组，不再新建。
+	await call('PUT', `/v1/members/${other.memberId}/working-directory`, { workingDirectory: `${other.workingDirectory}${sep}` });
+	assert.deepEqual(brief((await call('POST', `/v1/members/${other.memberId}/workdir-section`)).json.sections), ['project:', '测试:', '新分组:', `${other.workingDirectory}:${other.memberId}`]);
 });
 
 test('成员页概览：AI 成员最近的结果和使用者看过没有，真人的未读；看到哪一条只往后记；彻底删除时去掉分组和看到哪一条', async t => {

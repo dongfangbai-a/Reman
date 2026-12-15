@@ -5,8 +5,9 @@ import type { Database } from '../database/database.ts';
 import type { ConversationTarget, Messages } from '../messages/messages.ts';
 import { messageText } from '../timeline/timeline.ts';
 import type { Members } from './members.ts';
+import { isSectionPath, sameSectionName, sectionPathName } from './sectionNames.ts';
 
-/** 分组名最多几个字。 */
+/** 自己起的分组名最多几个字；路径名（工作目录所在分组）不受这个限制。 */
 const SECTION_NAME_MAX_LENGTH = 20;
 /** 成员页预览里结果的正文最多几个字。 */
 const RESULT_TEXT_LENGTH = 100;
@@ -60,6 +61,18 @@ export class MemberPage {
 		this.events = events;
 		this.members = members;
 		this.messages = messages;
+		this.keepLatestMembership();
+	}
+
+	/**
+	 * 一个成员只在一个分组里。以前一个成员可以同时加进几个分组，启动时每个成员只留最后写入的那个
+	 * （成员和分组的关系按写入的先后记）。旧数据里没有「什么时候加入」可查，只能按写入的先后近似。
+	 */
+	private keepLatestMembership(): void {
+		this.db.transaction(() => {
+			const { changes } = this.db.run('DELETE FROM member_section_members WHERE rowid NOT IN (SELECT MAX(rowid) FROM member_section_members GROUP BY member_id)');
+			if (changes > 0) this.events.emit({ type: 'memberSections.changed' });
+		});
 	}
 
 	sections(): IMemberSection[] {
@@ -72,19 +85,64 @@ export class MemberPage {
 		}));
 	}
 
-	/** 新建分组，排在最后。 */
-	createSection(name: string): IMemberSection {
+	/** 新建分组，排在最后；给了 memberId 时建好就把这个成员移进来。 */
+	createSection(name: string, memberId?: string): IMemberSection {
 		return this.db.transaction(() => {
-			const checked = this.checkName(name, undefined);
-			const sectionId = newId('L', id => this.db.get('SELECT 1 FROM member_sections WHERE section_id = ?', id) !== undefined);
-			const position = this.db.get<{ next: number }>('SELECT COALESCE(MAX(position), 0) + 1 AS next FROM member_sections')!.next;
-			this.db.run('INSERT INTO member_sections (section_id, name, position) VALUES (?, ?, ?)', sectionId, checked, position);
+			if (memberId !== undefined) this.members.requireIncludingDeleted(memberId);
+			const sectionId = this.insertSection(name);
+			if (memberId !== undefined) this.placeMember(memberId, sectionId);
 			this.events.emit({ type: 'memberSections.changed' });
 			return this.requireSection(sectionId);
 		});
 	}
 
-	/** 改名，或者整个替换里面的成员。成员要存在、没有彻底删除；重复的只算一次。 */
+	/**
+	 * 把成员移到 sectionId 这个分组（从原来的分组里去掉），null 表示从全部分组里移出。已经在那里时什么都不改。返回全部分组。
+	 */
+	moveMember(memberId: string, sectionId: string | null): IMemberSection[] {
+		return this.db.transaction(() => {
+			this.members.requireIncludingDeleted(memberId);
+			if (sectionId !== null) this.requireSection(sectionId);
+			if (this.placeMember(memberId, sectionId)) this.events.emit({ type: 'memberSections.changed' });
+			return this.sections();
+		});
+	}
+
+	/**
+	 * 把成员移到以它的工作目录命名的分组，分组不存在时新建、排在最后。已经在那里时什么都不改。返回全部分组。
+	 * 成员没有指定工作目录（真人，或用默认目录的 AI 成员）时报错。之后改工作目录和已有的分组没有关系。
+	 */
+	moveMemberToWorkdirSection(memberId: string): IMemberSection[] {
+		return this.db.transaction(() => {
+			const member = this.members.requireIncludingDeleted(memberId);
+			if (!member.workingDirectory) throw invalid(`${member.name} 没有指定工作目录`);
+			const name = sectionPathName(member.workingDirectory, process.platform);
+			// 写法不同但同一个路径的名字（末尾多了分隔符、斜杠方向不同、连续的分隔符、`.` 和 `..` 段）算同一个分组。
+			const sectionId = this.sections().find(section => sameSectionName(section.name, name, process.platform))?.sectionId ?? this.insertSection(name);
+			if (this.placeMember(memberId, sectionId)) this.events.emit({ type: 'memberSections.changed' });
+			return this.sections();
+		});
+	}
+
+	private insertSection(name: string): string {
+		const checked = this.checkName(name, undefined);
+		const sectionId = newId('L', id => this.db.get('SELECT 1 FROM member_sections WHERE section_id = ?', id) !== undefined);
+		const position = this.db.get<{ next: number }>('SELECT COALESCE(MAX(position), 0) + 1 AS next FROM member_sections')!.next;
+		this.db.run('INSERT INTO member_sections (section_id, name, position) VALUES (?, ?, ?)', sectionId, checked, position);
+		return sectionId;
+	}
+
+	/** 把成员放进这个分组（null 表示不放进任何分组）：先从原来的分组里去掉。返回有没有变动。 */
+	private placeMember(memberId: string, sectionId: string | null): boolean {
+		const current = this.db.all<{ section_id: string }>('SELECT section_id FROM member_section_members WHERE member_id = ?', memberId);
+		const already = sectionId === null ? current.length === 0 : current.length === 1 && current[0]!.section_id === sectionId;
+		if (already) return false;
+		this.db.run('DELETE FROM member_section_members WHERE member_id = ?', memberId);
+		if (sectionId !== null) this.db.run('INSERT INTO member_section_members (section_id, member_id) VALUES (?, ?)', sectionId, memberId);
+		return true;
+	}
+
+	/** 改名，或者整个替换里面的成员：列出的成员移进这个分组（从别的分组里去掉）。 */
 	updateSection(sectionId: string, change: { readonly name?: string; readonly memberIds?: readonly string[] }): IMemberSection {
 		return this.db.transaction(() => {
 			this.requireSection(sectionId);
@@ -95,7 +153,10 @@ export class MemberPage {
 				const memberIds = [...new Set(change.memberIds)];
 				for (const memberId of memberIds) this.members.requireIncludingDeleted(memberId);
 				this.db.run('DELETE FROM member_section_members WHERE section_id = ?', sectionId);
-				for (const memberId of memberIds) this.db.run('INSERT INTO member_section_members (section_id, member_id) VALUES (?, ?)', sectionId, memberId);
+				for (const memberId of memberIds) {
+					this.db.run('DELETE FROM member_section_members WHERE member_id = ?', memberId);
+					this.db.run('INSERT INTO member_section_members (section_id, member_id) VALUES (?, ?)', sectionId, memberId);
+				}
 			}
 			this.events.emit({ type: 'memberSections.changed' });
 			return this.requireSection(sectionId);
@@ -208,14 +269,20 @@ export class MemberPage {
 		return section;
 	}
 
-	/** 分组名去掉首尾空白后不能为空、最多 20 个字、不能和别的分组重复（不分大小写）。返回去掉空白的名字。 */
+	/**
+	 * 分组名去掉首尾空白后不能为空、不能和别的分组重复（不分大小写）。返回实际存下的名字。
+	 * 自己起的名字最多 20 个字；绝对路径（工作目录所在分组）不受这个限制，写法按 sectionPathName 归一。
+	 */
 	private checkName(name: string, sectionId: string | undefined): string {
 		const trimmed = name.trim();
 		if (!trimmed) throw invalid('分组名不能为空');
-		if ([...trimmed].length > SECTION_NAME_MAX_LENGTH) throw invalid(`分组名最多 ${SECTION_NAME_MAX_LENGTH} 个字`);
-		const same = this.db.get<{ section_id: string }>('SELECT section_id FROM member_sections WHERE name = ?', trimmed);
-		if (same && same.section_id !== sectionId) throw invalid(`已存在名为「${trimmed}」的分组`);
-		return trimmed;
+		const isPath = isSectionPath(trimmed, process.platform);
+		if (!isPath && [...trimmed].length > SECTION_NAME_MAX_LENGTH) throw invalid(`分组名最多 ${SECTION_NAME_MAX_LENGTH} 个字`);
+		const checked = isPath ? sectionPathName(trimmed, process.platform) : trimmed;
+		const same = this.db.all<{ section_id: string; name: string }>('SELECT section_id, name FROM member_sections')
+			.find(row => row.section_id !== sectionId && sameSectionName(row.name, checked, process.platform));
+		if (same) throw invalid(`已存在名为「${trimmed}」的分组`);
+		return checked;
 	}
 }
 

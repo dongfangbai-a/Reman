@@ -19,7 +19,7 @@ import { MemberName } from '../ui/MemberName.tsx';
 import { AiTag } from '../ui/MemberNote.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { MAX_TERMINALS_PER_MEMBER } from '../../../src/terminals/limits.ts';
-import { EMPTY_FORM, RULE_LABELS, RULE_TITLES, directoryValue, fromMember, sameForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
+import { RULE_LABELS, RULE_TITLES, directoryValue, fromMember, newFormFilled, newMemberForm, sameForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
 import { suggestMemberName } from './memberNames.ts';
 import { MemberPicker } from './MemberPicker.tsx';
 import { ModelSelects } from './ModelSelects.tsx';
@@ -37,7 +37,7 @@ export const NOTE_INPUT_CLASS = '-ml-2 mt-1 h-7 w-full max-w-xl rounded-md borde
  * 统一用「保存」：先写成员文件，再设审批方式和工作目录；新建时一次建好。
  * deleting：成员正在删除，不再请求它的工具和记忆。
  */
-export function AiEditor({ member, deleting = false, avatar, status, actions, notices, onDirtyChange, saveBarTarget, onClose }: {
+export function AiEditor({ member, deleting = false, avatar, status, actions, notices, directory, onCreated, onDirtyChange, saveBarTarget, onClose }: {
 	member?: IMember;
 	deleting?: boolean;
 	/** 头部左边的头像，新建时没有。 */
@@ -48,6 +48,10 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 	actions?: ReactNode;
 	/** 头部下面的提示，比如成员文件夹的问题。 */
 	notices?: ReactNode;
+	/** 新建时预填的工作目录（从路径分组的菜单打开）：选了「指定目录」并填好，照样可以改，也可以换回默认目录。 */
+	directory?: string;
+	/** 新建成功后调用（成员已经建好）：移入分组这类后续动作在这里做。调用方自己负责说明失败，这里不会把它当成新建失败。 */
+	onCreated?: (memberId: string) => Promise<void> | void;
 	/** 有没有没保存的修改，对话框关闭前确认用。 */
 	onDirtyChange?: (dirty: boolean) => void;
 	/** 保存栏放到这个元素里（对话框底部）：一直显示，没修改时按钮是灰的，出现修改时布局不变。给了它也表示在对话框里，间距收紧。 */
@@ -62,7 +66,9 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 	const memberFolders = useMemberFolders();
 	const folder = memberFolders.data?.folders.find(item => member && item.memberId === member.memberId);
 	const navigate = useNavigate();
-	const initial = useMemo(() => member ? fromMember(member, tools.data) : EMPTY_FORM, [member, tools.data]);
+	// 新建时预填的表单：从路径分组的菜单打开时，工作目录是那个目录（不算用户填过的内容）。
+	const emptyForm = useMemo(() => newMemberForm(directory), [directory]);
+	const initial = useMemo(() => member ? fromMember(member, tools.data) : emptyForm, [member, tools.data, emptyForm]);
 	const [form, setForm] = useState(initial);
 	const [base, setBase] = useState(initial);
 	const [stale, setStale] = useState(false);
@@ -130,10 +136,9 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 	// 记忆单独保存，没保存的记忆也算没保存的修改。
 	const [memoryDirty, setMemoryDirty] = useState(false);
 	useEffect(() => onDirtyChange?.(dirty || memoryDirty), [dirty, memoryDirty, onDirtyChange]);
-	// 离开页面去设置页：有没保存的内容时先确认放弃。新建时只有推荐的名字、其他都没动过不算。
+	// 离开页面去设置页：有没保存的内容时先确认放弃。新建时只有推荐的名字、预填的目录、其他都没动过不算。
 	const [leaveTo, setLeaveTo] = useState<string>();
-	const pristine = useMemo(() => ({ ...EMPTY_FORM, tools: toolsForm(catalog.data), skills: defaultSkills }), [catalog.data, defaultSkills]);
-	const filled = !member && ((form.name.trim() !== '' && form.name !== suggestedName.current) || !sameForm(form, pristine));
+	const filled = !member && newFormFilled(form, directory, toolsForm(catalog.data), defaultSkills, suggestedName.current);
 	const leave = (to: string) => {
 		navigate(to);
 		onClose?.();
@@ -167,6 +172,12 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 				const { member: created } = await api<{ member: IMember }>('POST', '/v1/members', {
 					type: 'ai', name: form.name.trim(), definition, prompt: form.prompt, toolPolicies, workingDirectory: directoryValue(form),
 				});
+				// 成员已经建好：后续动作（移入分组）失败不算新建失败，由调用方说明。
+				try {
+					await onCreated?.(created.memberId);
+				} catch {
+					// 调用方自己提示。
+				}
 				leave(`/members/${created.memberId}`);
 			}
 		} catch (caught) {

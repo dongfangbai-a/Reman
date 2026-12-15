@@ -81,6 +81,16 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - `REMAN_DESKTOP_DATA_DIR`：桌面壳使用的数据目录。
 - `REMAN_DESKTOP_RUNTIME_DIR`：运行时目录，默认是安装资源目录下的 `runtime/`。
 
+## 文件拖放
+
+建窗口时用 `.disable_drag_drop_handler()` 关掉了 Tauri 的拖放处理器。开着它时，Tauri 会把 WebView2 的拖放目标换成自己的（并把 `AllowExternalDrop` 设成 `false`），页面收不到 HTML5 的 `dragenter` / `dragover` / `drop`：拖文件进输入框、拖成员分组、拖工作台标签都会没有反应。
+
+不要换成窗口的 `.drag_and_drop(false)`：那关的是窗口级拖拽，会连标题栏拖动一起关掉（标题栏靠 `data-tauri-drag-region` 拖动）。
+
+关掉后 WebView2 自己接收外部拖放（`AllowExternalDrop` 回到默认的允许），文件或链接落在输入框以外可能触发浏览器的默认动作（打开文件、跳到那个地址）。这一点按 Edge 的行为推断，没有在桌面壳里复现过；不管会不会发生，网页端 `web/src/desktop/fileDrop.ts` 都把它挡住（只在桌面壳里启用）：带文件或链接的 `dragover` / `drop` 在 window 的捕获阶段 `preventDefault()`。页面内部的拖拽只带 `text/plain`，不受影响。真正加附件的是输入框区域自己的 `useFileDrop`。
+
+需要 WebView2 运行时 101.0.1210.39 以上，更老的版本上这个开关不起作用。
+
 ## 自动更新
 
 更新清单地址为 GitHub Release 的 `latest.json`：

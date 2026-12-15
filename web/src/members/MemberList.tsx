@@ -1,20 +1,22 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArchiveRestore, ArrowDownUp, Check, ChevronRight, CircleAlert, FolderPlus, Pause, Pencil, Play, Plus, Settings, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowDownUp, Check, ChevronRight, CircleAlert, Folder, FolderInput, Pause, Pencil, Play, Plus, Settings, Trash2, UserPlus, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import { useMatch, useNavigate } from 'react-router';
+import { isSectionPath, sameSectionName } from '../../../src/members/sectionNames.ts';
 import { api } from '../api/client.ts';
 import { useGroups, useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { useMemberStates } from '../api/member.ts';
 import { useMemberOverview, useMemberSections, useMembers } from '../api/queries.ts';
+import { useRuntimePlatform } from '../api/system.ts';
 import type { IMemberFolderState, IMemberSection, IMember } from '../api/types.ts';
 import { useSearchFocus } from '../chat/searchFocus.ts';
 import { useInbox } from '../inbox/inbox.ts';
 import { CollapseListButton } from '../layout/CollapseListButton.tsx';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
-import { openMemberDialog } from '../layout/uiState.ts';
+import { openMemberDialog, showNotice } from '../layout/uiState.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { useNotifyHumans } from '../perspective/notifyHumans.ts';
 import { usePreferences, type MemberFilter, type MemberSort } from '../stores.ts';
@@ -31,6 +33,8 @@ import { SectionNameDialog } from './NewDialogs.tsx';
 
 /** 「未分组」的折叠状态用这个标识记。 */
 const UNSECTIONED = 'unsectioned';
+/** 「工作目录所在分组」这一项在分组还不存在时的值；分组的 ID 是 L_ 开头，不会和它撞。 */
+const WORKDIR_SECTION = 'workdir';
 const FILTERS: readonly [MemberFilter, string][] = [['all', '全部'], ['ai', 'AI'], ['human', '真人']];
 const SORTS: readonly [MemberSort, string][] = [['name', '按名字'], ['newest', '最新创建'], ['oldest', '最早创建']];
 
@@ -66,6 +70,10 @@ export function MemberList() {
 	const words = keywords(search);
 	const searching = words.length > 0;
 	const input = useRef<HTMLInputElement>(null);
+	const platform = useRuntimePlatform();
+	// 分组名是不是路径分组：标题的目录图标、左侧省略和菜单文案都用这一个判断。
+	// 运行时所在的系统还没取到时一律按普通分组处理：名字像另一平台的路径的普通分组，预填了会被运行时拒绝。
+	const isDirectorySection = (name: string) => platform !== undefined && isSectionPath(name, platform);
 	const focusRequested = useSearchFocus(state => state.requested);
 	useEffect(() => {
 		if (!focusRequested) return;
@@ -121,10 +129,6 @@ export function MemberList() {
 		queryClient.setQueryData(queryKeys.memberSections, next);
 		void run(request).then(() => queryClient.invalidateQueries({ queryKey: queryKeys.memberSections }));
 	};
-	const setInSection = (section: IMemberSection, memberId: string, inside: boolean) => {
-		const memberIds = inside ? [...section.memberIds, memberId] : section.memberIds.filter(id => id !== memberId);
-		saveSections(sectionList.map(item => item.sectionId === section.sectionId ? { ...item, memberIds } : item), () => api('PUT', `/v1/member-sections/${section.sectionId}`, { memberIds }));
-	};
 	const moveSection = (sectionId: string, beforeId: string | undefined) => {
 		const moving = sectionList.find(section => section.sectionId === sectionId);
 		if (!moving || sectionId === beforeId) return;
@@ -133,6 +137,16 @@ export function MemberList() {
 		rest.splice(index < 0 ? rest.length : index, 0, moving);
 		saveSections(rest, () => api('PUT', '/v1/member-section-order', { sectionIds: rest.map(section => section.sectionId) }));
 	};
+	/** 把成员移到某个分组（null：从全部分组里移出）。一个成员只在一个分组里，运行时一次做完，返回新的全部分组。 */
+	const moveTo = (memberId: string, sectionId: string | null) => void run(async () => {
+		const { sections } = await api<{ sections: IMemberSection[] }>('PUT', `/v1/members/${memberId}/section`, { sectionId });
+		queryClient.setQueryData(queryKeys.memberSections, sections);
+	});
+	/** 把成员移到以它的工作目录命名的分组，分组不存在时新建。 */
+	const moveToWorkdir = (memberId: string) => void run(async () => {
+		const { sections } = await api<{ sections: IMemberSection[] }>('POST', `/v1/members/${memberId}/workdir-section`);
+		queryClient.setQueryData(queryKeys.memberSections, sections);
+	});
 	const memberAction = (member: IMember, path: string) => void run(async () => {
 		await api('POST', `/v1/members/${member.memberId}/${path}`);
 		await queryClient.invalidateQueries({ queryKey: queryKeys.members });
@@ -188,10 +202,11 @@ export function MemberList() {
 					onToggle={toggleCollapsed}
 					onMove={moveSection}
 					onMenu={(point, section) => setSectionMenu({ point, section })}
+					isPath={isDirectorySection}
 					renderRow={row}
 				/>
 				{unsectioned.length > 0 && (
-					<Section title="未分组" count={unsectioned.length} open={!collapsed.includes(UNSECTIONED)} onToggle={() => toggleCollapsed(UNSECTIONED)}>
+					<Section title="未分组" count={unsectioned.length} isPath={false} open={!collapsed.includes(UNSECTIONED)} onToggle={() => toggleCollapsed(UNSECTIONED)}>
 						{unsectioned.map(member => row(member))}
 					</Section>
 				)}
@@ -201,6 +216,25 @@ export function MemberList() {
 
 	const menuMember = menu && (memberById.get(menu.member.memberId) ?? menu.member);
 	const menuSection = menu?.sectionId ? sectionList.find(section => section.sectionId === menu.sectionId) : undefined;
+	// 成员的工作目录所在分组：已经存在时就是列表里的那个分组，这时下面的列表里不再重复列它。
+	const workdirSection = menuMember?.workingDirectory ? sectionList.find(section => sameSectionName(section.name, menuMember.workingDirectory!, platform)) : undefined;
+	const menuSectionId = menuMember ? sectionList.find(section => section.memberIds.includes(menuMember.memberId))?.sectionId : undefined;
+	const listedSections = sectionList.filter(section => section.sectionId !== workdirSection?.sectionId);
+	// 从分组的菜单里新建成员：建好就移进这个分组；分组是路径时预填这个目录，否则用默认目录。
+	const newMemberIn = (section: IMemberSection) => {
+		openMemberDialog({
+			kind: 'newAi', directory: isDirectorySection(section.name) ? section.name : undefined,
+			onCreated: async memberId => {
+				try {
+					const { sections } = await api<{ sections: IMemberSection[] }>('PUT', `/v1/members/${memberId}/section`, { sectionId: section.sectionId });
+					queryClient.setQueryData(queryKeys.memberSections, sections);
+				} catch (caught) {
+					// 成员已经建好了：只说明没移进分组，不把它当成新建失败。提示放在页面顶上，这时列表可能已经卸载。
+					showNotice(`成员已创建，但没能移入分组：${errorMessage(caught)}`);
+				}
+			},
+		});
+	};
 	return (
 		<aside className="flex min-h-0 w-full flex-1 flex-col border-r border-line bg-pane">
 			<header className={clsx('flex h-12 shrink-0 items-center gap-1 border-b border-line pl-4', HEADER_RIGHT)}>
@@ -260,7 +294,7 @@ export function MemberList() {
 				{!searching && brokenFolders.length > 0 && <BrokenFolders folders={brokenFolders} />}
 				{body}
 				{deleted.length > 0 && (
-					<Section title="已删除" count={deleted.length} open={searching || deletedOpen} onToggle={() => set({ deletedOpen: !deletedOpen })}>
+					<Section title="已删除" count={deleted.length} isPath={false} plainCount open={searching || deletedOpen} onToggle={() => set({ deletedOpen: !deletedOpen })}>
 						{deleted.map(member => (
 							<DeletedMemberRow key={member.memberId} member={member} words={words} selected={member.memberId === selectedId} onMenu={point => setMenu({ point, member })} />
 						))}
@@ -276,32 +310,38 @@ export function MemberList() {
 						<MenuItem onSelect={() => openMemberDialog({ kind: 'settings', memberId: menuMember.memberId })}><Settings size={15} />设置</MenuItem>
 						<DropdownMenu.Sub>
 							<DropdownMenu.SubTrigger className={clsx(MENU_ITEM_CLASS, 'data-[state=open]:bg-hover')}>
-								<FolderPlus size={15} /><span className="flex-1">添加到分组</span><ChevronRight size={14} className="text-fg-3" />
+								<FolderInput size={15} /><span className="flex-1">移动到分组</span><ChevronRight size={14} className="text-fg-3" />
 							</DropdownMenu.SubTrigger>
 							<DropdownMenu.Portal>
-								<DropdownMenu.SubContent sideOffset={4} className="menu-panel max-h-[60vh] min-w-44">
-									{sectionList.map(section => {
-										const inside = section.memberIds.includes(menuMember.memberId);
-										return (
-											<DropdownMenu.CheckboxItem
-												key={section.sectionId}
-												checked={inside}
-												onCheckedChange={checked => setInSection(section, menuMember.memberId, checked)}
-												onSelect={event => event.preventDefault()}
-												className={MENU_ITEM_CLASS}
-											>
-												<span className="flex size-4 shrink-0 items-center justify-center"><DropdownMenu.ItemIndicator><Check size={14} className="text-accent" /></DropdownMenu.ItemIndicator></span>
-												<span className="truncate">{section.name}</span>
-											</DropdownMenu.CheckboxItem>
-										);
-									})}
-									{sectionList.length > 0 && <MenuSeparator />}
+								<DropdownMenu.SubContent sideOffset={4} className="menu-panel max-h-[60vh] min-w-44 max-w-72">
+									{/* 一个成员只在一个分组里：所在的分组打勾，点别的分组就移过去，点已打勾的不做事。 */}
+									<DropdownMenu.RadioGroup
+										value={menuSectionId ?? ''}
+										onValueChange={value => {
+											if (value === WORKDIR_SECTION) moveToWorkdir(menuMember.memberId);
+											else if (value !== menuSectionId) moveTo(menuMember.memberId, value);
+										}}
+									>
+										{menuMember.workingDirectory && (
+											<DropdownMenu.RadioItem value={workdirSection?.sectionId ?? WORKDIR_SECTION} className={MENU_ITEM_CLASS}>
+												<MenuCheck /><span className="truncate">工作目录所在分组</span>
+											</DropdownMenu.RadioItem>
+										)}
+										{menuMember.workingDirectory && listedSections.length > 0 && <MenuSeparator />}
+										{listedSections.map(section => (
+											<DropdownMenu.RadioItem key={section.sectionId} value={section.sectionId} className={MENU_ITEM_CLASS}>
+												<MenuCheck /><SectionName name={section.name} isPath={isDirectorySection(section.name)} />
+											</DropdownMenu.RadioItem>
+										))}
+									</DropdownMenu.RadioGroup>
+									{(menuMember.workingDirectory || listedSections.length > 0) && <MenuSeparator />}
 									<MenuItem onSelect={() => openMemberDialog({ kind: 'newSection', addMemberId: menuMember.memberId })}><span className="size-4" />新建分组…</MenuItem>
 								</DropdownMenu.SubContent>
 							</DropdownMenu.Portal>
 						</DropdownMenu.Sub>
+						{/* 分组名放不下时从左边省略，整行不折行：否则「移除」两个字会被挤到下一行。 */}
 						{menuSection && (
-							<MenuItem onSelect={() => setInSection(menuSection, menuMember.memberId, false)}><X size={15} />从「{menuSection.name}」移除</MenuItem>
+							<MenuItem className="max-w-72" onSelect={() => moveTo(menuMember.memberId, null)}><X size={15} /><span className="flex min-w-0 items-center whitespace-nowrap">从「<SectionName name={menuSection.name} icon={false} isPath={isDirectorySection(menuSection.name)} />」移除</span></MenuItem>
 						)}
 						{menuMember.type === 'ai' && (
 							<>
@@ -324,6 +364,10 @@ export function MemberList() {
 			<PointMenu point={sectionMenu?.point} onClose={() => setSectionMenu(undefined)}>
 				{sectionMenu && (
 					<>
+						<MenuItem onSelect={() => newMemberIn(sectionMenu.section)}>
+							<UserPlus size={15} />{isDirectorySection(sectionMenu.section.name) ? '在此目录新建成员' : '在此分组新建成员'}
+						</MenuItem>
+						<MenuSeparator />
 						<MenuItem onSelect={() => setRenaming(sectionMenu.section)}><Pencil size={15} />重命名</MenuItem>
 						<MenuItem className="text-danger" onSelect={() => setRemovingSection(sectionMenu.section)}><Trash2 size={15} />删除分组</MenuItem>
 					</>
@@ -344,8 +388,9 @@ export function MemberList() {
 			<ConfirmDialog
 				open={!!removingSection}
 				onOpenChange={open => !open && setRemovingSection(undefined)}
-				title={`删除分组「${removingSection?.name ?? ''}」？`}
-				detail="分组中的成员不受影响。"
+				title="删除分组？"
+				// 分组名可能是很长的路径，放进标题会把关闭按钮挤出对话框：名字放正文里，长的换行。
+				detail={<>「<span className="break-all">{removingSection?.name ?? ''}</span>」中的成员不受影响。</>}
 				confirmLabel="删除"
 				busy={busy}
 				onConfirm={() => {
@@ -373,8 +418,10 @@ export function MemberList() {
 }
 
 /** 分组：标题可以折叠、右键改名删除、拖动调整先后。 */
-function SectionList({ sections, membersOf, hideEmpty, collapsed, onToggle, onMove, onMenu, renderRow }: {
+function SectionList({ sections, membersOf, hideEmpty, collapsed, onToggle, onMove, onMenu, isPath, renderRow }: {
 	sections: readonly IMemberSection[];
+	/** 分组名是不是路径：路径分组带目录图标、从左边省略。 */
+	isPath: (name: string) => boolean;
 	membersOf: (section: IMemberSection) => IMember[];
 	/** 按类型筛选时，空的分组不显示。 */
 	hideEmpty: boolean;
@@ -404,6 +451,7 @@ function SectionList({ sections, membersOf, hideEmpty, collapsed, onToggle, onMo
 			key={section.sectionId}
 			title={section.name}
 			count={members.length}
+			isPath={isPath(section.name)}
 			open={!collapsed.includes(section.sectionId)}
 			onToggle={() => onToggle(section.sectionId)}
 			onMenu={point => onMenu(point, section)}
@@ -437,10 +485,14 @@ interface ISectionDrag {
 	readonly onDragEnd: () => void;
 }
 
-/** 一组成员：标题后面写人数，点标题折叠。给了 onMenu 时标题上右键、长按有菜单，给了 drag 时可以拖动。 */
-function Section({ title, count, open, onToggle, onMenu, drag, children }: {
+/** 一组成员：标题左边是折叠箭头和名字（名字是路径时带目录图标），右边写「N 人」；点标题折叠。给了 onMenu 时标题上右键、长按有菜单，给了 drag 时可以拖动。 */
+function Section({ title, count, plainCount = false, isPath, open, onToggle, onMenu, drag, children }: {
 	title: string;
 	count: number;
+	/** 名字是不是路径：路径分组带目录图标、从左边省略。 */
+	isPath: boolean;
+	/** 数字直接跟在名字后面，不写「人」也不靠右：只给「已删除」用，它不是分组。 */
+	plainCount?: boolean;
 	open: boolean;
 	onToggle: () => void;
 	onMenu?: (point: IPoint) => void;
@@ -462,12 +514,36 @@ function Section({ title, count, open, onToggle, onMenu, drag, children }: {
 				{drag?.dropMark && <span className={clsx('absolute inset-x-3 h-0.5 rounded bg-accent', drag.dropMark === 'before' ? 'top-0' : 'bottom-0')} />}
 				<button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full cursor-pointer items-center gap-1 px-1 pb-1 pt-1.5 text-left text-xs text-fg-3 transition-colors group-hover:text-fg-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent">
 					<ChevronRight size={12} className={clsx('shrink-0 transition-transform', open && 'rotate-90')} />
-					<span className="truncate">{title}</span>
-					<span className="shrink-0">{count}</span>
+					<SectionName name={title} isPath={isPath} />
+					<span className={clsx('shrink-0', plainCount || 'ml-auto pl-2 tabular-nums')}>{count}{plainCount ? '' : ' 人'}</span>
 				</button>
 			</div>
 			{open && children}
 		</section>
+	);
+}
+
+/** 菜单项前面的勾：选中的那一项显示，没选中的占着位置让文字对齐。 */
+function MenuCheck() {
+	return <span className="flex size-4 shrink-0 items-center justify-center"><DropdownMenu.ItemIndicator><Check size={14} className="text-accent" /></DropdownMenu.ItemIndicator></span>;
+}
+
+/**
+ * 分组名。名字是路径时前面带一个目录图标（icon 为 false 时不带：用在句子里的时候），放不下就省略前面的路径、留后面的目录名
+ * （目录名比前面的路径有信息），悬停看全。
+ * 做法：外层从右往左排（direction: rtl），省略号就落在左边；内层再按从左往右排，路径本身不会颠倒。
+ * isPath：这个分组是不是路径分组，由调用方判断（运行时所在的系统还没取到时按普通分组算，图标和菜单文案保持一致）。
+ */
+function SectionName({ name, icon = true, isPath }: { name: string; icon?: boolean; isPath: boolean }) {
+	if (!isPath) return <span className="min-w-0 truncate">{name}</span>;
+	if (!icon) return <span className="min-w-0 truncate [direction:rtl]" title={name}><span className="[direction:ltr] [unicode-bidi:isolate]">{name}</span></span>;
+	return (
+		<span className="flex min-w-0 items-center gap-1">
+			<Folder size={12} className="shrink-0" />
+			<span className="min-w-0 truncate [direction:rtl]" title={name}>
+				<span className="[direction:ltr] [unicode-bidi:isolate]">{name}</span>
+			</span>
+		</span>
 	);
 }
 

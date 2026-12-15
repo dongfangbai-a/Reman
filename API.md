@@ -63,6 +63,7 @@
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
+- `idleCompaction`：缓存过期前整理的设置 `{ enabled, tokens, idleMinutes }`；`member.json` 没写时是 `{ enabled: false, tokens: 200000, idleMinutes: 55 }`。在 `definition` 里改，或用 `PUT /v1/members/:memberId/idle-compaction`。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
 - `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。
 - `workingDirectoryProblem`：指定的工作目录不存在、不是文件夹或无法访问时写明原因（每次取成员数据时检查），否则是 `null`。
@@ -119,6 +120,8 @@
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
 | `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（没成功的请求数，token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key` 和四项数字。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。上下文占用是估算，这里是模型服务报的真实数字，按它算钱 |
 | `POST /v1/members/:memberId/optimize` | 手动压缩一次：运行中、历史不满 48k（上下文长度的 60% 更小时按它算）、或者没有能处理的内容（全是最近的内容）时拒绝 |
+| `GET /v1/members/:memberId/idle-compaction` | 缓存过期前整理的状态 `{ idleCompaction }`：`enabled`、`tokens`、`idleMinutes`（成员现在的设置）；`chance`（这次运行之后还有没有机会）；`idleSince`（从什么时候开始计时，即最后一次运行结束的时间，毫秒时间戳，运行中或没有机会时是 `null`；后台任务在跑不影响计时）；`outcome`（机会用掉时的结果，没有时是 `null`）：`{ kind: "compacted", status, error }` 整理了一次（`status` 是 `completed`、`failed` 或 `stopped`；整理进行中还没有结果，是 `null`），或 `{ kind: "skipped", reason }` 到时间时没有整理（`reason`：`off` 开关没开、`below` 没到阈值、`nothing` 没有能处理的内容、`cooling` 压缩失败后的冷却时间里、`paused` 已暂停、`model` 模型配置不可用、`barrier` 等更新重启的确认、`missed` 漏了检查、`late` 计时已超过 K 分钟才改设置）。规则见运行时设计第 5 部分「缓存过期前整理」 |
+| `PUT /v1/members/:memberId/idle-compaction` | 改缓存过期前整理的设置，写回 `member.json`：`{ "enabled": true, "tokens": 200000, "idleMinutes": 55 }`；`tokens`、`idleMinutes` 可以不写（用默认值）；写了必须是整数，`tokens` 8 万到 100 万，`idleMinutes` 3 到 1440。返回 `{ member }`。写错时返回 400，什么都不改 |
 | `GET /v1/resources?id=<资源 ID>` | 取资源文件，比如工具结果里的图片 |
 
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
@@ -135,7 +138,7 @@
 
 时间线里的压缩记录（运行时设计第 5 部分「压缩」里的「压缩记录」）：`kind` 是 `optimization`，后面紧跟着这次压缩生效的对记忆的修改、摘要、删除记录和放回的计划说明（出错、停止时没有）。`optimization` 里：
 
-- `trigger`：什么时候压缩的，`before_request` 运行中请求前、`after_run` 运行结束时、`manual` 手动。
+- `trigger`：什么时候压缩的，`before_request` 运行中请求前、`after_run` 运行结束时、`manual` 手动、`idle` 缓存过期前整理。
 - `status`：`completed` 完成、`failed` 出错、`stopped` 停止；`error` 是出错、停止的原因，完成时是 `null`。
 - `startedAt`、`endedAt`：开始和结束的时间。
 - `estimate`：整理前后的估算，`before` 和 `after`（token），前后都按全部内容估算；出错、停止时 `after` 是 `null`。
@@ -200,17 +203,27 @@
 
 ## 成员页
 
-网页端成员页用的数据。分组是使用者自己整理列表用的，不进任何成员的上下文，见运行时设计第 8 部分「网页端的整理数据」。分组 ID 是 `L_` 开头。
+网页端成员页用的数据。分组是使用者自己整理列表用的，不进任何成员的上下文，见运行时设计第 8 部分「网页端的整理数据」。分组 ID 是 `L_` 开头。一个成员最多在一个分组里：移动到另一个分组就是从原来的分组里去掉。
 
 | 接口 | 说明 |
 |---|---|
 | `GET /v1/member-overview` | 成员页每一行要显示的内容，见下 |
 | `PUT /v1/members/:memberId/viewed` | `{ "itemId": 123 }`：使用者看到了这个 AI 成员时间线的哪一条。只往后记，比已记的小时不变。返回 `{ viewedThroughItemId }` |
 | `GET /v1/member-sections` | 分组，按先后排：`sections`，每个 `{ sectionId, name, memberIds }` |
-| `POST /v1/member-sections` | `{ "name": "..." }` 新建分组，排在最后。名字去掉首尾空白后不能为空、最多 20 个字、不能和已有的重复。返回 `{ section }` |
-| `PUT /v1/member-sections/:sectionId` | `{ "name": "...", "memberIds": [] }`，都可以不给：改名，或者整个替换里面的成员。成员要存在、没有彻底删除；重复的只算一次。返回 `{ section }` |
+| `POST /v1/member-sections` | `{ "name": "...", "memberId": "..." }` 新建分组，排在最后；给了 `memberId` 时建好就把这个成员移进来。名字去掉首尾空白后不能为空、不能和已有的重复。返回 `{ section }` |
+| `PUT /v1/members/:memberId/section` | `{ "sectionId": "..." }` 把成员移到这个分组（从原来的分组里去掉）；`sectionId` 给 `null` 表示从全部分组里移出。已经在那里时什么都不改。返回 `{ sections }`（全部分组） |
+| `POST /v1/members/:memberId/workdir-section` | 把成员移到以它的工作目录命名的分组，分组不存在时新建、排在最后；已经在那里时什么都不改。成员没有指定工作目录时报错（400）。之后改工作目录和已有的分组没有关系。返回 `{ sections }`（全部分组） |
+| `PUT /v1/member-sections/:sectionId` | `{ "name": "...", "memberIds": [] }`，都可以不给：改名，或者整个替换里面的成员（列出的移进这个分组，从别的分组里去掉）。成员要存在、没有彻底删除；重复的只算一次。返回 `{ section }` |
 | `DELETE /v1/member-sections/:sectionId` | 删除分组，里面的成员不受影响 |
 | `PUT /v1/member-section-order` | `{ "sectionIds": [] }` 调整分组的先后，要正好列出全部分组。返回 `{ sections }` |
+
+分组名：
+
+- 自己起的名字最多 20 个字。
+- 绝对路径不受 20 个字的限制（工作目录所在分组用完整路径命名）：Windows 上是本地盘符路径（如 `E:\work\reman`），其他系统是 `/` 开头的路径。
+- 路径名会折叠连续的分隔符、去掉 `.` 段、`..` 段退到上一级，并去掉末尾的分隔符。Windows 上 `/` 和 `\` 都是分隔符、统一成 `\`，所以 `E:\a\b`、`E:\a\b\`、`E:/a/b`、`E:\a\\.\b` 是同一个分组；其他系统上只有 `/` 是分隔符，`\` 是普通的文件名字符。
+- 重名不分大小写。
+- 启动时如果库里还有「一个成员在多个分组里」的旧数据，每个成员只留最后写入的那个。旧数据里没有加入时间可查，按成员和分组的关系写入的先后近似。
 
 `GET /v1/member-overview` 返回 `members`，每个没有彻底删除的成员一项：
 
@@ -401,6 +414,7 @@
 | `conversation.read` | 成员读了对话（`memberId`、`conversation`） |
 | `timeline.appended`、`timeline.updated` | 时间线新增或更新了条目（`memberId`、`itemIds`） |
 | `run.changed` | 运行开始或结束（`memberId`、`runId`） |
+| `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |
 | `task.changed` | 后台任务变了（`memberId`、`taskId`） |
 | `codeCall.changed` | `run_tool_script` 的脚本里的一次调用变了（`memberId`、`runId`、`callId`、`callIndex`） |

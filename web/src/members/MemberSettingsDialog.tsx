@@ -7,8 +7,15 @@ import { MemberDetail } from './MemberDetail.tsx';
 /**
  * 成员设置的弹窗；不给 member 时是新建 AI 成员。AI 成员的高度固定，保存栏一直在最下面一行；
  * 有没保存的修改时，关闭前先确认。
+ * directory：新建时预填的工作目录（从路径分组的菜单打开）；onCreated：成员建好之后调用。
  */
-export function MemberSettingsDialog({ member, open, onOpenChange }: { member?: IMember; open: boolean; onOpenChange: (open: boolean) => void }) {
+export function MemberSettingsDialog({ member, open, onOpenChange, directory, onCreated }: {
+	member?: IMember;
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
+	directory?: string;
+	onCreated?: (memberId: string) => Promise<void> | void;
+}) {
 	const [dirty, setDirty] = useState(false);
 	const [confirming, setConfirming] = useState(false);
 	const [footer, setFooter] = useState<HTMLDivElement | null>(null);
@@ -25,7 +32,7 @@ export function MemberSettingsDialog({ member, open, onOpenChange }: { member?: 
 				footer={wide ? <div ref={setFooter} /> : undefined}>
 				{member
 					? <MemberDetail member={member} onDirtyChange={setDirty} saveBarTarget={footer} onDone={close} />
-					: <AiEditor onDirtyChange={setDirty} saveBarTarget={footer} onClose={close} />}
+					: <AiEditor directory={directory} onCreated={onCreated} onDirtyChange={setDirty} saveBarTarget={footer} onClose={close} />}
 			</Dialog>
 			<ConfirmDialog
 				open={confirming}

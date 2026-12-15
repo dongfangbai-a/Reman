@@ -439,6 +439,11 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 		.center()
 		.decorations(false)
 		.visible(false)
+		// 不用 Tauri 的拖放处理器：它会把 WebView2 的拖放目标换成自己的，页面收不到 HTML5 的 dragenter / dragover / drop，
+		// 拖文件进输入框、拖成员分组、拖工作台标签都失效。不要改成窗口的 drag_and_drop(false)，那会连标题栏拖动一起关掉。
+		// 关掉后 WebView2 自己接收外部拖放，文件或链接落在输入框以外可能触发浏览器的默认动作（打开文件、跳转），
+		// 由网页端的 guardDesktopFileDrop 挡住。
+		.disable_drag_drop_handler()
 		.on_download(move |webview, event| {
 			match event {
 				DownloadEvent::Requested { url, destination } => {

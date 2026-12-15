@@ -3,7 +3,7 @@ import { useCallback } from 'react';
 import { create } from 'zustand';
 import { api, ApiError } from './client.ts';
 import { queryKeys } from './keys.ts';
-import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
+import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IIdleCompactionStatus, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
 
 const TIMELINE_PAGE = 100;
 /** 刷新时一次往后取多少条。 */
@@ -64,7 +64,20 @@ export function useCallOutput(runId: number, callId: string, enabled: boolean) {
 	});
 }
 
-/** 成员的上下文用量，以及现在能不能手动压缩。 */
+/**
+ * 缓存过期前整理的状态：设置、还有没有机会、从什么时候开始计时、机会用掉时的结果。
+ * 成员运行、后台任务、设置变化时运行时发事件，这里跟着重新取。
+ */
+export function useIdleCompaction(memberId: string, enabled: boolean) {
+	return useQuery({
+		queryKey: queryKeys.idleCompaction(memberId),
+		queryFn: async () => (await api<{ idleCompaction: IIdleCompactionStatus }>('GET', `/v1/members/${memberId}/idle-compaction`)).idleCompaction,
+		enabled,
+	});
+}
+
+/**
+ * 成员的上下文用量，以及现在能不能手动压缩。 */
 export function useContextUsage(memberId: string, enabled: boolean) {
 	return useQuery({
 		queryKey: queryKeys.contextUsage(memberId),

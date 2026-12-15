@@ -238,7 +238,13 @@ export class RuntimeServer {
 		});
 		this.route('PUT', '/v1/members/:memberId/viewed', ({ memberId }, body) => ({ viewedThroughItemId: memberPage.markViewed(memberId!, number(body, 'itemId')) }));
 		this.route('GET', '/v1/member-sections', () => ({ sections: memberPage.sections() }));
-		this.route('POST', '/v1/member-sections', (_, body) => ({ section: memberPage.createSection(string(body, 'name')) }));
+		this.route('POST', '/v1/member-sections', (_, body) => ({ section: memberPage.createSection(string(body, 'name'), optional(body, 'memberId', 'string')) }));
+		// 一个成员只在一个分组里：移动就是从原来的分组里去掉、放进新的分组。sectionId 给 null 表示从全部分组里移出。
+		this.route('PUT', '/v1/members/:memberId/section', ({ memberId }, body) => {
+			if (!('sectionId' in body)) throw invalid('须提供 sectionId（分组 ID，或 null 表示移出全部分组）');
+			return { sections: memberPage.moveMember(memberId!, nullable(body, 'sectionId') ?? null) };
+		});
+		this.route('POST', '/v1/members/:memberId/workdir-section', ({ memberId }) => ({ sections: memberPage.moveMemberToWorkdirSection(memberId!) }));
 		this.route('PUT', '/v1/member-sections/:sectionId', ({ sectionId }, body) => ({
 			section: memberPage.updateSection(sectionId!, { name: optional(body, 'name', 'string'), memberIds: body['memberIds'] === undefined ? undefined : optionalStrings(body, 'memberIds') }),
 		}));
@@ -491,6 +497,9 @@ export class RuntimeServer {
 			work: await work.wait(memberId!, { quietMs: clampQuietMs(queryNumber(url, 'quietMs')), timeoutMs: clampTimeoutMs(queryNumber(url, 'timeoutMs')) }),
 		}));
 		this.route('POST', '/v1/members/:memberId/optimize', ({ memberId }) => (runs.optimize(memberId!), {}));
+		// 缓存过期前整理：查状态（设置、还有没有机会、从什么时候开始计时、机会用掉时的结果），改设置写回 member.json。
+		this.route('GET', '/v1/members/:memberId/idle-compaction', ({ memberId }) => ({ idleCompaction: runs.idleCompaction(memberId!) }));
+		this.route('PUT', '/v1/members/:memberId/idle-compaction', ({ memberId }, body) => ({ member: memberFolders.setIdleCompaction(memberId!, body) }));
 		this.route('GET', '/v1/members/:memberId/context', ({ memberId }) => ({ context: runs.contextUsage(memberId!) }));
 		// 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。
 		this.route('GET', '/v1/members/:memberId/context/preview', async ({ memberId }) => ({ preview: await runs.contextPreview(memberId!) }));

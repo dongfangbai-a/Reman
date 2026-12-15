@@ -25,6 +25,7 @@ import { FileView } from './FileView.tsx';
 import { GitView } from './GitView.tsx';
 import { directoryOf, fileName } from './paths.ts';
 import { closeContext, closeFile, closeGit, closeTasks, contextTab, fileTab, gitTab, markTerminalSeen, renameTerminal, tasksTab, terminalTab, useTabFlash, useUnseenTerminals } from './tabs.ts';
+import { closeOthers, closeSameKind } from './closeMany.ts';
 import { ContextView } from './ContextView.tsx';
 
 /** 工作台里的一个标签：终端、文件、某个成员的上下文预览或后台任务、某个仓库的 Git。addedAt 是新建、打开的时间，没拖过的按它排。 */
@@ -67,6 +68,13 @@ export function Workbench() {
 		else if (item.kind === 'git') closeGit(item.root);
 		else closeTasks(item.memberId);
 	};
+	// 批量关闭只关标签页，不碰终端：终端会终止里面的程序，只能逐个关。
+	const closeMany = (keys: readonly string[]) => {
+		for (const key of keys) {
+			const item = items.find(other => other.key === key);
+			if (item && item.kind !== 'terminal') close(item);
+		}
+	};
 	const exited = (terminals.data ?? []).filter(terminal => terminal.status === 'exited');
 	const closeExited = () => void Promise.allSettled(exited.map(closeTerminal));
 
@@ -105,7 +113,7 @@ export function Workbench() {
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<header className={clsx('flex h-12 shrink-0 items-center gap-1 border-b border-line pl-2', HEADER_RIGHT)}>
-				<Tabs items={items} selectedKey={selected?.key} memberById={memberById} names={names} onCloseExited={exited.length > 0 ? closeExited : undefined} onSelect={select} onMove={move} onClose={close} />
+				<Tabs items={items} selectedKey={selected?.key} memberById={memberById} names={names} exitedCount={exited.length} onCloseExited={closeExited} onSelect={select} onMove={move} onClose={close} onCloseMany={closeMany} />
 				<IconButton label="新建终端" className="size-7 shrink-0" onClick={() => setCreating(true)}><Plus size={16} /></IconButton>
 				{items.length > 1 && (
 					<DropdownMenu.Root>
@@ -254,16 +262,19 @@ function sortItems(terminals: readonly ITerminalInfo[], files: readonly IOpenFil
 	});
 }
 
-function Tabs({ items, selectedKey, memberById, names, onCloseExited, onSelect, onMove, onClose }: {
+function Tabs({ items, selectedKey, memberById, names, exitedCount, onCloseExited, onSelect, onMove, onClose, onCloseMany }: {
 	items: readonly Item[];
 	selectedKey: string | undefined;
 	memberById: Map<string, IMember>;
 	names: Readonly<Record<string, string>>;
-	/** 有已退出的终端时才有。 */
-	onCloseExited: (() => void) | undefined;
+	/** 已退出的终端个数：有才显示「关闭所有已退出的终端」。 */
+	exitedCount: number;
+	onCloseExited: () => void;
 	onSelect: (key: string) => void;
 	onMove: (key: string, beforeKey: string | undefined) => void;
 	onClose: (item: Item) => void;
+	/** 批量关掉这些标识的标签页。 */
+	onCloseMany: (keys: readonly string[]) => void;
 }) {
 	const unseen = useUnseenTerminals(state => state.unseen);
 	const outputting = useOutputtingTerminals(state => state.ids);
@@ -285,6 +296,8 @@ function Tabs({ items, selectedKey, memberById, names, onCloseExited, onSelect, 
 	};
 	const { ref, thumb } = useTabScroll(selectedKey, items.length);
 	const menuPath = menu?.item.kind === 'file' ? menu.item.path : menu?.item.kind === 'git' ? menu.item.root : undefined;
+	const others = menu ? closeOthers(items, menu.item) : [];
+	const sameKind = menu ? closeSameKind(items, menu.item) : undefined;
 	return (
 		<div className="relative flex min-w-0 flex-1 items-center">
 			{/* 只表示左右还有多少，不能拖：盖在标签下面的空白上，不占高度，出现、消失时标签不动。 */}
@@ -333,7 +346,9 @@ function Tabs({ items, selectedKey, memberById, names, onCloseExited, onSelect, 
 							<MenuItem onSelect={() => menu?.item.kind === 'terminal' && void copyText(menu.item.terminal.terminalId)}><Copy size={15} />复制终端 ID</MenuItem>
 						</>}
 					<MenuItem className="text-danger" onSelect={() => menu && onClose(menu.item)}><X size={15} />关闭</MenuItem>
-					{menu?.item.kind === 'terminal' && onCloseExited && <MenuItem onSelect={onCloseExited}><X size={15} />关闭所有已退出的终端</MenuItem>}
+					{others.length > 0 && <MenuItem onSelect={() => onCloseMany(others)}><X size={15} />关闭其他（不含终端）<span className="ml-auto pl-4 text-fg-3">{others.length}</span></MenuItem>}
+					{sameKind && <MenuItem onSelect={() => onCloseMany(sameKind.keys)}><X size={15} />{sameKind.label}<span className="ml-auto pl-4 text-fg-3">{sameKind.keys.length}</span></MenuItem>}
+					{menu?.item.kind === 'terminal' && exitedCount > 0 && <MenuItem onSelect={onCloseExited}><X size={15} />关闭所有已退出的终端<span className="ml-auto pl-4 text-fg-3">{exitedCount}</span></MenuItem>}
 				</PointMenu>
 			</div>
 		</div>

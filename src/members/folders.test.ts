@@ -24,7 +24,7 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 		张三: 'error:名字已被真人「张三」使用',
 		沈安: 'warning:私聊名单中的「不存在」不是现有的 AI 成员，已忽略',
 		陈屿: 'ok:',
-		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals',
+		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction',
 	});
 	const host = runtime.members.findByName('沈安')!;
 	const alice = runtime.members.findByName('陈屿')!;
@@ -218,6 +218,56 @@ test('时间感知：member.json 没写时开着，写 false 关掉并写回文�
 	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { timeAwareness: 'off' as never } }), /timeAwareness 必须是 true 或 false/);
 	assert.equal(runtime.members.get(member.memberId)!.timeAwareness, false);
 	assert.equal(runtime.members.createHuman('张三').timeAwareness, true);
+	await runtime.close();
+});
+
+test('缓存过期前整理：member.json 没写时是默认设置；只改这一项写回文件，其他字段原样保留；写错时不改', async t => {
+	const runtime = testRuntime(t);
+	const member = addAi(runtime, '沈安', { description: '主持人', maxTerminals: 5 });
+	const file = () => JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'));
+	assert.deepEqual(member.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(runtime.members.createHuman('张三').idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+
+	// tokens、idleMinutes 可以不写，不写时用默认值。
+	const minimal = runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true });
+	assert.deepEqual(minimal.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5, idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+
+	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	// 关掉、阈值和空闲时间都改回默认值：不写进文件。
+	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5 });
+	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+
+	// 写错：什么都不改。
+	for (const [value, problem] of [
+		[true, /idleCompaction 必须是对象/],
+		[{ enabled: 'yes' }, /idleCompaction.enabled 必须是 true 或 false/],
+		[{ enabled: true, tokens: 79_999 }, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/],
+		[{ enabled: true, tokens: 1_000_001 }, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/],
+		[{ enabled: true, tokens: 80_000.5 }, /idleCompaction.tokens/],
+		[{ enabled: true, idleMinutes: 2 }, /idleCompaction.idleMinutes 必须是 3 到 1440 的整数/],
+		[{ enabled: true, idleMinutes: 1441 }, /idleCompaction.idleMinutes 必须是 3 到 1440 的整数/],
+		[{ enabled: true, idleMinutes: 30.5 }, /idleCompaction.idleMinutes/],
+		[{ enabled: true, idleMinutes: '30' }, /idleCompaction.idleMinutes/],
+		[{ enabled: true, when: 30 }, /idleCompaction 中无法识别的字段：when/],
+	] as const) {
+		assert.throws(() => runtime.memberFolders.setIdleCompaction(member.memberId, value), problem);
+	}
+	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5 });
+	assert.equal(runtime.memberFolders.snapshot().folders.find(folder => folder.name === '沈安')!.status, 'ok');
+	// 真人的没有成员文件，不能设。
+	assert.throws(() => runtime.memberFolders.setIdleCompaction(runtime.members.findByName('张三')!.memberId, { enabled: true }), /不是 AI 成员/);
+
+	// member.json 缺失时报错、不改：不能写回去一份只剩这一项的配置，成员的其他设置就丢了。
+	rmSync(join(runtime.memberFolders.directory, '沈安', 'member.json'));
+	assert.throws(() => runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true }), /成员文件夹「沈安」缺少 member.json/);
+	assert.deepEqual([runtime.members.get(member.memberId)!.description, runtime.members.get(member.memberId)!.maxTerminals], ['主持人', 5]);
+	// 文件本身写错时也报错、不改。
+	writeFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), '{ "description": 1 }');
+	assert.throws(() => runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true }), /成员配置有误，请先在成员设置中修正/);
+	assert.equal(runtime.members.get(member.memberId)!.description, '主持人');
 	await runtime.close();
 });
 

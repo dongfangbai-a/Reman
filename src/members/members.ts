@@ -7,6 +7,7 @@ import { assertMemberName, memberDescriptionProblem } from '../common/names.ts';
 import type { Database } from '../database/database.ts';
 import type { IModelRef } from '../models/config.ts';
 import { isAbsoluteWorkingDirectory, ruleNames, workingDirectoryProblem, type IMemberDefinition } from './definition.ts';
+import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from './idleCompaction.ts';
 import { DEFAULT_MAX_TERMINALS } from '../terminals/limits.ts';
 
 /** human 是真人，ai 是 AI 成员。 */
@@ -45,6 +46,8 @@ export interface IMember {
 	readonly timeAwareness: boolean;
 	/** 最多同时保留几个自己建的终端；成员文件没写时是 DEFAULT_MAX_TERMINALS，真人不建终端。 */
 	readonly maxTerminals: number;
+	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 55 分钟）。真人不运行模型，是默认设置。 */
+	readonly idleCompaction: IIdleCompaction;
 	/** 头像内容的哈希；null 表示没有头像。 */
 	readonly avatar: string | null;
 	/** 工作目录（绝对路径）；null 表示用运行时分配的默认目录。 */
@@ -409,6 +412,7 @@ export class Members {
 			skills: row.skills_json === null ? this.defaultSkills() : JSON.parse(row.skills_json) as string[],
 			timeAwareness: row.type !== 'ai' || definition.timeAwareness !== false,
 			maxTerminals: definition.maxTerminals ?? DEFAULT_MAX_TERMINALS,
+			idleCompaction: definition.idleCompaction ?? DEFAULT_IDLE_COMPACTION,
 			avatar: row.avatar_hash,
 			workingDirectory: row.working_directory,
 			defaultWorkingDirectory: row.type === 'ai' ? join(this.workspacesDirectory, row.member_id) : null,

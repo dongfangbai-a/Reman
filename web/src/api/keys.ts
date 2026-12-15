@@ -64,6 +64,7 @@ export const queryKeys = {
 	memory: (memberId: string) => ['memory', memberId] as const,
 	plan: (memberId: string) => ['plan', memberId] as const,
 	contextUsage: (memberId: string) => ['contextUsage', memberId] as const,
+	idleCompaction: (memberId: string) => ['idleCompaction', memberId] as const,
 	contextPreview: (memberId: string) => ['contextPreview', memberId] as const,
 	// since 不传（全部）用 'all'，和 0（1970 年以来的全部）分开。
 	usage: (groupBy: string, since: number | undefined) => ['usage', groupBy, since ?? 'all'] as const,

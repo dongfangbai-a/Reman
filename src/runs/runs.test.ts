@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { ModelError, type IModelClient, type IModelRequest, type IModelResponse, type OutputListener } from '../models/client.ts';
+import type { IMemberDefinition } from '../members/definition.ts';
 import { promptText } from '../prompts/index.ts';
 import { addAi, memberOfRequest, memoryOf, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
+import type { ITool } from '../tools/tools.ts';
 import { distribute, type Optimizer } from './optimizer.ts';
 import type { IContextUsageInfo, IMemberActivity } from './runs.ts';
 import type { ContextSnapshots } from './snapshots.ts';
@@ -2568,6 +2570,510 @@ test('压缩时模型调用了工具，第二次仍然调用：整轮失败，�
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/visible', 'model_output/visible', 'message/visible', 'model_output/visible', 'optimization/visible',
 	]);
+	await runtime.close();
+});
+
+/**
+ * 缓存过期前整理的测试环境：计时用的时钟由测试拨，成员跑完一轮后上下文约 10 万 token（阈值最低 8 万），
+ * 最近的约 5% 以外都能整理；压缩请求给出合规的方案。默认设置：开着，阈值 8 万，空闲 55 分钟。
+ */
+async function idleSetup(t: TestContext, definition: IMemberDefinition = {}) {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 }, ...definition });
+	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	const advance = (ms: number) => { now += ms; };
+	/** 像每分钟的那次检查一样看一眼，然后等整理结束。 */
+	const check = async () => {
+		runtime.runs.checkIdleCompaction();
+		await runtime.runs.idle();
+	};
+	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const status = () => runtime.runs.idleCompaction(host.memberId);
+	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
+	return { runtime, human, host, model, advance, check, optimizations, status, runs, now: () => now };
+}
+
+test('缓存过期前整理：停止运行满 K 分钟、输入到了阈值就整理一次；K 之内不整理；整理之后不再整理，也不唤醒成员', async t => {
+	const { runtime, host, advance, check, optimizations, status, runs, now } = await idleSetup(t);
+	assert.deepEqual(runs(), ['response/completed/1']);
+	assert.deepEqual(status(), { enabled: true, tokens: 80_000, idleMinutes: 55, chance: true, idleSince: now(), outcome: null });
+
+	advance(54 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	// 运行列表按最新在前。
+	assert.deepEqual(runs(), ['optimization/completed/1', 'response/completed/1']);
+	assert.deepEqual(status(), { enabled: true, tokens: 80_000, idleMinutes: 55, chance: false, idleSince: null, outcome: { kind: 'compacted', status: 'completed', error: null } });
+	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.trigger, 'idle');
+	// 这次只压一轮，没有循环压到阈值以下：上下文还在阈值以上。
+	const used = runtime.runs.contextUsage(host.memberId).usedTokens;
+	assert.ok(used >= 80_000 && used < 140_000, `整理后是 ${used}`);
+
+	// 空闲整理自己不带来新的机会：再过多久都不再整理。
+	for (let index = 0; index < 3; index++) {
+		advance(55 * 60_000);
+		await check();
+	}
+	assert.equal(optimizations(), 1);
+	assert.deepEqual(runs(), ['optimization/completed/1', 'response/completed/1']);
+	await runtime.close();
+});
+
+test('缓存过期前整理：整理出错后不再试；手动压缩之后才有新的机会，空闲时间重新算', async t => {
+	const { runtime, host, model, advance, check, optimizations, status, runs } = await idleSetup(t);
+	model.script = (_, _index, request) => request.textFormat ? [say('不知道')] : [];
+	advance(55 * 60_000);
+	await check();
+	// 两次请求都给不出合规的方案：这次整理出错。
+	assert.equal(optimizations(), 2);
+	const failed = status().outcome;
+	assert.equal(failed?.kind, 'compacted');
+	assert.equal(failed?.kind === 'compacted' && failed.status, 'failed');
+	assert.deepEqual(runs(), ['optimization/failed/2', 'response/completed/1']);
+
+	// 上下文没变短、还在阈值以上：再过多久都不再试。
+	for (let index = 0; index < 3; index++) {
+		advance(55 * 60_000);
+		await check();
+	}
+	assert.equal(optimizations(), 2);
+
+	// 手动压缩算一次运行：新的机会，空闲时间从它结束时重新算。
+	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+	assert.deepEqual([status().chance, status().outcome], [true, null]);
+	// 手动压缩自己是一次请求：到这里一共 3 次。
+	assert.equal(optimizations(), 3);
+	advance(54 * 60_000);
+	await check();
+	assert.equal(optimizations(), 3);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 4);
+	assert.deepEqual(runs(), ['optimization/completed/1', 'optimization/completed/1', 'optimization/failed/2', 'response/completed/1']);
+	await runtime.close();
+});
+
+test('缓存过期前整理：到 K 分钟时没开开关或没到阈值，这次机会就作废；之后打开开关、调低阈值都不整理，成员再运行一次才有', async t => {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const advance = (ms: number) => { now += ms; };
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const off = addAi(runtime, '沈安');
+	const high = addAi(runtime, '陈屿', { idleCompaction: { enabled: true, tokens: 1_000_000, idleMinutes: 55 } });
+	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	runtime.runs.start();
+	for (const member of [off, high]) {
+		runtime.runs.pause(member.memberId);
+		for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: member.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+		runtime.runs.resume(member.memberId);
+		await runtime.runs.idle();
+	}
+	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const check = async () => {
+		runtime.runs.checkIdleCompaction();
+		await runtime.runs.idle();
+	};
+
+	advance(55 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	assert.deepEqual(runtime.runs.idleCompaction(off.memberId).outcome, { kind: 'skipped', reason: 'off' });
+	assert.deepEqual(runtime.runs.idleCompaction(high.memberId).outcome, { kind: 'skipped', reason: 'below' });
+
+	// 空闲已经超过 K 分钟才打开开关、调低阈值：不会触发。
+	runtime.memberFolders.setIdleCompaction(off.memberId, { enabled: true, tokens: 80_000, idleMinutes: 55 });
+	runtime.memberFolders.setIdleCompaction(high.memberId, { enabled: true, tokens: 80_000, idleMinutes: 55 });
+	for (let index = 0; index < 3; index++) {
+		advance(55 * 60_000);
+		await check();
+	}
+	assert.equal(optimizations(), 0);
+	assert.equal(runtime.runs.idleCompaction(off.memberId).chance, false);
+	assert.equal(runtime.runs.idleCompaction(high.memberId).chance, false);
+
+	// 成员再运行一次：新的机会。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: off.memberId }, '再帮我看看');
+	await runtime.runs.idle();
+	assert.deepEqual([runtime.runs.idleCompaction(off.memberId).chance, runtime.runs.idleCompaction(high.memberId).chance], [true, false]);
+	advance(55 * 60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	await runtime.close();
+});
+
+test('缓存过期前整理：K 之内又开始运行（收到消息、手动压缩），空闲时间重新算', async t => {
+	const { runtime, human, host, advance, check, optimizations } = await idleSetup(t);
+	advance(30 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+
+	// 收到消息：又运行了一次，从这次运行结束起重新算。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '还在吗');
+	await runtime.runs.idle();
+	advance(30 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0, '从上一次运行结束算起才 30 分钟');
+	advance(24 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0, '54 分钟，还不到');
+
+	// 手动压缩也是一次运行。
+	runtime.runs.optimize(host.memberId);
+	await runtime.runs.idle();
+	assert.equal(optimizations(), 1);
+	advance(54 * 60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 2);
+	await runtime.close();
+});
+
+test('缓存过期前整理：后台任务在跑不影响计时，从最后一次运行结束起算', async t => {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const advance = (ms: number) => { now += ms; };
+	let release: (output: string) => void = () => undefined;
+	const slow: ITool = {
+		name: 'slow', description: '很慢的工具', background: true, taskDelivery: () => 'none',
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => new Promise<string>(resolve => release = resolve),
+	};
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, extraTools: [slow], backgroundAfterMs: 10, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } });
+	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [];
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	const startedAt = now;
+	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const check = async () => {
+		runtime.runs.checkIdleCompaction();
+		await runtime.runs.idle();
+	};
+	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
+	assert.deepEqual(runtime.tasks.list(host.memberId, { runningOnly: true }).map(task => task.status), ['running']);
+
+	// 后台任务在跑：计时从运行结束那一刻开始，不等任务。
+	assert.equal(runtime.runs.idleCompaction(host.memberId).idleSince, startedAt);
+	advance(54 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	assert.equal(runtime.runs.idleCompaction(host.memberId).idleSince, startedAt);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 1, '任务还在跑也到点整理');
+	// 第一次运行里工具转后台后还会再请求一次模型才结束，所以是 2 次请求。
+	assert.deepEqual(runs(), ['optimization/completed/1', 'response/completed/2']);
+
+	// 任务结束（结果不交给成员）：不重新计时，也不再整理。
+	release('慢活的结果');
+	await runtime.tasks.idle();
+	advance(55 * 60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	assert.deepEqual(runs(), ['optimization/completed/1', 'response/completed/2']);
+	await runtime.close();
+});
+
+test('缓存过期前整理：到点整理时后台任务才结束并唤醒成员，成员在整理后的上下文上运行，并重新有机会', async t => {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const advance = (ms: number) => { now += ms; };
+	let release: (output: string) => void = () => undefined;
+	const slow: ITool = {
+		name: 'slow', description: '很慢的工具', background: true,
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => new Promise<string>(resolve => release = resolve),
+	};
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, extraTools: [slow], backgroundAfterMs: 10, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } });
+	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [say('收到结果了')];
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
+	assert.deepEqual(runtime.tasks.list(host.memberId, { runningOnly: true }).map(task => task.status), ['running']);
+
+	advance(55 * 60_000);
+	runtime.runs.checkIdleCompaction();
+	await runtime.runs.idle();
+	assert.equal(optimizations(), 1);
+	assert.deepEqual(runs(), ['optimization/completed/1', 'response/completed/2']);
+
+	// 任务结束，唤醒成员：它在整理后的上下文上运行；这次运行带来新的机会，从它结束起重新计时。
+	release('慢活的结果');
+	await runtime.tasks.idle();
+	await runtime.runs.idle();
+	assert.deepEqual(runs(), ['response/completed/1', 'optimization/completed/1', 'response/completed/2']);
+	assert.equal(optimizations(), 1, '被唤醒的这次运行里没有再整理');
+	const status = runtime.runs.idleCompaction(host.memberId);
+	assert.deepEqual([status.chance, status.idleSince, status.outcome], [true, now, null]);
+	// 被唤醒的那次请求里：整理删掉的 10 条内容不在了，任务结果在（它在整理之后才到，整理没有动它）。
+	const optimization = model.requests.find(request => request.textFormat)!;
+	const reply = model.requests.filter(request => !request.textFormat).at(-1)!;
+	const numbers = (request: IModelRequest) => heads(request.input).filter(head => /^\[内容编号 \d+\]$/.test(head));
+	const pruned = processable(optimization).slice(0, 10).map(number => `[内容编号 ${number}]`);
+	const kept = numbers(optimization).filter(head => !pruned.includes(head));
+	assert.equal(pruned.length, 10);
+	assert.deepEqual(numbers(reply).filter(head => pruned.includes(head)), [], '整理删掉的内容不在这次请求里');
+	assert.deepEqual(numbers(reply).filter(head => kept.includes(head)), kept, '其余内容都在，顺序不变');
+	assert.equal(numbers(reply).length, kept.length + 1, '多出来的一条是整理之后才到的任务结果');
+	assert.ok(JSON.stringify(reply.input).includes('慢活的结果'), '任务结果在这次请求里');
+	await runtime.close();
+});
+
+test('缓存过期前整理：后台任务在整理期间结束并唤醒成员，成员等整理完再运行；结果写明这是最后一次叫醒', async t => {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const advance = (ms: number) => { now += ms; };
+	let release: (output: string) => void = () => undefined;
+	const slow: ITool = {
+		name: 'slow', description: '很慢的工具', background: true,
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => new Promise<string>(resolve => release = resolve),
+	};
+	const model = new FakeModel();
+	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [say('收到结果了')];
+	// 压缩请求发出后停住，等断言完再放行：任务就在整理进行中结束。
+	let reached = () => {};
+	const reachedOptimization = new Promise<void>(resolve => { reached = resolve; });
+	let resume = () => {};
+	const resumed = new Promise<void>(resolve => { resume = resolve; });
+	const client: IModelClient = {
+		async respond(request, signal, onDelta, onOutput) {
+			if (!request.textFormat) return model.respond(request);
+			reached();
+			await resumed;
+			return model.respond(request);
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: client, extraTools: [slow], backgroundAfterMs: 10, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } });
+	runtime.runs.start();
+	runtime.runs.pause(host.memberId);
+	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(host.memberId);
+	await runtime.runs.idle();
+	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
+	assert.deepEqual(runtime.tasks.list(host.memberId, { runningOnly: true }).map(task => task.status), ['running']);
+
+	advance(55 * 60_000);
+	runtime.runs.checkIdleCompaction();
+	await reachedOptimization;
+	assert.deepEqual([runtime.runs.isRunning(host.memberId), runtime.runs.isIdleCompacting(host.memberId)], [true, true]);
+
+	// 任务在整理期间结束：结果进时间线，成员先不运行（它正在整理）。
+	release('慢活的结果');
+	await runtime.tasks.idle();
+	assert.equal(runtime.runs.isIdleCompacting(host.memberId), true);
+	// 整理运行还在进行，没有开始新的回复运行。
+	assert.deepEqual(runs(), ['optimization/running/1', 'response/completed/2']);
+	const result = runtime.timeline.all(host.memberId).find(item => item.kind === 'task_result');
+	assert.ok(result?.kind === 'task_result', '任务结果在时间线里');
+	assert.equal(result.task.wokeFromIdle, true, '整理期间结束的任务结果也算把成员叫起来的那一次');
+
+	// 整理结束，成员接着运行：这次运行排在整理之后，并带来新的机会。
+	resume();
+	await runtime.runs.idle();
+	assert.deepEqual(runs(), ['response/completed/1', 'optimization/completed/1', 'response/completed/2']);
+	assert.equal(optimizations(), 1);
+	const reply = model.requests.filter(request => !request.textFormat).at(-1)!;
+	assert.ok(JSON.stringify(reply.input).includes('已没有任何后台任务，之后无法再唤醒你'), '任务结果里写明了这是最后一次叫醒');
+	const status = runtime.runs.idleCompaction(host.memberId);
+	assert.deepEqual([status.chance, status.idleSince, status.outcome], [true, now, null]);
+	await runtime.close();
+});
+
+test('缓存过期前整理：到时间时成员暂停、等更新重启的确认，就作废', async t => {
+	const paused = await idleSetup(t);
+	paused.advance(20 * 60_000);
+	paused.runtime.runs.pause(paused.host.memberId);
+	paused.advance(40 * 60_000);
+	await paused.check();
+	assert.equal(paused.optimizations(), 0);
+	assert.deepEqual(paused.status().outcome, { kind: 'skipped', reason: 'paused' });
+	// 恢复后不会补做。
+	paused.runtime.runs.resume(paused.host.memberId);
+	await paused.runtime.runs.idle();
+	for (let index = 0; index < 2; index++) {
+		paused.advance(55 * 60_000);
+		await paused.check();
+	}
+	assert.equal(paused.optimizations(), 0);
+	await paused.runtime.close();
+
+	const barrier = await idleSetup(t);
+	barrier.advance(55 * 60_000);
+	barrier.runtime.runs.beginRestartBarrier('test', 5 * 60_000);
+	await barrier.check();
+	assert.equal(barrier.optimizations(), 0);
+	assert.deepEqual(barrier.status().outcome, { kind: 'skipped', reason: 'barrier' });
+	await barrier.runtime.close();
+});
+
+test('缓存过期前整理：成员被删除后不再检查；恢复的成员要运行一次才有新的机会', async t => {
+	const { runtime, host, advance, check, optimizations } = await idleSetup(t);
+	runtime.memberFolders.remove(host.memberId);
+	advance(55 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+
+	runtime.memberFolders.restore(host.memberId);
+	advance(55 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0, '恢复后还没运行过，没有机会');
+	await runtime.close();
+});
+
+test('缓存过期前整理：电脑睡眠跨过了 K 分钟不补做', async t => {
+	const { runtime, advance, check, optimizations, status } = await idleSetup(t);
+	// 两次检查之间隔了 58 分钟：超过 K 太多，缓存早过期了。
+	advance(58 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	assert.deepEqual(status().outcome, { kind: 'skipped', reason: 'missed' });
+	for (let index = 0; index < 3; index++) {
+		advance(55 * 60_000);
+		await check();
+	}
+	assert.equal(optimizations(), 0);
+	await runtime.close();
+});
+
+test('缓存过期前整理：运行时启动后成员还没运行过，没有机会', async t => {
+	const runtime = testRuntime(t);
+	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 3 } });
+	runtime.runs.start();
+	runtime.runs.checkIdleCompaction();
+	assert.deepEqual(runtime.runs.idleCompaction(host.memberId), { enabled: true, tokens: 80_000, idleMinutes: 3, chance: false, idleSince: null, outcome: null });
+	await runtime.close();
+});
+
+test('缓存过期前整理：空闲时把 K 调小到已经超过，机会作废；没超过的照常计时', async t => {
+	const { runtime, human, host, advance, check, optimizations, status } = await idleSetup(t);
+	advance(30 * 60_000);
+	runtime.memberFolders.setIdleCompaction(host.memberId, { enabled: true, tokens: 80_000, idleMinutes: 20 });
+	assert.deepEqual(status().outcome, { kind: 'skipped', reason: 'late' });
+	advance(60 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+
+	// 再运行一次；空闲 10 分钟时先把 K 调回 55，再调到 20：两次都没到，机会保留，还差 10 分钟。
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '还在吗');
+	await runtime.runs.idle();
+	advance(10 * 60_000);
+	runtime.memberFolders.setIdleCompaction(host.memberId, { enabled: true, tokens: 80_000, idleMinutes: 55 });
+	runtime.memberFolders.setIdleCompaction(host.memberId, { enabled: true, tokens: 80_000, idleMinutes: 20 });
+	assert.deepEqual([status().chance, status().outcome], [true, null]);
+	advance(9 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	await runtime.close();
+});
+
+test('缓存过期前整理：空闲时把 K 调大，机会保留，按新的 K 接着等', async t => {
+	const { runtime, host, advance, check, optimizations, status } = await idleSetup(t);
+	// 空闲 60 分钟（已经超过原来的 55 分钟）时把 K 调到 120：还没到新的 K，机会保留。
+	advance(60 * 60_000);
+	runtime.memberFolders.setIdleCompaction(host.memberId, { enabled: true, tokens: 80_000, idleMinutes: 120 });
+	assert.deepEqual([status().chance, status().outcome], [true, null]);
+	advance(59 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	await runtime.close();
+});
+
+test('缓存过期前整理：空闲已到 K 时只改阈值或关掉开关也作废，按当时的原因记，不整理', async t => {
+	const raised = await idleSetup(t);
+	raised.advance(55 * 60_000);
+	// 空闲已到 K：只把阈值调高，照样不整理（否则下一次检查就是一次缓存已过期的整理）。
+	raised.runtime.memberFolders.setIdleCompaction(raised.host.memberId, { enabled: true, tokens: 1_000_000, idleMinutes: 55 });
+	assert.deepEqual(raised.status().outcome, { kind: 'skipped', reason: 'below' });
+	await raised.check();
+	assert.equal(raised.optimizations(), 0);
+	await raised.runtime.close();
+
+	const off = await idleSetup(t);
+	off.advance(55 * 60_000);
+	off.runtime.memberFolders.setIdleCompaction(off.host.memberId, { enabled: false, tokens: 80_000, idleMinutes: 55 });
+	assert.deepEqual(off.status().outcome, { kind: 'skipped', reason: 'off' });
+	await off.check();
+	assert.equal(off.optimizations(), 0);
+	await off.runtime.close();
+
+	// 开关关着、睡过 K 之后检查：本来就关着，记「开关没开」，不是「漏了检查」。
+	const asleep = await idleSetup(t, { idleCompaction: { enabled: false, tokens: 80_000, idleMinutes: 55 } });
+	asleep.advance(58 * 60_000);
+	await asleep.check();
+	assert.deepEqual(asleep.status().outcome, { kind: 'skipped', reason: 'off' });
+	await asleep.runtime.close();
+
+	// 开关关着睡过 K 之后才打开：记「空闲已超过 K 分钟」。
+	const late = await idleSetup(t, { idleCompaction: { enabled: false, tokens: 80_000, idleMinutes: 55 } });
+	late.advance(58 * 60_000);
+	late.runtime.memberFolders.setIdleCompaction(late.host.memberId, { enabled: true, tokens: 80_000, idleMinutes: 55 });
+	assert.deepEqual(late.status().outcome, { kind: 'skipped', reason: 'late' });
+	await late.check();
+	assert.equal(late.optimizations(), 0);
+	await late.runtime.close();
+});
+
+test('缓存过期前整理：两个成员同时到时间，各自整理，不互相等待', async t => {
+	let now = Date.UTC(2026, 10, 5, 20, 0);
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, now: () => now });
+	const human = runtime.members.createHuman('张三');
+	const members = [addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } }), addAi(runtime, '陈屿', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } })];
+	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	runtime.runs.start();
+	for (const member of members) {
+		runtime.runs.pause(member.memberId);
+		for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: member.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+		runtime.runs.resume(member.memberId);
+		await runtime.runs.idle();
+	}
+	now += 55 * 60_000;
+	runtime.runs.checkIdleCompaction();
+	await runtime.runs.idle();
+	for (const member of members) {
+		assert.deepEqual(runtime.runs.list(member.memberId).map(run => `${run.kind}/${run.status}`), ['optimization/completed', 'response/completed']);
+		assert.equal(runtime.runs.idleCompaction(member.memberId).outcome?.kind, 'compacted');
+	}
 	await runtime.close();
 });
 
