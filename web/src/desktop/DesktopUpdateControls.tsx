@@ -376,6 +376,12 @@ function AboutDialog({ open, version, onOpenChange }: { open: boolean; version: 
 				<img src="/favicon.ico" alt="" className="mb-1 size-10" draggable={false} />
 				<div className="text-base font-semibold">Reman</div>
 				<div className="text-xs text-fg-3">版本 {version ?? '读取中…'}</div>
+				<div className="mt-1 flex items-center gap-1.5 text-xs text-fg-3">
+					<a href="https://github.com/dongfangbai-a/Reman" target="_blank" rel="noreferrer noopener" className="text-accent hover:underline">GitHub 仓库</a>
+					<span aria-hidden>·</span>
+					<a href="https://github.com/dongfangbai-a/Reman/blob/main/LICENSE" target="_blank" rel="noreferrer noopener" className="text-accent hover:underline">MIT 许可证</a>
+				</div>
+				<div className="text-[11px] text-fg-3">© 2026 东方白</div>
 			</div>
 		</Dialog>
 	);
