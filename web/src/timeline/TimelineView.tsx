@@ -33,6 +33,7 @@ import { TextButton } from '../ui/TextButton.tsx';
 import { openTasks } from '../workbench/tabs.ts';
 import { ApprovalDock } from './ApprovalDock.tsx';
 import { ContextRing } from './ContextRing.tsx';
+import { IdleCompactionPill } from './IdleCompactionPill.tsx';
 import { LiveOptimizationRow, OptimizationRow, type IRecordRetry } from './OptimizationRow.tsx';
 import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.tsx';
 import { buildRows, reuseRows, type Row } from './rows.ts';
@@ -146,6 +147,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 				</span>
 				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} /></span>}
 				{mode === 'center' && !member.deleted && <DirectoryPill member={member} onOpenSettings={openSettings} />}
+				{mode === 'center' && !member.deleted && <IdleCompactionPill member={member} />}
 				<div className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}
 				<div className="flex shrink-0 items-center gap-0.5">

@@ -165,6 +165,46 @@ test('「还有没有活」的接口：空闲的成员是 settled，成员不存
 	assert.equal((await request(`/v1/members/${ai.memberId}/work?quietMs=abc`)).status, 400);
 });
 
+test('缓存过期前整理的接口：查状态、改设置写回 member.json；写错时 400；真人不能设', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const ai = addAi(runtime, '沈安');
+	const human = runtime.members.createHuman('张三');
+	const call = async (method: string, memberId: string, body?: object) => {
+		const response = await fetch(`${base}/v1/members/${memberId}/idle-compaction`, {
+			method, headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body),
+		});
+		return { status: response.status, body: await response.json() as any };
+	};
+	const file = () => JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'));
+
+	// 运行时启动后还没运行过：没有机会。
+	const initial = await call('GET', ai.memberId);
+	assert.equal(initial.status, 200);
+	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+
+	const saved = await call('PUT', ai.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	assert.equal(saved.status, 200);
+	assert.deepEqual(saved.body.member.idleCompaction, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 350_000, idleMinutes: 30 } });
+	// 阈值和空闲时间可以不写。
+	const minimal = await call('PUT', ai.memberId, { enabled: true });
+	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+
+	const bad = await call('PUT', ai.memberId, { enabled: true, tokens: -1 });
+	assert.equal(bad.status, 400);
+	assert.match(bad.body.error.message, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/);
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+	assert.equal((await call('PUT', human.memberId, { enabled: true })).status, 400);
+	assert.equal((await call('GET', 'M_NOPE0')).status, 404);
+});
+
 test('更新重启确认：列出正在请求模型的成员，屏障暂停新运行，取消后恢复，旧快照不能确认', async t => {
 	const releases: (() => void)[] = [];
 	const client: IModelClient = {

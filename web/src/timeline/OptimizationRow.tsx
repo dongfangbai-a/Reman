@@ -25,6 +25,7 @@ const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
 	before_request: '运行中发送请求前，输入已达上下文的七成',
 	after_run: '运行结束时，输入已达上下文的七成',
 	manual: '手动压缩',
+	idle: '缓存过期前整理：停止运行满 K 分钟，输入已达阈值',
 };
 
 /**

@@ -3,6 +3,9 @@ import { errorMessage } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { memberDescriptionProblem } from '../common/names.ts';
 import { MAX_TERMINALS_PER_MEMBER } from '../terminals/limits.ts';
+import {
+	DEFAULT_IDLE_COMPACTION, MAX_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_TOKENS, MIN_IDLE_COMPACTION_MINUTES, MIN_IDLE_COMPACTION_TOKENS, type IIdleCompaction,
+} from './idleCompaction.ts';
 
 /** 成员文件夹里的文件名。 */
 export const DEFINITION_FILE = 'member.json';
@@ -35,9 +38,9 @@ export interface IMemberDefinition {
 	readonly timeAwareness?: boolean;
 	/** 最多同时保留几个自己建的终端（只算这个成员建的、还没关闭的）；省略时 3，最多 16。 */
 	readonly maxTerminals?: number;
+	/** 缓存过期前整理：成员停止运行满 idleMinutes 分钟、下一次请求的输入到了 tokens 时整理一次。省略时不开。 */
+	readonly idleCompaction?: IIdleCompaction;
 }
-
-const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals'];
 
 /** 写错了工作目录时给用户看的说明。 */
 export function workingDirectoryProblem(): string {
@@ -58,6 +61,8 @@ export function isAbsoluteWorkingDirectory(value: string): boolean {
 }
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
+
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction'];
 
 type DefinitionParseResult =
 	| { readonly definition: IMemberDefinition; readonly issues?: undefined }
@@ -139,6 +144,25 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if (valid) definition.maxTerminals = maxTerminals as number;
 		else issues.push(`maxTerminals 必须是 1 到 ${MAX_TERMINALS_PER_MEMBER} 的整数`);
 	}
+	if ('idleCompaction' in value) {
+		const idle = value['idleCompaction'];
+		if (!isRecord(idle)) {
+			issues.push('idleCompaction 必须是对象，例如 { "enabled": true, "tokens": 200000, "idleMinutes": 55 }');
+		} else {
+			const unknown = Object.keys(idle).filter(key => key !== 'enabled' && key !== 'tokens' && key !== 'idleMinutes');
+			if (unknown.length > 0) issues.push(`idleCompaction 中无法识别的字段：${unknown.join('、')}；只能包含 enabled、tokens 和 idleMinutes`);
+			const enabled = idle['enabled'];
+			if (typeof enabled !== 'boolean') issues.push('idleCompaction.enabled 必须是 true 或 false');
+			// tokens 和 idleMinutes 可以不写，不写时用默认值。
+			const tokens = idle['tokens'] ?? DEFAULT_IDLE_COMPACTION.tokens;
+			if (!isIntegerBetween(tokens, MIN_IDLE_COMPACTION_TOKENS, MAX_IDLE_COMPACTION_TOKENS)) issues.push(`idleCompaction.tokens 必须是 ${MIN_IDLE_COMPACTION_TOKENS} 到 ${MAX_IDLE_COMPACTION_TOKENS} 的整数`);
+			const idleMinutes = idle['idleMinutes'] ?? DEFAULT_IDLE_COMPACTION.idleMinutes;
+			if (!isIntegerBetween(idleMinutes, MIN_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_MINUTES)) issues.push(`idleCompaction.idleMinutes 必须是 ${MIN_IDLE_COMPACTION_MINUTES} 到 ${MAX_IDLE_COMPACTION_MINUTES} 的整数`);
+			if (unknown.length === 0 && typeof enabled === 'boolean' && isIntegerBetween(tokens, MIN_IDLE_COMPACTION_TOKENS, MAX_IDLE_COMPACTION_TOKENS) && isIntegerBetween(idleMinutes, MIN_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_MINUTES)) {
+				definition.idleCompaction = { enabled, tokens, idleMinutes };
+			}
+		}
+	}
 	return issues.length > 0 ? { issues } : { definition };
 }
 
@@ -155,7 +179,16 @@ export function serializeDefinition(definition: IMemberDefinition): string {
 	if (definition.tools) output['tools'] = definition.tools;
 	if (definition.timeAwareness !== undefined) output['timeAwareness'] = definition.timeAwareness;
 	if (definition.maxTerminals !== undefined) output['maxTerminals'] = definition.maxTerminals;
+	// 和默认一样（关着、阈值和空闲时间都是默认值）时不写：写回文件时保持省略。
+	const idle = definition.idleCompaction;
+	if (idle && (idle.enabled || idle.tokens !== DEFAULT_IDLE_COMPACTION.tokens || idle.idleMinutes !== DEFAULT_IDLE_COMPACTION.idleMinutes)) {
+		output['idleCompaction'] = { enabled: idle.enabled, tokens: idle.tokens, idleMinutes: idle.idleMinutes };
+	}
 	return `${JSON.stringify(output, null, 2)}\n`;
+}
+
+function isIntegerBetween(value: unknown, min: number, max: number): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
 }
 
 /** 私聊或群聊名单里的成员名。 */

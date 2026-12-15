@@ -200,6 +200,24 @@ export class MemberFolders {
 	}
 
 	/**
+	 * 只改 member.json 里的缓存过期前整理，其他字段原样保留。value 是 { enabled, tokens, idleMinutes }，
+	 * tokens 和 idleMinutes 可以不写（用默认值）；写错时什么都不改。
+	 * member.json 缺失、读不到或本身有错时报错、不改：否则写回去的是一份只剩这一项的配置，成员的其他设置都会丢。
+	 */
+	setIdleCompaction(memberId: string, value: unknown): IMember {
+		const member = this.members.requireAi(memberId);
+		const definitionPath = join(this.directory, member.name, DEFINITION_FILE);
+		// 文件存在但读不到（被占用、权限）时同样报错：不能当空配置写回去。
+		const text = readOptional(definitionPath);
+		if (text === undefined) throw notFound(`成员文件夹「${member.name}」缺少 ${DEFINITION_FILE}，或文件无法读取`);
+		const current = parseDefinition(text);
+		if (current.issues) throw invalid(`成员配置有误，请先在成员设置中修正：${current.issues.join('；')}`);
+		const next = parseDefinition(JSON.stringify({ ...current.definition, idleCompaction: value }));
+		if (next.issues) throw invalid(next.issues.join('；'));
+		return this.update(memberId, { definition: next.definition });
+	}
+
+	/**
 	 * member.json 没写 tools、skills 时写上给定的，成员不再跟着新成员的默认设置变。文件有错时不动。
 	 * 已删除的成员改存的那份，恢复后也不变。
 	 */
@@ -455,7 +473,7 @@ function scanFolder(name: string, path: string): IFolderScan {
 	let definition: IMemberDefinition | undefined;
 	const definitionPath = join(path, DEFINITION_FILE);
 	if (!existsSync(definitionPath)) {
-		errors.push(`缺少 ${DEFINITION_FILE}，最简写法为 {}`);
+		errors.push(`缺少 ${DEFINITION_FILE}；新建成员时最简写 {}。已有成员的文件丢失时不要写 {}（会把配置清成默认），在成员设置里保存一次即可恢复`);
 	} else if (statSync(definitionPath).size > DEFINITION_MAX_BYTES) {
 		errors.push(`${DEFINITION_FILE} 过大，最大 ${DEFINITION_MAX_BYTES / 1024} KB`);
 	} else {

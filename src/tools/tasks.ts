@@ -75,9 +75,15 @@ export class Tasks {
 
 	/** 成员现在有没有在跑：交结果时用，决定要不要说「这是最后一次叫醒你」。 */
 	private readonly isRunning: (memberId: string) => boolean;
+	/** 成员是不是正在做缓存过期前整理：这种运行不处理内容，任务结果照样算把成员叫起来的那一次。 */
+	private readonly isIdleCompacting: (memberId: string) => boolean;
 
-	constructor(db: Database, events: EventHub, timeline: Timeline, cancelWaitMs = CANCEL_WAIT_MS, isRunning: (memberId: string) => boolean = () => false) {
+	constructor(
+		db: Database, events: EventHub, timeline: Timeline, cancelWaitMs = CANCEL_WAIT_MS,
+		isRunning: (memberId: string) => boolean = () => false, isIdleCompacting: (memberId: string) => boolean = () => false,
+	) {
 		this.isRunning = isRunning;
+		this.isIdleCompacting = isIdleCompacting;
 		this.db = db;
 		this.events = events;
 		this.timeline = timeline;
@@ -223,8 +229,8 @@ export class Tasks {
 				"SELECT task_id, tool_name FROM tasks WHERE member_id = ? AND status = 'running' AND task_id <> ? ORDER BY started_at",
 				row.member_id, taskId,
 			).map(other => ({ taskId: other.task_id, toolName: other.tool_name }));
-			// 交结果时成员没在跑：这次结果会叫它起来，也是它仅剩的那次。
-			const wokeFromIdle = delivery === 'wake' && !this.isRunning(row.member_id);
+			// 交结果时成员没在跑：这次结果会叫它起来，也是它仅剩的那次。缓存过期前整理期间成员没在处理内容，照样算。
+			const wokeFromIdle = delivery === 'wake' && (!this.isRunning(row.member_id) || this.isIdleCompacting(row.member_id));
 			if (!awaited && delivery !== 'none') {
 				this.timeline.appendTaskResult(row.member_id, {
 					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks,

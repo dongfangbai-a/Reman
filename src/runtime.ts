@@ -252,7 +252,10 @@ export class Runtime {
 			},
 		});
 		this.approvals = new Approvals(this.db, this.events, options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS);
-		this.tasks = new Tasks(this.db, this.events, this.timeline, options.cancelWaitMs, memberId => this.runs.isRunning(memberId));
+		this.tasks = new Tasks(
+			this.db, this.events, this.timeline, options.cancelWaitMs,
+			memberId => this.runs.isRunning(memberId), memberId => this.runs.isIdleCompacting(memberId),
+		);
 		this.liveOutputs = new LiveOutputs(this.events);
 		this.reminders = new Reminders(this.db, this.events, this.timeline);
 		this.codeCalls = new CodeCalls(this.db, this.events);
@@ -338,6 +341,7 @@ export class Runtime {
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
+			options.now ?? Date.now,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(

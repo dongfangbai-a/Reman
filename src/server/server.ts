@@ -491,6 +491,9 @@ export class RuntimeServer {
 			work: await work.wait(memberId!, { quietMs: clampQuietMs(queryNumber(url, 'quietMs')), timeoutMs: clampTimeoutMs(queryNumber(url, 'timeoutMs')) }),
 		}));
 		this.route('POST', '/v1/members/:memberId/optimize', ({ memberId }) => (runs.optimize(memberId!), {}));
+		// 缓存过期前整理：查状态（设置、还有没有机会、从什么时候开始计时、机会用掉时的结果），改设置写回 member.json。
+		this.route('GET', '/v1/members/:memberId/idle-compaction', ({ memberId }) => ({ idleCompaction: runs.idleCompaction(memberId!) }));
+		this.route('PUT', '/v1/members/:memberId/idle-compaction', ({ memberId }, body) => ({ member: memberFolders.setIdleCompaction(memberId!, body) }));
 		this.route('GET', '/v1/members/:memberId/context', ({ memberId }) => ({ context: runs.contextUsage(memberId!) }));
 		// 现在如果请求一次会发给上游的上下文；只读，不建请求、不调用上游。
 		this.route('GET', '/v1/members/:memberId/context/preview', async ({ memberId }) => ({ preview: await runs.contextPreview(memberId!) }));

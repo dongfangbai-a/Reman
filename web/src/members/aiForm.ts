@@ -1,3 +1,4 @@
+import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../../../src/members/idleCompaction.ts';
 import { DEFAULT_MAX_TERMINALS } from '../../../src/terminals/limits.ts';
 import type { IMember, IMemberDefinition, IToolInfo, MemberRuleMode, ToolPolicy } from '../api/types.ts';
 
@@ -20,6 +21,8 @@ export interface IAiForm {
 	readonly timeAwareness: boolean;
 	/** 最多同时保留几个自己建的终端，默认 3。 */
 	readonly maxTerminals: number;
+	/** 缓存过期前整理的设置：不在这里改（在时间线顶部改），保存时原样带回去，免得被整个替换掉。 */
+	readonly idleCompaction: IIdleCompaction;
 	/** 用指定的工作目录；false 时用运行时分配的默认目录，workingDirectory 不保存。 */
 	readonly customDirectory: boolean;
 	readonly workingDirectory: string;
@@ -27,7 +30,8 @@ export interface IAiForm {
 
 export const EMPTY_FORM: IAiForm = {
 	name: '', description: '', model: '', reasoning: '', prompt: '', tools: {}, skills: [],
-	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, maxTerminals: DEFAULT_MAX_TERMINALS, customDirectory: false, workingDirectory: '',
+	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, maxTerminals: DEFAULT_MAX_TERMINALS, idleCompaction: DEFAULT_IDLE_COMPACTION,
+	customDirectory: false, workingDirectory: '',
 };
 
 export function modelKey(provider: string, model: string): string {
@@ -49,6 +53,7 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
 		groupMemberIds: member.groupInvite.memberIds,
 		timeAwareness: member.timeAwareness,
 		maxTerminals: member.maxTerminals,
+		idleCompaction: member.idleCompaction,
 		customDirectory: !!member.workingDirectory,
 		workingDirectory: member.workingDirectory ?? '',
 	};
@@ -84,6 +89,8 @@ export function toDefinition(form: IAiForm, nameOf: (memberId: string) => string
 	if (form.groupMode === 'deny') definition.groupInvite = { deny: form.groupMemberIds.map(nameOf) };
 	if (form.maxTerminals !== DEFAULT_MAX_TERMINALS) definition.maxTerminals = form.maxTerminals;
 	if (!form.timeAwareness) definition.timeAwareness = false;
+	// 和默认一样时运行时不会写进 member.json。
+	definition.idleCompaction = form.idleCompaction;
 	// 技能和启用的工具都写明，以后改新成员的默认设置不影响这个成员。工具列表还没取到时不写工具。
 	definition.skills = [...form.skills].sort();
 	const tools = Object.entries(form.tools);

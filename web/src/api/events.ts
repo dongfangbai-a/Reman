@@ -118,7 +118,7 @@ function invalidate(queryClient: QueryClient, ...keys: QueryKey[]): void {
 const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryClient, event: Extract<RuntimeEvent, { type: Type }>) => void } = {
 	'member.changed': (queryClient, event) => {
 		invalidate(
-			queryClient, queryKeys.members, queryKeys.memberStates,
+			queryClient, queryKeys.members, queryKeys.memberStates, queryKeys.idleCompaction(event.memberId),
 			// 工具开没开记在成员的配置里，工具列表要跟着刷新。
 			queryKeys.tools(event.memberId), queryKeys.memory(event.memberId),
 			// 提示词、记忆、模型、通讯录都会影响上下文用量。
@@ -173,10 +173,11 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 			void patchTimeline(queryClient, event.memberId).then(() => clearStream(event.memberId, event.runId));
 		}
 		// 运行的行要跟着变：键里带着时间线窗口（见 queryKeys.runs），不带第三项时这个成员所有窗口的运行列表都重新取。
-		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId));
+		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId), queryKeys.idleCompaction(event.memberId));
 	},
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
+	'idleCompaction.changed': (queryClient, event) => invalidate(queryClient, queryKeys.idleCompaction(event.memberId)),
 	'plan.changed': (queryClient, event) => invalidate(queryClient, queryKeys.plan(event.memberId)),
 	'reminder.changed': (queryClient, event) => invalidate(queryClient, queryKeys.reminders(event.memberId)),
 	'codeCall.changed': (queryClient, event) => invalidate(queryClient, queryKeys.codeCalls(event.memberId, event.runId, event.callId)),

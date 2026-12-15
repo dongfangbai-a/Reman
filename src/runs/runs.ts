@@ -3,6 +3,7 @@ import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid } from '../common/errors.ts';
 import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
+import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
 import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
@@ -120,6 +121,39 @@ interface IActiveRun {
 	done: Promise<void>;
 	/** 中止的原因，记进运行。 */
 	stopReason?: string;
+	/** 是不是缓存过期前整理触发的运行。 */
+	readonly fromIdle: boolean;
+}
+
+/** 到时间时没有整理的原因。 */
+export type IIdleSkipReason = 'off' | 'below' | 'nothing' | 'cooling' | 'paused' | 'model' | 'barrier' | 'missed' | 'late';
+
+/** 缓存过期前整理的机会用掉时的结果：整理了一次（成了、出错或被停止），或者到时间时没有整理、原因是什么。 */
+export type IIdleCompactionOutcome =
+	| { readonly kind: 'compacted'; readonly status: Exclude<RunStatus, 'running'> | null; readonly error: string | null }
+	| { readonly kind: 'skipped'; readonly reason: IIdleSkipReason };
+
+/** 缓存过期前整理现在的状态，给网页端显示用。 */
+export interface IIdleCompactionStatus extends IIdleCompaction {
+	/** 这次运行之后还有没有机会：运行时启动后成员还没运行过，或机会已经用掉时是 false。 */
+	readonly chance: boolean;
+	/** 成员从什么时候开始计时（最后一次运行结束的时间，毫秒时间戳）；运行中或没有机会时是 null。 */
+	readonly idleSince: number | null;
+	/** 机会用掉时的结果；机会还在时是 null。 */
+	readonly outcome: IIdleCompactionOutcome | null;
+}
+
+/**
+ * 一个成员的整理机会：成员运行（空闲整理除外）之后有一次。最后一次运行结束满 K 分钟时要么整理一次、要么作废，
+ * 之后要再运行才有。只在内存里：运行时重启后清空。
+ */
+interface IIdleState {
+	chance: boolean;
+	/** 计时用的设置；设置变了（开关、K、M）时和成员现在的对一下。 */
+	settings: IIdleCompaction;
+	/** 最后一次运行结束的时间（K 从这里起算）；运行中或没有机会时是 undefined。 */
+	idleSince: number | undefined;
+	outcome: IIdleCompactionOutcome | undefined;
 }
 
 /** 一次模型请求最多尝试的次数。 */
@@ -157,6 +191,13 @@ const MANUAL_MIN_HISTORY = 48_000;
 const MANUAL_MIN_RATIO = 0.6;
 /** 压缩失败后（不论什么时机），这么久内运行结束时不压缩，请求前只在放不下时压缩；成功一次就不再等。手动压缩不受影响。 */
 const OPTIMIZE_COOLDOWN_MS = 7 * 60 * 1000;
+/** 缓存过期前整理：每隔这么久看一次有没有成员停下来够久了。 */
+const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
+/**
+ * 到 K 分钟后的检查最多可以晚这么久（两次检查的间隔）：再晚说明中间的检查没做（电脑睡眠、挂起），
+ * 这时上游的缓存早过期了，不再补做。
+ */
+const IDLE_CHECK_GRACE_MS = 2 * IDLE_CHECK_INTERVAL_MS;
 /** 推送正在做什么时，参数里的文字最多留这么长。 */
 const ACTIVITY_TEXT_LIMIT = 200;
 /** 更新重启确认的有效期：用户在这个时间内决定稍后或立即重启。 */
@@ -192,10 +233,16 @@ export class Runs {
 	private unsubscribe: (() => void) | undefined;
 	/** 更新重启确认期间暂停开始新的运行；已经开始的运行和后台任务继续跑完。 */
 	private restartBarrier: { readonly snapshotId: string; readonly expiresAt: number; readonly timer: NodeJS.Timeout } | undefined;
+	/** 缓存过期前整理：每个成员的整理机会。只在内存里，运行时重启后清空：重启后成员要先运行一次才有机会。 */
+	private readonly idleStates = new Map<string, IIdleState>();
+	private idleTimer: NodeJS.Timeout | undefined;
+	/** 缓存过期前整理计时用的时钟；测试里可以拨。 */
+	private readonly now: () => number;
 
 	constructor(
 		db: Database, events: EventHub, members: Members, timeline: Timeline, context: ContextBuilder, optimizer: Optimizer,
 		executor: ToolExecutor, snapshots: ContextSnapshots, models: ModelConfig, client: IModelClient, resources: Resources, cacheSalt: string,
+		now: () => number = Date.now,
 	) {
 		this.db = db;
 		this.events = events;
@@ -209,6 +256,7 @@ export class Runs {
 		this.client = client;
 		this.resources = resources;
 		this.cacheSalt = cacheSalt;
+		this.now = now;
 	}
 
 	/** 开始调度：先处理启动前留下的唤醒，之后每当时间线有新内容就检查是否要开始运行。 */
@@ -226,7 +274,18 @@ export class Runs {
 		this.started = true;
 		this.unsubscribe = this.events.subscribe(item => {
 			if (item.event.type === 'timeline.appended') this.reminder(item.event.memberId);
+			// 开关、K、M 改了：计时已经超过新的 K 的，机会作废。
+			else if (item.event.type === 'member.changed') this.noteSettings(item.event.memberId);
 		});
+		// 后台自动跑的检查不能因为一次出错就让整个运行时退出：记下来，下次检查照常。
+		this.idleTimer = setInterval(() => {
+			try {
+				this.checkIdleCompaction();
+			} catch (error) {
+				console.error('检查缓存过期前整理失败：', error);
+			}
+		}, IDLE_CHECK_INTERVAL_MS);
+		this.idleTimer.unref();
 		for (const member of this.members.list()) this.reminder(member.memberId);
 	}
 
@@ -235,6 +294,9 @@ export class Runs {
 		this.started = false;
 		this.clearRestartBarrier();
 		this.unsubscribe?.();
+		clearInterval(this.idleTimer);
+		this.idleTimer = undefined;
+		this.idleStates.clear();
 		for (const run of this.active.values()) this.abort(run, '运行时退出');
 		await this.idle();
 		// 正常退出前也补一次：不把缺结果留给下次启动。
@@ -295,6 +357,11 @@ export class Runs {
 
 	isRunning(memberId: string): boolean {
 		return this.active.has(memberId);
+	}
+
+	/** 成员是不是正在做缓存过期前整理。这种运行不处理内容：后台任务在这期间结束时，结果照样算把成员叫起来的那一次。 */
+	isIdleCompacting(memberId: string): boolean {
+		return this.active.get(memberId)?.fromIdle === true;
 	}
 
 	/** 正在运行的成员在做什么；没在运行时是 undefined。 */
@@ -428,6 +495,112 @@ export class Runs {
 
 
 
+	/** 缓存过期前整理现在的状态：设置、还有没有机会、从什么时候开始计时（最后一次运行结束的时间）、机会用掉时的结果。 */
+	idleCompaction(memberId: string): IIdleCompactionStatus {
+		const member = this.members.requireAi(memberId);
+		const state = this.idleStates.get(memberId);
+		// 开始计时的时间没记下时（刚结束运行）按现在算，只用于显示。后台任务在跑时照常计时。
+		const idleSince = state?.chance && !this.active.has(memberId) ? state.idleSince ?? this.now() : null;
+		return { ...member.idleCompaction, chance: state?.chance ?? false, idleSince, outcome: state?.outcome ?? null };
+	}
+
+	/**
+	 * 缓存过期前整理：每个有机会的成员最后一次运行结束满 K 分钟时看一眼，到阈值就整理一次；没开开关、没到阈值，这次机会就作废。
+	 * 之后无论过多久都不再整理，除非成员又运行了一次。每分钟自动跑一次；测试里手动调。
+	 */
+	checkIdleCompaction(): void {
+		if (!this.started) return;
+		const now = this.now();
+		for (const [memberId, state] of [...this.idleStates]) {
+			const member = this.members.get(memberId);
+			if (!member || member.type !== 'ai' || member.deleted) {
+				this.idleStates.delete(memberId);
+				continue;
+			}
+			if (!state.chance || !this.refreshIdle(memberId, state, now)) continue;
+			const idleMs = now - state.idleSince!;
+			const limit = state.settings.idleMinutes * 60_000;
+			if (idleMs < limit) continue;
+			// 到时间先看条件：本来就不整理的按原因记；条件都满足、但发现时已经晚了太多（中间漏了检查：电脑睡眠、挂起），
+			// 缓存早过期了，不补做。
+			const reason = this.idleSkipReason(member, state.settings)
+				?? (idleMs >= limit + IDLE_CHECK_GRACE_MS ? 'missed' : undefined);
+			if (reason) {
+				this.spend(memberId, { kind: 'skipped', reason });
+			} else {
+				// 先把机会用掉再开始：整理成功、出错、被停止，或者运行时中途退出，都不会再试。
+				this.spend(memberId, { kind: 'compacted', status: null, error: null });
+				this.launch(memberId, 'optimization', (runId, signal) => this.optimizeWhenIdle(memberId, runId, signal), true);
+			}
+		}
+	}
+
+	/**
+	 * 成员现在算不算空闲、记下从什么时候开始计时。上游的缓存从最后一次模型请求开始变旧，所以只看有没有运行
+	 * （运行中、等审批、整理都算）：后台任务在跑不影响计时，否则等一个跑得久的任务会让整理拖到缓存过期之后。
+	 *
+	 * 代价：任务比 K 久时整理会在任务还没结束时进行；任务随后唤醒了成员，成员是在整理后的上下文上运行的。
+	 */
+	private refreshIdle(memberId: string, state: IIdleState, now: number): boolean {
+		if (this.active.has(memberId)) {
+			state.idleSince = undefined;
+			return false;
+		}
+		state.idleSince ??= now;
+		return true;
+	}
+
+	/** 运行结束时调用：有机会的成员重新记下开始计时的时间。 */
+	private noteIdle(memberId: string): void {
+		const state = this.idleStates.get(memberId);
+		if (state?.chance) this.refreshIdle(memberId, state, this.now());
+	}
+
+	/**
+	 * 成员的缓存过期前整理设置变了：记下新的。计时已经达到新的 K 时这次机会作废，不再整理：
+	 * 超过 K 分钟后才打开开关、调阈值或调小 K，都不会触发整理；把 K 调大则按新的 K 接着等。
+	 */
+	private noteSettings(memberId: string): void {
+		const state = this.idleStates.get(memberId);
+		const member = this.members.get(memberId);
+		if (!state || !member || member.type !== 'ai' || member.deleted) return;
+		const previous = state.settings;
+		const settings = member.idleCompaction;
+		if (settings.enabled === previous.enabled && settings.tokens === previous.tokens && settings.idleMinutes === previous.idleMinutes) return;
+		state.settings = settings;
+		if (!state.chance || state.idleSince === undefined || this.now() - state.idleSince < settings.idleMinutes * 60_000) return;
+		// 打开开关、调小 K 才作废的记「已超过 K 分钟」；只改了别的（关掉开关、调阈值）按当时的原因记，它们本来也不整理。
+		const opened = settings.enabled && !previous.enabled;
+		const shortened = settings.idleMinutes < previous.idleMinutes;
+		this.spend(memberId, { kind: 'skipped', reason: opened || shortened ? 'late' : this.idleSkipReason(member, settings) ?? 'late' });
+	}
+
+	/** 机会用掉：不管整理了还是没整理，都不再有下一次。 */
+	private spend(memberId: string, outcome: IIdleCompactionOutcome): void {
+		const state = this.idleStates.get(memberId);
+		if (!state) return;
+		this.idleStates.set(memberId, { ...state, chance: false, idleSince: undefined, outcome });
+		this.events.emit({ type: 'idleCompaction.changed', memberId });
+	}
+
+	/** 计时满 K 分钟时为什么不整理；可以整理时是 undefined。 */
+	private idleSkipReason(member: IMember, settings: IIdleCompaction): IIdleSkipReason | undefined {
+		if (!settings.enabled) return 'off';
+		if (member.paused) return 'paused';
+		if (this.restartBarrier) return 'barrier';
+		let model: IResolvedModel;
+		try {
+			model = this.models.resolve(member.model);
+		} catch {
+			return 'model';
+		}
+		const units = this.context.unitInfos(member.memberId);
+		if (this.optimizer.inputTokens(member, this.context.prefix(member), units) < settings.tokens) return 'below';
+		if (this.optimizeCoolingDown(member.memberId)) return 'cooling';
+		if (!this.optimizer.canOptimize(member.memberId, windowOf(model), units)) return 'nothing';
+		return undefined;
+	}
+
 	/** 手动压缩一轮。运行中、历史太少、全是最近的内容时拒绝。 */
 	optimize(memberId: string): void {
 		const problem = this.contextUsage(memberId).optimizeProblem;
@@ -524,12 +697,21 @@ export class Runs {
 	 * 开始一次运行。结束后：正常结束的回复运行，如果又来了会唤醒的内容就接着运行，否则输入到了七成就马上压缩，
 	 * 下次被唤醒时不用先等；失败的回复运行不自动重来；压缩运行结束后检查有没有要处理的唤醒。
 	 */
-	private launch(memberId: string, kind: RunKind, body: (runId: number, signal: AbortSignal) => Promise<void>): void {
+	private launch(memberId: string, kind: RunKind, body: (runId: number, signal: AbortSignal) => Promise<void>, fromIdle = false): void {
 		if (this.restartBarrier) return;
-		const run: IActiveRun = { controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve() };
+		const run: IActiveRun = { controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve(), fromIdle };
 		this.active.set(memberId, run);
-		run.done = this.execute(memberId, kind, run, body).then(status => {
+		// 空闲整理以外的运行都给成员一次新的整理机会；它自己不给，否则没压到阈值以下时会每 K 分钟整理一次。
+		if (!fromIdle) this.idleStates.set(memberId, { chance: true, settings: this.members.get(memberId)?.idleCompaction ?? DEFAULT_IDLE_COMPACTION, idleSince: undefined, outcome: undefined });
+		run.done = this.execute(memberId, kind, run, body).then(({ status, error }) => {
 			this.active.delete(memberId);
+			this.noteIdle(memberId);
+			// 空闲整理结束时把结果记进机会里：成功、出错、被停止都不再整理。
+			const state = this.idleStates.get(memberId);
+			if (fromIdle && state?.outcome?.kind === 'compacted') {
+				this.idleStates.set(memberId, { ...state, outcome: { ...state.outcome, status, error } });
+				this.events.emit({ type: 'idleCompaction.changed', memberId });
+			}
 			if (!this.started) return;
 			if (kind === 'optimization') {
 				this.reminder(memberId);
@@ -546,7 +728,7 @@ export class Runs {
 		});
 	}
 
-	private async execute(memberId: string, kind: RunKind, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<RunStatus> {
+	private async execute(memberId: string, kind: RunKind, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<{ status: Exclude<RunStatus, 'running'>; error: string | null }> {
 		await Promise.resolve();
 		// 运行和活动写的是同一个开始时间：运行中那一行算出来的用时，和结束后那一行对得上。
 		const startedAt = Date.now();
@@ -559,7 +741,7 @@ export class Runs {
 			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [],
 			run: this.runStats(runId, kind, startedAt), since: startedAt,
 		});
-		let status: RunStatus = 'completed';
+		let status: Exclude<RunStatus, 'running'> = 'completed';
 		let error: string | null = null;
 		try {
 			await body(runId, run.controller.signal);
@@ -578,7 +760,7 @@ export class Runs {
 			this.db.run('UPDATE runs SET status = ?, error = ?, waited_ms = ?, ended_at = ? WHERE run_id = ?', status, error, run.approvalWaits.waitedMs(), Date.now(), runId);
 			this.events.emit({ type: 'run.changed', memberId, runId });
 		});
-		return status;
+		return { status, error };
 	}
 
 	/** 回复运行的主体。 */
@@ -781,6 +963,27 @@ export class Runs {
 		const request = this.optimizer.request(member, prefix, windowOf(model), units);
 		if (!request) return;
 		await this.optimizeOnce(runId, member, model, request, signal, 'manual', this.optimizer.estimate(member, prefix, units));
+	}
+
+	/** 缓存过期前整理：和手动压缩一样压一轮，时机记成 idle。 */
+	private async optimizeWhenIdle(memberId: string, runId: number, signal: AbortSignal): Promise<void> {
+		const member = this.members.requireAi(memberId);
+		// 和下一次正常请求一样准备快照（沙箱还在检查时先等结果）：工具列表和开头的运行环境和那次请求是同一份，这次请求才命中得了缓存。
+		await this.snapshots.prepare(member);
+		const model = this.models.resolve(member.model);
+		const prefix = this.context.prefix(member);
+		const units = this.context.units(memberId);
+		const request = this.optimizer.request(member, prefix, windowOf(model), units);
+		// 判断之后到开始之前成员又收到了内容，能处理的没有了：这次机会作废。
+		if (!request) {
+			const state = this.idleStates.get(memberId);
+			if (state) {
+				this.idleStates.set(memberId, { ...state, outcome: { kind: 'skipped', reason: 'nothing' } });
+				this.events.emit({ type: 'idleCompaction.changed', memberId });
+			}
+			return;
+		}
+		await this.optimizeOnce(runId, member, model, request, signal, 'idle', this.optimizer.estimate(member, prefix, units));
 	}
 
 	/**

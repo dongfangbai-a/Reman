@@ -1,6 +1,7 @@
 // 直接用运行时的类型，接口一改两边一起报错。
 export type { ConversationRef, ICallOutputEvent, IMemberActivityEvent, IPortableGitProgressEvent, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from '../../../src/common/events.ts';
-export type { IActivityCall, IMemberActivity, IUsage, IUsageGroup, IUsageTotals, UsageGroupBy } from '../../../src/runs/runs.ts';
+export type { IActivityCall, IIdleCompactionOutcome, IIdleCompactionStatus, IIdleSkipReason, IMemberActivity, IUsage, IUsageGroup, IUsageTotals, UsageGroupBy } from '../../../src/runs/runs.ts';
+export type { IIdleCompaction } from '../../../src/members/idleCompaction.ts';
 export type { IDirectoryListing } from '../../../src/server/directories.ts';
 export type { IGroup, IGroupMember } from '../../../src/groups/groups.ts';
 export type { IMemberDefinition, MemberRuleDefinition } from '../../../src/members/definition.ts';

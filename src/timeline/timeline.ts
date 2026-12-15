@@ -152,11 +152,11 @@ export interface IOptimizationRequestRecord {
 }
 
 /**
- * 压缩记录：一次压缩（一轮）的经过，给用户看，不进上下文。时机是运行中请求前、运行结束时、手动；
+ * 压缩记录：一次压缩（一轮）的经过，给用户看，不进上下文。时机是运行中请求前、运行结束时、手动、缓存过期前整理；
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
-	readonly trigger: 'before_request' | 'after_run' | 'manual';
+	readonly trigger: 'before_request' | 'after_run' | 'manual' | 'idle';
 	readonly status: 'completed' | 'failed' | 'stopped';
 	readonly error: string | null;
 	readonly startedAt: number;
