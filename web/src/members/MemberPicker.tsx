@@ -8,8 +8,9 @@ import { MemberNote } from '../ui/MemberNote.tsx';
 import { Highlighted, keywords, matchesAll } from '../ui/SearchBox.tsx';
 
 /**
- * 多选成员：可以按名字和备注筛选，AI 在前。左右两栏：左边已选，右边其他成员，点一下在两栏之间移动，
- * 选中的成员不会从眼前跳走；容器窄于 20rem 时退回上下。showType：每行右侧显示 AI / 真人 标签，候选里只有 AI 时可以关掉。
+ * 多选成员：可以按名字和备注筛选，AI 在前。左右两栏：左边已选（按加入顺序，新选的在前），右边其他成员，
+ * 点一下在两栏之间移动，选中的成员不会从眼前跳走；容器窄于 20rem 时退回上下。showType：每行右侧显示 AI / 真人 标签，
+ * 候选里只有 AI 时可以关掉。
  */
 export function MemberPicker({ candidates, selected, onChange, showType = true }: {
 	candidates: readonly IMember[];
@@ -23,7 +24,12 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 	const ordered = candidates
 		.filter(member => matchesAll(`${member.name} ${member.description}`, words))
 		.sort((left, right) => (left.type === right.type ? left.name.localeCompare(right.name, 'zh-CN') : left.type === 'ai' ? -1 : 1));
-	const chosen = ordered.filter(member => selected.includes(member.memberId));
+	const byId = new Map(ordered.map(member => [member.memberId, member]));
+	// 已选栏按加入顺序倒序，新选的排最前，从右栏点完立刻能在左栏第一行看到。
+	const chosen = [...selected].reverse().flatMap(id => {
+		const member = byId.get(id);
+		return member ? [member] : [];
+	});
 	const others = ordered.filter(member => !selected.includes(member.memberId));
 	const toggle = (memberId: string) => onChange(selected.includes(memberId) ? selected.filter(id => id !== memberId) : [...selected, memberId]);
 	const row = (member: IMember) => {
@@ -50,8 +56,8 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 		);
 	};
 	const column = (title: string, members: readonly IMember[], empty: string) => (
-		<div className="flex min-w-0 flex-col rounded-md border border-line">
-			<div className="shrink-0 bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">{title}</div>
+		<div className="flex min-w-0 flex-col overflow-hidden rounded-md border border-line">
+			<div className="shrink-0 border-b border-line bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">{title}</div>
 			<div className="min-h-0 max-h-64 overflow-y-auto">
 				{members.length === 0 && <div className="px-3 py-4 text-center text-[13px] text-fg-3">{empty}</div>}
 				{members.map(row)}

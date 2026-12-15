@@ -248,26 +248,24 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 						<Row label="工作目录">
 							<WorkingDirectorySection form={form} update={update} member={member} />
 						</Row>
-						<Row label="私聊">
-							<MemberRuleSection
-								label="与其他 AI 成员私聊"
-								mode={form.dmMode}
-								memberIds={form.dmMemberIds}
-								onChange={(dmMode, dmMemberIds) => update({ dmMode, dmMemberIds })}
-								candidates={aiCandidates}
-								note="与其他 AI 成员私聊须双方均允许；真人与 AI 成员之间始终可以私聊。"
-							/>
-						</Row>
-						<Row label="群聊">
-							<MemberRuleSection
-								label="被其他 AI 成员邀请加入群聊"
-								mode={form.groupMode}
-								memberIds={form.groupMemberIds}
-								onChange={(groupMode, groupMemberIds) => update({ groupMode, groupMemberIds })}
-								candidates={aiCandidates}
-								note="允许哪些 AI 成员邀请该成员加入新群聊；真人成员的邀请不受此限制。"
-							/>
-						</Row>
+						<MemberRuleSection
+							title="私聊"
+							label="与其他 AI 成员私聊"
+							mode={form.dmMode}
+							memberIds={form.dmMemberIds}
+							onChange={(dmMode, dmMemberIds) => update({ dmMode, dmMemberIds })}
+							candidates={aiCandidates}
+							note="与其他 AI 成员私聊须双方均允许；真人与 AI 成员之间始终可以私聊。"
+						/>
+						<MemberRuleSection
+							title="群聊"
+							label="被其他 AI 成员邀请加入群聊"
+							mode={form.groupMode}
+							memberIds={form.groupMemberIds}
+							onChange={(groupMode, groupMemberIds) => update({ groupMode, groupMemberIds })}
+							candidates={aiCandidates}
+							note="允许哪些 AI 成员邀请该成员加入新群聊；真人成员的邀请不受此限制。"
+						/>
 						<Row label="时间感知" help="开启后，成员可从收到的内容中得知大致时间；切换仅影响此后收到的内容。">
 							<div className="pt-1.5">
 								<Switch checked={form.timeAwareness} label="时间感知" onChange={timeAwareness => update({ timeAwareness })} />
@@ -494,7 +492,9 @@ function ClearBrowserData({ memberId }: { memberId: string }) {
 	);
 }
 
-function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note }: {
+/** 私聊/群聊的白名单规则：第一行是标签和单选组（和其他行的内容左对齐），下面的成员选择器占满整行宽度。 */
+function MemberRuleSection({ title, label, mode, memberIds, onChange, candidates, note }: {
+	title: string;
 	label: string;
 	mode: MemberRuleMode;
 	memberIds: readonly string[];
@@ -502,14 +502,18 @@ function MemberRuleSection({ label, mode, memberIds, onChange, candidates, note 
 	candidates: readonly IMember[];
 	note: string;
 }) {
+	const picker = mode === 'allow' || mode === 'deny';
 	return (
-		<div>
-			<div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={label}>
-				{(Object.keys(RULE_LABELS) as MemberRuleMode[]).map(item => (
-					<Choice key={item} checked={mode === item} title={RULE_TITLES[item]} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
-				))}
+		<div className="px-4 py-3">
+			<div className="grid grid-cols-[4.5rem_minmax(0,1fr)] items-start gap-3">
+				<div className="flex items-center gap-0.5 whitespace-nowrap pt-1.5 text-[13px] text-fg-2">{title}</div>
+				<div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={label}>
+					{(Object.keys(RULE_LABELS) as MemberRuleMode[]).map(item => (
+						<Choice key={item} checked={mode === item} title={RULE_TITLES[item]} onClick={() => onChange(item, memberIds)}>{RULE_LABELS[item]}</Choice>
+					))}
+				</div>
 			</div>
-			{(mode === 'allow' || mode === 'deny') && (
+			{picker && (
 				<>
 					<div className="mt-2 text-xs text-fg-3">
 						{mode === 'allow' ? '白名单：只允许选中的 AI 成员' : '黑名单：选中的 AI 成员不允许，其他成员允许'}
