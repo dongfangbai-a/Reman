@@ -108,7 +108,7 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 
 ## 系统通知
 
-WebView2 里通知权限默认算拒绝（`PermissionState.Default` 对通知就是拒绝），网页端 `Notification.requestPermission()` 会直接拿到 `denied`，设置里打开系统通知会提示「浏览器未允许通知」。建窗口时用 `on_permission_request` 只对 `PermissionKind::Notifications` 返回 `Allow`，其它权限保持 WebView2 默认行为。通知本身由 WebView2 默认的通知界面显示，页面里 `new Notification` 的 `onclick` 照常触发。
+WebView2 里通知权限默认算拒绝（`PermissionState.Default` 对通知就是拒绝），网页端 `Notification.requestPermission()` 会直接拿到 `denied`，设置里打开系统通知会提示「浏览器未允许通知」。建窗口时用 `on_permission_request` 只对 `PermissionKind::Notifications` 返回 `Allow`，其它权限保持 WebView2 默认行为。通知本身由 WebView2 默认的通知界面显示，页面里 `new Notification` 的 `onclick` 照常触发。设置里「待处理」「成员出错」默认打开，桌面壳启动时调一次 `ensureDesktopNotificationPermission()` 请求权限（壳直接放行），不用先手动关开开关。
 
 WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），所以「页面不在前台」在桌面壳里看 Tauri 的窗口焦点（`getCurrentWindow().isFocused()` 和 `onFocusChanged`，见 `web/src/desktop/foreground.ts`）。点系统通知时先把窗口 show、还原、聚焦（`core:window:allow-show` / `allow-unminimize` / `allow-set-focus`）再跳转。
 

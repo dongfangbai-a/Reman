@@ -9,6 +9,7 @@ import { useMembers } from './api/queries.ts';
 import type { IConversationSummary, IGroup, IMessage, MemberStatus } from './api/types.ts';
 import { messagePreview } from './chat/preview.ts';
 import { pageInForeground, showDesktopWindow } from './desktop/foreground.ts';
+import { isDesktop } from './desktop/platform.ts';
 import { useInbox } from './inbox/inbox.ts';
 import { notifyHumanIds } from './perspective/notifyHumans.ts';
 import { usePreferences } from './stores.ts';
@@ -35,6 +36,15 @@ function notify(title: string, body: string, tag: string, open: () => void): voi
 export async function requestNotificationPermission(): Promise<boolean> {
 	const permission = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
 	return permission === 'granted';
+}
+
+/**
+ * 桌面壳启动时调用：通知权限一开始是「没问过」（WebView2 的 Default 对通知算拒绝），壳的 on_permission_request 会直接放行，
+ * 所以请求一次。默认打开的通知开关（待处理、成员出错）不用手动关开就能弹。
+ */
+export function ensureDesktopNotificationPermission(): void {
+	if (!isDesktop() || !('Notification' in window) || Notification.permission !== 'default') return;
+	void Notification.requestPermission().catch(() => undefined);
 }
 
 /**

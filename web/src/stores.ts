@@ -88,10 +88,10 @@ interface IPreferences {
 	deletedOpen: boolean;
 	/** 时间线里的过程默认展开。 */
 	timelineExpandProcess: boolean;
-	/** 有新的审批或接管请求时发系统通知。 */
+	/** 有新的审批或接管请求时发系统通知，默认打开。 */
 	inboxNotifications: boolean;
 	messageNotifications: MessageNotifications;
-	/** AI 成员出错停止时发系统通知。 */
+	/** AI 成员出错停止时发系统通知，默认打开。 */
 	failureNotifications: boolean;
 	/** 要提醒的真人；没选过时是 undefined，只提醒第一个真人。 */
 	notifyHumans: readonly string[] | undefined;
@@ -128,9 +128,9 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	overviewCollapsed: [],
 	deletedOpen: false,
 	timelineExpandProcess: false,
-	inboxNotifications: false,
+	inboxNotifications: true,
 	messageNotifications: 'off',
-	failureNotifications: false,
+	failureNotifications: true,
 	notifyHumans: undefined,
 	set: change => set(change),
 	setDraft: (key, draft) => set(state => {
