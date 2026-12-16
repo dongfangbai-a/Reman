@@ -450,10 +450,9 @@ export class RuntimeServer {
 		this.route('POST', '/v1/members/:memberId/pause', ({ memberId }) => ({ member: runs.pause(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/resume', ({ memberId }) => ({ member: runs.resume(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }) => (runs.retry(memberId!), {}));
-		// 全部 AI 成员的状态，前端显示状态圆点用。
+		// 全部 AI 成员的状态，前端显示状态圆点用。暂停的成员手动压缩时也在运行：先看有没有运行，运行中按运行报，结束后再回到已暂停。
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
-				if (member.paused) return { memberId: member.memberId, status: 'paused', error: null, activity: null };
 				if (runs.isRunning(member.memberId)) {
 					return {
 						memberId: member.memberId,
@@ -462,6 +461,7 @@ export class RuntimeServer {
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
+				if (member.paused) return { memberId: member.memberId, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
 				return { memberId: member.memberId, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
 			}),

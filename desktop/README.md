@@ -73,7 +73,7 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
 - 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、在浏览器中打开和退出：在浏览器中打开会把同一个地址 `http://127.0.0.1:{端口}/#token=…` 交给系统默认浏览器，令牌可复用，浏览器里的页面和桌面壳里的页面可以同时连同一个运行时。日志目录和数据目录在帮助菜单里。要重启运行时，退出后重新打开。
-- 运行时由桌面壳启动，使用系统分配的空闲端口。实际端口和 token 从数据目录的 `runtime.json` 读取。
+- 运行时由桌面壳启动。第一次启动传 `--port 0` 让系统分配空闲端口，实际端口记在数据目录的 `desktop-port`；之后启动优先沿用这个端口（被别的程序占了才换新的并重记）。网页端的本地存储（主题、通知开关、草稿等）按源（含端口）分开存，端口稳定重开桌面端才不会回到默认。实际端口和 token 从数据目录的 `runtime.json` 读取。
 - 日志在数据目录的 `logs/desktop.log`。
 
 开发时可以用环境变量隔离：
@@ -105,6 +105,12 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 网页端 `Markdown` 里的网址链接是 `<a target="_blank">`，在浏览器里是新标签页；在 WebView2 里 `target="_blank"` 和 `window.open` 都是 `NewWindowRequested`。Tauri 的 `OnNewWindow` 默认是 `Deny`，wry 没拿到处理函数就直接 `SetHandled(true)` 吞掉，所以在桌面壳里点链接没有任何反应。
 
 建窗口时用 `.on_new_window(...)` 接管：只把 `http`、`https` 链接交给系统默认浏览器打开（`ShellExecuteW` 的 `open`，其他协议不开），然后返回 `NewWindowResponse::Deny`，壳里不另开窗口。
+
+## 系统通知
+
+WebView2 里通知权限默认算拒绝（`PermissionState.Default` 对通知就是拒绝），网页端 `Notification.requestPermission()` 会直接拿到 `denied`，设置里打开系统通知会提示「浏览器未允许通知」。建窗口时用 `on_permission_request` 只对 `PermissionKind::Notifications` 返回 `Allow`，其它权限保持 WebView2 默认行为。通知本身由 WebView2 默认的通知界面显示，页面里 `new Notification` 的 `onclick` 照常触发。
+
+WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），所以「页面不在前台」在桌面壳里看 Tauri 的窗口焦点（`getCurrentWindow().isFocused()` 和 `onFocusChanged`，见 `web/src/desktop/foreground.ts`）。点系统通知时先把窗口 show、还原、聚焦（`core:window:allow-show` / `allow-unminimize` / `allow-set-focus`）再跳转。
 
 ## 自动更新
 

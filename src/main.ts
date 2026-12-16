@@ -7,6 +7,7 @@ import { errorMessage } from './common/errors.ts';
 import { Secrets } from './common/secrets.ts';
 import { defaultDataDirectory, runtimeDirectories } from './dataDirectory.ts';
 import { DataDirectoryLock } from './database/lock.ts';
+import { listenForDesktop, writeSavedPort } from './desktopPort.ts';
 import { ModelConfig } from './models/config.ts';
 import { Runtime } from './runtime.ts';
 import { RuntimeServer } from './server/server.ts';
@@ -17,6 +18,8 @@ const CONNECTION_FILE = 'runtime.json';
 const TOKEN_FILE = 'access-token';
 /** 加密配置里密钥的钥匙，第一次启动时生成。 */
 const SECRET_KEY_FILE = 'secret-key';
+/** 桌面壳（--port 0）上次用的端口，下次优先沿用，见 listenForDesktop。 */
+const DESKTOP_PORT_FILE = 'desktop-port';
 const DEFAULT_PORT = 6001;
 /** 网页端的构建结果。 */
 const WEB_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), '..', 'web', 'dist');
@@ -66,15 +69,18 @@ async function main(): Promise<void> {
 		}
 	}
 	const server = new RuntimeServer(runtime, token, WEB_DIRECTORY);
+	const requestedPort = values.port ? Number(values.port) : DEFAULT_PORT;
+	const savedPortFile = join(dataDirectory, DESKTOP_PORT_FILE);
 	let port: number;
 	try {
-		port = await server.listen(values.port ? Number(values.port) : DEFAULT_PORT);
+		port = await listenForDesktop(server, requestedPort, savedPortFile);
 	} catch (error) {
 		// 端口被占这类：已经启动的 MCP 服务器、事件来源要关掉再退出。
 		await runtime.close();
 		lock.release();
 		throw error;
 	}
+	if (requestedPort === 0) writeSavedPort(savedPortFile, port);
 	const connectionFile = join(dataDirectory, CONNECTION_FILE);
 	writeFileSync(connectionFile, JSON.stringify({ port, token, pid: process.pid, startedAt: Date.now() }, null, '\t'), { mode: 0o600 });
 	// 先把 runtime.json 写出来，桌面壳可以马上导航到网页端；文件监听随后开始。
@@ -118,6 +124,8 @@ function accessToken(path: string): string {
 	writeFileSync(path, token, { mode: 0o600 });
 	return token;
 }
+
+
 
 main().catch(error => {
 	console.error(error instanceof Error ? error.message : error);

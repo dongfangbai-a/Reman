@@ -141,6 +141,54 @@ test('时间线接口往前翻页，消息条目带内容；成员状态一次�
 	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, status: 'idle', error: null, activity: null }]);
 });
 
+test('暂停的成员手动压缩时，成员状态按运行中报并带着整理上下文的活动，结束后回到已暂停', async t => {
+	let release: (() => void) | undefined;
+	const client: IModelClient = {
+		async respond(request, signal) {
+			// 普通回复立刻返回；压缩请求卡住，看运行中的状态。
+			if (!request.textFormat) return { output: [], usage: undefined };
+			return await new Promise<IModelResponse>((resolve, reject) => {
+				release = () => resolve({ output: [], usage: undefined });
+				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+			});
+		},
+	};
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: client });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		release?.();
+		await server.close();
+		await runtime.close();
+	});
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安', { directMessage: 'all' });
+	const get = async (path: string): Promise<any> => (await fetch(`${base}${path}`, { headers: { Authorization: 'Bearer secret' } })).json();
+	runtime.runs.start();
+	// 暂停时收消息不运行；恢复跑一轮攒够历史后再暂停，手动压缩是暂停时能发起的运行。
+	runtime.runs.pause(ai.memberId);
+	for (let index = 0; index < 33; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
+	runtime.runs.resume(ai.memberId);
+	await runtime.runs.idle();
+	runtime.runs.pause(ai.memberId);
+	assert.deepEqual((await get('/v1/member-states')).states.map((state: any) => [state.status, state.activity]), [['paused', null]]);
+
+	runtime.runs.optimize(ai.memberId);
+	const deadline = Date.now() + 5000;
+	while (!release) {
+		assert.ok(Date.now() < deadline, '5 秒内没有开始压缩请求');
+		await new Promise(resolve => setTimeout(resolve, 5));
+	}
+	const running = (await get('/v1/member-states')).states[0];
+	assert.equal(running.status, 'running');
+	assert.equal(running.activity.phase, 'optimizing');
+
+	// 再暂停一次中止压缩：回到已暂停，没有活动。
+	runtime.runs.pause(ai.memberId);
+	await runtime.runs.idle();
+	assert.deepEqual((await get('/v1/member-states')).states.map((state: any) => [state.status, state.activity]), [['paused', null]]);
+});
+
 test('「还有没有活」的接口：空闲的成员是 settled，成员不存在 404，参数不合法 400', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');

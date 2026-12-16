@@ -5,6 +5,7 @@ import { BrowserRouter } from 'react-router';
 import { App } from './App.tsx';
 import { DesktopTitleBar } from './desktop/DesktopTitleBar.tsx';
 import { guardDesktopFileDrop } from './desktop/fileDrop.ts';
+import { watchDesktopWindowFocus } from './desktop/foreground.ts';
 import { isDesktop } from './desktop/platform.ts';
 import './index.css';
 import { trackDevicePixel } from './lib/devicePixel.ts';
@@ -19,7 +20,11 @@ const queryClient = new QueryClient({
 
 trackDevicePixel();
 // 桌面壳里文件落在输入框以外不该把文件打开、链接拖进来不该让窗口跳走；浏览器里拖到别处本来就什么都不发生，不用管。
-if (isDesktop()) guardDesktopFileDrop();
+if (isDesktop()) {
+	guardDesktopFileDrop();
+	// WebView2 的 document.visibilityState 一直是 visible，系统通知的「不在前台」改看窗口焦点。
+	watchDesktopWindowFocus();
+}
 
 createRoot(document.getElementById('root')!).render(
 	<StrictMode>
