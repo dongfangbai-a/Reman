@@ -8,21 +8,24 @@ import { useMemberStates } from './api/member.ts';
 import { useMembers } from './api/queries.ts';
 import type { IConversationSummary, IGroup, IMessage, MemberStatus } from './api/types.ts';
 import { messagePreview } from './chat/preview.ts';
+import { pageInForeground, showDesktopWindow } from './desktop/foreground.ts';
+import { isDesktop } from './desktop/platform.ts';
 import { useInbox } from './inbox/inbox.ts';
 import { notifyHumanIds } from './perspective/notifyHumans.ts';
 import { usePreferences } from './stores.ts';
 import { approvalSubject, useToolLabel } from './timeline/approvalText.ts';
 import { openTerminal } from './workbench/tabs.ts';
 
-/** 系统通知都只在页面不在前台、浏览器允许通知时发。 */
+/** 系统通知都只在页面不在前台、浏览器允许通知时发。前台怎么算见 pageInForeground：桌面壳的 WebView2 里 visibilityState 一直是 visible，看窗口焦点。 */
 function canNotify(): boolean {
-	return document.visibilityState !== 'visible' && 'Notification' in window && Notification.permission === 'granted';
+	return !pageInForeground() && 'Notification' in window && Notification.permission === 'granted';
 }
 
-/** 发系统通知，点击时回到页面并执行 open。同一个 tag 的新通知替换旧的。 */
+/** 发系统通知，点击时把窗口带到前面并执行 open。同一个 tag 的新通知替换旧的。 */
 function notify(title: string, body: string, tag: string, open: () => void): void {
 	const notification = new Notification(title, { body, tag });
 	notification.onclick = () => {
+		showDesktopWindow();
 		window.focus();
 		open();
 		notification.close();
@@ -33,6 +36,15 @@ function notify(title: string, body: string, tag: string, open: () => void): voi
 export async function requestNotificationPermission(): Promise<boolean> {
 	const permission = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
 	return permission === 'granted';
+}
+
+/**
+ * 桌面壳启动时调用：通知权限一开始是「没问过」（WebView2 的 Default 对通知算拒绝），壳的 on_permission_request 会直接放行，
+ * 所以请求一次。默认打开的通知开关（待处理、成员出错）不用手动关开就能弹。
+ */
+export function ensureDesktopNotificationPermission(): void {
+	if (!isDesktop() || !('Notification' in window) || Notification.permission !== 'default') return;
+	void Notification.requestPermission().catch(() => undefined);
 }
 
 /**

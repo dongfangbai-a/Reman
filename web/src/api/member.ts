@@ -166,42 +166,101 @@ export function useTimeline(memberId: string) {
 	const key = queryKeys.timeline(memberId);
 	const query = useQuery({
 		queryKey: key,
-		queryFn: async (): Promise<ITimelineWindow> => {
-			const existing = queryClient.getQueryData<ITimelineWindow>(key);
-			const view = viewOf(memberId);
-			if (!existing || existing.items.length === 0 || view.following) return await latestTimeline(memberId);
-			const loaded = (await fetchAfter(memberId, existing.items[0]!.itemId - 1, existing.items.at(-1)!.itemId)).items;
-			if (existing.hasNewer) return { items: loaded, hasOlder: existing.hasOlder, hasNewer: true };
-			const newer = await fetchAfter(memberId, existing.items.at(-1)!.itemId, Infinity, allowance(loaded, view.detachedAfter));
-			return { items: [...loaded, ...newer.items], hasOlder: existing.hasOlder, hasNewer: newer.more };
-		},
+		queryFn: () => fetchTimelineWindow(queryClient, memberId),
 		// 切走再回来时要停在原来看到的位置，已加载的部分多留一会儿。
 		gcTime: 30 * 60 * 1000,
 	});
-	const loadOlder = useCallback(async () => {
+	const loadOlder = useCallback(() => loadOlderTimeline(queryClient, memberId), [queryClient, memberId]);
+	const loadNewer = useCallback(() => loadNewerTimeline(queryClient, memberId), [queryClient, memberId]);
+	const backToLatest = useCallback(() => backToLatestTimeline(queryClient, memberId), [queryClient, memberId]);
+	return { ...query, loadOlder, loadNewer, backToLatest };
+}
+
+/** 时间线窗口的写回：读到的那份窗口对象就是版本。缓存里的窗口还是读到的那个时才写；不是就返回 undefined 让调用方按新窗口重做一次。
+ * 每次改动都产生新的顶层窗口对象，不原地改 items 或条目；内容没变时 React Query 的结构共享保持原对象，等同于没改。 */
+function updateTimelineWindow(queryClient: QueryClient, memberId: string, base: ITimelineWindow, build: (window: ITimelineWindow) => ITimelineWindow): ITimelineWindow | undefined {
+	const key = queryKeys.timeline(memberId);
+	if (queryClient.getQueryData<ITimelineWindow>(key) !== base) return undefined;
+	return queryClient.setQueryData<ITimelineWindow>(key, build(base)) ?? undefined;
+}
+
+/** 时间线的查询函数：停在底部取最新一页；翻着历史的按已加载的范围重取，离开底部后新来的按 DETACHED_NEW_ITEMS 限制。
+ * React Query 在查询完成后会直接覆盖缓存，所以取的期间缓存被别的操作改过时要按新窗口重算一次，不能把按旧窗口算出的结果交回去。 */
+export async function fetchTimelineWindow(queryClient: QueryClient, memberId: string): Promise<ITimelineWindow> {
+	const key = queryKeys.timeline(memberId);
+	const base = queryClient.getQueryData<ITimelineWindow>(key);
+	const next = await loadTimelineWindow(queryClient, memberId);
+	if (queryClient.getQueryData<ITimelineWindow>(key) === base) return next;
+	// 重算一次；还冲突就把缓存里现在这份交回去（写回同一份，不盖掉别人的修改）。
+	const retryBase = queryClient.getQueryData<ITimelineWindow>(key);
+	const again = await loadTimelineWindow(queryClient, memberId);
+	if (queryClient.getQueryData<ITimelineWindow>(key) === retryBase) return again;
+	return queryClient.getQueryData<ITimelineWindow>(key) ?? again;
+}
+
+async function loadTimelineWindow(queryClient: QueryClient, memberId: string): Promise<ITimelineWindow> {
+	const key = queryKeys.timeline(memberId);
+	const existing = queryClient.getQueryData<ITimelineWindow>(key);
+	const view = viewOf(memberId);
+	if (!existing || existing.items.length === 0 || view.following) return await latestTimeline(memberId);
+	const loaded = (await fetchAfter(memberId, existing.items[0]!.itemId - 1, existing.items.at(-1)!.itemId)).items;
+	if (existing.hasNewer) return { items: loaded, hasOlder: existing.hasOlder, hasNewer: true };
+	const newer = await fetchAfter(memberId, existing.items.at(-1)!.itemId, Infinity, allowance(loaded, view.detachedAfter));
+	return { items: [...loaded, ...newer.items], hasOlder: existing.hasOlder, hasNewer: newer.more };
+}
+
+/** 往前取一页更早的，接在已加载的前面。取的期间窗口被别的操作改过就按新窗口重做一次，还冲突就保持现状（下次滚动或事件再取）。 */
+export async function loadOlderTimeline(queryClient: QueryClient, memberId: string): Promise<void> {
+	const key = queryKeys.timeline(memberId);
+	let cursor: number | undefined;
+	let older: TimelineEntry[] | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
 		const existing = queryClient.getQueryData<ITimelineWindow>(key);
 		if (!existing?.hasOlder || existing.items.length === 0) return;
-		const older = await fetchTimeline(memberId, `before=${existing.items[0]!.itemId}&limit=${TIMELINE_PAGE}`);
+		const before = existing.items[0]!.itemId;
+		// 重做时最早一条没变的话，之前取到的这页还能用。
+		if (older === undefined || cursor !== before) {
+			cursor = before;
+			older = await fetchTimeline(memberId, `before=${before}&limit=${TIMELINE_PAGE}`);
+		}
+		const page = older;
 		// 页的边界落在一次压缩中间时，运行时会把整块补齐，返回的会比 limit 多几条，所以用 >= 判断还有没有更早的。
-		queryClient.setQueryData<ITimelineWindow>(key, current => current && { ...current, items: [...older, ...current.items], hasOlder: older.length >= TIMELINE_PAGE });
-	}, [queryClient, memberId]);
-	/** 往下接着取一页；接上的都看过了，离开底部的位置跟着往后挪。 */
-	const loadNewer = useCallback(async () => {
+		const window = updateTimelineWindow(queryClient, memberId, existing, current => ({ ...current, items: [...page, ...current.items], hasOlder: page.length >= TIMELINE_PAGE }));
+		if (window) return;
+	}
+}
+
+/** 往下接着取一页；接上的都看过了，离开底部的位置跟着往后挪。取的期间窗口被别的操作改过就按新窗口重做一次。 */
+export async function loadNewerTimeline(queryClient: QueryClient, memberId: string): Promise<void> {
+	const key = queryKeys.timeline(memberId);
+	let cursor: number | undefined;
+	let newer: TimelineEntry[] | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
 		const existing = queryClient.getQueryData<ITimelineWindow>(key);
 		if (!existing?.hasNewer || existing.items.length === 0) return;
 		const last = existing.items.at(-1)!.itemId;
-		const newer = await fetchTimeline(memberId, `after=${last}&limit=${TIMELINE_PAGE}`);
-		const window = queryClient.setQueryData<ITimelineWindow>(key, current => current && {
-			...current, items: [...current.items.filter(item => item.itemId <= last), ...newer], hasNewer: newer.length >= TIMELINE_PAGE,
-		});
+		if (newer === undefined || cursor !== last) {
+			cursor = last;
+			newer = await fetchTimeline(memberId, `after=${last}&limit=${TIMELINE_PAGE}`);
+		}
+		const page = newer;
+		const window = updateTimelineWindow(queryClient, memberId, existing, current => ({
+			...current, items: [...current.items.filter(item => item.itemId <= last), ...page], hasNewer: page.length >= TIMELINE_PAGE,
+		}));
+		if (!window) continue;
 		const view = viewOf(memberId);
-		if (!view.following && window) views.set(memberId, { following: false, detachedAfter: window.items.at(-1)?.itemId ?? 0 });
-	}, [queryClient, memberId]);
-	/** 回到最新：和第一次打开一样只取最新一页。 */
-	const backToLatest = useCallback(async () => {
-		queryClient.setQueryData<ITimelineWindow>(key, await latestTimeline(memberId));
-	}, [queryClient, memberId]);
-	return { ...query, loadOlder, loadNewer, backToLatest };
+		if (!view.following) views.set(memberId, { following: false, detachedAfter: window.items.at(-1)?.itemId ?? 0 });
+		return;
+	}
+}
+
+/** 回到最新：和第一次打开一样只取最新一页。取的期间窗口被别的操作改过就再取一次；仍被改过也写下去（使用者明确要回到底部，允许盖掉并发的补取）。 */
+export async function backToLatestTimeline(queryClient: QueryClient, memberId: string): Promise<void> {
+	const key = queryKeys.timeline(memberId);
+	const base = queryClient.getQueryData<ITimelineWindow>(key);
+	let latest = await latestTimeline(memberId);
+	if (queryClient.getQueryData<ITimelineWindow>(key) !== base) latest = await latestTimeline(memberId);
+	queryClient.setQueryData<ITimelineWindow>(key, latest);
 }
 
 async function latestTimeline(memberId: string): Promise<ITimelineWindow> {
@@ -280,47 +339,50 @@ export function patchTimeline(queryClient: QueryClient, memberId: string, change
 	return next;
 }
 
-/** changed 是改动了的条目，appended 是有新增的。 */
+/** changed 是改动了的条目，appended 是有新增的。取的期间窗口被别的操作改过时，按新窗口整段重做一次。 */
 async function patchOnce(queryClient: QueryClient, memberId: string, changed: readonly number[], appended: boolean): Promise<void> {
 	const key = queryKeys.timeline(memberId);
 	// 正在整个取（第一次打开、重连）时先等它取完，再按它的结果补，免得晚到的整段盖掉补上的。
 	if (queryClient.getQueryCache().find({ queryKey: key, exact: true })?.state.fetchStatus === 'fetching') {
 		await queryClient.refetchQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
 	}
-	const existing = queryClient.getQueryData<ITimelineWindow>(key);
-	if (!existing) return;
-	if (existing.items.length === 0) {
-		await queryClient.invalidateQueries({ queryKey: key, exact: true });
-		return;
-	}
-	const first = existing.items[0]!.itemId;
-	const last = existing.items.at(-1)!.itemId;
-	if (changed.length > 0) {
-		// 已加载范围里改动的：从最早一条取到最晚一条，换掉这一段。已加载范围以前的不管。
-		const loaded = changed.filter(itemId => itemId >= first && itemId <= last);
-		if (loaded.length > 0) {
-			const after = Math.min(...loaded) - 1;
-			const until = Math.max(...loaded);
-			const fetched = await fetchAfter(memberId, after, until);
-			queryClient.setQueryData<ITimelineWindow>(key, current => current && {
-				...current,
-				items: [...current.items.filter(item => item.itemId <= after), ...fetched.items, ...current.items.filter(item => item.itemId > until)],
-			});
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const existing = queryClient.getQueryData<ITimelineWindow>(key);
+		if (!existing) return;
+		if (existing.items.length === 0) {
+			await queryClient.invalidateQueries({ queryKey: key, exact: true });
+			return;
 		}
-		// 改动的条目还没加载到（一般不会：新增的事件在前），连同新增的一起取。
-		if (!appended && !changed.some(itemId => itemId > last)) return;
+		const first = existing.items[0]!.itemId;
+		const last = existing.items.at(-1)!.itemId;
+		if (changed.length > 0) {
+			// 已加载范围里改动的：从最早一条取到最晚一条，换掉这一段。已加载范围以前的不管。
+			const loaded = changed.filter(itemId => itemId >= first && itemId <= last);
+			if (loaded.length > 0) {
+				const after = Math.min(...loaded) - 1;
+				const until = Math.max(...loaded);
+				const fetched = await fetchAfter(memberId, after, until);
+				const window = updateTimelineWindow(queryClient, memberId, existing, current => ({
+					...current,
+					items: [...current.items.filter(item => item.itemId <= after), ...fetched.items, ...current.items.filter(item => item.itemId > until)],
+				}));
+				if (!window) continue;
+			}
+			// 改动的条目还没加载到（一般不会：新增的事件在前），连同新增的一起取。
+			if (!appended && !changed.some(itemId => itemId > last)) return;
+		}
+		// 新增的：停在底部的取最后一条之后的全部，再去掉太早的；翻着历史的按 DETACHED_NEW_ITEMS 限制，再多就记成后面还有。
+		const current = queryClient.getQueryData<ITimelineWindow>(key);
+		if (!current || current.hasNewer || current.items.length === 0) return;
+		const end = current.items.at(-1)!.itemId;
+		const view = viewOf(memberId);
+		const fetched = await fetchAfter(memberId, end, Infinity, view.following ? Infinity : allowance(current.items, view.detachedAfter));
+		const window = updateTimelineWindow(queryClient, memberId, current, window => {
+			const next = { ...window, items: [...window.items.filter(item => item.itemId <= end), ...fetched.items], hasNewer: fetched.more };
+			return viewOf(memberId).following ? trimmed(next) : next;
+		});
+		if (window) return;
 	}
-	// 新增的：停在底部的取最后一条之后的全部，再去掉太早的；翻着历史的按 DETACHED_NEW_ITEMS 限制，再多就记成后面还有。
-	const current = queryClient.getQueryData<ITimelineWindow>(key);
-	if (!current || current.hasNewer || current.items.length === 0) return;
-	const end = current.items.at(-1)!.itemId;
-	const view = viewOf(memberId);
-	const fetched = await fetchAfter(memberId, end, Infinity, view.following ? Infinity : allowance(current.items, view.detachedAfter));
-	queryClient.setQueryData<ITimelineWindow>(key, window => {
-		if (!window) return window;
-		const next = { ...window, items: [...window.items.filter(item => item.itemId <= end), ...fetched.items], hasNewer: fetched.more };
-		return viewOf(memberId).following ? trimmed(next) : next;
-	});
 }
 
 /** 取 after 之后的条目，取到 until 那一条（含）为止，最多 max 条；until 是 Infinity 时取到最后。more 是因为 max 没取完。 */

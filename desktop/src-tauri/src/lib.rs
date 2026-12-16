@@ -16,7 +16,7 @@ use std::{
 use tauri::{
 	menu::{Menu, MenuItem},
 	tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-	webview::{DownloadEvent, PageLoadEvent, WebviewWindowBuilder},
+	webview::{DownloadEvent, PageLoadEvent, PermissionKind, PermissionResponse, WebviewWindowBuilder},
 	AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl,
 };
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -461,6 +461,15 @@ fn open_with_system_browser(_url: &Url) -> bool {
 	false
 }
 
+/// WebView2 里通知权限默认算拒绝（`PermissionState.Default` 对通知就是拒绝），页面请求通知权限会直接拿到 denied，
+/// 设置里打不开系统通知。只放行通知，其它权限保持 WebView2 默认行为。
+fn permission_response(kind: PermissionKind) -> PermissionResponse {
+	match kind {
+		PermissionKind::Notifications => PermissionResponse::Allow,
+		_ => PermissionResponse::Default,
+	}
+}
+
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 	let download_names = Arc::new(DownloadNames::default());
 	WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -481,6 +490,7 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 			open_with_system_browser(&url);
 			tauri::webview::NewWindowResponse::Deny
 		})
+		.on_permission_request(|_, kind| permission_response(kind))
 		.on_download(move |webview, event| {
 			match event {
 				DownloadEvent::Requested { url, destination } => {
@@ -990,6 +1000,14 @@ mod tests {
 		assert!(external_link(&Url::parse("javascript:alert(1)").unwrap()).is_none());
 		assert!(external_link(&Url::parse("mailto:someone@example.com").unwrap()).is_none());
 		assert!(external_link(&Url::parse("about:blank").unwrap()).is_none());
+	}
+
+	#[test]
+	fn permission_request_allows_only_notifications() {
+		assert_eq!(permission_response(PermissionKind::Notifications), PermissionResponse::Allow);
+		assert_eq!(permission_response(PermissionKind::Camera), PermissionResponse::Default);
+		assert_eq!(permission_response(PermissionKind::Microphone), PermissionResponse::Default);
+		assert_eq!(permission_response(PermissionKind::ClipboardRead), PermissionResponse::Default);
 	}
 
 	#[test]

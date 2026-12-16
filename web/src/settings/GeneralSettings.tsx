@@ -59,7 +59,8 @@ const MESSAGE_MODES: { value: MessageNotifications; label: string }[] = [
 ];
 
 /**
- * 系统通知，都只在页面不在前台时发。打开任何一种时先拿到浏览器的权限，拿不到就不打开，在底部写原因。
+ * 系统通知，都只在页面不在前台时发。待处理、成员出错默认打开。打开任何一种时先拿到浏览器的权限，拿不到就不打开，在底部写原因；
+ * 浏览器里权限还没允许而开关已经开着时，提示并提供「允许通知」按钮。
  * 真人消息放第一行，下面多一行真人勾选。真人勾选也管视角页以外的未读和角标，所以真人消息关了也照常显示。
  */
 function Notifications() {
@@ -67,10 +68,21 @@ function Notifications() {
 	const set = preferences.set;
 	const supported = 'Notification' in window;
 	const [notice, setNotice] = useState<string>();
+	const [granted, setGranted] = useState(supported && Notification.permission === 'granted');
+	// 默认打开的有待处理、成员出错；浏览器里权限还没允许时开关是开着的却不会弹，提示一下并给个允许的按钮。
+	const anyOn = preferences.inboxNotifications || preferences.failureNotifications || preferences.messageNotifications !== 'off';
 	const enable = async (apply: () => void) => {
 		setNotice(undefined);
-		if (await requestNotificationPermission()) apply();
-		else setNotice('浏览器未允许通知，请先在浏览器的网站设置中允许');
+		if (await requestNotificationPermission()) {
+			setGranted(true);
+			apply();
+		} else setNotice('浏览器未允许通知，请先在浏览器的网站设置中允许');
+	};
+	const allow = async () => {
+		setNotice(undefined);
+		const allowed = await requestNotificationPermission();
+		setGranted(allowed);
+		if (!allowed) setNotice('浏览器未允许通知，请先在浏览器的网站设置中允许');
 	};
 	const problem = !supported ? '当前浏览器不支持系统通知' : notice;
 	return (
@@ -119,6 +131,14 @@ function Notifications() {
 				</Row>
 			</div>
 			{problem && <div className="mt-2 text-[13px] text-danger">{problem}</div>}
+			{!problem && supported && !granted && anyOn && (
+				<div className="mt-2 text-[13px] text-fg-2">
+					浏览器还没有允许系统通知。
+					<button type="button" className="text-accent hover:underline" onClick={() => void allow()}>
+						允许通知
+					</button>
+				</div>
+			)}
 		</section>
 	);
 }
