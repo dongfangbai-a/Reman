@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelResponse } from '../models/client.ts';
-import { addAi, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -254,6 +254,8 @@ test('缓存过期前整理的接口：查状态、改设置写回 member.json�
 });
 
 test('更新重启确认：列出正在请求模型的成员，屏障暂停新运行，取消后恢复，旧快照不能确认', async t => {
+	// 这个用例会起一个真的终端（cwd 是用户主目录）：HOME 指到临时目录，不让 bash 写用户的历史文件。
+	isolateHome(t);
 	const releases: (() => void)[] = [];
 	const client: IModelClient = {
 		async respond(_request, signal) {
@@ -933,6 +935,8 @@ test('浏览目录：只列子目录、不含隐藏目录；不存在的目录�
 });
 
 test('前端新建终端：不填起始目录时用用户目录，一开始由用户操作', async t => {
+	// 会起一个真的终端（cwd 是用户主目录）：HOME 指到临时目录，不让 bash 写用户的历史文件。
+	isolateHome(t);
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');
 	const base = `http://127.0.0.1:${await server.listen()}`;

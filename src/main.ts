@@ -11,6 +11,7 @@ import { listenForDesktop, writeSavedPort } from './desktopPort.ts';
 import { ModelConfig } from './models/config.ts';
 import { Runtime } from './runtime.ts';
 import { RuntimeServer } from './server/server.ts';
+import { ensureHome } from './shells/home.ts';
 
 /** 前端读这个文件找到运行时：端口、访问令牌。 */
 const CONNECTION_FILE = 'runtime.json';
@@ -25,6 +26,8 @@ const DEFAULT_PORT = 6001;
 const WEB_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), '..', 'web', 'dist');
 
 async function main(): Promise<void> {
+	// 桌面壳、cmd 启动的运行时没有 HOME（Git Bash 才有）：bash 的 ~ 会变成当前目录，终端的历史文件写进终端的工作目录。
+	ensureHome();
 	const { values } = parseArgs({ options: { 'data-dir': { type: 'string' }, port: { type: 'string' } } });
 	const dataDirectory = values['data-dir'] ? resolve(values['data-dir']) : defaultDataDirectory();
 	mkdirSync(dataDirectory, { recursive: true });

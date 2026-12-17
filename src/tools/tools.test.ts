@@ -8,7 +8,7 @@ import { CUSTOM_PREFIX } from '../customTools/definition.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
-import { chinesePrompts, addAi, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
+import { chinesePrompts, addAi, isolateHome, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { createFileTools } from './files/fileTools.ts';
@@ -47,6 +47,7 @@ function describe(input: readonly object[]): string[] {
 }
 
 function setup(t: TestContext, model: FakeModel, options: Partial<IRuntimeOptions>) {
+	isolateHome(t);
 	const config = testModels([{ model: 'fake' }]);
 	const directory = chinesePrompts(temporaryDirectory(t));
 	const directories = runtimeDirectories(directory);
@@ -745,6 +746,9 @@ test('成员在等用户交还终端时，终端被用户关闭、里面的程�
 });
 
 test('运行时退出时，终端的等待任务按中断处理：下次启动标为中断并告诉成员，不当成正常等完', { skip: !isBash }, async t => {
+	// 不走 setup、自己建运行时：终端 cwd 是 process.cwd()（从仓库根跑测试就是仓库根），HOME 也要指到临时目录，
+	// 别让 bash 写仓库的 .bash_history。
+	isolateHome(t);
 	const model = new FakeModel();
 	const directory = chinesePrompts(temporaryDirectory(t));
 	const databasePath = join(directory, 'runtime.db');
