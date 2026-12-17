@@ -104,8 +104,8 @@
 | 接口 | 说明 |
 |---|---|
 | `GET /v1/member-states` | 全部 AI 成员的状态，见下 |
-| `GET /v1/members/:memberId/work?quietMs=` | 这个成员还有没有活没干完：`status`（`idle`/`running`/`paused`/`failed`/`interrupted`）、`busy`、`run`（运行中，含等待审批）、`pendingWake`（有会唤醒它的内容还没处理）、`runningTasks`、`version`（工作状态变一次加一）、`quietMs`（距最后一次变化的毫秒数）、`settled`（没有工作且静默够 `quietMs`，默认 2000，最多 60000） |
-| `GET /v1/members/:memberId/work/wait?quietMs=&timeoutMs=` | 同上，但一直等到真的停下来才返回（长轮询）；到 `timeoutMs`（默认 60000，最多 240000 毫秒）返回那一刻的快照，`settled` 是 `false`。等成员停下来（脚本、基准测试）用它，不要自己拼状态和全局 `revision`：那一瞬间成员可能正被后台任务的结果唤醒 |
+| `GET /v1/members/:memberId/work?quietMs=` | 这个成员现在在干什么、是不是彻底空闲。`state`：`running`（有回复运行）、`optimizing`（有整理上下文的运行：手动、跑完自动、缓存过期前整理）、`waiting_tasks`（没有运行，但有后台任务在跑）、`pending`（有会唤醒它的内容还没处理：暂停中、重启屏障里）、`quiescent`（彻底空闲）；`phase`：运行到哪一步（`model`、`tools`、`waiting_approval`、`optimizing`），不在运行时是 `null`；`quiescent`：`state` 是 `quiescent`；`stopReason`：停着但不是正常做完（`paused`、`failed`、`interrupted`），没有时 `null`；运行进行中是 `null`（暂停中除外，暂停优先）——「做完了」是 `quiescent` 且没有 `stopReason`；还有 `status`（`idle`/`running`/`paused`/`failed`/`interrupted`）、`busy`、`run`（运行中，含等待审批、整理上下文）、`pendingWake`、`runningTasks`、`version`（`(state, stopReason)` 每变一次加一，只在内存里，重启后从 0 重新起）、`since`（进入当前 `(state, stopReason)` 的时间；运行时第一次算到某个成员时不知道是什么时候进入的，按成员创建时间算）、`quietMs`（距 `since` 的毫秒数）、`settled`（`quiescent` 且进入以来已过 `quietMs`，默认 0，最多 60000）。`quiescent` 是派生出来的、不等静默窗口：运行一结束就成立；定时提醒、缓存过期前整理的定时器不算工作，外部事件从收下到投进时间线之前也不算 |
+| `GET /v1/members/:memberId/work/wait?quietMs=&timeoutMs=&sinceVersion=` | 同上，但一直等到成员停下来才返回（长轮询）：停下来 = `settled`（`quiescent`），或者没在运行且有 `stopReason`（`paused` / `failed` / `interrupted`，不会再自己跑；这种不用等 `quietMs` 或 `timeoutMs`，返回的快照里 `settled` 可能仍是 `false`——比如失败后还有没看过的内容、或还有后台任务——要同时看 `stopReason`）；到 `timeoutMs`（默认 60000，最多 240000 毫秒）返回那一刻的快照。给了 `sinceVersion` 时只等 `version` 比它大的那次停下（负数按 0，不是整数报 400）：先拿一次停下的快照、把它的 `version` 记下来 → 追加输入 → 再等；超时的快照里 `quiescent` 仍为 `true` 但 `version` 没变，说明什么都没发生。`version` 只在内存里、重启后从 0 重新起，`sinceVersion` 不能跨运行时重启用。等成员停下来（脚本、基准测试）用它，不要自己拼状态和全局 `revision`；`state` 变了会发 `work.changed` 事件 |
 | `POST /v1/members/:memberId/pause` | 暂停 |
 | `POST /v1/members/:memberId/resume` | 恢复 |
 | `POST /v1/members/:memberId/retry` | 出错停止、运行中断后接着运行：重新处理没看过的内容，停在工具结果上的接着请求模型 |
@@ -127,6 +127,7 @@
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
 - `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，都可以重试。
+- `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
 - `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规、带着不合规的地方重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
@@ -414,6 +415,7 @@
 | `conversation.read` | 成员读了对话（`memberId`、`conversation`） |
 | `timeline.appended`、`timeline.updated` | 时间线新增或更新了条目（`memberId`、`itemIds`） |
 | `run.changed` | 运行开始或结束（`memberId`、`runId`） |
+| `work.changed` | 成员的工作状态变了：`state` 在 `running`、`optimizing`、`waiting_tasks`、`pending`、`quiescent` 之间切换，或者 `stopReason` 变了（`version` 加一）；带 `memberId` 和完整快照 `work`（同 `GET /v1/members/:memberId/work` 的返回）。`phase`、后台任务个数这些变化不发 |
 | `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |
 | `task.changed` | 后台任务变了（`memberId`、`taskId`） |

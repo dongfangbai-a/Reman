@@ -32,6 +32,7 @@ export type { ContextInputKind } from '../../../src/runs/context.ts';
 export type { IContextPreview, IContextPreviewItem, IContextPreviewInput } from '../../../src/runs/contextPreview.ts';
 export type { ContextCategory } from '../../../src/runs/optimizer.ts';
 export type { IMemberState, MemberStatus, IRestartMember, IRestartSnapshot, IRestartTask, IRestartTerminal, TimelineEntry } from '../../../src/server/protocol.ts';
+export type { WorkState } from '../../../src/members/work.ts';
 export type { IContentCounts } from '../../../src/timeline/counts.ts';
 export type { ContextState, IExternalEventItem, IGroupEvent, IModelOutputItem, IOptimization, IOptimizationRequestRecord, IPlanNote, ITaskResult, IToolResult } from '../../../src/timeline/timeline.ts';
 export type { IExternalOverview, IExternalRoute, IExternalSource } from '../../../src/external/external.ts';

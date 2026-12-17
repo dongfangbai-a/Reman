@@ -116,6 +116,7 @@ export interface IMemberActivity {
 }
 
 interface IActiveRun {
+	readonly kind: RunKind;
 	readonly controller: AbortController;
 	readonly approvalWaits: ApprovalWaits;
 	done: Promise<void>;
@@ -362,6 +363,11 @@ export class Runs {
 	/** 成员是不是正在做缓存过期前整理。这种运行不处理内容：后台任务在这期间结束时，结果照样算把成员叫起来的那一次。 */
 	isIdleCompacting(memberId: string): boolean {
 		return this.active.get(memberId)?.fromIdle === true;
+	}
+
+	/** 正在运行的那次是什么（回复 / 整理上下文）；没在运行时是 undefined。 */
+	activeKind(memberId: string): RunKind | undefined {
+		return this.active.get(memberId)?.kind;
 	}
 
 	/** 正在运行的成员在做什么；没在运行时是 undefined。 */
@@ -699,7 +705,7 @@ export class Runs {
 	 */
 	private launch(memberId: string, kind: RunKind, body: (runId: number, signal: AbortSignal) => Promise<void>, fromIdle = false): void {
 		if (this.restartBarrier) return;
-		const run: IActiveRun = { controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve(), fromIdle };
+		const run: IActiveRun = { kind, controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve(), fromIdle };
 		this.active.set(memberId, run);
 		// 空闲整理以外的运行都给成员一次新的整理机会；它自己不给，否则没压到阈值以下时会每 K 分钟整理一次。
 		if (!fromIdle) this.idleStates.set(memberId, { chance: true, settings: this.members.get(memberId)?.idleCompaction ?? DEFAULT_IDLE_COMPACTION, idleSince: undefined, outcome: undefined });

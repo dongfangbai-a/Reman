@@ -451,19 +451,22 @@ export class RuntimeServer {
 		this.route('POST', '/v1/members/:memberId/resume', ({ memberId }) => ({ member: runs.resume(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }) => (runs.retry(memberId!), {}));
 		// 全部 AI 成员的状态，前端显示状态圆点用。暂停的成员手动压缩时也在运行：先看有没有运行，运行中按运行报，结束后再回到已暂停。
+		// state 是运行时算的工作状态（含「彻底空闲」quiescent：没在运行、没在整理、没后台任务、没有待处理的内容），见 /v1/members/:id/work。
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
+				const state = work.snapshot(member.memberId).state;
 				if (runs.isRunning(member.memberId)) {
 					return {
 						memberId: member.memberId,
+						state,
 						status: approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running',
 						error: null,
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
-				if (member.paused) return { memberId: member.memberId, status: 'paused', error: null, activity: null };
+				if (member.paused) return { memberId: member.memberId, state, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
+				return { memberId: member.memberId, state, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
@@ -492,10 +495,18 @@ export class RuntimeServer {
 		this.route('GET', '/v1/members/:memberId/work', ({ memberId }, __, url) => ({
 			work: work.snapshot(memberId!, clampQuietMs(queryNumber(url, 'quietMs'))),
 		}));
-		// 同上，但一直等到真的停下来（没有工作、且静默够久）才返回；到 timeoutMs 返回那一刻的快照，settled 是 false。
-		this.route('GET', '/v1/members/:memberId/work/wait', async ({ memberId }, __, url) => ({
-			work: await work.wait(memberId!, { quietMs: clampQuietMs(queryNumber(url, 'quietMs')), timeoutMs: clampTimeoutMs(queryNumber(url, 'timeoutMs')) }),
-		}));
+		// 同上，但一直等到真的停下来（没有活，默认不再等静默窗口）才返回；到 timeoutMs 返回那一刻的快照，settled 是 false。
+		// sinceVersion：只等 version 比它大的那次停下。
+		this.route('GET', '/v1/members/:memberId/work/wait', async ({ memberId }, __, url) => {
+			const sinceVersion = queryNumber(url, 'sinceVersion');
+			return {
+				work: await work.wait(memberId!, {
+					quietMs: clampQuietMs(queryNumber(url, 'quietMs')),
+					timeoutMs: clampTimeoutMs(queryNumber(url, 'timeoutMs')),
+					sinceVersion: sinceVersion === undefined ? undefined : Math.max(sinceVersion, 0),
+				}),
+			};
+		});
 		this.route('POST', '/v1/members/:memberId/optimize', ({ memberId }) => (runs.optimize(memberId!), {}));
 		// 缓存过期前整理：查状态（设置、还有没有机会、从什么时候开始计时、机会用掉时的结果），改设置写回 member.json。
 		this.route('GET', '/v1/members/:memberId/idle-compaction', ({ memberId }) => ({ idleCompaction: runs.idleCompaction(memberId!) }));

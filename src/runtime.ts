@@ -343,7 +343,7 @@ export class Runtime {
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
 			options.now ?? Date.now,
 		);
-		this.work = new Work(this.members, this.runs, this.tasks, this.events, options.now ?? Date.now);
+		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
 			options.membersDirectory, this.db, this.events, this.members, this.groups,
 			{ toolNames: () => this.tools.names(), skillNames: () => this.skills.names(), modelProblem: model => this.models.problem(model) }, memberId => {
