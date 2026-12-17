@@ -6,13 +6,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, chinesePrompts, realPath } from '../testing.ts';
+import { addAi, chinesePrompts, isolateHome, realPath } from '../testing.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { DEFAULT_MAX_TERMINALS } from './limits.ts';
 
 const isBash = new ShellLocator(() => undefined).current().kind === 'bash';
 
 function setup(t: TestContext, limits?: { maxAiTerminals: number }) {
+	isolateHome(t);
 	const directory = mkdtempSync(join(tmpdir(), 'reman-runtime-terminal-'));
 	const terminalSettingsPath = join(directory, 'terminals.json');
 	if (limits) writeFileSync(terminalSettingsPath, `${JSON.stringify(limits)}\n`);

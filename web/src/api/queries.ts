@@ -170,34 +170,49 @@ export function useMessages(viewerMemberId: string, target: ConversationTarget) 
 		queryKey: key,
 		queryFn: () => refreshMessages(queryClient, viewerMemberId, target),
 	});
-	const loadOlder = useCallback(() => loadOlderMessages(queryClient, key, viewerMemberId, target), [queryClient, id]);
+	const loadOlder = useCallback(() => loadOlderMessages(queryClient, viewerMemberId, target), [queryClient, id]);
 	/** 往下接着取一页；接上的都看过了，离开底部的位置跟着往后挪。 */
-	const loadNewer = useCallback(async () => {
-		await loadNewerMessages(queryClient, key, viewerMemberId, target);
-		if (!messageViewOf(id).atBottom) messageViews.set(id, { atBottom: false, detachedAfter: queryClient.getQueryData<IMessageWindow>(key)?.messages.at(-1)?.messageId ?? 0 });
-	}, [queryClient, id]);
-	const jumpTo = useCallback(async (messageId: number) => {
-		const around = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&around=${messageId}`))).messages;
-		const index = around.findIndex(message => message.messageId === messageId);
-		const before = Math.floor(PAGE_SIZE / 2);
-		queryClient.setQueryData<IMessageWindow>(key, { messages: around, hasOlder: index === before, hasNewer: around.length - index === PAGE_SIZE - before });
-	}, [queryClient, id]);
+	const loadNewer = useCallback(() => loadNewerMessages(queryClient, viewerMemberId, target), [queryClient, id]);
+	const jumpTo = useCallback((messageId: number) => jumpToMessage(queryClient, viewerMemberId, target, messageId), [queryClient, id]);
 	/** 回到最新：只留最新一页。 */
-	const backToLatest = useCallback(async () => {
-		const latest = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target))).messages;
-		queryClient.setQueryData<IMessageWindow>(key, { messages: latest, hasOlder: latest.length === PAGE_SIZE, hasNewer: false });
-	}, [queryClient, id]);
+	const backToLatest = useCallback(() => backToLatestMessages(queryClient, viewerMemberId, target), [queryClient, id]);
 	return { ...query, loadOlder, loadNewer, jumpTo, backToLatest };
 }
 
-/** 刷新对话的消息，见 useMessages。 */
+function messageWindowKey(viewerMemberId: string, target: ConversationTarget): readonly unknown[] {
+	return queryKeys.messages(viewerMemberId, conversationKey(viewerMemberId, target));
+}
+
+/** 消息窗口的写回：读到的那份窗口对象就是版本。缓存里的窗口还是读到的那个时才写；不是就返回 undefined 让调用方按新窗口重做一次。
+ * 每次改动都产生新的顶层窗口对象，不原地改 messages；内容没变时 React Query 的结构共享保持原对象，等同于没改。 */
+function updateMessageWindow(queryClient: QueryClient, key: readonly unknown[], base: IMessageWindow, build: (window: IMessageWindow) => IMessageWindow): IMessageWindow | undefined {
+	if (queryClient.getQueryData<IMessageWindow>(key) !== base) return undefined;
+	return queryClient.setQueryData<IMessageWindow>(key, build(base)) ?? undefined;
+}
+
+/** 刷新对话的消息，见 useMessages。React Query 在查询完成后会直接覆盖缓存，所以取的期间缓存被别的操作改过时
+ * 要按新窗口重算一次，不能把按旧窗口算出的结果交回去。 */
 export async function refreshMessages(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget): Promise<IMessageWindow> {
-	const key = queryKeys.messages(viewerMemberId, conversationKey(viewerMemberId, target));
+	const key = messageWindowKey(viewerMemberId, target);
+	const base = queryClient.getQueryData<IMessageWindow>(key);
+	const next = await loadMessageWindow(queryClient, viewerMemberId, target);
+	if (queryClient.getQueryData<IMessageWindow>(key) === base) return next;
+	// 重算一次；还冲突就把缓存里现在这份交回去（写回同一份，不盖掉别人的修改）。
+	const retryBase = queryClient.getQueryData<IMessageWindow>(key);
+	const again = await loadMessageWindow(queryClient, viewerMemberId, target);
+	if (queryClient.getQueryData<IMessageWindow>(key) === retryBase) return again;
+	return queryClient.getQueryData<IMessageWindow>(key) ?? again;
+}
+
+async function loadMessageWindow(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget): Promise<IMessageWindow> {
+	const key = messageWindowKey(viewerMemberId, target);
 	// 正停在跳到的位置：新消息等往下滚时再接上。
 	const current = queryClient.getQueryData<IMessageWindow>(key);
 	if (current?.hasNewer) return current;
 	const latest = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target))).messages;
 	const existing = queryClient.getQueryData<IMessageWindow>(key);
+	// 取的期间跳到了某个位置：新消息等往下滚时再接上，不和跳到的窗口合并。
+	if (existing?.hasNewer) return existing;
 	const fresh = { messages: latest, hasOlder: latest.length === PAGE_SIZE, hasNewer: false };
 	if (!existing || existing.messages.length === 0 || latest.length === 0) return fresh;
 	const view = messageViewOf(key.join('|'));
@@ -209,26 +224,74 @@ export async function refreshMessages(queryClient: QueryClient, viewerMemberId: 
 	return { messages: merged, hasOlder: existing.hasOlder, hasNewer: false };
 }
 
-async function loadOlderMessages(queryClient: QueryClient, key: readonly unknown[], viewerMemberId: string, target: ConversationTarget): Promise<void> {
-	const existing = queryClient.getQueryData<IMessageWindow>(key);
-	if (!existing?.hasOlder || existing.messages.length === 0) return;
-	const older = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&before=${existing.messages[0]!.messageId}`))).messages;
-	queryClient.setQueryData<IMessageWindow>(key, current => current && {
-		...current,
-		messages: mergeMessages(current.messages, older),
-		hasOlder: older.length === PAGE_SIZE,
-	});
+/** 往前取一页更早的，接在已加载的前面。取的期间窗口被别的操作改过就按新窗口重做一次，还冲突就保持现状（下次滚动或事件再取）。 */
+export async function loadOlderMessages(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget): Promise<void> {
+	const key = messageWindowKey(viewerMemberId, target);
+	let cursor: number | undefined;
+	let older: IMessage[] | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const existing = queryClient.getQueryData<IMessageWindow>(key);
+		if (!existing?.hasOlder || existing.messages.length === 0) return;
+		const before = existing.messages[0]!.messageId;
+		// 重做时最早一条没变的话，之前取到的这页还能用。
+		if (older === undefined || cursor !== before) {
+			cursor = before;
+			older = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&before=${before}`))).messages;
+		}
+		const page = older;
+		const window = updateMessageWindow(queryClient, key, existing, current => ({
+			...current, messages: mergeMessages(current.messages, page), hasOlder: page.length === PAGE_SIZE,
+		}));
+		if (window) return;
+	}
 }
 
-async function loadNewerMessages(queryClient: QueryClient, key: readonly unknown[], viewerMemberId: string, target: ConversationTarget): Promise<void> {
-	const existing = queryClient.getQueryData<IMessageWindow>(key);
-	if (!existing?.hasNewer || existing.messages.length === 0) return;
-	const newer = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&after=${existing.messages.at(-1)!.messageId}`))).messages;
-	queryClient.setQueryData<IMessageWindow>(key, current => current && {
-		...current,
-		messages: mergeMessages(current.messages, newer),
-		hasNewer: newer.length === PAGE_SIZE,
-	});
+/** 往下接着取一页；接上的都看过了，离开底部的位置跟着往后挪。取的期间窗口被别的操作改过就按新窗口重做一次。 */
+export async function loadNewerMessages(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget): Promise<void> {
+	const key = messageWindowKey(viewerMemberId, target);
+	let cursor: number | undefined;
+	let newer: IMessage[] | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const existing = queryClient.getQueryData<IMessageWindow>(key);
+		if (!existing?.hasNewer || existing.messages.length === 0) return;
+		const last = existing.messages.at(-1)!.messageId;
+		if (newer === undefined || cursor !== last) {
+			cursor = last;
+			newer = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&after=${last}`))).messages;
+		}
+		const page = newer;
+		const window = updateMessageWindow(queryClient, key, existing, current => ({
+			...current, messages: mergeMessages(current.messages, page), hasNewer: page.length === PAGE_SIZE,
+		}));
+		if (!window) continue;
+		const id = key.join('|');
+		const view = messageViewOf(id);
+		if (!view.atBottom) messageViews.set(id, { atBottom: false, detachedAfter: window.messages.at(-1)?.messageId ?? 0 });
+		return;
+	}
+}
+
+/** 跳到某条消息：取它前后各半页，整份换掉窗口。不依赖旧窗口，不用比对。 */
+export async function jumpToMessage(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget, messageId: number): Promise<void> {
+	const key = messageWindowKey(viewerMemberId, target);
+	const around = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target, `&around=${messageId}`))).messages;
+	const index = around.findIndex(message => message.messageId === messageId);
+	const before = Math.floor(PAGE_SIZE / 2);
+	queryClient.setQueryData<IMessageWindow>(key, { messages: around, hasOlder: index === before, hasNewer: around.length - index === PAGE_SIZE - before });
+}
+
+/** 回到最新：和第一次打开一样只取最新一页。取的期间窗口被别的操作改过就再取一次；仍被改过也写下去（使用者明确要回到底部，允许盖掉并发的补取）。 */
+export async function backToLatestMessages(queryClient: QueryClient, viewerMemberId: string, target: ConversationTarget): Promise<void> {
+	const key = messageWindowKey(viewerMemberId, target);
+	const base = queryClient.getQueryData<IMessageWindow>(key);
+	let latest = await latestMessageWindow(viewerMemberId, target);
+	if (queryClient.getQueryData<IMessageWindow>(key) !== base) latest = await latestMessageWindow(viewerMemberId, target);
+	queryClient.setQueryData<IMessageWindow>(key, latest);
+}
+
+async function latestMessageWindow(viewerMemberId: string, target: ConversationTarget): Promise<IMessageWindow> {
+	const messages = (await api<{ messages: IMessage[] }>('GET', messagesPath(viewerMemberId, target))).messages;
+	return { messages, hasOlder: messages.length === PAGE_SIZE, hasNewer: false };
 }
 
 /** 合并两段消息。消息发出后不会再变，同一条沿用 left 里已有的对象，已经显示的消息就不重画。 */

@@ -18,6 +18,19 @@ export function temporaryDirectory(t: TestContext): string {
 	return directory;
 }
 
+/**
+ * 把进程的 HOME 指到临时目录：测试里起的交互式 bash 终端（历史文件、~/.bash_profile）不碰用户真实的主目录，
+ * 也不会因为没设 HOME 把 .bash_history 写进当前目录（仓库根）。测试结束时恢复。
+ */
+export function isolateHome(t: TestContext): void {
+	const previous = process.env['HOME'];
+	process.env['HOME'] = temporaryDirectory(t);
+	t.after(() => {
+		if (previous === undefined) delete process.env['HOME'];
+		else process.env['HOME'] = previous;
+	});
+}
+
 /** 路径的真实写法：Windows 的临时目录可能是 8.3 短名（RUNNER~1、SRT-SA~1），比较前两边都过一遍。 */
 export function realPath(path: string): string {
 	try {
