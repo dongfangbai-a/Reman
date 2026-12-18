@@ -44,6 +44,8 @@ export interface IMember {
 	readonly skills: readonly string[];
 	/** 时间感知：收到的内容带不带收到时的时间（运行时设计第 5 部分「时间」）。成员文件没写时开着；真人不运行模型，是 true。 */
 	readonly timeAwareness: boolean;
+	/** 自主协作：提示词里告没告诉成员用户已授权它自己创建成员/群聊。成员文件没写时关着；真人没有，是 false。 */
+	readonly autonomy: boolean;
 	/** 最多同时保留几个自己建的终端；成员文件没写时是 DEFAULT_MAX_TERMINALS，真人不建终端。 */
 	readonly maxTerminals: number;
 	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 55 分钟）。真人不运行模型，是默认设置。 */
@@ -411,6 +413,7 @@ export class Members {
 			tools: row.tools_json === null ? null : JSON.parse(row.tools_json) as string[],
 			skills: row.skills_json === null ? this.defaultSkills() : JSON.parse(row.skills_json) as string[],
 			timeAwareness: row.type !== 'ai' || definition.timeAwareness !== false,
+			autonomy: row.type === 'ai' && definition.autonomy === true,
 			maxTerminals: definition.maxTerminals ?? DEFAULT_MAX_TERMINALS,
 			idleCompaction: definition.idleCompaction ?? DEFAULT_IDLE_COMPACTION,
 			avatar: row.avatar_hash,

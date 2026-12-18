@@ -52,35 +52,52 @@ test('环境变量 REMAN_PROMPT_LANG 优先于 prompt.json，值不合法时回�
 
 test('英文文案的键和中文一一对应，且英文里没有中文', () => {
 	assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
-	const texts = [
+		const texts = [
 		en.identity('Lin Zhou', 'M_TEST'),
-		en.rules(false, false),
-		en.rules(true, true),
+		en.rules(false, false, false, false),
+		en.rules(true, true, false, true),
+		en.rules(false, false, true, true),
+		en.rules(false, false, true, false),
+		en.autonomyOn(true, true),
+		en.autonomyOn(false, false),
+		en.autonomyOff,
 	];
 	for (const text of texts) assert.doesNotMatch(text, CJK);
 	// 名字是成员文件里的内容，可能是中文；模板本身不能有中文。
 	assert.doesNotMatch(en.identity('', ''), CJK);
 	// 参数为空时英文也不该冒中文，防止哪天加了默认值。
-	assert.doesNotMatch(en.rules(false, true), CJK);
-	assert.doesNotMatch(en.rules(true, false), CJK);
+	assert.doesNotMatch(en.rules(false, true, false, false), CJK);
+	assert.doesNotMatch(en.rules(true, false, false, false), CJK);
 });
 
-test('英文运行规则跟着开关走：提到群聊和时间只在对应开关打开时出现；中文版同样', () => {
-	const plain = en.rules(false, false);
+test('英文运行规则跟着开关走：提到群聊、时间和自主协作只在对应开关打开时出现；中文版同样', () => {
+	const plain = en.rules(false, false, false, false);
 	assert.doesNotMatch(plain, /manage_group/);
 	assert.doesNotMatch(plain, /# Time/);
-	assert.match(en.rules(true, true), /manage_group/);
-	assert.match(en.rules(true, true), /# Time/);
+	assert.doesNotMatch(plain, /# Autonomous collaboration/);
+	assert.match(en.rules(true, true, false, false), /manage_group/);
+	assert.match(en.rules(true, true, false, false), /# Time/);
+	assert.doesNotMatch(en.rules(true, true, false, false), /# Autonomous collaboration/);
+	assert.ok(en.rules(true, false, true, true).includes(en.autonomyOn(true, true)));
+	// 开着自主协作、但没有 manage-members 技能或 manage_group 工具时补说明。
+	const missing = en.rules(false, false, true, false);
+	assert.ok(missing.includes(en.autonomyOn(false, false)));
+	assert.match(missing, /do not have the manage-members skill/);
+	assert.match(missing, /do not have the manage_group tool/);
+	assert.ok(!en.rules(true, false, true, true).includes('do not have the'));
 
 	withLanguage('zh', () => {
-		assert.doesNotMatch(zh.rules(false, false), /manage_group/);
-		assert.match(zh.rules(true, true), /manage_group/);
-		assert.match(zh.rules(true, true), /# 时间/);
+		assert.doesNotMatch(zh.rules(false, false, false, false), /manage_group/);
+		assert.match(zh.rules(true, true, false, false), /manage_group/);
+		assert.match(zh.rules(true, true, false, false), /# 时间/);
+		assert.doesNotMatch(zh.rules(true, true, false, false), /# 自主协作/);
+		assert.ok(zh.rules(true, false, true, true).includes(zh.autonomyOn(true, true)));
+		assert.ok(zh.rules(false, false, true, false).includes(zh.autonomyOn(false, false)));
 	});
 });
 
 test('英文里固定术语只有一个说法，避免同义混用', () => {
-	const all = en.rules(true, true) + en.identity('x', 'M_1');
+	const all = en.rules(true, true, true, true) + en.identity('x', 'M_1');
 	// 指「后台任务」时只用 background task。
 	assert.doesNotMatch(all, /async task|background job/i);
 	// 指「内容编号」时只用 content number。

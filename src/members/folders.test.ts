@@ -24,7 +24,7 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 		张三: 'error:名字已被真人「张三」使用',
 		沈安: 'warning:私聊名单中的「不存在」不是现有的 AI 成员，已忽略',
 		陈屿: 'ok:',
-		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction',
+		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction、autonomy',
 	});
 	const host = runtime.members.findByName('沈安')!;
 	const alice = runtime.members.findByName('陈屿')!;
@@ -218,6 +218,18 @@ test('时间感知：member.json 没写时开着，写 false 关掉并写回文�
 	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { timeAwareness: 'off' as never } }), /timeAwareness 必须是 true 或 false/);
 	assert.equal(runtime.members.get(member.memberId)!.timeAwareness, false);
 	assert.equal(runtime.members.createHuman('张三').timeAwareness, true);
+	await runtime.close();
+});
+
+test('自主协作：member.json 没写时关着，写 true 打开并写回文件；只认 true 和 false；真人总是关着', async t => {
+	const runtime = testRuntime(t);
+	const member = addAi(runtime, '沈安');
+	assert.equal(member.autonomy, false);
+	assert.equal(runtime.memberFolders.update(member.memberId, { definition: { autonomy: true } }).autonomy, true);
+	assert.deepEqual(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')), { autonomy: true });
+	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { autonomy: 'on' as never } }), /autonomy 必须是 true 或 false/);
+	assert.equal(runtime.members.get(member.memberId)!.autonomy, true);
+	assert.equal(runtime.members.createHuman('张三').autonomy, false);
 	await runtime.close();
 });
 

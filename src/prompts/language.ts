@@ -62,8 +62,12 @@ export function isPromptLanguage(value: string): value is PromptLanguage {
 export interface IPromptText {
 	/** 开发者消息开头的身份：名字和成员 ID 来自成员文件，原样带进来。 */
 	identity(name: string, memberId: string): string;
-	/** 运行规则。有 manage_group 时才提关注群聊，开着时间感知时才说时间。 */
-	rules(canWatch: boolean, timeAware: boolean): string;
+	/** 运行规则。canWatch 是有没有 manage_group：有才提关注群聊，也用来判断自主协作时能不能建群聊。开着时间感知才说时间，开着自主协作才说自主协作。 */
+	rules(canWatch: boolean, timeAware: boolean, autonomy: boolean, canCreateMembers: boolean): string;
+	/** 自主协作开着时的授权提示词：按有没有 manage-members 技能、有没有 manage_group 工具拼出来；rules 里和变动说明共用。 */
+	autonomyOn(canCreateMembers: boolean, canManageGroups: boolean): string;
+	/** 自主协作关闭后追加的变动说明。 */
+	autonomyOff: string;
 	/** 开头那条用户消息里的段落标题与说明。网页端的标签不走这里。 */
 	prefix: {
 		memberProfileHeading: string;

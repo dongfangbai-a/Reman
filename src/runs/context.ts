@@ -125,7 +125,7 @@ export class ContextBuilder {
 		if (memory) sections.push(memory);
 		sections.push(snapshot.setting);
 		return [
-			developerMessage(`${promptText().identity(member.name, member.memberId)}\n\n${promptText().rules(snapshot.canWatch, snapshot.timeAware)}`),
+			developerMessage(`${promptText().identity(member.name, member.memberId)}\n\n${promptText().rules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
 			userMessage(sections.join('\n\n')),
 		];
 	}

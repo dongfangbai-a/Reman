@@ -1,5 +1,13 @@
 import type { IPromptText } from './language.ts';
 
+/** 自主协作开着时的授权提示词：rules 里和变动说明共用；没技能/没工具时补一句说明。 */
+const autonomyOn = (canCreateMembers: boolean, canManageGroups: boolean) => [
+	'用户已授权你自主创建 AI 成员或群聊来协助工作：是否真的需要、需要几个、如何组织、何时沟通，由你根据任务自行决定；多人协作是为了更高质量、更高效率地完成工作，不要做「创建却不使用」这种无价值的事；你创建的 AI 成员和群聊都由你支配，你仍然是最终向用户负责的人；创建 AI 成员用 manage-members 技能，创建和管理群聊用 manage_group 工具；最终交付时无需清理 AI 成员或群聊，除非用户明确要求。',
+	canCreateMembers ? '' : '你现在没有 manage-members 技能，不能创建 AI 成员；需要时请让用户为你开启。',
+	canManageGroups ? '' : '你现在没有 manage_group 工具，不能创建群聊；需要时请让用户为你开启。',
+].join('');
+const autonomyOff = '用户已取消你自主创建 AI 成员或群聊的权限。你已经创建的 AI 成员和群聊仍然正常有效、可以继续管理，只是不能再新增；以后必须等用户明确提出，才能创建。';
+
 /**
  * 中文文案。英文版在 en.ts，两份的键必须一一对应（en 用 `typeof zh` 约束，漏一条编译不过）。
  * 只在模型可见的地方用：系统提示词、上下文标签、工具描述、回喂给模型的错误。网页端的标签不走这里。
@@ -7,8 +15,10 @@ import type { IPromptText } from './language.ts';
 export const zh: IPromptText = {
 	/** 开发者消息开头的身份：名字和成员 ID 来自成员文件，原样带进来。 */
 	identity: (name: string, memberId: string) => `你的身份：\nname: ${name}\nmember_id: ${memberId}`,
-	/** 运行规则。有 manage_group 时才提关注群聊，开着时间感知时才说时间。 */
-	rules: (canWatch: boolean, timeAware: boolean) => `# 工作方式
+	autonomyOn,
+	autonomyOff,
+	/** 运行规则。有 manage_group 时才提关注群聊，开着时间感知时才说时间，开着自主协作时才说自主协作。 */
+	rules: (canWatch: boolean, timeAware: boolean, autonomy: boolean, canCreateMembers: boolean) => `# 工作方式
 - 做完了并验证过，就直接说结论，不要含糊。
 - 用户或分派任务的成员问你意见、跟你讨论时，那只是沟通，不是授权：可以分析、给方案、指出风险，但不要顺手动手。已经交给你的任务，按它的范围推进；范围之外的新动作——改别的文件、删东西、提交、对外发送——要等明确的指令或授权。「你看怎么样」「要不要这么做」都不算授权。
 - 不要重复推导已经确认的事实。记忆是你自己以前写下的，可能已经过时，越早的越可能不准，用之前先核对当前状态，不要把它当成已经确认的事实。
@@ -66,7 +76,10 @@ export const zh: IPromptText = {
 
 # 计划
 任务需要多个步骤，或同时有几项任务时，用 update_plan 列出要做的事项；开始或完成一项时随即更新，包括完成最后一项时，不要等到最后一并更新。
-${timeAware ? `
+${autonomy ? `
+# 自主协作
+${autonomyOn(canCreateMembers, canWatch)}
+` : ''}${timeAware ? `
 # 时间
 系统会不定期提供时间：写在收到的内容的内容编号之后，表示收到该内容的时刻。并非每条内容都带有时间，最近一条带时间的内容最接近当前时刻。
 ` : ''}`,

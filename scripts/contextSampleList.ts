@@ -747,4 +747,41 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 			await step('要点列好了吗');
 		},
 	},
+
+	'autonomy': {
+		title: '自主协作开关',
+		description: '打开后运行规则里有授权段，下次请求前追加授权说明；关掉后下次请求前追加取消说明；规则里的授权段跟着快照，换了模型才加上、去掉。',
+		models: [{ model: 'a', vision: true, contextWindow: 200_000 }, { model: 'b', vision: true, contextWindow: 200_000 }],
+		async run(c) {
+			const host = c.ai('沈安', AI);
+			let definition: IMemberDefinition = AI;
+			const change = (what: string, next: IMemberDefinition) => {
+				c.runtime.memberFolders.update(host.memberId, { definition: definition = { ...definition, ...next } });
+				c.note(what);
+			};
+			const step = async (text: string) => {
+				c.reply(host, [send(c.human, '好')]);
+				c.say(direct(host), text);
+				await c.settle();
+			};
+			// 默认关着：规则里没有自主协作那一段。
+			await step('帮我整理需求');
+			// 打开：请求前追加授权说明，规则不变（快照还没重建）。
+			change('张三打开了沈安的自主协作', { autonomy: true });
+			c.wait(15);
+			await step('需求文档在共享盘');
+			// 换模型，快照重新生成：规则里有自主协作那一段。
+			change('沈安换成模型 b', { model: { provider: 'test', name: 'b' } });
+			c.wait(15);
+			await step('先列一下要点');
+			// 关掉：请求前追加取消说明，规则不变（快照还没重建）。
+			c.wait(30);
+			change('张三关掉了沈安的自主协作', { autonomy: false });
+			await step('要点先给我看看');
+			// 换回模型 a，快照重新生成：规则里没有自主协作那一段了。
+			change('沈安换回模型 a', { model: undefined });
+			c.wait(15);
+			await step('好的');
+		},
+	},
 };

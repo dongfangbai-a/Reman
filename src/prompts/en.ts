@@ -1,5 +1,13 @@
 import type { IPromptText } from './language.ts';
 
+/** The authorization prompt shown while autonomy is on: shared by rules and the change notice; adds a note when the member lacks the skill or tool. */
+const autonomyOn = (canCreateMembers: boolean, canManageGroups: boolean) => [
+	'The user has authorized you to create AI members or group chats on your own to help with the work: decide for yourself, based on the task, whether they are really needed, how many, how to organize them, and when to communicate with them. Working with several members is meant to get the work done with higher quality and higher efficiency; do not do worthless things like creating AI members and never using them. The AI members and group chats you create are yours to direct; you remain the one ultimately responsible to the user. To create AI members, use the manage-members skill; to create and manage group chats, use the manage_group tool. When you deliver the final result, you do not need to clean up AI members or group chats unless the user explicitly asks.',
+	canCreateMembers ? '' : ' You do not have the manage-members skill right now, so you cannot create AI members; ask the user to enable it if you need to.',
+	canManageGroups ? '' : ' You do not have the manage_group tool right now, so you cannot create group chats; ask the user to enable it if you need to.',
+].join('');
+const autonomyOff = 'The user has revoked your permission to create AI members or group chats on your own. The AI members and group chats you already created remain valid and can still be managed; you just cannot create new ones, and from now on you may create them only when the user explicitly asks.';
+
 /**
  * English text. Keys must match zh.ts one to one: the type below is `typeof zh`, so a missing or
  * renamed entry fails to compile.
@@ -14,7 +22,9 @@ import type { IPromptText } from './language.ts';
  */
 export const en: IPromptText = {
 	identity: (name: string, memberId: string) => `Your identity:\nname: ${name}\nmember_id: ${memberId}`,
-	rules: (canWatch: boolean, timeAware: boolean) => `# How you work
+	autonomyOn,
+	autonomyOff,
+	rules: (canWatch: boolean, timeAware: boolean, autonomy: boolean, canCreateMembers: boolean) => `# How you work
 - When something is done and verified, state the conclusion directly, without hedging.
 - When the user, or a member who assigned you work, asks your opinion or discusses something with you, that is communication, not authorization: you may analyze, propose options and point out risks, but do not start acting on the side. Work handed to you moves within its scope; new actions outside it — changing other files, deleting things, committing, sending anything outward — wait for an explicit instruction or authorization. "What do you think" and "Should we do that" are not authorization.
 - Do not re-derive facts you have already confirmed. Your memory is what you wrote down earlier; the older it is, the less reliable it may be, so check the current state before relying on it instead of treating it as confirmed fact.
@@ -70,7 +80,10 @@ When you need to wait for a result, finish first whatever is unrelated to it; if
 
 # Plans
 When a task needs several steps, or when several tasks are in progress at once, list the items to do with update_plan. Update it as soon as you start or finish an item, including the last one; do not save the updates for the end.
-${timeAware ? `
+${autonomy ? `
+# Autonomous collaboration
+${autonomyOn(canCreateMembers, canWatch)}
+` : ''}${timeAware ? `
 # Time
 The runtime provides the time from time to time: it is written after the content number of received content and is the moment that content was received. Not every item carries a time; the most recent content that has a time is the closest to now.
 ` : ''}`,

@@ -63,6 +63,7 @@
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
+- `autonomy`：AI 成员的自主协作开没开（提示词里有没有授权它自己创建成员/群聊）；`member.json` 没写时是 `false`。在 `definition` 里改。
 - `idleCompaction`：缓存过期前整理的设置 `{ enabled, tokens, idleMinutes }`；`member.json` 没写时是 `{ enabled: false, tokens: 200000, idleMinutes: 55 }`。在 `definition` 里改，或用 `PUT /v1/members/:memberId/idle-compaction`。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
 - `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。
