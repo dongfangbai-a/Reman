@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from 'react';
-import { clamp, MARKER_HOVER_WIDTH, MARKER_MAX_HEIGHT, MARKER_PITCH, MARKER_WIDTH, markerContentHeight, markerLadderWidth, markerY, nearestMarker, type ITimelineMarker, type MarkerTone } from './markers.ts';
+import { clamp, MARKER_HOVER_WIDTH, MARKER_MAX_HEIGHT, MARKER_PITCH, markerContentHeight, markerLadderWidth, markerY, nearestMarker, type ITimelineMarker, type MarkerTone } from './markers.ts';
 
 /** 点击刻度后的跳转状态：平滑滚动期间 active 为 true，这期间时间线不加载更早/更新、不重新打开「跟着底部」。token 用来作废被用户滚动打断的跳转。 */
 export interface IJumpState {
@@ -32,25 +32,18 @@ const JUMP_GAP = 8;
 const MIN_HEIGHT = 120;
 /** 滚动停这么久（ms）算跳转落地。 */
 const JUMP_SETTLE_MS = 160;
-/** 动画时间常数（ms）：悬停刻度变宽/变亮、刻度列自动跟随。 */
+/** 动画时间常数（ms）：悬停刻度变宽/变亮。 */
 const WIDTH_TAU = 100;
 const OPACITY_TAU = 120;
-const STRIP_SCROLL_TAU = 120;
 /** 刻度默认淡色，鼠标碰到的那一个变亮。 */
 const DEFAULT_OPACITY = 0.45;
 const HOVER_OPACITY = 1;
 
-interface IRowBox {
-	/** 这一行相对滚动内容顶部的位置和底。 */
-	readonly top: number;
-	readonly bottom: number;
-}
-
 /**
  * 时间线右侧的定位刻度条：只有有颜色边的顶层行（收到的消息、发出的消息、你对成员说、定时、外部事件）有刻度。
  * 刻度等距排布（间距 12px），默认宽 14px、淡色，鼠标碰到的那一个变宽变亮；刻度少时轨道只有一小段，
- * 超过 520px 时轨道锁在 520px、里面滚动；上下还有刻度时对应边缘渐隐，靠边三档刻度变窄成梯子；
- * 当前视野对应的刻度会自动滚到中间；悬停时有 tooltip，点刻度平滑滚过去。
+ * 超过 520px 时轨道锁在 520px、里面滚动（不自动跟随，用户自己滚）；上下还有刻度时对应边缘渐隐，
+ * 靠边三档刻度变窄成梯子；悬停时有 tooltip，点刻度平滑滚过去。
  * 滚动和悬停只直接改刻度 style，不逐帧重渲染；手机不显示。
  */
 export const TimelineMarkers = memo(function TimelineMarkers({ markers, scrollerRef, contentRef, jumpRef, bottomInset, onJump, onLanded }: {
@@ -82,20 +75,14 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 	const trackHeightRef = useRef(trackHeight);
 	const [hovered, setHovered] = useState<{ readonly index: number; readonly y: number } | undefined>();
 	const hoveredRef = useRef<number | undefined>(undefined);
-	/** 用户自己滚过刻度列（滚轮）：时间线滚动之前不要自动跟随把它拉回去。 */
-	const manualTrack = useRef(false);
 	/** 指针相对刻度条可见顶部的纵坐标；undefined 表示没在悬停（宽限期内仍保留）。 */
 	const hoverY = useRef<number | undefined>(undefined);
 	const leaveTimer = useRef(0);
-	/** 上次量到的各行位置：刻度列自动跟随时用它算当前视野里有哪些刻度。 */
-	const metricsRef = useRef<IRowBox[]>([]);
-	/** 上次量到的各刻度行的相对 top/height、当时的 markers 和宽度：只在它们变了或位置真的动了时重读 rect。 */
-	const lastMeasure = useRef<{ markers: readonly ITimelineMarker[]; width: number; boxes: readonly ({ top: number; height: number } | undefined)[] } | undefined>(undefined);
-	/** 行 key 到行元素的缓存，markers 变了或元素从文档里掉了就重建。 */
-	const elementCache = useRef<{ markers: readonly ITimelineMarker[]; elements: Map<string, HTMLElement> } | undefined>(undefined);
 	const trackRectRef = useRef<DOMRect | undefined>(undefined);
-	/** 各刻度当前的动画值。 */
-	const lastStyle = useRef<{ width: number; opacity: number }[]>([]);
+	/** 上一次的 markers，用来发现索引变化（悬停的刻度换位置）和「在前面加载了更早的刻度」。 */
+	const previousMarkers = useRef(markers);
+	/** 各刻度当前的动画值，按 marker.key 存：加载新旧刻度、窗口替换时旧刻度沿用原值平滑过渡。 */
+	const lastStyle = useRef(new Map<string, { width: number; opacity: number; element?: HTMLSpanElement }>());
 	/** 当前生效的渐隐 mask：上下还有刻度时顶部/底部渐隐，没变就不重写 style。 */
 	const maskRef = useRef('');
 	const animRef = useRef<{ last: number }>({ last: 0 });
@@ -103,19 +90,16 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 	const pendingMeasure = useRef(false);
 	const jumpTimer = useRef(0);
 
-	/** 量轨道高度、行位置和轨道矩形；流式输出只在末尾长高时不逐行重读 rect。读都在写之前。 */
+	/** 量轨道高度和轨道矩形：刻度少时是内容高度，超过 520px（或可用高度）就锁住。行位置只在点击和悬停里现算。 */
 	const measure = useCallback(() => {
 		const scroller = scrollerRef.current;
-		const content = contentRef.current;
 		const track = trackRef.current;
 		const root = rootRef.current;
 		const wrap = wrapRef.current;
-		if (!scroller || !content || !track || !root || !wrap) return;
+		if (!scroller || !track || !root || !wrap) return;
 		const rows = markersRef.current;
 		const scrollHeight = scroller.scrollHeight;
 		const clientHeight = scroller.clientHeight;
-		const scrollTop = scroller.scrollTop;
-		const scrollerRect = scroller.getBoundingClientRect();
 		const available = root.clientHeight;
 		const scrollbar = scroller.offsetWidth - scroller.clientWidth;
 		const targetHeight = Math.min(markerContentHeight(rows.length), MARKER_MAX_HEIGHT, available);
@@ -136,95 +120,23 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 		track.style.height = `${targetHeight}px`;
 		setTrackHeight(current => current === targetHeight ? current : targetHeight);
 		wrap.style.marginRight = `${scrollbar + 2}px`;
-
-		const cachedElements = elementCache.current;
-		let elements: Map<string, HTMLElement>;
-		if (cachedElements && cachedElements.markers === rows && cachedElements.elements.size === rows.length && [...cachedElements.elements.values()].every(element => element.isConnected)) {
-			elements = cachedElements.elements;
-		} else {
-			const needed = new Set(rows.map(marker => marker.key));
-			elements = new Map();
-			for (const element of content.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
-				const id = element.getAttribute('data-scroll-id');
-				if (id !== null && needed.has(id)) elements.set(id, element);
-			}
-			elementCache.current = { markers: rows, elements };
-		}
-		const readBox = (marker: ITimelineMarker) => {
-			const element = elements.get(marker.key);
-			if (!element) return undefined;
-			const rect = element.getBoundingClientRect();
-			return { top: rect.top - scrollerRect.top + scrollTop, height: rect.height };
-		};
-		const width = scroller.clientWidth;
-		const previous = lastMeasure.current;
-		let boxes: readonly ({ top: number; height: number } | undefined)[];
-		if (previous && previous.markers === rows && previous.width === width) {
-			// 流式输出只在末尾长高时，所有刻度行都不会动：只拿最后一个刻度行比一下，位置/高度变了才全量重读。
-			boxes = previous.boxes;
-			const lastIndex = rows.length - 1;
-			const fresh = readBox(rows[lastIndex]!);
-			const cached = boxes[lastIndex];
-			const moved = !fresh || !cached || Math.abs(fresh.top - cached.top) > 0.5 || Math.abs(fresh.height - cached.height) > 0.5;
-			if (moved) {
-				boxes = rows.map(readBox);
-				lastMeasure.current = { markers: rows, width, boxes };
-			}
-		} else {
-			boxes = rows.map(readBox);
-			lastMeasure.current = { markers: rows, width, boxes };
-		}
-		metricsRef.current = boxes.map(box => box ? { top: box.top, bottom: box.top + box.height } : { top: -1, bottom: -1 });
 		trackRectRef.current = track.getBoundingClientRect();
 		const hoveredIndex = hoveredRef.current;
 		if (hoveredIndex !== undefined) {
 			const visibleY = clamp(markerY(hoveredIndex) - track.scrollTop, 16, Math.max(16, targetHeight - 16));
 			setHovered(current => current && current.index === hoveredIndex && Math.abs(current.y - visibleY) < 0.5 ? current : { index: hoveredIndex, y: visibleY });
 		}
-	}, [contentRef, scrollerRef]);
+	}, [scrollerRef]);
 
-	/** 一帧：刻度列自动跟随视野（没在悬停且装不下时）、鼠标碰到的那一个刻度变宽变亮平滑过渡；还有没收住的返回 true。 */
+	/** 一帧：鼠标碰到的那一个刻度变宽变亮平滑过渡，更新渐隐和梯子；还有没收住的返回 true。 */
 	const paint = useCallback((dt: number): boolean => {
-		const scroller = scrollerRef.current;
 		const track = trackRef.current;
-		if (!scroller || !track || !shownRef.current) return false;
+		if (!track || !shownRef.current) return false;
 		const trackHeight = trackHeightRef.current;
 		const count = markersRef.current.length;
-		const boxes = metricsRef.current;
-		const scrollTop = scroller.scrollTop;
-		const clientHeight = scroller.clientHeight;
 		const hoveredIndex = hoveredRef.current;
-		const hovering = hoverY.current !== undefined;
 		const contentHeight = markerContentHeight(count);
 		const maxStripScroll = Math.max(0, contentHeight - trackHeight);
-		let animating = false;
-
-		// 没在悬停、没手动滚过刻度列，且刻度列装不下：把当前视野对应的刻度挪到刻度条中间。
-		if (!hovering && !manualTrack.current && maxStripScroll > 0) {
-			let sum = 0;
-			let count0 = 0;
-			for (let index = 0; index < count; index++) {
-				const box = boxes[index];
-				if (box && box.top >= 0 && box.bottom > scrollTop && box.top < scrollTop + clientHeight) {
-					sum += markerY(index);
-					count0 += 1;
-				}
-			}
-			if (count0 > 0) {
-				const desired = clamp(sum / count0 - trackHeight / 2, 0, maxStripScroll);
-				const delta = desired - track.scrollTop;
-				if (Math.abs(delta) < 0.6) {
-					if (delta !== 0) track.scrollTop = desired;
-				} else {
-					const next = track.scrollTop + delta * (1 - Math.exp(-dt / STRIP_SCROLL_TAU));
-					if (Math.abs(next - track.scrollTop) < 0.5) track.scrollTop = desired;
-					else {
-						track.scrollTop = next;
-						animating = true;
-					}
-				}
-			}
-		}
 		const stripScroll = track.scrollTop;
 		// 上下还有刻度时渐隐：上还有上面渐隐，下还有下面渐隐，都没有就清掉。
 		const above = maxStripScroll > 0 && stripScroll > 0.5;
@@ -244,7 +156,9 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 			track.style.setProperty('-webkit-mask-image', mask);
 		}
 
+		let animating = false;
 		const styles = lastStyle.current;
+		const markerList = markersRef.current;
 		const kw = 1 - Math.exp(-dt / WIDTH_TAU);
 		const ko = 1 - Math.exp(-dt / OPACITY_TAU);
 		for (let index = 0; index < count; index++) {
@@ -255,13 +169,20 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 			const active = index === hoveredIndex;
 			const widthTarget = active ? MARKER_HOVER_WIDTH : markerLadderWidth(y, trackHeight, above, below);
 			const opacityTarget = active ? HOVER_OPACITY : DEFAULT_OPACITY;
-			let style = styles[index];
+			const marker = markerList[index]!;
+			let style = styles.get(marker.key);
 			if (!style) {
-				style = { width: widthTarget, opacity: opacityTarget };
-				styles[index] = style;
+				style = { width: widthTarget, opacity: opacityTarget, element: tick };
+				styles.set(marker.key, style);
 				tick.style.width = `${widthTarget}px`;
 				tick.style.opacity = `${opacityTarget}`;
 				continue;
+			}
+			if (style.element !== tick) {
+				// 同一个 key 换了 DOM 节点：把记下的当前值写上去，再继续平滑逼近目标。
+				style.element = tick;
+				tick.style.width = `${style.width.toFixed(1)}px`;
+				tick.style.opacity = `${style.opacity.toFixed(3)}`;
 			}
 			let width = style.width + (widthTarget - style.width) * kw;
 			let opacity = style.opacity + (opacityTarget - style.opacity) * ko;
@@ -279,7 +200,7 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 			}
 		}
 		return animating;
-	}, [scrollerRef]);
+	}, []);
 
 	const step = useCallback((time: number) => {
 		frame.current = 0;
@@ -353,13 +274,31 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 
 	useLayoutEffect(() => {
 		tickRefs.current.length = markers.length;
-		lastStyle.current = [];
-		animRef.current = { last: 0 };
-		hoverY.current = undefined;
+		const previous = previousMarkers.current;
+		previousMarkers.current = markers;
+		// 只清掉已经不存在的刻度；还在的沿用之前的动画值。
+		const alive = new Set(markers.map(marker => marker.key));
+		for (const key of lastStyle.current.keys()) if (!alive.has(key)) lastStyle.current.delete(key);
+		// 悬停的刻度还在就继续悬停（索引跟着换）。
 		if (hoveredRef.current !== undefined) {
-			hoveredRef.current = undefined;
-			setHovered(undefined);
+			const hoveredKey = previous[hoveredRef.current]?.key;
+			const nextIndex = hoveredKey === undefined ? -1 : markers.findIndex(marker => marker.key === hoveredKey);
+			if (nextIndex >= 0) {
+				hoveredRef.current = nextIndex;
+				setHovered(current => current && current.index === nextIndex ? current : current && { ...current, index: nextIndex });
+			} else {
+				hoveredRef.current = undefined;
+				setHovered(undefined);
+				hoverY.current = undefined;
+			}
 		}
+		// 往前加载了更早的刻度：旧刻度在刻度列里整体下移 offset 个槽，把滚动量补上，它们屏幕位置不动。
+		const track = trackRef.current;
+		if (track && shownRef.current && previous.length > 0 && markers.length > previous.length) {
+			const offset = markers.findIndex(marker => marker.key === previous[0]!.key);
+			if (offset > 0 && previous.every((marker, index) => markers[offset + index]?.key === marker.key)) track.scrollTop += offset * MARKER_PITCH;
+		}
+		animRef.current = { last: 0 };
 		measure();
 		if (paint(16)) schedule(false);
 	}, [markers, measure, paint, schedule]);
@@ -377,9 +316,6 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 		observer.observe(root);
 		const onScroll = () => {
 			if (jumpRef.current.active) armJumpEnd();
-			// 时间线动了：之前手动滚刻度列的状态作废，刻度列重新跟随视野。
-			manualTrack.current = false;
-			schedule(false);
 		};
 		scroller.addEventListener('scroll', onScroll, { passive: true });
 		const onTrackScroll = () => {
@@ -389,15 +325,12 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 		track.addEventListener('scroll', onTrackScroll, { passive: true });
 		const onTrackWheel = (event: WheelEvent) => {
 			// 刻度列装不下时滚轮滚刻度列自己；没溢出时转给时间线。
+			// 点刻度平滑滚动途中两者都不动 jump.active、不接力给时间线，免得把平滑滚动打断。
 			const overflow = track.scrollHeight > track.clientHeight + 1;
-			if (overflow) {
-				manualTrack.current = true;
-				jumpRef.current.active = false;
-				return;
-			}
+			if (overflow) return;
 			if (event.ctrlKey) return;
 			event.preventDefault();
-			jumpRef.current.active = false;
+			if (jumpRef.current.active) return;
 			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientHeight : 1;
 			scroller.scrollBy(0, event.deltaY * unit);
 		};
