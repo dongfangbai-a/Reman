@@ -15,22 +15,22 @@ function entryRow(key: string, entry: object): Row {
 	return { kind: 'entry', key, entry } as unknown as Row;
 }
 
-function sentRow(key: string, target: string | undefined, createdAt = 1000): Row {
+function sentRow(key: string, target: string | undefined, createdAt = 1000, extra: { text?: string; attachments?: string[]; result?: object } = {}): Row {
 	return {
 		kind: 'sent',
 		key,
-		call: { createdAt, output: { type: 'function_call', name: 'send_message', call_id: 'c1', arguments: JSON.stringify(target === undefined ? {} : { target, text: 'hi' }) } },
-		result: undefined,
+		call: { createdAt, output: { type: 'function_call', name: 'send_message', call_id: 'c1', arguments: JSON.stringify({ ...(target === undefined ? {} : { target }), text: extra.text ?? 'hi', ...(extra.attachments ? { attachments: extra.attachments } : {}) }) } },
+		result: extra.result,
 	} as unknown as Row;
 }
 
-test('定位刻度：只挑有颜色边的顶层行，颜色和 tooltip 对得上', () => {
+test('定位刻度：只挑有颜色边的顶层行，颜色、tip 文案和摘要对得上', () => {
 	const rows: Row[] = [
 		{ kind: 'run', key: 'run:1', run: {} } as unknown as Row,
-		entryRow('item:1', { kind: 'message', itemId: 1, createdAt: 1000, message: { senderMemberId: 'M_PEER', text: '你好' } }),
+		entryRow('item:1', { kind: 'message', itemId: 1, createdAt: 1000, message: { conversation: { kind: 'direct', memberId: 'M_OWNER' }, senderMemberId: 'M_PEER', text: '你好\n第二行', attachments: [], mentionAll: false, mentionedMemberIds: [] } }),
 		entryRow('item:2', { kind: 'user_input', itemId: 2, createdAt: 2000, input: { text: '在吗', attachments: [] } }),
 		{ kind: 'process', key: 'process:3', steps: [] } as unknown as Row,
-		entryRow('item:4', { kind: 'reminder', itemId: 4, createdAt: 3000, reminder: { note: '起床' } }),
+		entryRow('item:4', { kind: 'reminder', itemId: 4, createdAt: 3000, reminder: { note: '起床', time: '2026-12-18 08:00', lateMs: 0 } }),
 		entryRow('item:5', { kind: 'external_event', itemId: 5, createdAt: 4000, external: { source: 'github', text: 'pr', meta: {} } }),
 		sentRow('item:6', 'M_PEER', 5000),
 		sentRow('item:7', 'G_ONE', 6000),
@@ -49,16 +49,37 @@ test('定位刻度：只挑有颜色边的顶层行，颜色和 tooltip 对得�
 		['item:7', 'out'],
 		['item:8', 'out'],
 	]);
-	assert.match(markers[0]!.label, /^收到的消息 · 安澜 · /);
-	assert.match(markers[1]!.label, /^你对 沈安 说 · /);
-	assert.match(markers[2]!.label, /^定时 · /);
+	assert.match(markers[0]!.label, /^私聊 · 安澜 · /);
+	assert.equal(markers[0]!.summary, '你好 第二行');
+	assert.match(markers[1]!.label, /^用户输入 · /);
+	assert.equal(markers[1]!.summary, '在吗');
+	assert.match(markers[2]!.label, /^定时 · 原定时间 /);
+	assert.equal(markers[2]!.summary, '起床');
 	assert.match(markers[3]!.label, /^外部事件 · github · /);
-	assert.match(markers[4]!.label, /^发出的消息 · 发送给 安澜 · /);
-	assert.match(markers[5]!.label, /^发出的消息 · 发送到 研发群 · /);
-	assert.match(markers[6]!.label, /^发出的消息 · /);
-	const unknown = collectMarkers([sentRow('item:1', 'M_NOPE')], owner, members, groups);
-	assert.match(unknown[0]!.label, /^发出的消息 · 发送给 未知成员 · /);
-	assert.match(collectMarkers([sentRow('item:1', 'G_NOPE')], owner, members, groups)[0]!.label, /^发出的消息 · 发送到 未知群聊 · /);
+	assert.equal(markers[3]!.summary, 'pr');
+	assert.match(markers[4]!.label, /^发送给 安澜 · /);
+	assert.equal(markers[4]!.summary, 'hi');
+	assert.match(markers[5]!.label, /^发送到 群聊「研发群」 · /);
+	assert.match(markers[6]!.label, /^发送消息 · /);
+	// 找不到名字时照时间线的写法用 ID。
+	assert.match(collectMarkers([sentRow('item:1', 'M_NOPE')], owner, members, groups)[0]!.label, /^发送给 M_NOPE · /);
+	assert.match(collectMarkers([sentRow('item:1', 'G_NOPE')], owner, members, groups)[0]!.label, /^发送到 群聊「G_NOPE」 · /);
+});
+
+test('定位刻度：收到的群聊消息带点名、附件摘要；发出的失败消息带状态', () => {
+	const groupMessage = entryRow('item:1', {
+		kind: 'message', itemId: 1, createdAt: 1000,
+		message: {
+			conversation: { kind: 'group', groupId: 'G_ONE' }, senderMemberId: 'M_PEER', text: '', mentionAll: true, mentionedMemberIds: [],
+			attachments: [{ kind: 'image', name: 'a.png' }, { kind: 'file', name: 'b.txt' }],
+		},
+	});
+	const failed = sentRow('item:2', 'M_PEER', 2000, { text: '', attachments: ['/tmp/a.PNG', '/tmp/b.txt'], result: { result: { name: 'send_message', callId: 'c1', output: '', isError: false, stopped: 'before' } } });
+	const markers = collectMarkers([groupMessage, failed], owner, members, groups);
+	assert.match(markers[0]!.label, /^群聊「研发群」 · 安澜 · 点名了 沈安 · /);
+	assert.equal(markers[0]!.summary, '1 张图片 · 1 个文件');
+	assert.match(markers[1]!.label, /^发送给 安澜 未发送 · /);
+	assert.equal(markers[1]!.summary, '1 张图片 · 1 个文件');
 });
 
 test('定位刻度：等距排布，高度随刻度数走并封顶 520', () => {

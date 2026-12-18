@@ -1,8 +1,10 @@
-import type { IMember } from '../api/types.ts';
+import type { IAttachment, IMember } from '../api/types.ts';
+import { attachmentKindOfPath } from '../lib/attachments.ts';
 import { shortTime } from '../lib/format.ts';
+import { externalHeading, markerSummary, messageHeading, reminderHeading, sentHeading, USER_INPUT_LABEL } from './labels.ts';
 import { parseArguments, type Row } from './rows.ts';
 
-/** 刻度颜色：收到的消息、发出的消息、你对成员说、定时和外部事件。 */
+/** 刻度颜色：收到的消息、发出的消息、用户输入、定时和外部事件。 */
 export type MarkerTone = 'in' | 'out' | 'accent' | 'muted';
 
 /** 时间线右侧定位刻度条上的一个刻度：只给有颜色边的顶层行。 */
@@ -10,8 +12,10 @@ export interface ITimelineMarker {
 	/** 对应的行 key（行元素上的 data-scroll-id）。 */
 	readonly key: string;
 	readonly tone: MarkerTone;
-	/** 悬停提示，一行。 */
+	/** 第一行：和时间线标题同一套文案，后面带时间。 */
 	readonly label: string;
+	/** 第二行：正文第一行的短摘要；没有内容时为空串。 */
+	readonly summary: string;
 }
 
 /** 刻度间距、上下留白、默认/悬停宽度、刻度条最大高度。 */
@@ -21,38 +25,61 @@ export const MARKER_WIDTH = 14;
 export const MARKER_HOVER_WIDTH = 24;
 export const MARKER_MAX_HEIGHT = 520;
 
-/** 从排好的行里挑出有颜色边的顶层行：发送的消息、收到的消息、你对成员说、定时、外部事件。 */
+/** 从排好的行里挑出有颜色边的顶层行：发送的消息、收到的消息、用户输入、定时、外部事件。 */
 export function collectMarkers(rows: readonly Row[], owner: IMember, memberById: ReadonlyMap<string, IMember>, groupById: ReadonlyMap<string, string>): ITimelineMarker[] {
 	const markers: ITimelineMarker[] = [];
 	for (const row of rows) {
 		if (row.kind === 'sent') {
 			const args = parseArguments(row.call.output['arguments']);
-			const raw = typeof args === 'object' && args !== null && 'target' in args ? (args as { target?: unknown }).target : undefined;
-			const target = typeof raw === 'string' ? raw : '';
-			const group = target.startsWith('G_');
-			const name = group ? groupById.get(target) : memberById.get(target)?.name;
-			const where = !target ? '' : group ? ` · 发送到 ${name ?? '未知群聊'}` : ` · 发送给 ${name ?? '未知成员'}`;
-			markers.push({ key: row.key, tone: 'out', label: `发出的消息${where} · ${shortTime(row.call.createdAt)}` });
+			const record = typeof args === 'object' && args !== null ? args as Record<string, unknown> : {};
+			const target = typeof record['target'] === 'string' ? record['target'] : '';
+			const text = typeof record['text'] === 'string' ? record['text'] : '';
+			const attachments = Array.isArray(record['attachments']) ? record['attachments'].map(String) : [];
+			const attachmentKinds: IAttachment['kind'][] = attachments.map(attachmentKindOfPath);
+			const status = sentStatus(row.result?.result);
+			const heading = `${sentHeading(target, { memberName: memberById.get(target)?.name, groupName: groupById.get(target) })}${status ? ` ${status}` : ''} · ${shortTime(row.call.createdAt)}`;
+			markers.push({ key: row.key, tone: 'out', label: heading, summary: markerSummary(text, attachmentKinds) });
 			continue;
 		}
 		if (row.kind !== 'entry') continue;
 		const { entry } = row;
 		switch (entry.kind) {
-			case 'message':
-				markers.push({ key: row.key, tone: 'in', label: `收到的消息 · ${memberById.get(entry.message.senderMemberId)?.name ?? '未知成员'} · ${shortTime(entry.createdAt)}` });
+			case 'message': {
+				const { message } = entry;
+				const groupName = message.conversation.kind === 'group' ? groupById.get(message.conversation.groupId) : undefined;
+				const senderName = memberById.get(message.senderMemberId)?.name ?? '未知成员';
+				markers.push({
+					key: row.key, tone: 'in',
+					label: `${messageHeading(message, owner.memberId, owner.name, senderName, groupName)} · ${shortTime(entry.createdAt)}`,
+					summary: markerSummary(message.text, message.attachments.map(attachment => attachment.kind)),
+				});
 				break;
+			}
 			case 'user_input':
-				markers.push({ key: row.key, tone: 'accent', label: `你对 ${owner.name} 说 · ${shortTime(entry.createdAt)}` });
+				markers.push({
+					key: row.key, tone: 'accent',
+					label: `${USER_INPUT_LABEL} · ${shortTime(entry.createdAt)}`,
+					summary: markerSummary(entry.input.text, entry.input.attachments.map(attachment => attachment.kind)),
+				});
 				break;
 			case 'reminder':
-				markers.push({ key: row.key, tone: 'muted', label: `定时 · ${shortTime(entry.createdAt)}` });
+				markers.push({ key: row.key, tone: 'muted', label: `${reminderHeading(entry.reminder)} · ${shortTime(entry.createdAt)}`, summary: markerSummary(entry.reminder.note) });
 				break;
 			case 'external_event':
-				markers.push({ key: row.key, tone: 'muted', label: `外部事件 · ${entry.external.source} · ${shortTime(entry.createdAt)}` });
+				markers.push({ key: row.key, tone: 'muted', label: `${externalHeading(entry.external.source)} · ${shortTime(entry.createdAt)}`, summary: markerSummary(entry.external.text) });
 				break;
 		}
 	}
 	return markers;
+}
+
+/** 发出的消息没发成时标题后面带的状态，和时间线 SentMessage 的写法一致。 */
+function sentStatus(recorded: { readonly stopped?: string; readonly isError?: boolean } | undefined): string {
+	if (!recorded) return '';
+	if (recorded.stopped === 'before') return '未发送';
+	if (recorded.stopped === 'during') return '已中止';
+	if (recorded.isError) return '出错';
+	return '';
 }
 
 /** 刻度列（所有刻度）的总高度：上下留白 + 每个刻度一个 12px 的槽。 */

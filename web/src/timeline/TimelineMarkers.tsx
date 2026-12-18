@@ -40,7 +40,7 @@ const DEFAULT_OPACITY = 0.45;
 const HOVER_OPACITY = 1;
 
 /**
- * 时间线右侧的定位刻度条：只有有颜色边的顶层行（收到的消息、发出的消息、你对成员说、定时、外部事件）有刻度。
+ * 时间线右侧的定位刻度条：只有有颜色边的顶层行（收到的消息、发出的消息、用户输入、定时、外部事件）有刻度。
  * 刻度等距排布（间距 12px），默认宽 14px、淡色，鼠标碰到的那一个变宽变亮；刻度少时轨道只有一小段，
  * 超过 520px 时轨道锁在 520px、里面滚动（不自动跟随，用户自己滚）；上下还有刻度时对应边缘渐隐，
  * 靠边三档刻度变窄成梯子；悬停时有 tooltip，点刻度平滑滚过去。
@@ -419,11 +419,9 @@ export const TimelineMarkers = memo(function TimelineMarkers({ markers, scroller
 					</div>
 				</div>
 				{hovered && markers[hovered.index] && (
-					<div
-						className="pointer-events-none absolute right-full z-20 mr-2 max-w-64 -translate-y-1/2 truncate whitespace-nowrap rounded-md border border-line bg-raised px-2 py-1 text-xs text-fg shadow-md"
-						style={{ top: hovered.y }}
-					>
-						{markers[hovered.index]!.label}
+					<div className="pointer-events-none absolute right-full z-20 mr-2 max-w-72 -translate-y-1/2 rounded-md border border-line bg-raised px-2 py-1 text-xs shadow-md" style={{ top: hovered.y }}>
+						<div className="truncate text-fg">{markers[hovered.index]!.label}</div>
+						{markers[hovered.index]!.summary && <div className="mt-0.5 truncate text-fg-3">{markers[hovered.index]!.summary}</div>}
 					</div>
 				)}
 			</div>
