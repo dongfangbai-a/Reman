@@ -15,6 +15,7 @@ const list = [
 
 test('对话排序：按最新消息保留服务端给的原顺序，不按名字重排', () => {
 	assert.deepEqual(sortConversations(list, 'recent').map(item => item.name), ['张三', '安澜', '李四']);
+	assert.notEqual(sortConversations(list, 'recent'), list);
 });
 
 test('对话排序：按名字按中文读音排，不改原数组', () => {

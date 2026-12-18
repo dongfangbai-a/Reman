@@ -274,7 +274,7 @@ export function MemberList() {
 					</DropdownMenu.Trigger>
 					<MenuContent align="end">
 						{SORTS.map(([value, label]) => (
-							<MenuItem key={value} onSelect={() => set({ memberSort: value })}>
+							<MenuItem key={value} role="menuitemradio" aria-checked={sort === value} onSelect={() => set({ memberSort: value })}>
 								<span className="flex-1">{label}</span>
 								{sort === value && <Check size={14} className="text-accent" />}
 							</MenuItem>

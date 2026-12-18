@@ -56,7 +56,7 @@ export function ConversationList() {
 
 	return (
 		<>
-			<div className="flex shrink-0 items-center gap-1 px-3 pt-2">
+			<div className="flex shrink-0 items-center gap-1 pl-4 pr-3 pt-2">
 				<div className="min-w-0 flex-1">
 					<SearchBox ref={input} value={search} onChange={setSearch} placeholder="搜索对话和消息" />
 				</div>
@@ -66,7 +66,7 @@ export function ConversationList() {
 					</DropdownMenu.Trigger>
 					<MenuContent align="end">
 						{SORTS.map(([value, label]) => (
-							<MenuItem key={value} onSelect={() => set({ conversationSort: value })}>
+							<MenuItem key={value} role="menuitemradio" aria-checked={sort === value} onSelect={() => set({ conversationSort: value })}>
 								<span className="flex-1">{label}</span>
 								{sort === value && <Check size={14} className="text-accent" />}
 							</MenuItem>
