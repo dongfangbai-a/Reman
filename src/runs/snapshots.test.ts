@@ -289,6 +289,73 @@ test('时间感知：关了之后收到的内容不带时间，下次请求前�
 	await runtime.close();
 });
 
+test('自主协作：开着时运行规则里有授权段；关掉后下次请求前追加说明、规则跟着快照走（换模型或压缩后）；再打开同理', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'a' }, { model: 'b' }]), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { autonomy: true });
+	// 给它 manage-members 技能和 manage_group 工具：授权提示词里不再补「没有技能/没有工具」的说明。
+	const tools = [...runtime.tools.list(host.memberId).filter(entry => entry.configurable && entry.enabled).map(entry => entry.name), 'manage_group'];
+	runtime.memberFolders.update(host.memberId, { definition: { autonomy: true, skills: ['manage-members'], tools } });
+	const send = async (text: string) => {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	};
+	const rules = (request: IModelRequest) => String((request.input[0] as Record<string, any>)['content'][0].text);
+	const on = '用户已授权你自主创建 AI 成员或群聊来协助工作：是否真的需要、需要几个、如何组织、何时沟通，由你根据任务自行决定；多人协作是为了更高质量、更高效率地完成工作，不要做「创建却不使用」这种无价值的事；你创建的 AI 成员和群聊都由你支配，你仍然是最终向用户负责的人；创建 AI 成员用 manage-members 技能，创建和管理群聊用 manage_group 工具；最终交付时无需清理 AI 成员或群聊，除非用户明确要求。';
+	const off = '用户已取消你自主创建 AI 成员或群聊的权限。你已经创建的 AI 成员和群聊仍然正常有效、可以继续管理，只是不能再新增；以后必须等用户明确提出，才能创建。';
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	await send('一');
+	assert.ok(rules(model.requests[0]!).includes(`# 自主协作\n${on}`));
+
+	// 关掉：规则不改，开头不变，缓存不断；下次请求前说明。
+	runtime.memberFolders.update(host.memberId, { definition: { autonomy: false, skills: ['manage-members'], tools } });
+	assert.equal(runtime.members.get(host.memberId)!.autonomy, false);
+	await send('二');
+	assert.equal(lastText(model.requests[1]!), off);
+	assert.deepEqual(model.requests[1]!.input.slice(0, model.requests[0]!.input.length), model.requests[0]!.input);
+
+	// 换模型，快照重新生成，规则里不再说自主协作。
+	runtime.memberFolders.setModel(host.memberId, { provider: 'test', name: 'b' }, null);
+	await send('三');
+	assert.ok(!rules(model.requests[2]!).includes('# 自主协作'));
+
+	// 再打开：下次请求前说明，规则等下次重新生成快照才加回来。
+	runtime.memberFolders.update(host.memberId, { definition: { autonomy: true, model: { provider: 'test', name: 'b' }, skills: ['manage-members'], tools } });
+	await send('四');
+	assert.equal(lastText(model.requests[3]!), on);
+	assert.ok(!rules(model.requests[3]!).includes('# 自主协作'));
+	runtime.memberFolders.setModel(host.memberId, null, null);
+	await send('五');
+	assert.ok(rules(model.requests[4]!).includes(`# 自主协作\n${on}`));
+	assert.deepEqual(notices(runtime, host.memberId), [
+		{ text: off, brief: '关闭自主协作', wakes: false },
+		{ text: on, brief: '开启自主协作', wakes: false },
+	]);
+	await runtime.close();
+});
+
+test('自主协作：没有 manage-members 技能、没有 manage_group 工具时，授权提示词里各补一句', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const host = addAi(runtime, '沈安', { autonomy: true });
+	const send = async (text: string) => {
+		runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, text);
+		await runtime.runs.idle();
+	};
+	const rules = (request: IModelRequest) => String((request.input[0] as Record<string, any>)['content'][0].text);
+	model.script = () => [say('好')];
+	runtime.runs.start();
+	await send('一');
+	const text = rules(model.requests[0]!);
+	assert.ok(text.includes('创建 AI 成员用 manage-members 技能，创建和管理群聊用 manage_group 工具'));
+	assert.ok(text.includes('你现在没有 manage-members 技能，不能创建 AI 成员；需要时请让用户为你开启。'));
+	assert.ok(text.includes('你现在没有 manage_group 工具，不能创建群聊；需要时请让用户为你开启。'));
+	await runtime.close();
+});
+
 test('开头：身份和规则是开发者消息，成员设定到通讯录是一条用户消息，运行环境里没有时间；后面是收到的内容，编号后面带着完整的时间', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });

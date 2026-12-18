@@ -36,6 +36,8 @@ export interface IMemberDefinition {
 	readonly tools?: readonly string[];
 	/** 时间感知：收到的内容带不带收到时的时间；省略时带。 */
 	readonly timeAwareness?: boolean;
+	/** 自主协作：在提示词里授权成员自己创建成员/群聊来协助工作（只是提示词，不做限制）；省略时关着。 */
+	readonly autonomy?: boolean;
 	/** 最多同时保留几个自己建的终端（只算这个成员建的、还没关闭的）；省略时 3，最多 16。 */
 	readonly maxTerminals?: number;
 	/** 缓存过期前整理：成员停止运行满 idleMinutes 分钟、下一次请求的输入到了 tokens 时整理一次。省略时不开。 */
@@ -62,7 +64,7 @@ export function isAbsoluteWorkingDirectory(value: string): boolean {
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
 
-const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction'];
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction', 'autonomy'];
 
 type DefinitionParseResult =
 	| { readonly definition: IMemberDefinition; readonly issues?: undefined }
@@ -137,6 +139,11 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if (typeof timeAwareness === 'boolean') definition.timeAwareness = timeAwareness;
 		else issues.push('timeAwareness 必须是 true 或 false');
 	}
+	if ('autonomy' in value) {
+		const autonomy = value['autonomy'];
+		if (typeof autonomy === 'boolean') definition.autonomy = autonomy;
+		else issues.push('autonomy 必须是 true 或 false');
+	}
 	if ('maxTerminals' in value) {
 		const maxTerminals = value['maxTerminals'];
 		const valid = typeof maxTerminals === 'number' && Number.isInteger(maxTerminals)
@@ -178,6 +185,7 @@ export function serializeDefinition(definition: IMemberDefinition): string {
 	if (definition.skills) output['skills'] = definition.skills;
 	if (definition.tools) output['tools'] = definition.tools;
 	if (definition.timeAwareness !== undefined) output['timeAwareness'] = definition.timeAwareness;
+	if (definition.autonomy !== undefined) output['autonomy'] = definition.autonomy;
 	if (definition.maxTerminals !== undefined) output['maxTerminals'] = definition.maxTerminals;
 	// 和默认一样（关着、阈值和空闲时间都是默认值）时不写：写回文件时保持省略。
 	const idle = definition.idleCompaction;

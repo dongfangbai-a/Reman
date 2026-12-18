@@ -10,7 +10,7 @@
 
 出网怎么做（见 README 和 proxy.mjs）：
   1. `docker network create --internal pb-net`：这个网络没有默认网关，容器出不去；
-  2. `pb-proxy` 容器同时接 pb-net 和默认 bridge，跑白名单代理，只放行 api.deepseek.com；
+  2. `pb-proxy` 容器同时接 pb-net 和默认 bridge，跑白名单代理，只放行 host.docker.internal（宿主机 3425 的模型网关）；
   3. 任务容器只接 pb-net，`HTTP(S)_PROXY` 指向 pb-proxy，所以除了模型 API 什么都连不上。
 """
 from __future__ import annotations
@@ -36,18 +36,24 @@ RUNS = HERE.parent / "evidence" / "programbench"
 NET = "pb-net"
 PROXY = "pb-proxy"
 PROXY_PORT = 3128
+# 白名单：只放行宿主机网关（容器里的 host.docker.internal），其他一律拒。
+PROXY_ALLOW = "host.docker.internal"
 NODE_IMAGE = "node:24"
-# Claude Code 连的是 DeepSeek 的 Anthropic 兼容端点；这个域名也是白名单里唯一放行的。
-ANTHROPIC_BASE_URL = "https://api.deepseek.com/anthropic"
+# 模型口径：本机 3425 网关的 magpie 路由组 auto/deepseek-v4.1-flash
+# （实际 DeepSeek-V4.1-Flash-1214），思考 max，窗口 1M，不设输出上限。
+# 容器在 pb-net 内网里出不去，唯一出口是 pb-proxy：它同时接 bridge，能到宿主机的 host.docker.internal:3425。
+GATEWAY = "http://host.docker.internal:3425"
+MODEL = "auto/deepseek-v4.1-flash"     # Claude Code 发给网关的完整模型名（路由组）
+MODEL_ID = "deepseek-v4.1-flash"       # dsh / reman 的模型名：网关按它路由到同一个模型（/v1/magpie/trace 可查）
+REASONING = "max"
 
-# 统一口径（与 Terminal-Bench 加测那批一致）：压缩触发点都在 35 万 token 附近，输出上限 65,536。
-#   reman 在窗口 0.7 处压缩            → 500,000 × 0.7 = 350,000
-#   dsh   在「窗口 − maxTokens − 64k」处压缩 → 480,000 − 65,536 − 65,536 = 348,928
-#   cc    用 AUTOCOMPACT_PCT_OVERRIDE  → 440,000 × 80% = 352,000
+# 三家窗口都 1M。输出上限不设：cc 不传 CLAUDE_CODE_MAX_OUTPUT_TOKENS；reman 不写 maxOutputTokens；
+# dsh 不写模型条目的 maxTokens → 走它自己的默认（llm-deepseek 的 connection.maxTokens = 256000，每次请求带 max_tokens=256000）。
+# 这时 dsh 的压缩点 = min(1M×0.8, 1M−256000−65536) = 727,040（约 69%）；reman 是窗口 0.7 = 734,003；cc 是 80% = 838,861。
 PARAMS = {
-	"reman": {"window": 500_000, "output": 65_536},
-	"dsh": {"window": 480_000, "output": 65_536},
-	"cc": {"window": 440_000, "output": 65_536, "compact_pct": 80},
+	"reman": {"window": 1_048_576, "output": None},
+	"dsh": {"window": 1_048_576, "output": None},
+	"cc": {"window": 1_048_576, "output": None, "compact_pct": 80},
 }
 
 # 选题见 TASKS.md：官方榜单里 100% 解出、调用最少的三道，语言不重样。
@@ -55,6 +61,9 @@ TASKS = {
 	"rs__jplot.2a54bcc": "programbench/rs_1776_jplot.2a54bcc:task_cleanroom_v6",
 	"go-critic__go-critic.9aea378": "programbench/go-critic_1776_go-critic.9aea378:task_cleanroom_v6",
 	"typst__typst.88356d0": "programbench/typst_1776_typst.88356d0:task_cleanroom_v6",
+	"google__brotli.b3dc9cc": "programbench/google_1776_brotli.b3dc9cc:task_cleanroom_v6",
+	"gromacs__gromacs.665ea4c": "programbench/gromacs_1776_gromacs.665ea4c:task_cleanroom_v6",
+	"tstack__lnav.ee34494": "programbench/tstack_1776_lnav.ee34494:task_cleanroom_v6",
 }
 
 # 题面取自官方适配器的 programbench.yaml（mini-swe-agent），只保留会影响结果的部分：
@@ -107,12 +116,18 @@ def ensure_proxy(dry: bool) -> None:
 		done = subprocess.run(["docker", "ps", "--filter", f"name=^{PROXY}$", "--format", "{{.Names}}"],
 			text=True, capture_output=True)
 		running = done.stdout.strip()
+		if running == PROXY:
+			env = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", PROXY],
+				text=True, capture_output=True).stdout
+			if f'"ALLOW={PROXY_ALLOW}"' not in env:
+				print(f"代理的白名单还是旧的（不是 {PROXY_ALLOW}），重建", flush=True)
+				running = ""
 	if running != PROXY:
 		sh(["docker", "rm", "-f", PROXY], dry=dry, check=False)
 		sh([
 			"docker", "run", "-d", "--name", PROXY, "--network", "bridge", "--restart", "unless-stopped",
 			"-v", f"{HERE / 'proxy.mjs'}:/proxy.mjs:ro",
-			"-e", f"PORT={PROXY_PORT}", "-e", "ALLOW=api.deepseek.com",
+			"-e", f"PORT={PROXY_PORT}", "-e", f"ALLOW={PROXY_ALLOW}",
 			NODE_IMAGE, "node", "/proxy.mjs",
 		], dry=dry, check=False)
 	else:
@@ -126,27 +141,29 @@ def agent_env(agent: str, key: str) -> list[str]:
 	# 密钥只放进本进程的环境：docker 用 -e NAME（不带值）从环境里取。
 	# 写成 -e NAME=值 的话，命令行会连同日志、进程列表一起把明文带出去。
 	if agent == "cc":
-		# Claude Code 走 DeepSeek 的 Anthropic 兼容端点；容器里只有代理能出网，白名单里就是这家。
+		# Claude Code 走 Anthropic 兼容协议，端点指向宿主机 3425 网关（经 pb-proxy 白名单）。
 		os.environ["ANTHROPIC_API_KEY"] = key
-		return [
+		env = [
 			"-e", f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={params['window']}",
-			"-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={params['output']}",
 			"-e", f"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={params['compact_pct']}",
-			"-e", f"ANTHROPIC_BASE_URL={ANTHROPIC_BASE_URL}",
+			"-e", f"ANTHROPIC_BASE_URL={GATEWAY}",
 			"-e", "ANTHROPIC_API_KEY",
-			"-e", "ANTHROPIC_MODEL=deepseek-flash",
+			"-e", f"ANTHROPIC_MODEL={MODEL}",
+			"-e", f"CLAUDE_CODE_EFFORT_LEVEL={REASONING}",
 		]
+		if params.get("output"):
+			env += ["-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={params['output']}"]
+		return env
 	if agent == "dsh":
 		os.environ["DEEPSEEK_API_KEY"] = key
 		return [
 			"-e", f"DSH_EVAL_CONTEXT_WINDOW={params['window']}",
 			"-e", f"DSH_EVAL_MAX_TOKENS={params['output']}",
 			"-e", "DEEPSEEK_API_KEY",
+			"-e", f"DEEPSEEK_BASE_URL={GATEWAY}",
 		]
 	if agent == "reman":
 		return [
-			"-e", f"REMAN_EVAL_CONTEXT_WINDOW={params['window']}",
-			"-e", f"REMAN_EVAL_MAX_OUTPUT_TOKENS={params['output']}",
 			# 运行时用的是 Node 的 fetch，它默认不看 HTTP(S)_PROXY；打开这个才会走容器里的白名单代理。
 			"-e", "NODE_USE_ENV_PROXY=1",
 		]
@@ -238,7 +255,7 @@ def bootstrap_cc(name: str, prompt_file: Path, run_dir: Path, dry: bool, *, time
 	# -p 一次性跑完；权限全放开（容器是一次性的，题目本身要求它自由改文件）。
 	# 必须显式给 --model：不给的话 cc 会按自己的默认模型去连 api.anthropic.com（白名单里没有，直接被拦）。
 	run = (
-		"cd /workspace && claude -p \"$(cat /tmp/prompt.txt)\" --model deepseek-flash "
+		"cd /workspace && claude -p \"$(cat /tmp/prompt.txt)\" --model " + shlex.quote(MODEL) + " "
 		"--dangerously-skip-permissions --output-format stream-json --verbose"
 	)
 	# 限时 2 小时：容器里套一层 timeout，到点发 TERM，agent 退出后照常收尾。
@@ -281,7 +298,7 @@ def parse_cc_usage(log: str) -> dict:
 	return usage
 
 
-def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, context: int, max_tokens: int, reasoning: str, timeout: int) -> dict:
+def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, context: int, max_tokens: int | None, reasoning: str, timeout: int) -> dict:
 	"""DeepSeek Harness：传离线包（node + dsh），headless 模式吃 stdin，NDJSON 里带 usage。"""
 	bundle = BUILD / "dsh-bundle.tar.gz"
 	if not bundle.exists():
@@ -289,19 +306,29 @@ def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, con
 	sh(["docker", "cp", str(bundle), f"{name}:/tmp/dsh-bundle.tar.gz"], dry=dry)
 	sh(["docker", "cp", str(prompt_file), f"{name}:/tmp/prompt.txt"], dry=dry)
 	# 注意：dsh 的 --patch 要求顶层是 YAML 数组（每条是一个 loader 覆盖项），少了 "- " 会直接报错。
-	patch = (
-		"- id: llm-deepseek\n"
-		"  config:\n"
-		f"    reasoningEffort: {reasoning}\n"
-		"    models:\n"
-		"      - id: deepseek-flash\n"
-		"        name: DeepSeek-V4.1-Flash\n"
-		f"        contextWindow: {context}\n"
-		f"        maxTokens: {max_tokens}\n"
-		"        inputModalities: [text, image]\n"
-		"        systemPromptUpdate: in-history\n"
-		"        toolUpdate: addition-only\n"
-	)
+	# max_tokens 不给（None）就不写 maxTokens，走 dsh 默认的 connection.maxTokens = 256000。
+	patch_lines = [
+		"- id: llm-deepseek\n",
+		"  config:\n",
+		f"    reasoningEffort: {reasoning}\n",
+		"    models:\n",
+		"      - id: " + MODEL_ID + "\n",
+		"        name: DeepSeek-V4.1-Flash\n",
+		f"        contextWindow: {context}\n",
+	]
+	if max_tokens is not None:
+		patch_lines.append(f"        maxTokens: {max_tokens}\n")
+	patch_lines += [
+		"        inputModalities: [text, image]\n",
+		"        systemPromptUpdate: in-history\n",
+		"        toolUpdate: addition-only\n",
+		# 默认模型也要改：dsh-base 里默认是 deepseek-official / deepseek-flash（网关不认识这个 id）。
+		"- id: agent-default-model\n",
+		"  config:\n",
+		"    provider: deepseek-official\n",
+		"    model: " + MODEL_ID + "\n",
+	]
+	patch = "".join(patch_lines)
 	# dsh 以 root 跑，而 /workspace 属于镜像里的 agent：不放开 safe.directory 的话 git 会说 dubious ownership。
 	install = (
 		"set -e && git config --global --add safe.directory '*' && "
@@ -321,7 +348,7 @@ def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, con
 		)
 		dumped = check.stdout or ""
 		print("dsh 配置检查：\n" + dumped.strip(), flush=True)
-		if str(context) not in dumped or str(max_tokens) not in dumped:
+		if str(context) not in dumped or (max_tokens is not None and str(max_tokens) not in dumped):
 			raise RuntimeError(f"dsh 的 patch 没生效（窗口 {context} / 输出 {max_tokens} 没出现在配置里）：{dumped[:500]}")
 	run = (
 		"cd /workspace && DSH_HOME=/root/.dsh /opt/dsh/node/bin/node "
@@ -365,12 +392,12 @@ REMAN_DATA = "/opt/reman/data"
 REMAN_PROBE = "/opt/reman/probe.mjs"
 REMAN_LOG = "/opt/reman/runtime.log"
 REMAN_PORT = "6100"
-# 成员能用的工具：容器里没有浏览器、也没有第二个成员，这两样不装（其余一律打开）。
+# 成员能用的工具：容器里没有浏览器，不装；manage_group 装上（和 Claude Code / dsh 的子智能体对齐）：
+# 成员被授权自主协作、有 manage-members 技能，可以自己建子成员、用群聊。
 REMAN_TOOLS = [
-	"shell", "files", "terminal", "view_image", "read_pdf",
-	"search_history", "manage_reminders", "run_tool_script",
+	"shell", "files", "terminal", "view_image", "custom:pdf",
+	"search_history", "manage_reminders", "manage_group", "run_tool_script",
 ]
-REMAN_WAIT_QUIET_MS = 2000
 REMAN_WAIT_TIMEOUT_MS = 60_000
 REMAN_READY_TIMEOUT_SEC = 90.0
 
@@ -393,18 +420,18 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 	if not bundle.exists():
 		raise RuntimeError(f"缺少 reman 离线包：{bundle}（先跑 node eval/terminal-bench/bundle.mjs）")
 	models = {
-		"defaultModel": {"provider": "deepseek", "model": "deepseek-flash"},
+		"defaultModel": {"provider": "auto", "model": MODEL_ID},
 		"providers": [{
-			"id": "deepseek",
-			"name": "DeepSeek",
-			"baseUrl": "https://api.deepseek.com",
+			"id": "auto",
+			"name": "auto",
+			"baseUrl": GATEWAY,
 			"apiKey": api_key(),
 			"models": [{
-				"model": "deepseek-flash",
-				"displayName": "deepseek-flash",
-				# 这两个值决定压缩时机：运行时的触发点是窗口的 0.7，输出上限要让一份回复撑不满窗口。
+				"model": MODEL_ID,
+				"displayName": "DeepSeek-V4.1-Flash-1214",
+				# 这个值决定压缩时机：运行时的触发点是窗口的 0.7；max_tokens 为空时不写 maxOutputTokens（不设上限）。
 				"contextWindow": context,
-				"maxOutputTokens": max_tokens,
+				**({"maxOutputTokens": max_tokens} if max_tokens else {}),
 				"vision": True,
 			}],
 		}],
@@ -426,13 +453,14 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 	sh(["docker", "cp", str(prompt_file), f"{name}:/opt/reman/instruction.txt"], dry=dry)
 	sh(["docker", "cp", str(local_models), f"{name}:{REMAN_DATA}/models.json"], dry=dry)
 	if dry:
-		print(f"$ docker exec {name} 'cd {REMAN_APP} && nohup {REMAN_NODE} src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 &'")
-		print("$ # 等 /v1/state → probe init → probe send → probe wait 循环（settled）→ probe usage → stop")
+		print(f"$ docker exec {name} 'cd {REMAN_APP} && REMAN_AUTO_APPROVE=1 nohup {REMAN_NODE} src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 &'")
+		print("$ # 等 /v1/state → probe init → probe send → probe wait 循环（quiescent / stopReason）→ probe usage → stop")
 		return {}
 
 	exec_in(name, f"set -e && touch {REMAN_LOG} && chmod a+rw {REMAN_LOG} && ls /opt/reman", dry=False)
+	# 无人值守：启动时带 REMAN_AUTO_APPROVE=1（工具策略已在 probe init 里全设 allow，受保护的调用也直接执行）。
 	exec_in(name, (
-		f"cd {REMAN_APP} && nohup {REMAN_NODE} --disable-warning=ExperimentalWarning "
+		f"cd {REMAN_APP} && REMAN_AUTO_APPROVE=1 nohup {REMAN_NODE} --disable-warning=ExperimentalWarning "
 		f"src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 & echo started"
 	), dry=False)
 
@@ -449,7 +477,7 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 		tail = exec_in(name, f"tail -40 {REMAN_LOG} 2>/dev/null || true", dry=False)
 		raise RuntimeError(f"运行时没能起来：{((tail.stdout or '') if tail else '').strip()[-800:]}")
 
-	init = reman_probe(name, "init", "deepseek", "deepseek-flash", json.dumps(REMAN_TOOLS), "/workspace", reasoning)
+	init = reman_probe(name, "init", "auto", MODEL_ID, json.dumps(REMAN_TOOLS), "/workspace", reasoning)
 	if not init.get("ok"):
 		raise RuntimeError(f"建成员失败：{init.get('error')}")
 	ai_id = init["aiId"]
@@ -462,9 +490,30 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 	started = time.monotonic()
 	outcome = "done"
 	while True:
-		work = reman_probe(name, "wait", ai_id, REMAN_WAIT_QUIET_MS, REMAN_WAIT_TIMEOUT_MS,
+		# 无人值守：万一还有待审批的（环境变量没生效等），每轮放行一次。
+		try:
+			approved = reman_probe(name, "approve", "run", timeout=60).get("approved") or []
+			if approved:
+				print(f"自动放行了 {len(approved)} 个待审批的调用", flush=True)
+		except Exception as error:  # noqa: BLE001 - 审批接口出错不中断这一场
+			print(f"（自动放行审批出错，继续等）：{str(error)[:200]}", flush=True)
+		# 停轮 = quiescent（没有运行、没有整理、没有后台任务、没有待处理内容），不用再等静默窗口；
+		# 没在运行且有 stopReason（failed / interrupted / paused）时 wait 立即返回，按停止原因收尾。
+		work = reman_probe(name, "wait", ai_id, 0, REMAN_WAIT_TIMEOUT_MS,
 			timeout=REMAN_WAIT_TIMEOUT_MS / 1000 + 30)
-		if work.get("settled"):
+		stop_reason = work.get("stopReason")
+		if stop_reason:
+			outcome = stop_reason
+			print(f"成员停下来了（stopReason={stop_reason}），不再等", flush=True)
+			break
+		if work.get("quiescent"):
+			# 主成员停下了，但它建出来的子成员（其他 AI 成员）可能还在跑：等它们也停下来。
+			others = reman_probe(name, "busy", ai_id, timeout=60)
+			busy = (others.get("busy") or []) if others.get("ok") else []
+			if busy:
+				print(f"主成员停下了，还有 {len(busy)} 个其他成员在忙，等它们", flush=True)
+				reman_probe(name, "wait", busy[0], 0, REMAN_WAIT_TIMEOUT_MS, timeout=REMAN_WAIT_TIMEOUT_MS / 1000 + 30)
+				continue
 			outcome = "done"
 			break
 		if time.monotonic() - started > timeout:
@@ -578,7 +627,7 @@ def finish_run(raw_dir: str) -> int:
 		"task": task, "agent": agent, "image": TASKS[task], "container": container,
 		"started": datetime.fromtimestamp(started).isoformat(timespec="seconds"),
 		"elapsed_seconds": elapsed, "timeout": PARAMS.get("_timeout", 7200),
-		"context": PARAMS[agent]["window"], "max_output": PARAMS[agent]["output"], "reasoning": "high",
+		"context": PARAMS[agent]["window"], "max_output": PARAMS[agent]["output"], "reasoning": REASONING,
 		"usage": usage, "submission": str(archive) if archive else None,
 		"dry_run": False, "finished_late": True,
 	}
@@ -594,7 +643,7 @@ def main() -> int:
 	parser.add_argument("--agent", choices=["cc", "dsh", "reman"])
 	parser.add_argument("--timeout", type=int, default=7200, help="agent 最长运行秒数（默认 2 小时）")
 	parser.add_argument("--context", type=int, default=None, help="覆盖窗口（默认按 agent 各自的窗口）")
-	parser.add_argument("--reasoning", default="high", help="dsh 的思考强度")
+	parser.add_argument("--reasoning", default=REASONING, help="dsh / reman 的思考强度（默认 max）")
 	parser.add_argument("--rm-container", action="store_true", help="跑完直接删容器（默认只停不删）")
 	parser.add_argument("--prune", action="store_true", help="清理已停止的 pb-* 容器，然后退出")
 	parser.add_argument("--dry-run", action="store_true", help="只打印 docker 命令，不动容器")

@@ -138,7 +138,8 @@ test('时间线接口往前翻页，消息条目带内容；成员状态一次�
 	assert.deepEqual(Object.keys(older.items[0].time).sort(), ['at', 'full', 'text', 'timeZone']);
 	assert.equal(older.items[0].time.full, true);
 	assert.deepEqual(latest.items.map((item: object) => 'time' in item), [false, false]);
-	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, status: 'idle', error: null, activity: null }]);
+	// 运行时还没开始调度（未 runs.start）：三条消息还没人处理 → state 是 pending（有会唤醒它的内容），但没在运行。
+	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, state: 'pending', status: 'idle', error: null, activity: null }]);
 });
 
 test('暂停的成员手动压缩时，成员状态按运行中报并带着整理上下文的活动，结束后回到已暂停', async t => {
@@ -190,7 +191,8 @@ test('暂停的成员手动压缩时，成员状态按运行中报并带着整�
 });
 
 test('「还有没有活」的接口：空闲的成员是 settled，成员不存在 404，参数不合法 400', async t => {
-	const runtime = testRuntime(t);
+	// 这个用例等 sinceVersion 超时：要真实时钟，testRuntime 默认的固定时间永远到不了 deadline。
+	const runtime = testRuntime(t, { now: Date.now });
 	const server = new RuntimeServer(runtime, 'secret');
 	const base = `http://127.0.0.1:${await server.listen()}`;
 	t.after(async () => {
@@ -206,11 +208,21 @@ test('「还有没有活」的接口：空闲的成员是 settled，成员不存
 	const idle = await request(`/v1/members/${ai.memberId}/work`);
 	assert.equal(idle.status, 200);
 	assert.deepEqual([idle.body.work.settled, idle.body.work.busy, idle.body.work.status], [true, false, 'idle']);
+	assert.deepEqual([idle.body.work.state, idle.body.work.quiescent], ['quiescent', true]);
 	// 长轮询：已经停下来的，立刻返回。
 	const waited = await request(`/v1/members/${ai.memberId}/work/wait?quietMs=100&timeoutMs=5000`);
 	assert.equal(waited.body.work.settled, true);
+	// sinceVersion：version 没变就等到超时，快照还是空闲但 version 没变。
+	const timedOut = await request(`/v1/members/${ai.memberId}/work/wait?sinceVersion=${idle.body.work.version}&timeoutMs=1000`);
+	assert.deepEqual([timedOut.body.work.quiescent, timedOut.body.work.version], [true, idle.body.work.version]);
 	assert.equal((await request('/v1/members/M_NOPE0/work')).status, 404);
 	assert.equal((await request(`/v1/members/${ai.memberId}/work?quietMs=abc`)).status, 400);
+	// sinceVersion：不是整数报 400；负数按 0（version 0 的成员没有比它大，等到超时，不算错）。
+	assert.equal((await request(`/v1/members/${ai.memberId}/work/wait?sinceVersion=abc`)).status, 400);
+	assert.equal((await request(`/v1/members/${ai.memberId}/work/wait?sinceVersion=1.5`)).status, 400);
+	const negative = await request(`/v1/members/${ai.memberId}/work/wait?sinceVersion=-5&timeoutMs=1000`);
+	assert.equal(negative.status, 200);
+	assert.deepEqual([negative.body.work.quiescent, negative.body.work.version], [true, idle.body.work.version]);
 });
 
 test('缓存过期前整理的接口：查状态、改设置写回 member.json；写错时 400；真人不能设', async t => {

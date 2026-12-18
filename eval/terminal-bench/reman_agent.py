@@ -35,10 +35,11 @@ INSTRUCTION = "/opt/reman/instruction.txt"
 LOG = "/opt/reman/runtime.log"
 PORT = "6100"
 
-# 成员能用的工具：容器里没有浏览器、也没有第二个成员，这两样不装；其余一律打开（terminal 默认关，要写上）。
+# 成员能用的工具：容器里没有浏览器，不装；其余一律打开（terminal 默认关，要写上）。manage_group 也装上：
+# 和 Claude Code / dsh 的子智能体对齐，成员开了 manage-members 技能、被授权自主协作，可以自己建子成员和群聊。
 TOOLS = [
-    "shell", "files", "terminal", "view_image", "read_pdf",
-    "search_history", "manage_reminders", "run_tool_script",
+    "shell", "files", "terminal", "view_image", "custom:pdf",
+    "search_history", "manage_reminders", "manage_group", "run_tool_script",
 ]
 
 
@@ -51,8 +52,6 @@ def tools_list() -> list[str]:
 
 # 一次长轮询最多等多久：到了还没停下来就再来一次。
 WAIT_TIMEOUT_SEC = 60.0
-# 连续静默多久才算停下来：要盖住「一轮结束→补内容→再起一轮」「后台任务结束→唤醒」这类空档。
-WAIT_QUIET_MS = 2000
 # 长轮询答不上来（运行时不回话）连续这么多次，才去探运行时是不是挂了。
 MAX_WAIT_FAILURES = 6
 WAIT_RETRY_SEC = 5.0
@@ -321,7 +320,7 @@ class RemanRuntimeAgent(BaseAgent):
         self._log(f"出网检查：{(check.stdout or check.stderr or '').strip()[:300]}")
 
         tools_json = json.dumps([*tools_list(), *(f"mcp:{server.name}" for server in self.mcp_servers)])
-        workdir = self._working_directory(environment)
+        workdir = await self._working_directory(environment)
         init = await self._probe(
             environment, "init", self._provider, self._model, tools_json, workdir, self._reasoning, timeout_sec=120,
         )
@@ -372,9 +371,15 @@ class RemanRuntimeAgent(BaseAgent):
         if outcome == "timeout":
             self._log(f"超时：成员 {self._timeout_sec:.0f} 秒内没有停下，按没做出来算")
 
-    def _working_directory(self, environment: BaseEnvironment) -> str:
-        # 任务的工作目录一般是 /app；没有就用根目录。
-        return "/app" if getattr(environment, "task_env_config", None) is None or True else "/"
+    async def _working_directory(self, environment: BaseEnvironment) -> str:
+        # 任务的工作目录：优先 /app、/workspace、/repo；都没有就用镜像的 WORKDIR（Science 题是 /root）。
+        result = await environment.exec(
+            command='for d in /app /workspace /repo; do [ -d "$d" ] && { echo "$d"; exit 0; }; done; pwd',
+            timeout_sec=30,
+            user=environment.default_user or "root",
+        )
+        lines = (result.stdout or "").strip().splitlines()
+        return lines[-1].strip() if lines else "/"
 
     async def _approve_pending(self, environment: BaseEnvironment) -> int:
         """无人值守：把待审批的调用自动放行，返回放行了几条。
@@ -394,8 +399,9 @@ class RemanRuntimeAgent(BaseAgent):
     async def _wait_done(self, environment: BaseEnvironment, ai_id: str, started: float) -> tuple[str, int]:
         """等成员真的停下来。
 
-        运行时自己知道成员还有没有活（运行中、等待审批、有消息待处理、有后台任务），
-        它给的长轮询接口会等到「没有工作、且静默了 quietMs」才返回，这里只管循环和超时。
+        运行时自己知道成员还有没有活（运行中、等待审批、有消息待处理、有后台任务）：
+        `quiescent`（彻底空闲）就是停下来，不用再等静默窗口；没在运行且有 `stopReason`
+        （failed / interrupted / paused）时 wait 立即返回，直接按停止原因结束。
         返回结束原因和轮询次数。
         """
         polls = 0
@@ -415,7 +421,7 @@ class RemanRuntimeAgent(BaseAgent):
             wait_sec = min(WAIT_TIMEOUT_SEC, remaining)
             try:
                 work = await self._probe(
-                    environment, "wait", ai_id, str(WAIT_QUIET_MS), str(int(wait_sec * 1000)),
+                    environment, "wait", ai_id, "0", str(int(wait_sec * 1000)),
                     timeout_sec=int(wait_sec) + 30,
                 )
             except Exception as error:  # noqa: BLE001 - 容器里偶尔抓不到输出，按「没答上来」处理
@@ -455,11 +461,25 @@ class RemanRuntimeAgent(BaseAgent):
                 await asyncio.sleep(WAIT_RETRY_SEC)
                 continue
             failures = 0
-            status = work.get("status")
-            if status in ("failed", "interrupted", "paused"):
-                return status, polls
-            if work.get("settled"):
-                self._log(f"停下了：静默 {work.get('quietMs')} 毫秒")
+            stop_reason = work.get("stopReason")
+            if stop_reason:
+                return stop_reason, polls
+            if work.get("quiescent"):
+                # 主成员停下来了，但它自己建出来的子成员（其他 AI 成员）可能还在跑：等它们也停下来。
+                others = await self._probe(environment, "busy", ai_id, timeout_sec=60)
+                if not others.get("ok"):
+                    self._log(f"查子成员状态失败（先按主成员停下算）：{others.get('error')}")
+                busy = others.get("busy") or [] if others.get("ok") else []
+                if busy:
+                    self._log(f"主成员停下了，但还有 {len(busy)} 个其他成员在忙，等它们：{', '.join(busy[:5])}")
+                    sub = await self._probe(
+                        environment, "wait", busy[0], "0", str(int(wait_sec * 1000)),
+                        timeout_sec=int(wait_sec) + 30,
+                    )
+                    if not sub.get("ok"):
+                        await asyncio.sleep(WAIT_RETRY_SEC)
+                    continue
+                self._log(f"停下了：quiescent（version {work.get('version')}）")
                 return "idle", polls
             # 返回了但还在忙（长轮询到点）：接着等。等之前再放行一次，免得卡在审批上等满一个超时。
             approved = await self._approve_pending(environment)

@@ -180,7 +180,7 @@ case "$AGENT" in
 		exec "$HARBOR" run \
 			-p "$DATASET" "${TASKS[@]}" \
 			-a dsh_agent:DshHarnessAgent \
-			-m deepseek/deepseek-flash \
+			-m "$MODEL" \
 			--agent-timeout-multiplier "$(awk "BEGIN{printf \"%.4f\", $TIMEOUT_SEC/$TASK_AGENT_TIMEOUT_SEC}")" \
 			--ae "DSH_EVAL_TIMEOUT_SEC=$TIMEOUT_SEC" \
 			--ae "DSH_EVAL_REASONING=$EFFORT" \

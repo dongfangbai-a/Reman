@@ -37,6 +37,8 @@ interface IState {
 	readonly workingDirectory: string;
 	/** 开没开时间感知。 */
 	readonly timeAware: boolean;
+	/** 开没开自主协作。 */
+	readonly autonomy: boolean;
 	/** 所在的群聊，按加入的顺序。 */
 	readonly groups: ReadonlyMap<string, IGroupState>;
 	/** 能私聊的成员 ID 到通讯录里的写法。 */
@@ -49,8 +51,12 @@ export interface IContextSnapshot {
 	readonly tools: readonly IFunctionTool[];
 	/** 运行规则里要不要提关注群聊：有没有 manage_group。 */
 	readonly canWatch: boolean;
+	/** 有没有 manage-members 技能（自主协作的提示词里要不要补「没有技能」的说明）。 */
+	readonly canCreateMembers: boolean;
 	/** 运行规则里要不要说时间：开没开时间感知。中途改了用变动说明告诉模型，不改规则，免得缓存从最前面断掉。 */
 	readonly timeAware: boolean;
+	/** 运行规则里要不要说自主协作：开没开自主协作。中途改了用变动说明告诉模型，不改规则，免得缓存从最前面断掉。 */
+	readonly autonomy: boolean;
 	/** 开头那条用户消息里的运行环境和通讯录。 */
 	readonly setting: string;
 }
@@ -145,7 +151,9 @@ export class ContextSnapshots {
 			model: modelKey(this.dependencies.currentModel(member)),
 			tools: this.dependencies.tools.definitions(member.memberId),
 			canWatch: state.tools.has('manage_group'),
+			canCreateMembers: state.skills.has('manage-members'),
 			timeAware: state.timeAware,
+			autonomy: state.autonomy,
 			setting: this.setting(member, state),
 			basis: this.basis(member),
 			state,
@@ -189,6 +197,7 @@ export class ContextSnapshots {
 			shell: environment.shell(),
 			workingDirectory: environment.workingDirectory(member.memberId),
 			timeAware: member.timeAwareness,
+			autonomy: member.autonomy,
 			groups: new Map(memberGroups),
 			contacts: new Map(contacts.map(other => [other.memberId, contactLabel(other)])),
 		};
@@ -278,6 +287,10 @@ function describeChanges(previous: IState, now: IState): IChangeNotice | undefin
 	if (now.timeAware !== previous.timeAware) {
 		lines.push(now.timeAware ? changes.timeOn : changes.timeOff);
 		brief.push(now.timeAware ? '开启时间感知' : '关闭时间感知');
+	}
+	if (now.autonomy !== previous.autonomy) {
+		lines.push(now.autonomy ? promptText().autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : promptText().autonomyOff);
+		brief.push(now.autonomy ? '开启自主协作' : '关闭自主协作');
 	}
 
 	const joined: string[] = [];

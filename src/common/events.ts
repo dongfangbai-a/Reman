@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import type { IWorkSnapshot } from '../members/work.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 
 /** 推送给前端的通知。只说明「什么变了」，前端需要细节时再查询。 */
 export type RuntimeEvent =
 	| { readonly type: 'member.changed'; readonly memberId: string }
+	/** 成员的工作状态（彻底空闲 / 在运行 / 在整理 / 有后台任务 / 有待处理的内容）变了，或者停下的原因变了；带完整快照。 */
+	| { readonly type: 'work.changed'; readonly memberId: string; readonly work: IWorkSnapshot }
 	| { readonly type: 'memberFolders.changed' }
 	| { readonly type: 'skills.changed' }
 	| { readonly type: 'mcp.changed' }

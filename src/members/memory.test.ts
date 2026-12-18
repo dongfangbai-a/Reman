@@ -38,7 +38,7 @@ test('记忆说明写清由成员自己维护，只长期保留稳定内容', ()
 	assert.match(description, /不要要求用户替你清理或提高上限/);
 	assert.match(description, /长期有效/);
 	assert.doesNotMatch(description, /后续仍需要/);
-	const rules = promptText().rules(false, false);
+	const rules = promptText().rules(false, false, false, false);
 	assert.match(rules, /记忆是你自己的长期记录，由你维护/);
 	assert.match(rules, /只有长期有效/);
 });

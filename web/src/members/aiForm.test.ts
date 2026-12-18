@@ -55,7 +55,7 @@ test('预填的目录写进成员定义；换回默认目录时定义里没有�
 /** 模板成员：各配置都不是默认值。 */
 const template: IMember = {
 	memberId: 'M_A', name: '熊安', type: 'ai', description: '备注', directMessage: { mode: 'allow', memberIds: ['M_B'] }, groupInvite: { mode: 'deny', memberIds: ['M_C'] },
-	prompt: '提示词', model: { provider: 'local', model: 'auto' }, reasoningEffort: 'high', tools: ['shell'], skills: ['weekly-report'], timeAwareness: false,
+	prompt: '提示词', model: { provider: 'local', model: 'auto' }, reasoningEffort: 'high', tools: ['shell'], skills: ['weekly-report'], timeAwareness: false, autonomy: true,
 	maxTerminals: 5, idleCompaction: DEFAULT_IDLE_COMPACTION, avatar: null, workingDirectory: null, defaultWorkingDirectory: 'C:\\data\\workspaces\\M_A',
 	workingDirectoryProblem: null, paused: false, createdAt: 0, deleted: false, deletedAt: null, purged: false, deletion: null,
 };
@@ -71,6 +71,7 @@ test('以此成员为模板新建：配置照抄，名字留空；自己的默�
 	assert.deepEqual(plain.dmMemberIds, ['M_B']);
 	assert.deepEqual(plain.groupMemberIds, ['M_C']);
 	assert.equal(plain.timeAwareness, false);
+	assert.equal(plain.autonomy, true);
 	assert.equal(plain.maxTerminals, 5);
 	assert.equal(plain.customDirectory, false);
 	assert.equal(directoryValue(plain), null);
@@ -100,4 +101,10 @@ test('以此成员为模板新建：工具的启用状态、审批方式和不�
 	});
 	// 保存时只写启用的，审批方式另外记。
 	assert.deepEqual(toDefinition(form, id => id).tools, ['mcp:demo', 'shell']);
+});
+
+test('自主协作默认关：表单默认关，保存时只在开启时写进定义', () => {
+	assert.equal(EMPTY_FORM.autonomy, false);
+	assert.equal(toDefinition(EMPTY_FORM, id => id).autonomy, undefined);
+	assert.equal(toDefinition({ ...EMPTY_FORM, autonomy: true }, id => id).autonomy, true);
 });

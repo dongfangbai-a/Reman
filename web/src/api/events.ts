@@ -116,6 +116,14 @@ function invalidate(queryClient: QueryClient, ...keys: QueryKey[]): void {
 
 /** 每种有编号的事件怎么处理。按事件类型列全，运行时加了新事件这里没写会编译报错。 */
 const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryClient, event: Extract<RuntimeEvent, { type: Type }>) => void } = {
+	// 成员的工作状态变了：直接改状态里的 state，不重新拉取（和 member.activity 改 activity 一个模式：带的就是完整快照）。
+	'work.changed': (queryClient, event) => {
+		queryClient.setQueryData<Map<string, IMemberState>>(queryKeys.memberStates, states => {
+			const state = states?.get(event.memberId);
+			if (!states || !state) return states;
+			return new Map(states).set(event.memberId, { ...state, state: event.work.state });
+		});
+	},
 	'member.changed': (queryClient, event) => {
 		invalidate(
 			queryClient, queryKeys.members, queryKeys.memberStates, queryKeys.idleCompaction(event.memberId),
@@ -139,8 +147,8 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	'tools.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tools(event.memberId), queryKeys.contextUsage(event.memberId)),
 	'toolDefaults.changed': queryClient => invalidate(queryClient, queryKeys.toolCatalog),
 	'browserBlocklist.changed': queryClient => invalidate(queryClient, queryKeys.browserBlocklist),
-	// 自定义工具的配置可以选模型设置里的供应商，删了供应商它就不能用了。
-	'models.changed': queryClient => invalidate(queryClient, queryKeys.models, ['contextUsage'], queryKeys.customTools, ['tools']),
+	// 自定义工具的配置可以选模型设置里的供应商，删了供应商它就不能用了；成员的 state 里 pendingWake 的阈值也跟模型的上下文长度有关。
+	'models.changed': queryClient => invalidate(queryClient, queryKeys.models, ['contextUsage'], queryKeys.customTools, ['tools'], queryKeys.memberStates),
 	'group.changed': (queryClient, event) => invalidate(queryClient, queryKeys.group(event.groupId), queryKeys.groups, ['conversations']),
 	'message.created': (queryClient, event) => {
 		invalidate(queryClient, ...event.memberIds.map(queryKeys.conversations));

@@ -1,5 +1,6 @@
 // 接口里用到、而运行时其他模块没有的类型。只放类型，前端直接引用。
 import type { IMessage } from '../messages/messages.ts';
+import type { WorkState } from '../members/work.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { TimelineItem } from '../timeline/timeline.ts';
 
@@ -14,6 +15,8 @@ export type MemberStatus = 'idle' | 'running' | 'waiting_approval' | 'paused' | 
  */
 export interface IMemberState {
 	readonly memberId: string;
+	/** 运行时算的工作状态：running / optimizing / waiting_tasks / pending / quiescent（彻底空闲）。不跟着 status 重取时用 work.changed 事件更新。 */
+	readonly state: WorkState;
 	readonly status: MemberStatus;
 	readonly error: string | null;
 	readonly activity: IMemberActivity | null;

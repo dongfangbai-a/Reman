@@ -56,19 +56,25 @@ node src/main.ts --data-dir eval/evidence/terminal-bench/<时间>/<题>__<试次
 不自己拼状态，只问运行时要一个答案：
 
 ```
-GET /v1/members/<id>/work/wait?quietMs=2000&timeoutMs=60000
-→ { settled, busy, status, run, pendingWake, runningTasks, quietMs }
+GET /v1/members/<id>/work/wait?quietMs=0&timeoutMs=60000
+→ { state, phase, quiescent, stopReason, since, version, settled, busy, status, run, pendingWake, runningTasks, quietMs, checkedAt }
 ```
 
-运行时知道成员还有没有活：运行在进行（含请求模型、执行工具、**等待审批**）、有会唤醒它的内容还没处理、
-有后台任务在跑——任一成立就是 `busy`。`settled` 还要再加上「静默够 `quietMs`」，
-挡住「一轮结束→补一条内容→再起一轮」「后台任务结束→唤醒」这些几百毫秒的空档。
+运行时知道成员还有没有活，`state` 是它算出来的：`running`（有回复运行，`phase` 是 `model` / `tools` / `waiting_approval`）、
+`optimizing`（有整理上下文的运行）、`waiting_tasks`（没有运行，但有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、
+`quiescent`（彻底空闲：以上都没有）。`settled` 就是 `quiescent`（`quietMs` 默认 0）；不再靠静默窗口去挡空档——
+从一轮结束到下一轮运行开始之间，`state` 不会经过 `quiescent`。「做完了」是 `quiescent` 且 `stopReason` 为 `null`
+（`paused` / `failed` / `interrupted` 时 `quiescent` 也可以是 `true`）。
 
-- 定时提醒不算工作（到点才唤醒，等它没意义）；
-- 长轮询到 `timeoutMs` 返回 `settled: false`，说明**答上来了但还在忙**，接着等；
+- 定时提醒、缓存过期前整理的定时器不算工作（到点才唤醒，等它没意义）；
+- 长轮询到 `timeoutMs` 返回：快照 `quiescent` 为 `false` 说明**答上来了但还在忙**，接着等；`quiescent` 为 `true` 但 `version` 和 `sinceVersion` 相同，说明这一轮什么都没发生，也接着等；
 - 请求失败/超时是**没答上来**，不算忙也不算闲，重试；连续 6 次探 `/v1/state`，活着就继续等，
   探不通才判运行时出错；
-- `status` 是 `failed` / `interrupted` / `paused` 时立即结束，不用等静默。
+- `stopReason` 非空（`failed` / `interrupted` / `paused`）且没在运行时 `wait` 立即返回（不用等满 `timeoutMs`），立即结束；
+  `wait` 等的「停下来」= `quiescent`，或者没在运行且有 `stopReason`（不会再自己跑）；
+- 想在「停下 → 追加新输入 → 再停下」之间不错过：先拿一次 `quiescent` 快照里的 `version`，
+  发输入，再 `GET /v1/members/<id>/work/wait?sinceVersion=<version>&quietMs=0&timeoutMs=60000`；
+  超时回来的快照 `quiescent` 仍为 `true` 但 `version` 没变，说明这一轮什么都没发生。
 
 超时（`REMAN_EVAL_TIMEOUT_SEC`）以任务容器杀掉为准，试次记 `timeout`。
 
@@ -77,8 +83,10 @@ GET /v1/members/<id>/work/wait?quietMs=2000&timeoutMs=60000
 - 只有一个 AI 成员「试次」，工作目录 `/app`；**没有真人成员**。题面由「用户」直接发：
   `POST /v1/members/<aiId>/timeline`，时间线条目 kind 是 `user_input`，不带来源说明；
   不能用 `POST /v1/messages`——那是成员私聊，成员看到的是一条带来源说明的成员消息，行为不同；
-- 工具：`shell files terminal view_image read_pdf search_history manage_reminders run_tool_script`
-  （容器里没浏览器、没第二个成员，`browser` 和 `manage_group` 不装）；
+- 工具：`shell files terminal view_image custom:pdf search_history manage_reminders manage_group run_tool_script`
+  （容器里没浏览器，`browser` 不装；`read_pdf` 现在是 `custom:pdf` 组的工具，旧包里裸的 `read_pdf` 会被自动清掉）；
+  另外给成员 `manage-members` 技能、`autonomy: true`、`directMessage: 'all'`——和 Claude Code / dsh 的子智能体对齐
+  （2026-12-17 起）；等停时还会用 `probe busy` 等它建出来的其他 AI 成员；
 - 审批：工具策略全设 `allow`，启动运行时再带 `REMAN_AUTO_APPROVE=1`——无人值守，没人点确认；
   受保护的调用（改运行时数据、读令牌和密钥）也会因此直接执行，不再等人批；
 - 模型写进数据目录的 `models.json`，key 从环境变量 `DEEPSEEK_API_KEY` 来。

@@ -22,17 +22,17 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-BUNDLE = Path(__file__).resolve().parent / "build" / "dsh-bundle.tar.gz"
+# 离线包的实际产物在 eval/.cache/build/（dsh-bundle.mjs 写在这里），和 reman_agent 保持一致。
+BUNDLE = Path(__file__).resolve().parents[1] / ".cache" / "build" / "dsh-bundle.tar.gz"
+LEGACY_BUNDLE = Path(__file__).resolve().parent / "build" / "dsh-bundle.tar.gz"
 REMOTE_BUNDLE = "/tmp/dsh-bundle.tar.gz"
 # 容器里的位置：和运行时一样放 /opt 下，不放 /app —— 那是任务的工作目录。
 ROOT = "/opt/dsh"
 NODE = f"{ROOT}/node/bin/node"
 CLI = f"{ROOT}/app/node_modules/@deepseek-ai/dsh/lib/bin.js"
-HOME_DIR = f"{ROOT}/home"
 PATCH = f"{ROOT}/patch.yml"
 TASK = f"{ROOT}/task.txt"
-EVENTS = f"{ROOT}/events.jsonl"
-STDERR = f"{ROOT}/stderr.log"
+# events、stderr、DSH_HOME 不放容器里：写到 Harbor 挂到宿主的 /logs/agent（见 run）。
 WORKDIR = "/app"
 
 
@@ -59,16 +59,16 @@ class DshHarnessAgent(BaseAgent):
         self._timeout_sec = float(timeout_sec or os.environ.get("DSH_EVAL_TIMEOUT_SEC") or 3600)
         # 和三家的统一口径一致：512K 窗口、high 思考。换档时改环境变量，不改代码。
         self._context_window = int(os.environ.get("DSH_EVAL_CONTEXT_WINDOW") or 524288)
-        # 一次回复最多多少 token。dsh 拿它当「给输出预留的窗口」，预留多少直接决定压缩点：
-        # 阈值 = min(窗口×0.8, 窗口 − maxTokens − 65536)。
-        self._max_tokens = int(os.environ.get("DSH_EVAL_MAX_TOKENS") or 32_768)
+        # 一次回复最多多少 token：不给（REMAN 口径里的「不设」）就不写进 patch 的模型条目，走 dsh 自己的默认
+        # （llm-deepseek 的 connection.maxTokens = 256000，请求里带 max_tokens=256000）。
+        self._max_tokens = (os.environ.get("DSH_EVAL_MAX_TOKENS") or "").strip()
         self._reasoning = os.environ.get("DSH_EVAL_REASONING") or "high"
         self._model = (model_name or "deepseek/deepseek-flash").partition("/")[2] or "deepseek-flash"
 
     # ---------------------------------------------------------------- 环境准备
 
     def _patch(self) -> str:
-        """覆盖 dsh 内置的模型目录：官方写的是 1M，这里按统一口径改小；思考强度也显式写上。"""
+        """覆盖 dsh 内置的模型目录：窗口/思考强度按口径写；默认模型也改成同一个 id（dsh-base 默认是 deepseek-flash）。"""
         return "\n".join([
             "- id: llm-deepseek",
             "  config:",
@@ -77,17 +77,22 @@ class DshHarnessAgent(BaseAgent):
             f"      - id: {self._model}",
             "        name: DeepSeek-V4.1-Flash",
             f"        contextWindow: {self._context_window}",
-            f"        maxTokens: {self._max_tokens}",
+            *([f"        maxTokens: {self._max_tokens}"] if self._max_tokens else []),
             "        inputModalities: [text, image]",
             "        systemPromptUpdate: in-history",
             "        toolUpdate: addition-only",
+            "- id: agent-default-model",
+            "  config:",
+            "    provider: deepseek-official",
+            f"    model: {self._model}",
             "",
         ])
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        if not BUNDLE.is_file():
-            raise RuntimeError(f"还没有 dsh 离线包：先跑 node eval/dsh-bundle.mjs（缺 {BUNDLE}）")
-        await environment.upload_file(BUNDLE, REMOTE_BUNDLE)
+        bundle = BUNDLE if BUNDLE.is_file() else LEGACY_BUNDLE
+        if not bundle.is_file():
+            raise RuntimeError(f"还没有 dsh 离线包：先跑 node eval/terminal-bench/dsh-bundle.mjs（缺 {BUNDLE}）")
+        await environment.upload_file(bundle, REMOTE_BUNDLE)
         patch = self._patch()
         await environment.exec(
             command=(
@@ -110,12 +115,21 @@ class DshHarnessAgent(BaseAgent):
         context: AgentContext,
     ) -> None:
         agent_user = environment.default_user
+        # 原始证据直接落在宿主机：Harbor 把宿主 trial/agent 目录挂到容器的 /logs/agent，
+        # 把 events、stderr 和 DSH_HOME 都放这里（和 Harbor 的 Claude Code 适配器同一个做法），
+        # 容器中途挂了证据也还在。
+        live = self.environment_logs_dir.as_posix()
+        home_dir = f"{live}/dsh-home"
+        events = f"{live}/events.jsonl"
+        stderr = f"{live}/stderr.log"
         # 题面、日志、DSH_HOME 都要能被实际跑 dsh 的用户写：有的题镜像不是 root 跑（USER nobody），
         # Harbor 的 default_user 还可能是空的。任务工作目录也可能只有 root 能写（踩过 EACCES）。
         # 统一交给 access.py，并且用实际用户试写一次再开跑。
         written = await environment.exec(
             command=(
-                f"mkdir -p {HOME_DIR} && touch {EVENTS} {STDERR} && "
+                f"mkdir -p {home_dir} && touch {events} {stderr} && "
+                f"(chown -R {agent_user} {live} 2>/dev/null || true) && "
+                f"(chmod -R a+rwX {live} 2>/dev/null || true) && "
                 f"(chown -R {agent_user} {ROOT} 2>/dev/null || true) && "
                 + relax_command()
                 + probe_command()
@@ -130,17 +144,21 @@ class DshHarnessAgent(BaseAgent):
         await environment.upload_file(local_task, TASK)
 
         env = {
-            "DSH_HOME": HOME_DIR,
+            "DSH_HOME": home_dir,
             "DEEPSEEK_API_KEY": os.environ.get("DEEPSEEK_API_KEY", ""),
-            # 容器的 DNS 被宿主机的 Clash TUN 劫持，走宿主机的转发代理出去。
+            # 容器里的 DNS 被宿主机的 Clash TUN 劫持，走宿主机的转发代理出去。
             "HTTP_PROXY": os.environ.get("DSH_EVAL_PROXY", "http://host.docker.internal:7898"),
             "HTTPS_PROXY": os.environ.get("DSH_EVAL_PROXY", "http://host.docker.internal:7898"),
-            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "NO_PROXY": "localhost,127.0.0.1,::1,host.docker.internal",
         }
+        # 换网关（本机 3425 的 magpie）时给 dsh 端点，和 reman 的 REMAN_EVAL_BASE_URL 同一个意思。不设就用 dsh 自己的。
+        base_url = os.environ.get("DSH_EVAL_BASE_URL", "").strip()
+        if base_url:
+            env["DEEPSEEK_BASE_URL"] = base_url
         command = (
             f"cd {WORKDIR} && timeout {int(self._timeout_sec)} "
             f"{NODE} {CLI} --profile headless --patch {PATCH} "
-            f"--permission-mode danger-full-access --json - < {TASK} > {EVENTS} 2> {STDERR}"
+            f"--permission-mode danger-full-access --json - < {TASK} > {events} 2> {stderr}"
         )
         started = time.monotonic()
         result = await environment.exec(
@@ -157,12 +175,7 @@ class DshHarnessAgent(BaseAgent):
         self, environment: BaseEnvironment, context: AgentContext, exit_code: int | None, elapsed: float,
     ) -> None:
         target = Path(self.logs_dir)
-        for remote, name in ((EVENTS, "events.jsonl"), (STDERR, "stderr.log")):
-            try:
-                await environment.download_file(remote, target / name)
-            except Exception as error:  # noqa: BLE001 - 收不到日志不该让试次失败
-                self._log(f"取 {remote} 失败：{error}")
-
+        # events / stderr 已经由 dsh 直接写在宿主机挂载的 /logs/agent（见 run），不用再下载。
         usage = summarize(target / "events.jsonl")
         (target / "usage.json").write_text(json.dumps(usage, ensure_ascii=False, indent="\t"), encoding="utf-8")
         # n_input_tokens 是「含缓存」的累计输入：未命中的 input + 缓存读 + 缓存写。
