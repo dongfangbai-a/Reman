@@ -6,7 +6,7 @@ import { ArchiveRestore, ArrowDown, ChevronsDownUp, ChevronsUpDown, CircleAlert,
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type TouchEvent, type WheelEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client.ts';
-import { useMemberFolders } from '../api/directory.ts';
+import { useGroups, useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { setTimelineFollowing, useContextUsage, useMemberStates, usePendingApprovals, useRuns, useStreams, useStreamText, useTasks, useTimeline } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
@@ -35,9 +35,11 @@ import { ApprovalDock } from './ApprovalDock.tsx';
 import { ContextRing } from './ContextRing.tsx';
 import { IdleCompactionPill } from './IdleCompactionPill.tsx';
 import { LiveOptimizationRow, OptimizationRow, type IRecordRetry } from './OptimizationRow.tsx';
+import { collectMarkers } from './markers.ts';
 import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.tsx';
 import { buildRows, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
+import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
 import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRow, MessageRow, OmissionRow, OutputRow, PlanNoteRow, PruningRow, ReminderRow, RunRow, SummaryRow, UserInputRow } from './TimelineRows.tsx';
 
 /** 往下滚到离底部这么近时接着跟着新内容滚到底。 */
@@ -290,6 +292,9 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		previousRows.current = rows;
 	}, [rows]);
 	const pending = useMemo(() => (approvals.data ?? []).filter(approval => approval.memberId === memberId), [approvals.data, memberId]);
+	const groups = useGroups();
+	const groupById = useMemo(() => new Map((groups.data ?? []).map(group => [group.groupId, group.name])), [groups.data]);
+	const markers = useMemo(() => collectMarkers(rows, member, memberById, groupById), [rows, member, memberById, groupById]);
 	/** 底部浮着的审批卡片多高：「回到底部」放在它上面。 */
 	const [dockHeight, setDockHeight] = useState(0);
 	const taskByCall = useMemo(() => new Map((tasks.data ?? []).map(task => [`${task.runId}:${task.callId}`, task])), [tasks.data]);
@@ -378,6 +383,8 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 
 	const scroller = useRef<HTMLDivElement>(null);
 	const content = useRef<HTMLDivElement>(null);
+	/** 点刻度后的跳转状态：见 TimelineMarkers。 */
+	const jump = useRef<IJumpState>({ active: false, token: 0 });
 	// 切走时不在底部的，回来时停在原来看到的位置；面板和整页共用。
 	const memoryKey = `timeline|${memberId}`;
 	const [saved] = useState(() => recallScroll(memoryKey));
@@ -418,6 +425,15 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		if (value) forgetScroll(memoryKey);
 		setTimelineFollowing(queryClient, memberId, value);
 	};
+	/** 点刻度前停掉跟随（和 setFollowing(false) 一样，引用稳定，给 memo 的刻度条用）。 */
+	const stopFollowing = useCallback(() => {
+		following.current = false;
+		setShowJump(true);
+		// 正在/刚加载完更早的内容时，那次按高度差的视野恢复会打断平滑跳转，丢掉它。
+		anchor.current = undefined;
+		settling.current = false;
+		setTimelineFollowing(queryClient, memberId, false);
+	}, [queryClient, memberId]);
 	/** 到了已加载的最底下：后面还有没取的就接着取，不然接着跟。 */
 	const reachedBottom = () => {
 		if (hasNewerNow.current) void loadNewer();
@@ -445,7 +461,17 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 			settling.current = true;
 			const { top, height } = anchor.current;
 			requestAnimationFrame(() => requestAnimationFrame(() => {
+				// 点刻度跳转或在滚轮里把这次恢复丢了：不再写滚动位置。
+				if (anchor.current === undefined) {
+					settling.current = false;
+					return;
+				}
 				anchor.current = undefined;
+				if (jump.current.active) {
+					settling.current = false;
+					lastTop.current = element.scrollTop;
+					return;
+				}
 				element.scrollTop = top + (element.scrollHeight - height);
 				lastTop.current = element.scrollTop;
 				settling.current = false;
@@ -488,6 +514,13 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 			setLoadingOlder(false);
 		}
 	};
+	// 点刻度跳转落地后：落在顶部附近就接着加载更早的（此时 anchor 记的是落点，加载完视野仍停在点的那一行）。
+	const loadOlderRef = useRef<() => void>(() => {});
+	loadOlderRef.current = () => {
+		const element = scroller.current;
+		if (element && element.scrollTop < TOP_SLACK) void loadOlder();
+	};
+	const onLanded = useCallback(() => loadOlderRef.current(), []);
 	const loadNewer = async () => {
 		if (loadingNewerNow.current || !hasNewerNow.current) return;
 		loadingNewerNow.current = true;
@@ -516,6 +549,12 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 			return;
 		}
 		const top = element.scrollTop;
+		// 点刻度平滑滚动途中：不跟着滚到底、不触发加载更早/更新，位置照常记着。
+		if (jump.current.active) {
+			lastTop.current = top;
+			if (!following.current) rememberScroll(memoryKey, element);
+			return;
+		}
 		const bottom = atBottom(element);
 		// 折叠时浏览器把位置往上收，这时还在最底下，不算往上滚。
 		if (top < lastTop.current && !bottom) setFollowing(false);
@@ -528,6 +567,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const onWheel = (event: WheelEvent) => {
 		const element = scroller.current!;
 		if (event.ctrlKey || restoring.current || element.scrollHeight <= element.clientHeight) return;
+		jump.current.active = false;
 		if (event.deltaY < 0) {
 			anchor.current = undefined;
 			settling.current = false;
@@ -537,6 +577,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	};
 	// 手指往下拖是往上看。
 	const onTouchMove = (event: TouchEvent) => {
+		jump.current.active = false;
 		const y = event.touches[0]?.clientY;
 		const element = scroller.current!;
 		if (y !== undefined && touchY.current !== undefined && y > touchY.current && element.scrollHeight > element.clientHeight) {
@@ -625,6 +666,16 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 					)}
 				</div>
 			</div>
+			<TimelineMarkers
+				key={memberId}
+				markers={markers}
+				scrollerRef={scroller}
+				contentRef={content}
+				jumpRef={jump}
+				bottomInset={Math.max(64, dockHeight + 48)}
+				onJump={stopFollowing}
+				onLanded={onLanded}
+			/>
 			{!member.deleted && <ApprovalDock memberName={member.name} approvals={pending} onHeight={setDockHeight} />}
 			{(showJump || hasNewer) && (
 				<button
