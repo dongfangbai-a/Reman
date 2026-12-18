@@ -26,8 +26,7 @@ export function GeneralSettings() {
 			<BackLink to="/settings" label="设置" />
 			<h1 className="mb-6 text-xl font-semibold">外观和通知</h1>
 			<section className="rounded-xl border border-line bg-raised p-5">
-				<h2 className="mb-1 font-semibold">外观</h2>
-				<div className="mb-4 text-[13px] text-fg-2">仅影响当前浏览器。</div>
+				<h2 className="mb-4 font-semibold">外观</h2>
 				<div className="flex gap-2" role="radiogroup" aria-label="外观">
 					{THEMES.map(({ value, label, icon: Icon }) => (
 						<button

@@ -337,9 +337,14 @@ function ProviderDialog({ provider, onClose }: { provider?: IProviderView | unde
 							<Switch checked={complete} label="完整地址：原样使用，不补 /v1 和 /responses" onChange={setComplete} />
 						</span>
 					}
-					hint={endpointPreview
-						? <span className="break-all">实际请求：<span className="font-mono">{endpointPreview}</span></span>
-						: complete ? '填完整的请求地址，例如 https://api.example.com/v1/responses' : '不含 /v1'}
+					hint={
+						<span>
+							仅支持 OpenAI Responses 接口，Chat Completions、Anthropic Messages 等接口不能填。
+							{endpointPreview
+								? <span className="break-all">实际请求：<span className="font-mono">{endpointPreview}</span></span>
+								: complete ? '填完整的请求地址，例如 https://api.example.com/v1/responses' : '不含 /v1'}
+						</span>
+					}
 				>
 					<input
 						value={baseUrl}

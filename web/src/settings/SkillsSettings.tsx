@@ -14,7 +14,7 @@ import { CopyablePath } from '../ui/CopyablePath.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { SettingsPage } from './SettingsPage.tsx';
 
-/** 技能：列出全部技能，可以新建、导入，点一行看详情。左边的开关是新成员默认启用，改了立即保存。 */
+/** 技能：列出全部技能，可以导入，点一行看详情。左边的开关是新成员默认启用，改了立即保存。 */
 export function SkillsSettings() {
 	const navigate = useNavigate();
 	const queryClient = useQueryClient();
@@ -40,9 +40,8 @@ export function SkillsSettings() {
 			<div className="mb-1 flex items-center gap-2">
 				<h1 className="flex-1 text-xl font-semibold">技能</h1>
 				<Button onClick={() => navigate('/settings/skills/import')}>导入</Button>
-				<Button variant="primary" onClick={() => navigate('/settings/skills/new')}>新建</Button>
 			</div>
-			<div className="text-[13px] text-fg-2">技能是完成某类工作的详细做法，可在成员页为 AI 成员选用，成员在需要时读取。开启的技能会在新建 AI 成员时默认启用，已有成员不受影响。</div>
+			<div className="text-[13px] text-fg-2">开启的技能会在新建 AI 成员时默认启用，已有成员不受影响。</div>
 			{data && <div className="mb-5"><CopyablePath path={data.directory} /></div>}
 			{snapshot.isPending && <div className="text-center text-[13px] text-fg-3">正在加载…</div>}
 			{snapshot.isError && <div className="text-[13px] text-danger">加载失败：{snapshot.error.message}</div>}
