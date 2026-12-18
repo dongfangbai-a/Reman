@@ -156,6 +156,7 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 	const text = String(args['text'] ?? '');
 	const meta = info.status === 'success' ? undefined : STATUS[info.status];
 	const label = info.status === 'running' ? '发送中' : info.status === 'skipped' ? '未发送' : meta?.label;
+	const targetLabel = target ? <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} /></> : <>发送消息</>;
 	return (
 		<Dim state={info.contextState} copyable>
 			<div className="border-l-2 border-source-out pl-3">
@@ -167,10 +168,10 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 								title="在对话中查看"
 								className="hover:text-accent hover:underline"
 							>
-								{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} />
+								{targetLabel}
 							</Link>
 						)
-						: <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} /></>}
+						: targetLabel}
 					{meta && <span className={clsx('ml-1.5', meta.className)}>{label}</span>}
 				</Heading>
 				<div className="mt-0.5 space-y-1">

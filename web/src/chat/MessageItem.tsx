@@ -3,6 +3,7 @@ import clsx from 'clsx';
 import { Download, FileText, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { IAttachment, IMessage, IMember } from '../api/types.ts';
+import { attachmentLabel } from '../lib/attachments.ts';
 import { clockTime, formatSize, fullTime, shortTime } from '../lib/format.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { CopyButton } from '../ui/CopyButton.tsx';
@@ -141,12 +142,8 @@ export function attachmentViews(message: IMessage): IAttachmentView[] {
 	}));
 }
 
-/** 附件数量的说明，例如「2 张图片 · 1 个文件」。 */
-export function attachmentLabel(kinds: readonly IAttachment['kind'][]): string {
-	const images = kinds.filter(kind => kind === 'image').length;
-	const files = kinds.length - images;
-	return [images > 0 && `${images} 张图片`, files > 0 && `${files} 个文件`].filter(Boolean).join(' · ');
-}
+/** 附件数量的说明，例如「2 张图片 · 1 个文件」；实现和发出消息等共用 lib/attachments.ts。 */
+export { attachmentLabel };
 
 /** 附件：图片显示缩略图，点击看大图；文件卡片可预览的打开工作台，右侧按钮下载。small 时图片小一些（时间线里用）。 */
 export function Attachments({ attachments, small = false, className }: { attachments: readonly IAttachmentView[]; small?: boolean; className?: string }) {

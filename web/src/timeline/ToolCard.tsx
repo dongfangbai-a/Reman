@@ -6,7 +6,8 @@ import { useGroup, useMembers } from '../api/queries.ts';
 import { useTerminals } from '../api/system.ts';
 import type { ContextState, ICodeCall, ITask, IToolResult } from '../api/types.ts';
 import { CodeBlock } from '../chat/Markdown.tsx';
-import { attachmentLabel, ImageViewer } from '../chat/MessageItem.tsx';
+import { attachmentKindOfPath, attachmentLabel } from '../lib/attachments.ts';
+import { ImageViewer } from '../chat/MessageItem.tsx';
 import { firstLine } from '../lib/format.ts';
 import { PlanItems, planItemsOf, planProgress } from '../overview/PlanItems.tsx';
 import { delayText, reminderWhen } from '../lib/reminder.ts';
@@ -16,6 +17,7 @@ import { ToolFileLink } from '../workbench/FileLink.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
 import { taskStatusMeta } from '../tasks/status.tsx';
 import { FADED } from './faded.ts';
+import { conversationLabel } from './labels.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 
 /** 工具调用的状态。skipped：运行在执行前停止了；stopped：执行到一半运行停止了；unknown：运行停止了，没有记下结果。 */
@@ -31,9 +33,6 @@ export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; ico
 	stopped: { label: '已中止', icon: <CircleStop size={12} />, className: 'text-fg-3' },
 	unknown: { label: '无结果', icon: <CircleDashed size={12} />, className: 'text-fg-3' },
 };
-
-/** 按扩展名猜是不是图片，只用来写附件数量。 */
-const IMAGE_PATH = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 /** 卡片里显示的结果；脚本里的调用没有图片。 */
 type CallResult = Pick<IToolResult, 'output' | 'isError' | 'images'>;
@@ -353,8 +352,7 @@ function SendTarget({ target }: { target: string }) {
 export function ConversationName({ id }: { id: string }) {
 	const members = useMembers();
 	const group = useGroup(id.startsWith('G_') ? id : undefined);
-	if (id.startsWith('G_')) return <>群聊「{group.data?.name ?? id}」</>;
-	return <>{members.data?.find(member => member.memberId === id)?.name ?? id}</>;
+	return <>{conversationLabel(id, members.data?.find(member => member.memberId === id)?.name, group.data?.name)}</>;
 }
 
 /** 展开后的内容：只放第一行没有的信息，每个工具单独定；出错时总是显示错误。 */
@@ -449,7 +447,7 @@ export function MessageExtras({ args }: { args: Record<string, unknown> }) {
 			{mentions.length > 0 && <div className="text-xs text-fg-2">点名：<MentionNames ids={mentions.map(String)} /></div>}
 			{attachments.length > 0 && (
 				<div className="text-xs text-fg-2" title={attachments.join('\n')}>
-					附件：{attachmentLabel(attachments.map(path => IMAGE_PATH.test(String(path)) ? 'image' : 'file'))}
+					附件：{attachmentLabel(attachments.map(path => attachmentKindOfPath(String(path))))}
 				</div>
 			)}
 		</>

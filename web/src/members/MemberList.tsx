@@ -238,7 +238,9 @@ export function MemberList() {
 	return (
 		<aside className="flex min-h-0 w-full flex-1 flex-col border-r border-line bg-pane">
 			<header className={clsx('flex h-12 shrink-0 items-center gap-1 border-b border-line pl-4', HEADER_RIGHT)}>
-				<span className="flex-1 font-semibold">成员</span>
+				<div className="min-w-0 flex-1">
+					<SearchBox ref={input} value={search} onChange={setSearch} placeholder="搜索成员" />
+				</div>
 				<DropdownMenu.Root>
 					<DropdownMenu.Trigger asChild>
 						<IconButton label="新建"><Plus size={17} /></IconButton>
@@ -252,10 +254,7 @@ export function MemberList() {
 				</DropdownMenu.Root>
 				<CollapseListButton />
 			</header>
-			<div className="shrink-0 px-3 pt-2">
-				<SearchBox ref={input} value={search} onChange={setSearch} placeholder="搜索成员" />
-			</div>
-			<div className="flex shrink-0 items-center gap-1 px-3 pb-1 pt-1.5">
+			<div className="flex shrink-0 items-center gap-1 px-3 pb-1 pt-2">
 				<div className="flex flex-1 items-center gap-0.5 text-[13px]">
 					{FILTERS.map(([value, label]) => (
 						<button
@@ -275,7 +274,7 @@ export function MemberList() {
 					</DropdownMenu.Trigger>
 					<MenuContent align="end">
 						{SORTS.map(([value, label]) => (
-							<MenuItem key={value} onSelect={() => set({ memberSort: value })}>
+							<MenuItem key={value} role="menuitemradio" aria-checked={sort === value} onSelect={() => set({ memberSort: value })}>
 								<span className="flex-1">{label}</span>
 								{sort === value && <Check size={14} className="text-accent" />}
 							</MenuItem>

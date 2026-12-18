@@ -17,6 +17,7 @@ import { MetaDetails } from '../ui/ExternalMeta.tsx';
 import { SelfName } from '../ui/SelfName.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { FADED } from './faded.ts';
+import { messageSourceLabel, USER_INPUT_LABEL } from './labels.ts';
 import { LongText, type IFold } from './LongText.tsx';
 import { messageText } from './rows.ts';
 import { useStickyHeader } from './sticky.tsx';
@@ -68,7 +69,7 @@ export function MessageRow({ entry, owner, memberById }: { entry: Entry<'message
 	const group = useGroup(conversation.kind === 'group' ? conversation.groupId : undefined);
 	const sender = memberById.get(message.senderMemberId);
 	const mentioned = message.mentionAll || message.mentionedMemberIds.includes(owner.memberId);
-	const source = conversation.kind === 'direct' ? '私聊' : `群聊「${group.data?.name ?? conversation.groupId}」`;
+	const source = messageSourceLabel(conversation, group.data?.name);
 	const link = conversationPath(owner.memberId, refTarget(conversation, owner.memberId), message.messageId);
 
 	return (
@@ -143,7 +144,7 @@ export function UserInputRow({ entry, member }: { entry: Entry<'user_input'>; me
 	return (
 		<Dim state={entry.contextState} copyable>
 			<div className="border-l-2 border-accent pl-3">
-				<Heading time={entry.createdAt} state={entry.contextState} copy={text}><span className="font-medium text-accent">你对 {member.name} 说</span></Heading>
+				<Heading time={entry.createdAt} state={entry.contextState} copy={text}><span className="font-medium text-accent">{USER_INPUT_LABEL}</span></Heading>
 				<div className="mt-0.5">
 					{text && <LongText><div className="whitespace-pre-wrap break-words">{text}</div></LongText>}
 					{views.length > 0 && <FoldedAttachments attachments={views} />}

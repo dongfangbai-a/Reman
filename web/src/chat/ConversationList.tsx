@@ -1,4 +1,6 @@
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import clsx from 'clsx';
+import { ArrowDownUp, Check } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { conversationKey, conversationPath } from '../api/keys.ts';
@@ -9,17 +11,22 @@ import { listTime } from '../lib/format.ts';
 import { usePerspective } from '../perspective/perspective.tsx';
 import { draftKey, usePreferences } from '../stores.ts';
 import { Avatar, GroupAvatar } from '../ui/Avatar.tsx';
+import { IconButton } from '../ui/Button.tsx';
 import { CopyMenuItems, groupReference, memberReference } from '../ui/CopyMenuItems.tsx';
+import { MenuContent, MenuItem } from '../ui/Menu.tsx';
 import { AiTag, MemberNote } from '../ui/MemberNote.tsx';
 import { PointMenu, useMenuTrigger, type IPoint } from '../ui/PointMenu.tsx';
 import { keywords, SearchBox } from '../ui/SearchBox.tsx';
 import { SelfName } from '../ui/SelfName.tsx';
 import { StatusDot } from '../ui/StatusDot.tsx';
+import { sortConversations, type ConversationSort } from './conversationSort.ts';
 import { messagePreview } from './preview.ts';
 import { useSearchFocus } from './searchFocus.ts';
 import { SearchResults } from './SearchResults.tsx';
 
-/** 对话列表：视角成员私聊过的人和参与过的群聊，最近有消息的在前；上面是搜索框。 */
+const SORTS: readonly [ConversationSort, string][] = [['recent', '按最新消息'], ['name', '按名字']];
+
+/** 对话列表：视角成员私聊过的人和参与过的群聊，上面是搜索框和排序，默认最近有消息的在前。 */
 export function ConversationList() {
 	const perspective = usePerspective();
 	const conversations = useConversations(perspective.memberId);
@@ -28,6 +35,8 @@ export function ConversationList() {
 	const memberById = new Map((members.data ?? []).map(member => [member.memberId, member]));
 	const [search, setSearch] = useState('');
 	const [menu, setMenu] = useState<{ readonly point: IPoint; readonly item: IConversationSummary }>();
+	const sort = usePreferences(state => state.conversationSort);
+	const set = usePreferences(state => state.set);
 	const words = keywords(search);
 	const input = useRef<HTMLInputElement>(null);
 	const focusRequested = useSearchFocus(state => state.requested);
@@ -37,6 +46,7 @@ export function ConversationList() {
 		input.current?.select();
 		useSearchFocus.getState().done();
 	}, [focusRequested]);
+	const items = sortConversations(conversations.data ?? [], sort);
 
 	const renderItem = (item: IConversationSummary) => {
 		const id = item.target.kind === 'direct' ? item.target.memberId : item.target.groupId;
@@ -46,18 +56,33 @@ export function ConversationList() {
 
 	return (
 		<>
-			<div className="shrink-0 px-3 pt-2">
-				<SearchBox ref={input} value={search} onChange={setSearch} placeholder="搜索对话和消息" />
+			<div className="flex shrink-0 items-center gap-1 pl-4 pr-3 pt-2">
+				<div className="min-w-0 flex-1">
+					<SearchBox ref={input} value={search} onChange={setSearch} placeholder="搜索对话和消息" />
+				</div>
+				<DropdownMenu.Root>
+					<DropdownMenu.Trigger asChild>
+						<IconButton label="排序"><ArrowDownUp size={15} /></IconButton>
+					</DropdownMenu.Trigger>
+					<MenuContent align="end">
+						{SORTS.map(([value, label]) => (
+							<MenuItem key={value} role="menuitemradio" aria-checked={sort === value} onSelect={() => set({ conversationSort: value })}>
+								<span className="flex-1">{label}</span>
+								{sort === value && <Check size={14} className="text-accent" />}
+							</MenuItem>
+						))}
+					</MenuContent>
+				</DropdownMenu.Root>
 			</div>
 			{words.length > 0
-				? <SearchResults key={perspective.memberId} words={words} conversations={conversations.data ?? []} memberById={memberById} renderConversation={renderItem} />
+				? <SearchResults key={perspective.memberId} words={words} conversations={items} memberById={memberById} renderConversation={renderItem} />
 				: (
 					<div className="min-h-0 flex-1 overflow-y-auto py-1">
 						{conversations.isError && <div className="px-4 py-3 text-[13px] text-danger">加载失败：{conversations.error.message}</div>}
 						{conversations.data?.length === 0 && (
 							<div className="px-4 py-6 text-center text-[13px] text-fg-3">{perspective.type === 'human' ? '暂无对话，可点击上方按钮发起私聊' : '暂无对话'}</div>
 						)}
-						{conversations.data?.map(renderItem)}
+						{items.map(renderItem)}
 					</div>
 				)}
 			<PointMenu point={menu?.point} onClose={() => setMenu(undefined)}>
