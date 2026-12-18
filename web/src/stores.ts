@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type { ConversationSort } from './chat/conversationSort.ts';
 import { defaultTerminalPanelWidth } from './terminals/font.ts';
 
 export type Theme = 'system' | 'light' | 'dark';
@@ -80,6 +81,8 @@ interface IPreferences {
 	perspectiveConversations: Readonly<Record<string, string>>;
 	memberFilter: MemberFilter;
 	memberSort: MemberSort;
+	/** 视角页对话列表的排序：按最新消息（默认）或按名字。 */
+	conversationSort: ConversationSort;
 	/** 折叠了的分组：分组 ID，「未分组」是 unsectioned。 */
 	collapsedSections: readonly string[];
 	/** 概况栏里收起了的栏：计划、定时。不分成员，换一个成员看时照旧。 */
@@ -124,6 +127,7 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	memberFilter: 'all',
 	// 用户明确要求成员页默认按最新创建排序。
 	memberSort: 'newest',
+	conversationSort: 'recent',
 	collapsedSections: [],
 	overviewCollapsed: [],
 	deletedOpen: false,
