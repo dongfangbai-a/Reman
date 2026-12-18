@@ -24,10 +24,13 @@ DEFAULT_WORKDIRS = ("/app", "/workspace", "/repo")
 
 
 def relax_command(dirs: tuple[str, ...] = WRITABLE_DIRS) -> str:
-	"""root 执行：把列出的目录全部放开写权限（不存在就跳过）。"""
+	"""root 执行：把列出的目录全部放开写权限（不存在就跳过）。
+
+	最后加上当前目录（$PWD，= 镜像的 WORKDIR）：有的题不是 /app，比如 Science 0.1 是 /root。
+	"""
 	listed = " ".join('"%s"' % item for item in dirs)
 	return (
-		'for dir in %s; do [ -d "$dir" ] && chmod -R a+rwX "$dir" 2>/dev/null; done\n' % listed
+		'for dir in %s "$PWD"; do [ -d "$dir" ] && chmod -R a+rwX "$dir" 2>/dev/null; done\n' % listed
 	)
 
 
@@ -46,5 +49,9 @@ def probe_command(workdirs="default") -> str:
 	script += 'if touch "$dir/%s" 2>/dev/null && rm -f "$dir/%s"; then ' % (probe, probe)
 	script += 'echo "可写：$dir"; exit 0; '
 	script += 'else echo "不可写：$dir"; exit 4; fi; '
-	script += 'fi; done; echo "找不到工作目录"; exit 3'
+	script += 'fi; done; '
+	# 候选都不存在时用当前目录（镜像的 WORKDIR：Science 0.1 的题是 /root，不是 /app）。
+	script += 'if touch "./%s" 2>/dev/null && rm -f "./%s"; then ' % (probe, probe)
+	script += 'echo "可写(pwd)：$(pwd)"; exit 0; '
+	script += 'else echo "不可写(pwd)：$(pwd)"; exit 4; fi'
 	return script

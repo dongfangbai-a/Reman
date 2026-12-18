@@ -4,7 +4,8 @@
 //   init <provider> <model> <toolsJson> <workdir>   建一个 AI 成员，输出它的编号
 //   send <aiId> <textFile>   以「用户刚才直接对它说的话」把文件里的文字送进时间线（kind=user_input）
 //   poll <aiId>（调试用）     成员状态、还在跑的后台任务数、事件流版本号
-//   wait <aiId> <quietMs> <timeoutMs>   等成员真的停下来（运行结束、没有待处理的内容、没有后台任务，且静默够久）
+//   wait <aiId> <quietMs> <timeoutMs> [sinceVersion]   等成员停下来：quiescent（没有运行、没有整理、没有待处理的内容、没有后台任务），或者没在运行且有 stopReason；给了 sinceVersion 就只等 version 比它大的那次停下
+//   busy <aiId>              除这个 AI 成员以外，还有哪些 AI 成员没彻底空闲（主成员停下后等子成员用）
 //   who                      列出还没删除的 AI 成员（换容器后接着用同一个）
 //   workdir <aiId> <path>    改成员的工作目录
 //   usage                    模型用量合计
@@ -41,6 +42,9 @@ try {
 			// 思考强度显式给定，不依赖运行时的默认值。
 			...(reasoning ? { reasoning } : {}),
 			tools: JSON.parse(toolsJson),
+			// 和 Claude Code / dsh 的子智能体对齐：给成员 manage-members 技能和自主协作授权，它才能自己建子成员。
+			skills: ['manage-members'],
+			autonomy: true,
 			directMessage: 'all',
 			timeAwareness: false,
 		};
@@ -70,13 +74,25 @@ try {
 		// 不能用 POST /v1/messages —— 那是成员私聊，成员会看到「来源说明：来自成员 X」，行为完全不同。
 		const { item } = await call('POST', `/v1/members/${aiId}/timeline`, { text });
 		out({ ok: true, timelineItemId: item?.itemId ?? null, kind: item?.kind ?? null });
+	} else if (action === 'busy') {
+		// 除给定成员外，还有哪些 AI 成员没彻底空闲（主成员停下后等子成员用）。
+		const [exceptId] = args;
+		const states = (await call('GET', '/v1/member-states')).states;
+		const busy = states.filter(state => state.memberId !== exceptId && state.state !== 'quiescent');
+		out({ ok: true, busy: busy.map(state => state.memberId) });
 	} else if (action === 'wait') {
-		const [aiId, quietMs, timeoutMs] = args;
+		const [aiId, quietMs, timeoutMs, sinceVersion] = args;
 		if (!Number.isSafeInteger(Number(quietMs)) || !Number.isSafeInteger(Number(timeoutMs))) {
 			throw new Error('wait 要两个整数：静默窗口毫秒、最长等多少毫秒');
 		}
-		// 长轮询：服务端等到真的停下来才返回；比在外面轮询状态准，也不会把「刚做完又要开始」当成做完。
-		const work = await call('GET', `/v1/members/${aiId}/work/wait?quietMs=${Number(quietMs)}&timeoutMs=${Number(timeoutMs)}`);
+		const since = sinceVersion === undefined ? '' : `&sinceVersion=${Number(sinceVersion)}`;
+		if (sinceVersion !== undefined && !Number.isSafeInteger(Number(sinceVersion))) {
+			throw new Error('sinceVersion 要整数');
+		}
+		// 长轮询：quiescent（没有运行、没有整理、没有后台任务、没有待处理内容）就是停下来，不用等静默窗口；
+		// 没在运行且有 stopReason（failed / interrupted / paused）时也立即返回。
+		// 给了 sinceVersion 就只等 version 比它大的那次停下（「停下 → 追加输入 → 再等」之间不错过）。
+		const work = await call('GET', `/v1/members/${aiId}/work/wait?quietMs=${Number(quietMs)}&timeoutMs=${Number(timeoutMs)}${since}`);
 		out({ ok: true, ...work.work });
 	} else if (action === 'poll') {
 		const [aiId] = args;
