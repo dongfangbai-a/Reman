@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useOptionalPerspective } from '../perspective/perspective.tsx';
 import { usePreferences } from '../stores.ts';
 
-/** 成员相关的弹窗，各页都能打开：成员设置、新建 AI 成员、新建真人、新建分组（可以顺便把一个成员加进去）。 */
+/** 成员相关的弹窗，各页都能打开：成员设置、新建 AI 成员、新建真人、新建分组（可以顺便把选中的成员加进去）。 */
 export type MemberDialog =
 	| { readonly kind: 'settings'; readonly memberId: string }
 	| {
@@ -15,7 +15,7 @@ export type MemberDialog =
 		readonly onCreated?: (memberId: string) => Promise<void> | void;
 	}
 	| { readonly kind: 'newHuman' }
-	| { readonly kind: 'newSection'; readonly addMemberId?: string };
+	| { readonly kind: 'newSection'; readonly addMemberIds?: readonly string[] };
 
 export const useMemberDialog = create<{ dialog: MemberDialog | undefined }>(() => ({ dialog: undefined }));
 

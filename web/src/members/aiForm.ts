@@ -156,6 +156,7 @@ export const POLICY_LABELS: Record<ToolPolicy, string> = { ask: '每次审批', 
 
 /** 删除、彻底删除 AI 成员前确认时的说明：成员列表的菜单和成员设置共用。 */
 export const DELETE_DETAIL = '该成员创建的群聊将解散，定时将暂停。删除后可在成员页的「已删除」中恢复。';
+export const DELETE_MANY_DETAIL = '这些成员创建的群聊将解散，定时将暂停。删除后可在成员页的「已删除」中恢复。';
 export const PURGE_DETAIL = '时间线、运行记录、定时和浏览数据将被删除，且无法恢复。对话中的消息将保留。';
 
 /** 私聊、拉进群聊的规则。 */

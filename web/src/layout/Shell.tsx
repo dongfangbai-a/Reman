@@ -202,9 +202,15 @@ function MemberDialogs() {
 					title="新建分组"
 					submitLabel="新建"
 					onSubmit={async name => {
-						// 从成员的菜单里新建时，建好就把成员移进来（一个成员只在一个分组里）。
-						await api('POST', '/v1/member-sections', dialog.addMemberId ? { name, memberId: dialog.addMemberId } : { name });
-						await queryClient.invalidateQueries({ queryKey: queryKeys.memberSections });
+						// 从成员的菜单里新建时，建好就把成员移进来（一个成员只在一个分组里）：第一个随新建一起放，其余的接着移。
+						const memberIds = dialog.addMemberIds ?? [];
+						try {
+							const { section } = await api<{ section: { sectionId: string } }>('POST', '/v1/member-sections', memberIds.length > 0 ? { name, memberId: memberIds[0] } : { name });
+							for (const memberId of memberIds.slice(1)) await api('PUT', `/v1/members/${memberId}/section`, { sectionId: section.sectionId });
+						} finally {
+							// 中途失败时分组已经建好、前面的成员已移进去：刷新列表，免得再点「新建」撞同名。
+							await queryClient.invalidateQueries({ queryKey: queryKeys.memberSections });
+						}
 					}}
 				/>
 			);
