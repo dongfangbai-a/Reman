@@ -157,8 +157,8 @@ interface IIdleState {
 	outcome: IIdleCompactionOutcome | undefined;
 }
 
-/** 一次模型请求最多尝试的次数。 */
-const MAX_ATTEMPTS = 3;
+/** 模型请求失败后每次重试前等多久（毫秒）：等 4、8、16、32 秒，加上第一次共最多请求 5 次，等的时间合计 1 分钟。 */
+const RETRY_DELAYS_MS = [4000, 8000, 16000, 32000];
 /** 模型什么都没返回时代它记下的一条空文字。 */
 const EMPTY_REPLY: IModelOutputItem = { type: 'message', role: 'assistant', content: [] };
 /** 一轮里的工具调用同时执行，最多这么多个。 */
@@ -1262,11 +1262,11 @@ export class Runs {
 			try {
 				return await this.client.respond(request, signal, (kind, delta) => onDelta(kind, delta, attempt), onOutput);
 			} catch (error) {
-				const retry = !signal.aborted && error instanceof ModelError && error.retryable && attempt < MAX_ATTEMPTS;
+				const retry = !signal.aborted && error instanceof ModelError && error.retryable && attempt <= RETRY_DELAYS_MS.length;
 				if (retry) {
 					onRetry(error.message);
 					try {
-						await sleep(attempt === 1 ? 1000 : 2000, undefined, { signal });
+						await sleep(RETRY_DELAYS_MS[attempt - 1]!, undefined, { signal });
 						continue;
 					} catch {
 						// 等待重试时被中止，按中止处理。

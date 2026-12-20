@@ -83,8 +83,11 @@ export class OpenAIModelClient implements IModelClient {
 		/** 开始输出了的项：没收到「响应完成」时，这些都要收完才算完整的回复。 */
 		const started = new Set<number>();
 		let completed: OpenAI.Responses.Response | undefined;
+		/** 流已经开始读了：这之后 SDK 抛出来的不是 APIError 的错（如连接中途断开时 undici 的 terminated）都是读流时的连接问题。 */
+		let reading = false;
 		try {
 			const stream = await client.responses.create(params, { signal, path: endpoint });
+			reading = true;
 			for await (const event of stream) {
 				if ('output_index' in event) started.add(event.output_index);
 				switch (event.type) {
@@ -121,7 +124,7 @@ export class OpenAIModelClient implements IModelClient {
 				}
 			}
 		} catch (error) {
-			throw normalizeError(sdk, error, signal);
+			throw normalizeError(sdk, error, signal, reading);
 		}
 		// SDK 遇到中止时不报错，只是结束流：已经输出完的几项不能当作完整的回复。
 		signal.throwIfAborted();
@@ -173,17 +176,21 @@ export function requestBody(request: IModelRequest): Record<string, unknown> {
 	};
 }
 
-function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal): unknown {
+function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal, reading: boolean): unknown {
 	if (error instanceof ModelError || signal.aborted || error instanceof sdk.APIUserAbortError) return error;
 	if (error instanceof sdk.APIConnectionTimeoutError) return new ModelError('timeout', '请求模型超时', true);
 	if (error instanceof sdk.APIConnectionError) return new ModelError('network', `连接模型服务失败：${clipEnd(error.message, ERROR_CHARS)}`, true);
 	if (error instanceof sdk.APIError) {
-		const status = error.status ?? 0;
+		// 流里的 error 事件（或带 error 字段的事件）：SDK 抛出来的 APIError 没有状态码，原因就是服务在流里报的错，照流里的报错算，能重试。
+		if (error.status === undefined) return new ModelError('stream_error', `模型服务报错：${clipEnd(error.message, ERROR_CHARS)}`, true);
+		const status = error.status;
 		const retryable = retryableStatus(status);
 		// SDK 的说明开头已经写了状态码（「401 Incorrect API key」），没有内容时写「401 status code (no body)」：去掉，不写两遍。
-		const detail = error.status === undefined ? error.message : error.message.replace(new RegExp(`^${status} (status code \\(no body\\)$)?`), '');
+		const detail = error.message.replace(new RegExp(`^${status} (status code \\(no body\\)$)?`), '');
 		return new ModelError(`http_${status}`, detail ? `模型服务返回 ${status}：${clipEnd(detail, ERROR_CHARS)}` : `模型服务返回 ${status}`, retryable);
 	}
+	// 流读了一半连接断了（如网关重启，SDK 直接抛出 undici 的 terminated），或者流里的数据坏了：都算连接中断，能重试。
+	if (reading) return new ModelError('network', `连接模型服务中断：${clipEnd(errorMessage(error), ERROR_CHARS)}`, true);
 	return new ModelError('unknown', `调用模型出错：${clipEnd(errorMessage(error), ERROR_CHARS)}`, false);
 }
 
