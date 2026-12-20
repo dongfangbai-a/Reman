@@ -1,16 +1,20 @@
 import clsx from 'clsx';
 import { Check } from 'lucide-react';
 import { useState } from 'react';
+import { useMemberSections } from '../api/queries.ts';
 import type { IMember } from '../api/types.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { INPUT_CLASS } from '../ui/Dialog.tsx';
 import { MemberNote } from '../ui/MemberNote.tsx';
 import { Highlighted, keywords, matchesAll } from '../ui/SearchBox.tsx';
+import { MemberGroupList } from './MemberGroupList.tsx';
+import { groupMembers, type IMemberGroup } from './memberGroups.ts';
 
 /**
  * 多选成员：可以按名字和备注筛选，AI 在前。左右两栏：左边已选（按加入顺序，新选的在前），右边其他成员，
  * 点一下在两栏之间移动，选中的成员不会从眼前跳走；容器窄于 20rem 时退回上下。showType：每行右侧显示 AI / 真人 标签，
  * 候选里只有 AI 时可以关掉。
+ * 右栏按成员页的分组显示、可以折叠（没有分组时和搜索时是平铺的）；左栏按加入顺序，不分组。
  */
 export function MemberPicker({ candidates, selected, onChange, showType = true }: {
 	candidates: readonly IMember[];
@@ -19,6 +23,7 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 	showType?: boolean;
 }) {
 	const [filter, setFilter] = useState('');
+	const sections = useMemberSections().data ?? [];
 	const words = keywords(filter);
 	const searching = words.length > 0;
 	const ordered = candidates
@@ -31,6 +36,8 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 		return member ? [member] : [];
 	});
 	const others = ordered.filter(member => !selected.includes(member.memberId));
+	// 右栏按成员页的分组显示，可以折叠；搜索时是平铺的搜索结果，没有分组时也平铺。
+	const groups = searching ? undefined : groupMembers(others, sections);
 	const toggle = (memberId: string) => onChange(selected.includes(memberId) ? selected.filter(id => id !== memberId) : [...selected, memberId]);
 	const row = (member: IMember) => {
 		const checked = selected.includes(member.memberId);
@@ -55,12 +62,12 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 			</button>
 		);
 	};
-	const column = (title: string, members: readonly IMember[], empty: string) => (
+	const column = (title: string, members: readonly IMember[], empty: string, groups?: readonly IMemberGroup[]) => (
 		<div className="flex min-w-0 flex-col overflow-hidden rounded-md border border-line">
 			<div className="shrink-0 border-b border-line bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">{title}</div>
 			<div className="min-h-0 max-h-64 overflow-y-auto">
 				{members.length === 0 && <div className="px-3 py-4 text-center text-[13px] text-fg-3">{empty}</div>}
-				{members.map(row)}
+				{groups ? <MemberGroupList groups={groups} renderRow={row} /> : members.map(row)}
 			</div>
 		</div>
 	);
@@ -69,7 +76,7 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 			<input value={filter} onChange={event => setFilter(event.target.value)} placeholder="搜索成员" className={INPUT_CLASS} />
 			<div className="mt-1.5 grid grid-cols-1 gap-2 @min-[20rem]:grid-cols-2">
 				{column(`已选 · ${selected.length}`, chosen, selected.length === 0 ? '点击成员加入' : '没有匹配的已选成员')}
-				{column('其他成员', others, ordered.length === 0 ? (searching ? '没有匹配的成员' : '暂无可选的成员') : (searching ? '没有匹配的其他成员' : '没有其他成员'))}
+				{column('其他成员', others, ordered.length === 0 ? (searching ? '没有匹配的成员' : '暂无可选的成员') : (searching ? '没有匹配的其他成员' : '没有其他成员'), groups)}
 			</div>
 		</div>
 	);
