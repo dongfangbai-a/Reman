@@ -1,10 +1,13 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import clsx from 'clsx';
-import { Download, FileText, X } from 'lucide-react';
+import { Download, Eye, FileText, X } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router';
 import type { IAttachment, IMessage, IMember } from '../api/types.ts';
 import { attachmentLabel } from '../lib/attachments.ts';
 import { clockTime, formatSize, fullTime, shortTime } from '../lib/format.ts';
+import { usePerspectiveEntry } from '../perspective/notifyHumans.ts';
+import { useOptionalPerspective } from '../perspective/perspective.tsx';
 import { Avatar } from '../ui/Avatar.tsx';
 import { CopyButton } from '../ui/CopyButton.tsx';
 import { ExternalTag, MetaDetails } from '../ui/ExternalMeta.tsx';
@@ -55,6 +58,7 @@ export function MessageItem({ message, sender, own = false, compact, memberById,
 						<MemberNote member={sender} />
 						{message.external && <ExternalTag source={message.external.source} className="self-center" />}
 						<span title={fullTime(message.sentAt)} className="shrink-0 text-xs text-fg-3">{shortTime(message.sentAt)}</span>
+						{sender && sender.memberId !== selfId && <SwitchPerspectiveButton member={sender} />}
 					</div>
 				)}
 				{compact && message.external && <ExternalTag source={message.external.source} className="inline-block" />}
@@ -108,17 +112,56 @@ function OwnMessage({ message, ai, compact, memberById, selfId, footer }: {
 	);
 }
 
-/** 正文前面的点名。点名了「自己」（selfId：视角成员、时间线主人）的那个用实心的强调色，别的是浅底。 */
+/** 消息上「切换到 TA 的视角」：眼睛图标在发言者那一行时间的后面，和复制按钮一样悬停时才出现，手机上一直显示。 */
+function SwitchPerspectiveButton({ member }: { member: IMember }) {
+	const navigate = useNavigate();
+	const entry = usePerspectiveEntry();
+	return (
+		<button
+			type="button"
+			aria-label={`切换到 ${member.name} 的视角`}
+			title={`切换到 ${member.name} 的视角`}
+			onClick={() => navigate(entry(member.memberId))}
+			className="inline-flex size-5 shrink-0 items-center justify-center self-center rounded text-fg-3 opacity-0 transition-opacity hover:bg-hover hover:text-fg-2 focus-visible:opacity-100 group-hover/copy:opacity-100 [@media(hover:none)]:opacity-100"
+		>
+			<Eye size={12} />
+		</button>
+	);
+}
+
+/** 点名标签：悬停时前面的「@」换成眼睛图标（名字还在），点了切到这个成员的视角。@所有人、找不到成员的不能点。 */
+function MentionSwitch({ member, self }: { member: IMember; self: boolean }) {
+	const navigate = useNavigate();
+	const entry = usePerspectiveEntry();
+	return (
+		<button
+			type="button"
+			title={`切换到 ${member.name} 的视角`}
+			onClick={() => navigate(entry(member.memberId))}
+			className={clsx('group/mention rounded px-1.5 text-[13px]', self ? 'bg-accent text-on-accent' : 'bg-accent-soft text-accent hover:bg-accent hover:text-on-accent')}
+		>
+			<span className="group-hover/mention:hidden">@</span>
+			<Eye size={12} className="hidden align-[-2px] group-hover/mention:inline" />
+			{member.name}
+		</button>
+	);
+}
+
+/** 正文前面的点名。点名了「自己」（selfId：视角成员、时间线主人）的那个用实心的强调色，别的是浅底；点了切到那个成员的视角（已经在那个视角时不能点）。 */
 export function Mentions({ message, memberById, selfId, className }: { message: Pick<IMessage, 'mentionAll' | 'mentionedMemberIds'>; memberById: Map<string, IMember>; selfId?: string; className?: string }) {
+	const perspective = useOptionalPerspective();
 	const mentions = message.mentionAll
 		? [{ id: 'all', name: '所有人', self: false }]
 		: message.mentionedMemberIds.map(memberId => ({ id: memberId, name: memberById.get(memberId)?.name ?? '未知成员', self: memberId === selfId }));
 	if (mentions.length === 0) return null;
 	return (
 		<div className={clsx('flex flex-wrap gap-1 pb-0.5', className)}>
-			{mentions.map(mention => (
-				<span key={mention.id} className={clsx('rounded px-1.5 text-[13px]', mention.self ? 'bg-accent text-on-accent' : 'bg-accent-soft text-accent')}>@{mention.name}</span>
-			))}
+			{mentions.map(mention => {
+				const member = mention.id === 'all' ? undefined : memberById.get(mention.id);
+				return member && member.memberId !== perspective?.memberId
+					? <MentionSwitch key={mention.id} member={member} self={mention.self} />
+					: <span key={mention.id} className={clsx('rounded px-1.5 text-[13px]', mention.self ? 'bg-accent text-on-accent' : 'bg-accent-soft text-accent')}>@{mention.name}</span>;
+			})}
 		</div>
 	);
 }

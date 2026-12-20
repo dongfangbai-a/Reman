@@ -1,7 +1,7 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArchiveRestore, ArrowDownUp, Check, ChevronRight, CircleAlert, FolderInput, Pause, Pencil, Play, Plus, Settings, Trash2, UserPlus, X } from 'lucide-react';
+import { ArchiveRestore, ArrowDownUp, Check, ChevronRight, CircleAlert, Eye, FolderInput, Pause, Pencil, Play, Plus, Settings, Trash2, UserPlus, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react';
 import { useMatch, useNavigate } from 'react-router';
 import { isSectionPath, sameSectionName } from '../../../src/members/sectionNames.ts';
@@ -27,6 +27,7 @@ import { MENU_ITEM_CLASS, MenuContent, MenuItem, MenuSeparator } from '../ui/Men
 import { PointMenu, useMenuTrigger, type IPoint } from '../ui/PointMenu.tsx';
 import { keywords, matchesAll, SearchBox } from '../ui/SearchBox.tsx';
 import { DELETE_DETAIL, DELETE_MANY_DETAIL, PURGE_DETAIL } from './aiForm.ts';
+import { usePerspectiveEntry } from '../perspective/notifyHumans.ts';
 import { issueHint } from './folderIssues.ts';
 import { DeletedMemberRow, MemberRow } from './MemberRow.tsx';
 import { SectionNameDialog } from './NewDialogs.tsx';
@@ -114,6 +115,8 @@ interface IMemberMenu {
 export function MemberList() {
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
+	// 切到某个成员的视角：和视角页的切换器同一个入口，打开那个视角上次打开的对话。
+	const entry = usePerspectiveEntry();
 	const members = useMembers();
 	const overview = useMemberOverview();
 	const sections = useMemberSections();
@@ -537,6 +540,7 @@ export function MemberList() {
 				{menuMember && !menuMember.deleted && (
 					<>
 						{single && <MenuItem onSelect={() => openMemberDialog({ kind: 'settings', memberId: menuMember.memberId })}><Settings size={15} />设置</MenuItem>}
+						{single && <MenuItem onSelect={() => navigate(entry(menuMember.memberId))}><Eye size={15} />切换到 TA 的视角</MenuItem>}
 						{single && menuMember.type === 'ai' && (
 							<MenuItem onSelect={() => openMemberDialog({ kind: 'newAi', templateMemberId: menuMember.memberId })}><UserPlus size={15} />以此成员为模板新建成员</MenuItem>
 						)}
