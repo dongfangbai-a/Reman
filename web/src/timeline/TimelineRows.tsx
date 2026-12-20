@@ -76,7 +76,7 @@ export function MessageRow({ entry, owner, memberById }: { entry: Entry<'message
 		<Dim state={entry.contextState} copyable>
 			<div className="border-l-2 border-source-in pl-3">
 				<Heading time={entry.createdAt} state={entry.contextState} copy={message.text}>
-					<Link to={link} title="在对话中查看该消息" className="hover:text-accent hover:underline">
+					<Link to={link} title="在对话中查看该消息" className="underline underline-offset-2 hover:text-accent">
 						{source} · {sender?.name ?? '未知成员'}{mentioned && <> · 点名了 <SelfName name={owner.name} /></>}{message.external && ` · 外部事件 ${message.external.source}`}
 					</Link>
 				</Heading>

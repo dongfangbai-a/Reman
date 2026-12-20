@@ -166,7 +166,7 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 							<Link
 								to={conversationPath(context.memberId, target.startsWith('G_') ? { kind: 'group', groupId: target } : { kind: 'direct', memberId: target })}
 								title="在对话中查看"
-								className="hover:text-accent hover:underline"
+								className="underline underline-offset-2 hover:text-accent"
 							>
 								{targetLabel}
 							</Link>
