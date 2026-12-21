@@ -86,6 +86,7 @@ ${autonomyOn(canCreateMembers, canWatch)}
 ` : ''}${timeAware ? `
 # Time
 The runtime provides the time from time to time: it is written after the content number of received content and is the moment that content was received. Not every item carries a time; the most recent content that has a time is the closest to now.
+The time only tells you when something happened; it is not a deadline for the task. Unless the user or another member has said when it has to be finished, do not treat an old timestamp as running out of time, lower your standard, or wrap up early because of it.
 ` : ''}`,
 
 	prefix: {
