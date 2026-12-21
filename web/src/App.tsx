@@ -1,11 +1,13 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
-import { Navigate, Route, Routes } from 'react-router';
+import { useEffect, useRef, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { subscribeEvents } from './api/events.ts';
 import { useMembers } from './api/queries.ts';
 import { connect, type ConnectResult } from './api/session.ts';
 import { ConversationPage } from './chat/ConversationPage.tsx';
+import { RuntimesPage } from './desktop/RuntimesPage.tsx';
 import { Shell } from './layout/Shell.tsx';
+import { recallLastPath, rememberLastPath } from './lib/lastPath.ts';
 import { useIsPhone } from './lib/media.ts';
 import { CreateFirstHuman } from './members/CreateFirstHuman.tsx';
 import { MembersHome } from './members/MembersHome.tsx';
@@ -31,13 +33,33 @@ import { CenteredMessage } from './ui/CenteredMessage.tsx';
 
 export function App() {
 	useThemeClass();
+	const location = useLocation();
+	const navigate = useNavigate();
 	const [state, setState] = useState<ConnectResult | 'checking'>('checking');
+	const restored = useRef(false);
 	const retry = () => {
 		setState('checking');
 		void connect().then(setState);
 	};
 	useEffect(retry, []);
+	// 每个运行时（来源含端口）各自记住上次停留的页面：切换运行时是整页跳到根路径，回来时恢复到原页面。
+	useEffect(() => {
+		if (state !== 'ready') return;
+		if (!restored.current) {
+			restored.current = true;
+			if (location.pathname === '/' && location.search === '') {
+				const saved = recallLastPath();
+				if (saved && saved !== '/') {
+					navigate(saved, { replace: true });
+					return;
+				}
+			}
+		}
+		if (location.pathname !== '/runtimes') rememberLastPath(location.pathname + location.search);
+	}, [state, location.pathname, location.search, navigate]);
 
+	// 实例管理页只靠桌面壳 IPC：运行时没连上（包括当前实例挂了）也要能打开。
+	if (location.pathname === '/runtimes') return <RuntimesPage />;
 	if (state === 'checking') return <CenteredMessage title="正在连接运行时…" />;
 	if (state === 'unauthorized') {
 		return <CenteredMessage title="请使用带令牌的链接打开" detail="请使用运行时启动时输出的链接打开此页面。打开一次后，当前浏览器会记住登录状态。" />;

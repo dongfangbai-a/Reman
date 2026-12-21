@@ -1,0 +1,14 @@
+[[permission]]
+identifier = "allow-runtime-commands"
+description = "允许运行时页面管理桌面壳的多个运行时实例（列表、增删改、启动、停止、切换、在浏览器中打开）。"
+commands.allow = [
+	"list_runtimes",
+	"add_runtime",
+	"update_runtime",
+	"remove_runtime",
+	"start_runtime",
+	"stop_runtime",
+	"switch_runtime",
+	"start_and_switch_runtime",
+	"open_runtime_in_browser",
+]

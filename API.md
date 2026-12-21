@@ -17,7 +17,7 @@
 | 接口 | 说明 |
 |---|---|
 | `GET /v1/state` | `{ epoch, revision, platform }`：事件流现在的纪元和版本号，以及运行时所在的系统（Node 的 `process.platform`，如 `win32`、`linux`、`darwin`；网页端认路径时用） |
-| `POST /v1/session` | 网页端拿链接里的令牌换 Cookie（`reman_token`，HttpOnly），之后的请求（包括图片和下载）都靠 Cookie |
+| `POST /v1/session` | 网页端拿链接里的令牌换 Cookie（`reman_token_<端口>`，HttpOnly；旧的无端口 `reman_token` 仍兼容），之后的请求（包括图片和下载）都靠 Cookie；Cookie 名带端口，同一浏览器开多个运行时互不覆盖 |
 | `GET /v1/events` | SSE 事件流，见最后「事件流」 |
 
 ## 模型

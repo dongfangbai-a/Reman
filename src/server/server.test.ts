@@ -117,6 +117,41 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 	assert.equal((await fetch(`${base}/`, { headers: { 'X-Reman-Member-Browser': '1' } })).status, 403);
 });
 
+test('网页端：会话 Cookie 名带端口，同一主机不同端口的运行时互不覆盖', async t => {
+	const runtimeA = testRuntime(t);
+	const runtimeB = testRuntime(t);
+	const serverA = new RuntimeServer(runtimeA, 'secret-a');
+	const serverB = new RuntimeServer(runtimeB, 'secret-b');
+	const portA = await serverA.listen();
+	const portB = await serverB.listen();
+	t.after(async () => {
+		await serverA.close();
+		await serverB.close();
+		await runtimeA.close();
+		await runtimeB.close();
+	});
+	const baseA = `http://127.0.0.1:${portA}`;
+	const baseB = `http://127.0.0.1:${portB}`;
+	const login = async (base: string, secret: string) => {
+		const response = await fetch(`${base}/v1/session`, { method: 'POST', headers: { Authorization: `Bearer ${secret}` } });
+		return response.headers.get('set-cookie')!.split(';')[0]!;
+	};
+	const cookieA = await login(baseA, 'secret-a');
+	const cookieB = await login(baseB, 'secret-b');
+	assert.equal(cookieA.split('=')[0], `reman_token_${portA}`);
+	assert.equal(cookieB.split('=')[0], `reman_token_${portB}`);
+
+	// 浏览器按主机名带 Cookie，不按端口：两个端口都会收到两个 Cookie，各自只认带自己端口名的那个。
+	const both = `${cookieA}; ${cookieB}`;
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: both } })).status, 200);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: both } })).status, 200);
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: cookieB } })).status, 401);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: cookieA } })).status, 401);
+	// 升级前留下的无端口 Cookie：值对得上当前运行时仍认，对不上就不行。
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: 'reman_token=secret-a' } })).status, 200);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: 'reman_token=secret-a' } })).status, 401);
+});
+
 test('时间线接口往前翻页，消息条目带内容；成员状态一次查全部', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');

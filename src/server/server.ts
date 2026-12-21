@@ -43,8 +43,14 @@ interface IRoute {
 	readonly raw: boolean;
 }
 
-/** 网页端用的 Cookie：值就是访问令牌。 */
+/** 网页端用的 Cookie：值就是访问令牌。Cookie 按主机名共享、不按端口隔离，所以名字带上运行时自己的端口，同一浏览器开多个运行时互不覆盖。 */
 const SESSION_COOKIE = 'reman_token';
+
+/** 这个请求所属运行时的会话 Cookie 名：带本机监听的端口，避免同一主机的其他端口读到/覆盖。 */
+function sessionCookieName(request: IncomingMessage): string {
+	const port = request.socket.localPort;
+	return port ? `${SESSION_COOKIE}_${port}` : SESSION_COOKIE;
+}
 /** 浏览器允许的最长有效期（400 天）。 */
 const SESSION_MAX_AGE = 400 * 24 * 60 * 60;
 /** 请求的 Host 只接受这些主机名，端口不限（开发服务器转发时带的是它自己的端口）。 */
@@ -148,7 +154,7 @@ export class RuntimeServer {
 		this.route('GET', '/v1/state', () => ({ epoch: events.epoch, revision: events.currentRevision, platform: process.platform }));
 		// 网页端拿链接里的令牌换 Cookie，之后的请求（包括图片和下载）都靠 Cookie。
 		this.route('POST', '/v1/session', (_, _body, _url, _raw, request) => new CookieReply(
-			`${SESSION_COOKIE}=${this.token}; Path=/; Max-Age=${SESSION_MAX_AGE}; HttpOnly; SameSite=Strict${request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
+			`${sessionCookieName(request)}=${this.token}; Path=/; Max-Age=${SESSION_MAX_AGE}; HttpOnly; SameSite=Strict${request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
 		));
 
 		this.route('GET', '/v1/models', () => models.list());
@@ -752,8 +758,18 @@ export class RuntimeServer {
 	/** 用哪种方式通过了认证。 */
 	private authorize(request: IncomingMessage): 'bearer' | 'cookie' | 'none' {
 		if (request.headers.authorization !== undefined) return sameSecret(request.headers.authorization, `Bearer ${this.token}`) ? 'bearer' : 'none';
-		const cookie = (request.headers.cookie ?? '').split(';').map(part => part.trim()).find(part => part.startsWith(`${SESSION_COOKIE}=`));
-		return cookie !== undefined && sameSecret(cookie.slice(SESSION_COOKIE.length + 1), this.token) ? 'cookie' : 'none';
+		const cookies = new Map<string, string>();
+		for (const part of (request.headers.cookie ?? '').split(';')) {
+			const index = part.indexOf('=');
+			if (index === -1) continue;
+			cookies.set(part.slice(0, index).trim(), part.slice(index + 1).trim());
+		}
+		// 先认带端口的 Cookie；旧版本留下的 reman_token 仍认（值必须对得上这个运行时），升级后旧书签不至于马上失效。
+		const names = [sessionCookieName(request), SESSION_COOKIE];
+		return names.some(name => {
+			const value = cookies.get(name);
+			return value !== undefined && sameSecret(value, this.token);
+		}) ? 'cookie' : 'none';
 	}
 
 	/** 网页端的静态文件；不是文件的路径交给前端路由，返回 index.html。 */
