@@ -19,6 +19,7 @@ import { Attachments } from './messages/attachments.ts';
 import { Messages } from './messages/messages.ts';
 import { ModelError, OpenAIModelClient, type IModelClient } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
+import { NotificationCenter } from './notifications/center.ts';
 import { readPromptLanguage, setPromptLanguage } from './prompts/index.ts';
 import { ContextBuilder } from './runs/context.ts';
 import { ContextSnapshots } from './runs/snapshots.ts';
@@ -124,6 +125,8 @@ export interface IRuntimeOptions {
 	readonly terminalSettingsPath?: string;
 	/** 公网访问的设置存在这里；不给时只在内存里。 */
 	readonly remoteSettingsPath?: string;
+	/** notifications.json：通知开关和要提醒的真人；不给时只在内存里。 */
+	readonly notificationSettingsPath?: string;
 	/** cloudflared 下载、放到这里；不给时不能下载，只能用已有的路径。 */
 	readonly cloudflaredDirectory?: string;
 	/** 运行时的访问令牌，拼手机上的链接用。 */
@@ -179,6 +182,8 @@ export class Runtime {
 	/** 成员的计划：成员用 update_plan 更新，网页端只读。 */
 	readonly plans: Plans;
 	readonly memberPage: MemberPage;
+	/** 桌面壳用的通知：设置、生成、订阅推送。 */
+	readonly notifications: NotificationCenter;
 	/** 运行时自己的数据：成员的工具按它判断要不要审批，网页端预览文件时不返回敏感文件。 */
 	readonly protection: DataProtection;
 	/** HTTP 服务监听的端口，成员的浏览器不能访问；还没监听时是 undefined。 */
@@ -356,6 +361,11 @@ export class Runtime {
 		);
 		this.memberFolders.sync();
 		this.customTools.cleanTemporaryDirectories();
+		this.notifications = new NotificationCenter({
+			settingsPath: options.notificationSettingsPath,
+			events: this.events, members: this.members, approvals: this.approvals, terminals: this.terminals,
+			messages: this.messages, groups: this.groups, runs: this.runs, tools: this.tools,
+		});
 	}
 
 	/**

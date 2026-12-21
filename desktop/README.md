@@ -84,6 +84,8 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 同时最多运行 5 个实例（含默认运行时）。托盘右键只列出其他正在运行的实例，点击切换；桌面端是单窗口，切换时窗口导航到目标运行时，其他实例继续在后台运行。
 - 会话 Cookie 名带端口（`reman_token_<端口>`，旧的无端口 `reman_token` 仍兼容），同一浏览器可以同时打开多个不同端口的运行时，互不覆盖。
 - 当前正在使用的实例不能停止或删除，默认实例不能编辑或删除；运行中的实例进程意外退出时会被标成启动失败。
+- 桌面壳为每个正在运行的实例保持一条通知流订阅（`/v1/notifications/stream`），用 Windows 原生 toast 弹出：当前正在看的实例且窗口有焦点时不弹，窗口失焦/最小化/缩到托盘时弹，其他后台实例始终弹；标题带实例名前缀。toast 通过 `activationType="protocol"` 指向 `reman://notification`，安装器注册 `reman` 协议；点通知（包括收进操作中心后再点）会经单实例插件把目标交给已运行的桌面壳，把窗口带到前面、切到对应实例并打开目标页面（审批展开概况栏，接管终端打开工作台终端）。运行时已停止时弹提示，不切换。
+- 通知开关（待处理、成员出错、真人消息和要提醒的真人）存在各自数据目录的 `notifications.json`，网页端设置页和桌面壳共用；旧版本存在浏览器 localStorage 里的偏好会在网页端第一次读设置时迁移过去。桌面壳里网页端不再重复弹浏览器通知，浏览器里仍用现有网页端通知。
 
 开发时可以用环境变量隔离：
 
@@ -94,6 +96,7 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `bundle.windows.nsis` 配置定制：
 
+- 安装器注册 `reman://` 协议（`Software\Classes\reman`），用于桌面通知点击后切回对应实例；卸载时删除。
 - 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
 - 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
 - 安装器和卸载器图标用 `icons/icon.ico`。
@@ -117,9 +120,11 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 
 ## 系统通知
 
-WebView2 里通知权限默认算拒绝（`PermissionState.Default` 对通知就是拒绝），网页端 `Notification.requestPermission()` 会直接拿到 `denied`，设置里打开系统通知会提示「浏览器未允许通知」。建窗口时用 `on_permission_request` 只对 `PermissionKind::Notifications` 返回 `Allow`，其它权限保持 WebView2 默认行为。通知本身由 WebView2 默认的通知界面显示，页面里 `new Notification` 的 `onclick` 照常触发。设置里「待处理」「成员出错」默认打开，桌面壳启动时调一次 `ensureDesktopNotificationPermission()` 请求权限（壳直接放行），不用先手动关开开关。
+桌面壳通知由 Rust 侧直接生成 Windows toast XML 并用 `ToastNotificationManager` 显示，AppUserModelID 用应用标识 `work.mingyue.reman`，不再依赖 `tauri-plugin-notification`。toast 的 `activationType="protocol"` 指向 `reman://notification?runtime=<实例>&path=<站内路径>&overview=1&terminal=<终端>`：安装器在 `Software\Classes\reman` 注册协议（卸载时删除），点击 toast 或操作中心里的通知都会启动带 URI 的进程，单实例插件把 URI 交给已运行的桌面壳，再执行切换实例、打开目标页面。冷启动时只会起默认运行时，若目标是默认实例就直接打开目标页，其他实例未运行时记录日志并打开默认页。已运行的桌面壳收到单实例转发、但目标运行时已停止时弹提示框说明无法打开。
 
-WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），所以「页面不在前台」在桌面壳里看 Tauri 的窗口焦点（`getCurrentWindow().isFocused()` 和 `onFocusChanged`，见 `web/src/desktop/foreground.ts`）。点系统通知时先把窗口 show、还原、聚焦（`core:window:allow-show` / `allow-unminimize` / `allow-set-focus`）再跳转。
+当前正在看的实例且主窗口有焦点时不弹（页面里已有实时状态），其他后台实例、窗口失焦/最小化/缩到托盘时都弹；`CloseRequested` 隐藏到托盘时也会把焦点标记清掉。网页端在桌面壳里不创建通知，设置页桌面分支跳过浏览器权限检查；`on_permission_request` 仍只对通知返回 Allow，供 WebView2 页面使用。
+
+WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），浏览器里的「页面不在前台」用 `document.visibilityState + document.hasFocus()`；桌面壳的焦点跟踪在 `web/src/desktop/foreground.ts`。
 
 ## 自动更新
 

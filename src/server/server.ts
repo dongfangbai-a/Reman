@@ -156,6 +156,9 @@ export class RuntimeServer {
 		this.route('POST', '/v1/session', (_, _body, _url, _raw, request) => new CookieReply(
 			`${sessionCookieName(request)}=${this.token}; Path=/; Max-Age=${SESSION_MAX_AGE}; HttpOnly; SameSite=Strict${request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
 		));
+		// 通知设置存在运行时自己的数据目录里，网页端设置页和桌面壳的通知生成都用它。
+		this.route('GET', '/v1/notification-settings', () => this.runtime.notifications.settingsSnapshot());
+		this.route('PUT', '/v1/notification-settings', (_, body) => this.runtime.notifications.updateSettings(body));
 
 		this.route('GET', '/v1/models', () => models.list());
 		// 整个替换 models.json；供应商没给 apiKey 时沿用原来的。
@@ -694,6 +697,10 @@ export class RuntimeServer {
 			if (request.method === 'GET' && url.pathname === '/v1/events') {
 				return this.streamEvents(request, response, url);
 			}
+			// 桌面壳用的通知流：只推成品通知（见 NotificationCenter），和 /v1/events 的补发/重连互不影响。
+			if (request.method === 'GET' && url.pathname === '/v1/notifications/stream') {
+				return this.streamNotifications(request, response, url);
+			}
 			for (const route of this.routes) {
 				const match = route.method === request.method ? route.pattern.exec(url.pathname) : null;
 				if (!match) continue;
@@ -719,6 +726,29 @@ export class RuntimeServer {
 			console.error(error);
 			if (!response.destroyed) send(response, 500, { error: { code: 'internal', message: '运行时内部错误' } });
 		}
+	}
+
+	/** 桌面壳订阅的通知流：先补发 after（Last-Event-ID 优先）之后的最近通知，再推新的。 */
+	private streamNotifications(request: IncomingMessage, response: ServerResponse, url: URL): void {
+		response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+		response.flushHeaders();
+		const notifications = this.runtime.notifications;
+		const raw = request.headers['last-event-id']?.toString() || url.searchParams.get('after') || '0';
+		const after = /^\d+$/.test(raw) ? Number(raw) : 0;
+		const send = (notification: { readonly id: number }) => {
+			if (response.destroyed) return;
+			response.write(`id: ${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+			if (response.writableLength > this.maxPendingEventBytes) response.destroy();
+		};
+		for (const notification of notifications.since(after)) send(notification);
+		const unsubscribe = notifications.subscribe(send);
+		const heartbeat = setInterval(() => {
+			if (!response.destroyed) response.write(': heartbeat\n\n');
+		}, HEARTBEAT_MS);
+		request.on('close', () => {
+			clearInterval(heartbeat);
+			unsubscribe();
+		});
 	}
 
 	/**

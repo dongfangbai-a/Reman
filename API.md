@@ -19,6 +19,9 @@
 | `GET /v1/state` | `{ epoch, revision, platform }`：事件流现在的纪元和版本号，以及运行时所在的系统（Node 的 `process.platform`，如 `win32`、`linux`、`darwin`；网页端认路径时用） |
 | `POST /v1/session` | 网页端拿链接里的令牌换 Cookie（`reman_token_<端口>`，HttpOnly；旧的无端口 `reman_token` 仍兼容），之后的请求（包括图片和下载）都靠 Cookie；Cookie 名带端口，同一浏览器开多个运行时互不覆盖 |
 | `GET /v1/events` | SSE 事件流，见最后「事件流」 |
+| `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
+| `PUT /v1/notification-settings` | 改通知设置，可以只给要改的字段；校验通过后写进数据目录的 `notifications.json`，返回和 GET 一样 |
+| `GET /v1/notifications/stream` | 桌面壳用的 SSE 通知流，见最后「桌面通知」 |
 
 ## 模型
 
@@ -435,3 +438,7 @@
 | `terminal.output` | 终端的原始输出（`terminalId`、`seq`、`data`）。前端拿屏幕快照后，丢掉序号不大于快照的增量 |
 | `call.output` | 执行中的 `shell` 调用有新输出（`memberId`、`runId`、`callId`），每个调用每秒最多一次。只说有新输出，不带内容，要看时用 `GET /v1/runs/:runId/calls/:callId/output` 取。做成增量不占编号：长命令一直在输出，占编号会很快挤掉补发用的缓冲 |
 | `portableGit.progress` | PortableGit 的下载进度（`receivedBytes`、`totalBytes`） |
+
+## 桌面通知
+
+`GET /v1/notifications/stream` 是桌面壳订阅的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（自增，`Last-Event-ID` 或 `?after=<id>` 用来补发最近的通知）、`kind`（`approval`、`takeover`、`message`、`failure`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端现有通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。桌面壳收到后用 Windows toast 显示，点击由 `reman://notification` 协议交回已运行的单实例，切到该实例并打开 `path`/`openOverview`/`openTerminalId`；已运行的桌面壳收到点击而目标实例已停止时弹提示，不切换（应用未运行时只冷启动默认实例）。

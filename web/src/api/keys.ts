@@ -69,5 +69,6 @@ export const queryKeys = {
 	// since 不传（全部）用 'all'，和 0（1970 年以来的全部）分开。
 	usage: (groupBy: string, since: number | undefined) => ['usage', groupBy, since ?? 'all'] as const,
 	approvals: ['approvals'] as const,
+	notificationSettings: ['notificationSettings'] as const,
 	codeCalls: (memberId: string, runId: number, callId: string) => ['codeCalls', memberId, runId, callId] as const,
 };

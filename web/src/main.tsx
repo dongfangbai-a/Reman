@@ -9,7 +9,6 @@ import { watchDesktopWindowFocus } from './desktop/foreground.ts';
 import { isDesktop } from './desktop/platform.ts';
 import './index.css';
 import { trackDevicePixel } from './lib/devicePixel.ts';
-import { ensureDesktopNotificationPermission } from './notifications.ts';
 import { ErrorBoundary } from './ui/ErrorBoundary.tsx';
 
 const queryClient = new QueryClient({
@@ -25,8 +24,6 @@ if (isDesktop()) {
 	guardDesktopFileDrop();
 	// WebView2 的 document.visibilityState 一直是 visible，系统通知的「不在前台」改看窗口焦点。
 	watchDesktopWindowFocus();
-	// 通知权限一开始没给过（壳会放行），启动就请求一次，默认打开的通知开关直接生效。
-	ensureDesktopNotificationPermission();
 }
 
 createRoot(document.getElementById('root')!).render(

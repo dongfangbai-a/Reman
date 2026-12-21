@@ -2,6 +2,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { api } from './api/client.ts';
+import { useNotificationSettings } from './api/notifications.ts';
 import { onMessageCreated } from './api/events.ts';
 import { conversationKey, conversationPath, queryKeys, refKey, refTarget } from './api/keys.ts';
 import { useMemberStates } from './api/member.ts';
@@ -16,9 +17,9 @@ import { usePreferences } from './stores.ts';
 import { approvalSubject, useToolLabel } from './timeline/approvalText.ts';
 import { openTerminal } from './workbench/tabs.ts';
 
-/** 系统通知都只在页面不在前台、浏览器允许通知时发。前台怎么算见 pageInForeground：桌面壳的 WebView2 里 visibilityState 一直是 visible，看窗口焦点。 */
+/** 系统通知只在页面不在前台、浏览器允许通知时发；桌面壳里由桌面壳订阅各运行时的通知流并弹原生通知，网页端不再重复弹。 */
 function canNotify(): boolean {
-	return !pageInForeground() && 'Notification' in window && Notification.permission === 'granted';
+	return !isDesktop() && !pageInForeground() && 'Notification' in window && Notification.permission === 'granted';
 }
 
 /** 发系统通知，点击时把窗口带到前面并执行 open。同一个 tag 的新通知替换旧的。 */
@@ -39,20 +40,12 @@ export async function requestNotificationPermission(): Promise<boolean> {
 }
 
 /**
- * 桌面壳启动时调用：通知权限一开始是「没问过」（WebView2 的 Default 对通知算拒绝），壳的 on_permission_request 会直接放行，
- * 所以请求一次。默认打开的通知开关（待处理、成员出错）不用手动关开就能弹。
- */
-export function ensureDesktopNotificationPermission(): void {
-	if (!isDesktop() || !('Notification' in window) || Notification.permission !== 'default') return;
-	void Notification.requestPermission().catch(() => undefined);
-}
-
-/**
  * 打开了待处理通知时，有新的审批或接管请求就发系统通知：审批点击打开那个成员的时间线并展开概况栏，
  * 接管请求点击打开工作台、切到那个终端。
  */
 export function useInboxNotifications(): void {
-	const enabled = usePreferences(state => state.inboxNotifications);
+	const settings = useNotificationSettings().data?.settings;
+	const enabled = settings?.inboxNotifications ?? false;
 	const inbox = useInbox();
 	const members = useMembers();
 	const label = useToolLabel();
@@ -87,16 +80,17 @@ export function useInboxNotifications(): void {
  * 点击用这个真人的视角打开对话并跳到那条消息；同一个对话的新通知替换旧的。
  */
 export function useMessageNotifications(): void {
-	const mode = usePreferences(state => state.messageNotifications);
-	const chosen = usePreferences(state => state.notifyHumans);
+	const settings = useNotificationSettings().data?.settings;
 	const members = useMembers();
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
-	const latest = useRef({ mode, chosen, members: members.data, navigate });
-	latest.current = { mode, chosen, members: members.data, navigate };
+	const latest = useRef({ settings, members: members.data, navigate });
+	latest.current = { settings, members: members.data, navigate };
 
 	useEffect(() => onMessageCreated(event => {
-		const { mode, chosen, members } = latest.current;
+		const { settings, members, navigate } = latest.current;
+		const mode = settings?.messageNotifications ?? 'off';
+		const chosen = settings?.notifyHumans ?? undefined;
 		if (mode === 'off' || !canNotify()) return;
 		const humans = notifyHumanIds(members ?? [], chosen);
 		const receivers = event.memberIds.filter(memberId => humans.has(memberId));
@@ -131,7 +125,8 @@ function groupName(queryClient: QueryClient, message: IMessage, human: string): 
 
 /** 打开了出错通知时，AI 成员出错停止就发系统通知，点击打开它的时间线。 */
 export function useFailureNotifications(): void {
-	const enabled = usePreferences(state => state.failureNotifications);
+	const settings = useNotificationSettings().data?.settings;
+	const enabled = settings?.failureNotifications ?? false;
 	const states = useMemberStates();
 	const members = useMembers();
 	const navigate = useNavigate();

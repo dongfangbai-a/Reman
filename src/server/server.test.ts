@@ -1423,3 +1423,55 @@ test('终端上限的设置接口：读默认值、改完立刻生效、越界�
 	assert.equal((await put(99)).status, 400);
 	assert.equal((await limits()).limits.maxAiTerminals, 16);
 });
+
+test('通知设置接口和通知流：读写设置、推送成品通知，未初始化时默认值', async t => {
+	const runtime = testRuntime(t);
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安');
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const initial = await fetch(`${base}/v1/notification-settings`, { headers });
+	assert.equal(initial.status, 200);
+	assert.deepEqual(await initial.json(), {
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null }, initialized: false,
+	});
+	const updated = await fetch(`${base}/v1/notification-settings`, {
+		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
+	});
+	assert.deepEqual(await updated.json(), {
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId] }, initialized: true,
+	});
+	assert.equal((await fetch(`${base}/v1/notification-settings`, { method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'loud' }) })).status, 400);
+
+	const controller = new AbortController();
+	const stream = await fetch(`${base}/v1/notifications/stream`, { headers: { Authorization: 'Bearer secret' }, signal: controller.signal });
+	assert.equal(stream.status, 200);
+	assert.match(stream.headers.get('content-type') ?? '', /text\/event-stream/);
+	const timer = setTimeout(() => controller.abort(), 3000);
+	const reader = stream.body!.getReader();
+	const decoder = new TextDecoder();
+	setTimeout(() => runtime.messages.send(ai.memberId, { kind: 'direct', memberId: human.memberId }, '你好'), 10);
+	let text = '';
+	try {
+		while (!text.includes('event: notification')) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			text += decoder.decode(value, { stream: true });
+		}
+	} finally {
+		clearTimeout(timer);
+		controller.abort();
+	}
+	const line = text.split('\n').find(item => item.startsWith('data: '));
+	assert.ok(line, `没有收到通知数据：${text}`);
+	const notification = JSON.parse(line.slice('data: '.length)) as { kind: string; title: string; body: string; path: string };
+	assert.equal(notification.kind, 'message');
+	assert.equal(notification.title, '沈安');
+	assert.equal(notification.body, '你好');
+	assert.match(notification.path, new RegExp(`^/as/${human.memberId}/direct/${ai.memberId}\\?message=\\d+$`));
+});

@@ -3,7 +3,7 @@ use std::{
 	collections::HashMap,
 	env,
 	fs::{self, OpenOptions},
-	io::Write,
+	io::{BufRead, BufReader, Write},
 	net::TcpListener,
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
@@ -18,7 +18,7 @@ use tauri::{
 	menu::{Menu, MenuItem, PredefinedMenuItem},
 	tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 	webview::{DownloadEvent, PageLoadEvent, PermissionKind, PermissionResponse, WebviewWindowBuilder},
-	AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, Wry,
+	AppHandle, Emitter, Manager, RunEvent, State, Url, WebviewUrl, WindowEvent, Wry,
 };
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -188,6 +188,10 @@ struct RuntimeState {
 	entries: Mutex<Vec<RuntimeEntry>>,
 	active: Mutex<String>,
 	stopping: AtomicBool,
+	/// 主窗口现在有没有焦点：当前活动实例的桌面通知在聚焦时不弹（页面里已经实时显示）。
+	main_focused: AtomicBool,
+	/// 已连上通知流的实例：运行时 ID -> 进程 PID（PID 变了要重新连）。
+	notification_subscribers: Mutex<HashMap<String, u32>>,
 }
 
 impl RuntimeState {
@@ -221,6 +225,8 @@ impl RuntimeState {
 			entries: Mutex::new(entries),
 			active: Mutex::new(DEFAULT_INSTANCE_ID.to_string()),
 			stopping: AtomicBool::new(false),
+			main_focused: AtomicBool::new(true),
+			notification_subscribers: Mutex::new(HashMap::new()),
 		}
 	}
 }
@@ -403,7 +409,7 @@ struct UpdateState {
 pub fn run() {
 	let started = Instant::now();
 	let mut builder = tauri::Builder::default()
-		.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| reveal(app)))
+		.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| handle_single_instance(app, &args)))
 		.plugin(tauri_plugin_dialog::init())
 		.plugin(tauri_plugin_updater::Builder::new().build());
 
@@ -759,7 +765,7 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 				&& payload.url().host_str() == Some("127.0.0.1")
 			{
 				let _ = window.show();
-				let _ = window.set_focus();
+				focus_window(&window);
 			}
 		})
 		.build()?;
@@ -769,11 +775,17 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 fn setup_window(app: &tauri::App) {
 	let Some(window) = app.get_webview_window("main") else { return };
 	let window_handle = window.clone();
-	window.on_window_event(move |event| {
-		if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+	let focus_handle = app.handle().clone();
+	window.on_window_event(move |event| match event {
+		WindowEvent::CloseRequested { api, .. } => {
 			api.prevent_close();
 			let _ = window_handle.hide();
+			focus_handle.state::<RuntimeState>().main_focused.store(false, Ordering::SeqCst);
 		}
+		WindowEvent::Focused(focused) => {
+			focus_handle.state::<RuntimeState>().main_focused.store(*focused, Ordering::SeqCst);
+		}
+		_ => {}
 	});
 }
 
@@ -862,6 +874,7 @@ fn refresh_tray(app: &AppHandle) -> tauri::Result<()> {
 /** 状态或配置变了：通知网页端刷新列表，并在主线程重建托盘菜单。 */
 fn notify_runtimes_changed(app: &AppHandle) {
 	let _ = app.emit("runtimes-changed", ());
+	sync_notification_subscribers(app);
 	let handle = app.clone();
 	let _ = app.run_on_main_thread(move || {
 		if let Err(error) = refresh_tray(&handle) {
@@ -874,8 +887,8 @@ fn reveal(app: &AppHandle) {
 	if let Some(window) = app.get_webview_window("main") {
 		let _ = window.unminimize();
 		let _ = window.show();
-		let _ = window.set_focus();
 	}
+	focus_main_window(app);
 }
 
 /// 运行时页面的地址：带端口和 token。主窗口导航和托盘的「在浏览器中打开」用同一个地址。
@@ -928,6 +941,8 @@ fn mark_stopping(app: &AppHandle) {
 
 fn launch_and_navigate(app: AppHandle, started: Instant) {
 	log_startup(&format!("launch {}ms: start runtime", started.elapsed().as_millis()));
+	// 点击通知时由协议处理拉起的新进程：冷启动只能先起默认运行时，目标是默认实例时直接打开目标页。
+	let startup_target = env::args().skip(1).find_map(|arg| parse_notification_uri(&arg));
 	// 启动时只启动默认运行时；其他实例在托盘或实例管理页里按需启动。
 	match start_instance(&app, DEFAULT_INSTANCE_ID) {
 		Ok(runtime) => {
@@ -935,6 +950,16 @@ fn launch_and_navigate(app: AppHandle, started: Instant) {
 			if self_test_enabled() {
 				self_test_report(&app, true, "ok", Some(&runtime));
 				return;
+			}
+			if let Some(target) = startup_target.as_ref() {
+				if target.runtime_id == DEFAULT_INSTANCE_ID {
+					match open_runtime_notification(&app, &target.runtime_id, target.path.clone(), target.overview, target.terminal_id.clone()) {
+						Ok(()) => return,
+						Err(error) => log_startup(&format!("启动时打开通知目标失败：{error}")),
+					}
+				} else {
+					log_startup(&format!("启动参数里的通知目标 {} 当前未运行，打开默认运行时", target.runtime_id));
+				}
 			}
 			if let Err(error) = navigate_to_instance(&app, DEFAULT_INSTANCE_ID, &runtime, started) {
 				report_error(&app, &StartupFailure::new("无法打开页面", error));
@@ -1019,6 +1044,456 @@ fn stop_all_runtimes(app: &AppHandle) {
 			entry.error = None;
 		}
 	};
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopNotification {
+	id: u64,
+	kind: String,
+	title: String,
+	#[serde(default)]
+	body: String,
+	#[serde(default)]
+	tag: String,
+	#[serde(default)]
+	path: Option<String>,
+	#[serde(default)]
+	open_overview: Option<bool>,
+	#[serde(default)]
+	open_terminal_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotificationTarget {
+	runtime_id: String,
+	path: Option<String>,
+	overview: bool,
+	terminal_id: Option<String>,
+}
+
+/// 通知点击用的协议地址：只带实例 ID、站内路径和指令，不放令牌。
+fn notification_launch_url(target: &NotificationTarget) -> Result<Url, String> {
+	let mut url = Url::parse("reman://notification").map_err(|error| format!("通知地址有误：{error}"))?;
+	{
+		let mut query = url.query_pairs_mut();
+		query.append_pair("runtime", &target.runtime_id);
+		if let Some(path) = target.path.as_deref().filter(|path| valid_notification_path(path)) {
+			query.append_pair("path", path);
+		}
+		if target.overview {
+			query.append_pair("overview", "1");
+		}
+		if let Some(terminal_id) = target.terminal_id.as_deref().filter(|id| !id.is_empty()) {
+			query.append_pair("terminal", terminal_id);
+		}
+	}
+	Ok(url)
+}
+
+fn parse_notification_uri(text: &str) -> Option<NotificationTarget> {
+	let url = Url::parse(text.trim()).ok()?;
+	if url.scheme() != "reman" || url.host_str() != Some("notification") {
+		return None;
+	}
+	let mut runtime_id: Option<String> = None;
+	let mut path: Option<String> = None;
+	let mut overview = false;
+	let mut terminal_id: Option<String> = None;
+	for (key, value) in url.query_pairs() {
+		match key.as_ref() {
+			"runtime" => runtime_id = Some(value.into_owned()),
+			"path" if valid_notification_path(&value) => path = Some(value.into_owned()),
+			"overview" => overview = value == "1" || value == "true",
+			"terminal" if !value.is_empty() => terminal_id = Some(value.into_owned()),
+			_ => {}
+		}
+	}
+	let runtime_id = runtime_id?;
+	if runtime_id.is_empty() || runtime_id.len() > 200 {
+		return None;
+	}
+	Some(NotificationTarget { runtime_id, path, overview, terminal_id })
+}
+
+fn handle_single_instance(app: &AppHandle, args: &[String]) {
+	let target = args.iter().find_map(|arg| parse_notification_uri(arg));
+	let handle = app.clone();
+	// 这个回调是在单实例隐藏窗口的 WM_COPYDATA 里同步跑的，会挡住主线程消息循环；
+	// 显示窗口、导航页面、聚焦都要等回调返回后由事件循环处理，所以放到线程里做。
+	thread::spawn(move || {
+		if let Some(target) = target {
+			if let Err(error) = open_runtime_notification(&handle, &target.runtime_id, target.path, target.overview, target.terminal_id) {
+				log_startup(&format!("打开通知目标失败：{error}"));
+				reveal(&handle);
+				show_message_box("Reman", &format!("无法打开通知：{error}"));
+			}
+		} else {
+			reveal(&handle);
+		}
+	});
+}
+
+/// 模拟一次 Alt 按下/抬起，让本进程拿到最近输入事件，解开 Windows 对 SetForegroundWindow 的限制。
+#[cfg(windows)]
+fn tap_alt() {
+	use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+		MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_LMENU, VK_MENU,
+	};
+	let scan = unsafe { MapVirtualKeyW(VK_MENU as u32, MAPVK_VK_TO_VSC) } as u16;
+	let mut inputs: [INPUT; 2] = unsafe { std::mem::zeroed() };
+	inputs[0].r#type = INPUT_KEYBOARD;
+	inputs[0].Anonymous.ki = KEYBDINPUT { wVk: VK_LMENU, wScan: scan, dwFlags: KEYEVENTF_EXTENDEDKEY, time: 0, dwExtraInfo: 0 };
+	inputs[1].r#type = INPUT_KEYBOARD;
+	inputs[1].Anonymous.ki = KEYBDINPUT { wVk: VK_LMENU, wScan: scan, dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 };
+	unsafe {
+		SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+	}
+}
+
+#[cfg(windows)]
+fn focus_window(window: &tauri::WebviewWindow) -> bool {
+	use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+	use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+	use windows_sys::Win32::UI::WindowsAndMessaging::{
+		BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow,
+		SwitchToThisWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+	};
+	let Ok(hwnd) = window.hwnd() else { return false };
+	let hwnd = hwnd.0;
+	let mut focused;
+	unsafe {
+		if IsIconic(hwnd) != 0 {
+			ShowWindow(hwnd, SW_RESTORE);
+		} else {
+			ShowWindow(hwnd, SW_SHOW);
+		}
+		BringWindowToTop(hwnd);
+		focused = GetForegroundWindow() == hwnd;
+		if !focused {
+			SetForegroundWindow(hwnd);
+			focused = GetForegroundWindow() == hwnd;
+		}
+		if !focused {
+			let foreground = GetForegroundWindow();
+			let foreground_thread = if foreground.is_null() {
+				0
+			} else {
+				GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+			};
+			let current_thread = GetCurrentThreadId();
+			let attached = foreground_thread != 0
+				&& foreground_thread != current_thread
+				&& AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+			ShowWindow(hwnd, SW_SHOW);
+			BringWindowToTop(hwnd);
+			SetForegroundWindow(hwnd);
+			SetFocus(hwnd);
+			if attached {
+				AttachThreadInput(current_thread, foreground_thread, 0);
+			}
+			focused = GetForegroundWindow() == hwnd;
+		}
+		if !focused {
+			tap_alt();
+			ShowWindow(hwnd, SW_SHOW);
+			SetForegroundWindow(hwnd);
+			SetFocus(hwnd);
+			focused = GetForegroundWindow() == hwnd;
+		}
+		if !focused {
+			// 先把窗口提到最上层，仍然失败时再恢复 z-order，至少保证窗口可见地盖在前面。
+			SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+			SetForegroundWindow(hwnd);
+			SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+			focused = GetForegroundWindow() == hwnd;
+		}
+		if !focused {
+			SwitchToThisWindow(hwnd, 1);
+			SetForegroundWindow(hwnd);
+			focused = GetForegroundWindow() == hwnd;
+		}
+		SetFocus(hwnd);
+	}
+	focused
+}
+
+#[cfg(not(windows))]
+fn focus_window(_window: &tauri::WebviewWindow) -> bool {
+	false
+}
+
+/// 事件循环里执行：显示、还原并聚焦主窗口。
+fn focus_main_window(app: &AppHandle) {
+	let handle = app.clone();
+	let _ = app.run_on_main_thread(move || {
+		if let Some(window) = handle.get_webview_window("main") {
+			let _ = window.show();
+			let _ = window.unminimize();
+			if !focus_window(&window) {
+				log_startup("聚焦主窗口未完成：窗口可能仍在后台");
+			}
+		}
+	});
+}
+
+fn toast_xml(title: &str, body: &str, launch: &str) -> String {
+	let body = if body.trim().is_empty() { String::new() } else { format!("<text>{}</text>", xml_escape(&clip_chars(body, 600))) };
+	format!(
+		"<toast activationType=\"protocol\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text>{}</binding></visual></toast>",
+		xml_escape(launch), xml_escape(&clip_chars(title, 120)), body
+	)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+	if text.chars().count() <= max {
+		return text.to_string();
+	}
+	let mut clipped: String = text.chars().take(max).collect();
+	clipped.push('…');
+	clipped
+}
+
+fn xml_escape(text: &str) -> String {
+	let mut escaped = String::with_capacity(text.len());
+	for ch in text.chars() {
+		if ch == '\n' || ch == '\r' || ch == '\t' || ch >= ' ' {
+			match ch {
+				'&' => escaped.push_str("&amp;"),
+				'<' => escaped.push_str("&lt;"),
+				'>' => escaped.push_str("&gt;"),
+				'"' => escaped.push_str("&quot;"),
+				'\'' => escaped.push_str("&apos;"),
+				_ => escaped.push(ch),
+			}
+		} else {
+			escaped.push(' ');
+		}
+	}
+	escaped
+}
+
+#[cfg(windows)]
+fn show_toast(app: &AppHandle, title: &str, body: &str, launch: &str) -> Result<(), String> {
+	use windows::core::HSTRING;
+	use windows::Data::Xml::Dom::XmlDocument;
+	use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+	let document = XmlDocument::new().map_err(|error| format!("创建通知 XML 失败：{error}"))?;
+	document.LoadXml(&HSTRING::from(toast_xml(title, body, launch))).map_err(|error| format!("解析通知 XML 失败：{error}"))?;
+	let toast = ToastNotification::CreateToastNotification(&document).map_err(|error| format!("创建通知失败：{error}"))?;
+	let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app.config().identifier.as_str()))
+		.map_err(|error| format!("创建通知发送器失败：{error}"))?;
+	notifier.Show(&toast).map_err(|error| format!("显示通知失败：{error}"))?;
+	Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_toast(_app: &AppHandle, _title: &str, _body: &str, _launch: &str) -> Result<(), String> {
+	Err("桌面通知只支持 Windows".to_string())
+}
+
+fn handle_desktop_notification(app: &AppHandle, runtime_id: &str, notification: DesktopNotification) {
+	let state = app.state::<RuntimeState>();
+	let active = state.active.lock().map(|value| value.clone()).unwrap_or_default();
+	// 当前正在看的实例且窗口有焦点：页面里已经实时显示，不重复弹。
+	if !should_show_notification(runtime_id, &active, state.main_focused.load(Ordering::SeqCst)) {
+		return;
+	}
+	let name = instance_name(app, runtime_id);
+	let title = format!("{} · {}", name, notification.title);
+	let target = NotificationTarget {
+		runtime_id: runtime_id.to_string(),
+		path: notification.path,
+		overview: notification.open_overview.unwrap_or(false),
+		terminal_id: notification.open_terminal_id,
+	};
+	let launch = match notification_launch_url(&target) {
+		Ok(url) => url.to_string(),
+		Err(error) => {
+			log_startup(&format!("显示桌面通知失败：{error}"));
+			return;
+		}
+	};
+	if let Err(error) = show_toast(app, &title, &notification.body, &launch) {
+		log_startup(&format!("显示桌面通知失败：{error}"));
+	}
+}
+
+fn should_show_notification(runtime_id: &str, active_runtime_id: &str, main_focused: bool) -> bool {
+	!(runtime_id == active_runtime_id && main_focused)
+}
+
+fn instance_name(app: &AppHandle, id: &str) -> String {
+	let state = app.state::<RuntimeState>();
+	let Ok(entries) = state.entries.lock() else { return "Reman".to_string() };
+	entries.iter().find(|entry| entry.config.id == id).map(|entry| entry.config.name.clone()).unwrap_or_else(|| "Reman".to_string())
+}
+
+/// 点击桌面通知：把主窗口带到前面，切到通知所属的运行时，并打开目标页面（带打开概况栏/终端的指令）。
+fn open_runtime_notification(app: &AppHandle, runtime_id: &str, path: Option<String>, overview: bool, terminal_id: Option<String>) -> Result<(), String> {
+	let info = running_runtime_info(app, runtime_id).ok_or_else(|| "该运行时已停止，无法打开它的页面".to_string())?;
+	let valid_path = path.as_deref().filter(|path| valid_notification_path(path));
+	let mut directive = serde_json::Map::new();
+	if let Some(path) = valid_path {
+		directive.insert("path".to_string(), serde_json::Value::String(path.to_string()));
+	}
+	if overview {
+		directive.insert("overview".to_string(), serde_json::Value::Bool(true));
+	}
+	if let Some(terminal_id) = terminal_id.as_deref() {
+		directive.insert("terminalId".to_string(), serde_json::Value::String(terminal_id.to_string()));
+	}
+	let url = notification_target_url(&info, valid_path, serde_json::Value::Object(directive))?;
+	let Some(window) = wait_for_window(app) else {
+		return Err("找不到主窗口".to_string());
+	};
+	let _ = window.show();
+	let _ = window.unminimize();
+	focus_main_window(app);
+	window.navigate(url).map_err(|error| format!("打开 Reman 页面失败：{error}"))?;
+	focus_main_window(app);
+	{
+		let state = app.state::<RuntimeState>();
+		let mut active = state.active.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
+		*active = runtime_id.to_string();
+	}
+	log_startup(&format!("通知点击：切换到 {runtime_id}"));
+	notify_runtimes_changed(app);
+	Ok(())
+}
+
+fn notification_target_url(runtime: &RuntimeInfo, path: Option<&str>, directive: serde_json::Value) -> Result<Url, String> {
+	let mut url = match path {
+		Some(path) if valid_notification_path(path) => Url::parse(&format!("http://127.0.0.1:{}{}", runtime.port, path))
+			.map_err(|error| format!("运行时地址有误：{error}"))?,
+		_ => Url::parse(&format!("http://127.0.0.1:{}/", runtime.port)).map_err(|error| format!("运行时地址有误：{error}"))?,
+	};
+	url.query_pairs_mut().append_pair("__notify", &directive.to_string());
+	url.set_fragment(Some(&format!("token={}", runtime.token)));
+	Ok(url)
+}
+
+fn valid_notification_path(path: &str) -> bool {
+	path.starts_with('/') && !path.starts_with("//") && path != "/runtimes" && !path.starts_with("/runtimes?") && !path.starts_with("/runtimes#") && !path.starts_with("/runtimes/")
+}
+
+/// 建立/清理每个运行中实例的通知流订阅。只在实例状态变化时由 notify_runtimes_changed 调用。
+fn sync_notification_subscribers(app: &AppHandle) {
+	let state = app.state::<RuntimeState>();
+	let running: HashMap<String, RuntimeInfo> = {
+		let Ok(entries) = state.entries.lock() else { return };
+		entries.iter()
+			.filter(|entry| entry.status == RuntimeStatus::Running)
+			.filter_map(|entry| entry.info.clone().map(|info| (entry.config.id.clone(), info)))
+			.collect()
+	};
+	let mut to_spawn: Vec<(String, RuntimeInfo)> = Vec::new();
+	if let Ok(mut subscribers) = state.notification_subscribers.lock() {
+		subscribers.retain(|id, pid| running.get(id).map(|info| info.pid) == Some(*pid));
+		for (id, info) in &running {
+			if !subscribers.contains_key(id) {
+				subscribers.insert(id.clone(), info.pid);
+				to_spawn.push((id.clone(), info.clone()));
+			}
+		}
+	}
+	for (id, info) in to_spawn {
+		spawn_notification_subscriber(app.clone(), id, info);
+	}
+}
+
+fn runtime_is_subscribed(app: &AppHandle, id: &str, pid: u32) -> bool {
+	let state = app.state::<RuntimeState>();
+	let Ok(entries) = state.entries.lock() else { return false };
+	entries.iter().any(|entry| entry.config.id == id && entry.status == RuntimeStatus::Running && entry.info.as_ref().map(|info| info.pid) == Some(pid))
+}
+
+fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) {
+	thread::spawn(move || {
+		let client = match reqwest::blocking::Client::builder()
+			.connect_timeout(Duration::from_secs(3))
+			.build()
+		{
+			Ok(client) => client,
+			Err(error) => {
+				log_startup(&format!("创建通知连接失败：{error}"));
+				let state = app.state::<RuntimeState>();
+				if let Ok(mut subscribers) = state.notification_subscribers.lock() {
+					if subscribers.get(&id) == Some(&info.pid) {
+						subscribers.remove(&id);
+					}
+				};
+				return;
+			}
+		};
+		let mut last_id: u64 = 0;
+		let mut warned = false;
+		while runtime_is_subscribed(&app, &id, info.pid) {
+			let url = format!("http://127.0.0.1:{}/v1/notifications/stream?after={}", info.port, last_id);
+			match client.get(&url).bearer_auth(&info.token).send() {
+				Ok(response) if response.status().is_success() => {
+					warned = false;
+					let mut reader = BufReader::new(response);
+					// 每次连接重新开始解析：连接在一条事件中间断开时，残留的 data 不能拼到下一次连接的 event 里。
+					let mut line = String::new();
+					let mut event_name = String::new();
+					let mut data = String::new();
+					let mut event_id: Option<u64> = None;
+					loop {
+						line.clear();
+						match reader.read_line(&mut line) {
+							Ok(0) | Err(_) => break,
+							Ok(_) => {
+								let trimmed = line.trim_end_matches(['\r', '\n']);
+								if trimmed.is_empty() {
+									if event_name == "notification" {
+										if let Ok(notification) = serde_json::from_str::<DesktopNotification>(&data) {
+											last_id = event_id.unwrap_or(notification.id).max(last_id);
+											handle_desktop_notification(&app, &id, notification);
+										}
+									}
+									event_name.clear();
+									data.clear();
+									event_id = None;
+								} else if let Some(rest) = trimmed.strip_prefix("event:") {
+									event_name = rest.trim().to_string();
+								} else if let Some(rest) = trimmed.strip_prefix("data:") {
+									if !data.is_empty() {
+										data.push('\n');
+									}
+									data.push_str(rest.trim_start());
+								} else if let Some(rest) = trimmed.strip_prefix("id:") {
+									event_id = rest.trim().parse().ok();
+								}
+							}
+						}
+					}
+				}
+				Ok(response) => {
+					if !warned {
+						log_startup(&format!("通知流返回状态 {}", response.status()));
+						warned = true;
+					}
+				}
+				Err(error) => {
+					if !warned {
+						log_startup(&format!("连接通知流失败：{error}"));
+						warned = true;
+					}
+				}
+			}
+			if !runtime_is_subscribed(&app, &id, info.pid) {
+				break;
+			}
+			thread::sleep(Duration::from_secs(1));
+		}
+		let state = app.state::<RuntimeState>();
+		if let Ok(mut subscribers) = state.notification_subscribers.lock() {
+			if subscribers.get(&id) == Some(&info.pid) {
+				subscribers.remove(&id);
+			}
+		};
+	});
 }
 
 /** 盯着运行中的子进程：意外退出时把实例标成失败并刷新托盘/页面，避免界面一直显示运行中。 */
@@ -1671,5 +2146,71 @@ mod tests {
 		assert!(validate_runtime_input(&entries, None, &relative).unwrap_err().contains("绝对路径"));
 		let unc = RuntimeInput { data_dir: r"\\server\share\reman".to_string(), ..valid };
 		assert!(validate_runtime_input(&entries, None, &unc).unwrap_err().contains("本机磁盘"));
+	}
+
+	#[test]
+	fn notification_suppression_only_hides_the_focused_active_runtime() {
+		assert!(!should_show_notification("default", "default", true));
+		assert!(should_show_notification("default", "default", false));
+		assert!(should_show_notification("rt-1", "default", true));
+		assert!(should_show_notification("rt-1", "default", false));
+	}
+
+	#[test]
+	fn notification_target_url_keeps_path_query_directive_and_token() {
+		let runtime = RuntimeInfo { pid: 1, port: 57550, token: "abc-123".to_string() };
+		let directive = serde_json::json!({ "path": "/as/H_1/direct/M_2?message=5", "overview": true });
+		let url = notification_target_url(&runtime, Some("/as/H_1/direct/M_2?message=5"), directive.clone()).unwrap();
+		assert_eq!(url.path(), "/as/H_1/direct/M_2");
+		assert_eq!(url.fragment(), Some("token=abc-123"));
+		let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+		assert_eq!(pairs.get("message").map(String::as_str), Some("5"));
+		let parsed: serde_json::Value = serde_json::from_str(pairs.get("__notify").unwrap()).unwrap();
+		assert_eq!(parsed, directive);
+		// 非法路径（运行时管理页）不跳转，回到运行时根路径，只保留指令和令牌。
+		let fallback = notification_target_url(&runtime, Some("/runtimes"), serde_json::json!({ "terminalId": "T_1" })).unwrap();
+		assert_eq!(fallback.path(), "/");
+		assert_eq!(fallback.fragment(), Some("token=abc-123"));
+		assert!(!valid_notification_path("//evil.example"));
+		assert!(!valid_notification_path("/runtimes?x=1"));
+		assert!(valid_notification_path("/members/M_1"));
+	}
+
+	#[test]
+	fn notification_launch_uri_roundtrip_and_rejects_bad_links() {
+		let target = NotificationTarget {
+			runtime_id: "rt-1".to_string(),
+			path: Some("/as/H_1/direct/M_2?message=5".to_string()),
+			overview: true,
+			terminal_id: Some("T_2".to_string()),
+		};
+		let url = notification_launch_url(&target).unwrap();
+		assert!(url.as_str().starts_with("reman://notification?"));
+		assert_eq!(parse_notification_uri(url.as_str()), Some(target));
+		let root = NotificationTarget { runtime_id: "default".to_string(), path: None, overview: false, terminal_id: None };
+		assert_eq!(parse_notification_uri(notification_launch_url(&root).unwrap().as_str()), Some(root));
+		// 运行时管理页不能作为通知目标，不写进协议地址，也解析不出。
+		let blocked = NotificationTarget { runtime_id: "default".to_string(), path: Some("/runtimes".to_string()), overview: false, terminal_id: None };
+		let blocked_url = notification_launch_url(&blocked).unwrap();
+		assert!(!blocked_url.as_str().contains("runtimes"));
+		assert_eq!(parse_notification_uri("reman://notification?runtime=default&path=%2Fruntimes").unwrap().path, None);
+		assert!(parse_notification_uri("https://example.com/?runtime=default").is_none());
+		assert!(parse_notification_uri("reman://other?runtime=default").is_none());
+		assert!(parse_notification_uri("reman://notification?path=/members/M_1").is_none());
+		assert!(parse_notification_uri("reman://notification?runtime=").is_none());
+	}
+
+	#[test]
+	fn notification_toast_xml_uses_protocol_activation_and_escapes() {
+		let xml = toast_xml(
+			"默认 · <A&B>",
+			"执行 \"x\" & 'y'\n第二行",
+			"reman://notification?runtime=default&path=%2Fmembers%2FM_1",
+		);
+		assert!(xml.starts_with("<toast activationType=\"protocol\" launch=\"reman://notification?runtime=default&amp;path=%2Fmembers%2FM_1\">"));
+		assert!(xml.contains("<text>默认 · &lt;A&amp;B&gt;</text>"));
+		assert!(xml.contains("<text>执行 &quot;x&quot; &amp; &apos;y&apos;\n第二行</text>"));
+		assert!(!toast_xml("标题", "   ", "reman://notification?runtime=default").contains("<text></text>"));
+		assert_eq!(clip_chars("一二三四", 2), "一二…");
 	}
 }

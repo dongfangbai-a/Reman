@@ -9,6 +9,7 @@ import { RuntimesPage } from './desktop/RuntimesPage.tsx';
 import { Shell } from './layout/Shell.tsx';
 import { recallLastPath, rememberLastPath } from './lib/lastPath.ts';
 import { useIsPhone } from './lib/media.ts';
+import { parseNotificationDirective } from './lib/notificationDirective.ts';
 import { CreateFirstHuman } from './members/CreateFirstHuman.tsx';
 import { MembersHome } from './members/MembersHome.tsx';
 import { MemberTimelinePage } from './members/MemberTimelinePage.tsx';
@@ -30,6 +31,7 @@ import { SkillsSettings } from './settings/SkillsSettings.tsx';
 import { ToolDefaultsSettings } from './settings/ToolDefaultsSettings.tsx';
 import { usePreferences } from './stores.ts';
 import { CenteredMessage } from './ui/CenteredMessage.tsx';
+import { openTerminal } from './workbench/tabs.ts';
 
 export function App() {
 	useThemeClass();
@@ -45,6 +47,15 @@ export function App() {
 	// 每个运行时（来源含端口）各自记住上次停留的页面：切换运行时是整页跳到根路径，回来时恢复到原页面。
 	useEffect(() => {
 		if (state !== 'ready') return;
+		const directive = parseNotificationDirective(location.search);
+		if (directive) {
+			restored.current = true;
+			if (directive.overview) usePreferences.getState().set({ overviewOpen: true });
+			if (directive.terminalId) openTerminal(directive.terminalId);
+			const saved = recallLastPath();
+			navigate(directive.path ?? (saved && saved !== '/' ? saved : '/'), { replace: true });
+			return;
+		}
 		if (!restored.current) {
 			restored.current = true;
 			if (location.pathname === '/' && location.search === '') {
