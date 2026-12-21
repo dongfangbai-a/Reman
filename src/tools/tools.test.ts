@@ -914,12 +914,68 @@ test('terminal 的 background：等到 idle_ms、看到输入后的反应再转�
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 });
 
+test('shell 等沙箱进程就绪不计入转后台时间：沙箱初始化慢时立刻完成的命令仍在本次返回', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		placement: async () => {
+			await new Promise(resolve => setTimeout(resolve, 150));
+			return { sandboxed: true as const };
+		},
+		run: (_directory: string, _shell: string, _command: string, onOutput: (text: string) => void) => {
+			onOutput('sandbox-hi\n');
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	model.script = [[call('c1', 'shell', { command: 'echo hi' })], []];
+	runtime.runs.start();
+	send('跑一下');
+	await runtime.runs.idle();
+
+	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
+	const result = lastResult(model.requests[1]!.input);
+	assert.match(result, /sandbox-hi/);
+	assert.doesNotMatch(result, /转为后台任务/);
+	await runtime.close();
+});
+
+test('run_tool_script 里的 shell 等沙箱就绪也不计入脚本超时和转后台', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		placement: async () => {
+			await new Promise(resolve => setTimeout(resolve, 150));
+			return { sandboxed: true as const };
+		},
+		run: (_directory: string, _shell: string, _command: string, onOutput: (text: string) => void) => {
+			onOutput('sandbox-hi\n');
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	model.script = [[call('c1', 'run_tool_script', {
+		script: 'const r = await tools.shell({ command: "echo hi" });\nconsole.log(r.output);',
+		timeout_ms: 120,
+	})], []];
+	runtime.runs.start();
+	send('跑个脚本');
+	await runtime.runs.idle();
+
+	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
+	const result = lastResult(model.requests[1]!.input);
+	assert.match(result, /sandbox-hi/);
+	assert.doesNotMatch(result, /超时|转为后台任务/);
+	await runtime.close();
+});
+
 test('terminal 的 background：程序已经结束时照常返回结果，不转后台', { skip: !isBash }, async t => {
 	const model = new FakeModel();
-	const { runtime, ai, send } = setup(t, model, {});
+	const { runtime, ai, send } = setup(t, model, { earlyBackgroundAfterMs: 10_000 });
 	useTerminal(t, runtime, ai.memberId);
 	// 命令自己把 shell 退掉：程序结束时不转后台。
-	model.script = [[call('c1', 'terminal', { input: 'echo fin$((2+2))\nexit\n', background: true, idle_ms: 1000 })], []];
+	// 等退出要留够余量：全量并发时 shell 启动偶尔超过 1 秒，原来 idle_ms=1000 会被当成仍在运行。
+	model.script = [[call('c1', 'terminal', { input: 'echo fin$((2+2))\nexit\n', background: true, idle_ms: 4000 })], []];
 	runtime.runs.start();
 	send('跑一下就完');
 	await runtime.runs.idle();

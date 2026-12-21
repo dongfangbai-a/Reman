@@ -751,19 +751,25 @@ function clip(text: string): string {
  * 不用 node-pty 的 kill()：它取列表和关伪控制台同时进行，常常取不到列表（报 AttachConsole failed），取列表的进程也没有隐藏窗口。
  * 取不到内部对象时退回 kill()。
  */
-async function killPty(pty: IPty): Promise<void> {
+export async function killPty(pty: IPty): Promise<void> {
 	const agent = windowsAgent(pty);
 	if (!agent) {
 		pty.kill();
+		releaseWindowsHandles(pty);
 		return;
 	}
-	const processes = (await consoleProcesses(pty.pid)).filter(pid => pid !== pty.pid);
-	processes.forEach(killProcess);
-	agent._ptyNative.kill(agent._pty, agent._useConptyDll);
-	killProcess(pty.pid);
-	// 结束进程要一点时间，等它们结束。之后系统还要一会儿才放开它们打开的文件和工作目录。
-	const all = [pty.pid, ...processes];
-	for (let waited = 0; waited < KILL_WAIT_MS && all.some(isAlive); waited += 50) await delay(50);
+	try {
+		const processes = (await consoleProcesses(pty.pid)).filter(pid => pid !== pty.pid);
+		processes.forEach(killProcess);
+		agent._ptyNative.kill(agent._pty, agent._useConptyDll);
+		killProcess(pty.pid);
+		// 结束进程要一点时间，等它们结束。之后系统还要一会儿才放开它们打开的文件和工作目录。
+		const all = [pty.pid, ...processes];
+		for (let waited = 0; waited < KILL_WAIT_MS && all.some(isAlive); waited += 50) await delay(50);
+	} finally {
+		// 终端还没就绪（还没收到第一份数据）就关闭时 node-pty 可能不会发 exit，句柄要在这里释放，否则进程退不出。
+		releaseWindowsHandles(pty);
+	}
 }
 
 function killProcess(pid: number): void {
@@ -802,10 +808,14 @@ function consoleProcesses(shellPid: number): Promise<number[]> {
  * 进程退出后 node-pty 在 Windows 上留着输入管道和读输出的线程，不释放的话进程退不出、也会泄漏。
  */
 function releaseWindowsHandles(pty: IPty): void {
+	if (releasedWindowsPtys.has(pty)) return;
+	releasedWindowsPtys.add(pty);
 	const agent = windowsAgent(pty);
 	agent?._conoutSocketWorker?.dispose();
 	agent?._inSocket?.destroy();
 }
+
+const releasedWindowsPtys = new WeakSet<IPty>();
 
 interface IWindowsAgent {
 	readonly _ptyNative: { kill(pty: number, useConptyDll: boolean): void };

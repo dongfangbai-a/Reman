@@ -276,7 +276,7 @@ export class ToolExecutor {
 		// 工具自己要求现在转后台时，用它叫醒下面这个赛跑。
 		let requestBackground!: () => void;
 		const requested = new Promise<void>(resolve => { requestBackground = resolve; });
-		const clock = new ExecutionClock();
+		const clock = new ExecutionClock(context.clock);
 		const startedAt = Date.now();
 		const background: IToolContext = { ...context, signal: controller.signal, clock, mayBackground: true, backgroundNow: () => requestBackground() };
 		const running = start(background);

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { test } from 'node:test';
-import { ShellLocator } from '../shells/shells.ts';
+import { ShellLocator, type IShell } from '../shells/shells.ts';
 import { temporaryDirectory } from '../testing.ts';
 import { CommandParser } from '../tools/command/commandParser.ts';
 import { createShellTool } from '../tools/command/shell.ts';
@@ -35,9 +35,47 @@ test('工作目录里已有仓库的钩子和配置每条命令单独禁止写�
 	].sort());
 });
 
+test('审批判定不等第一次启动的沙箱进程，批准后才等；沙箱启动失败不静默改在本机执行', async t => {
+	const directory = temporaryDirectory(t);
+	const context = { memberId: 'M_1', workingDirectory: directory, signal: new AbortController().signal };
+	const protection = new DataProtection();
+	let awaitingHost = false;
+	const starts: boolean[] = [];
+	const planned: Sandbox = Object.assign(Object.create(Sandbox.prototype) as Sandbox, {
+		plannedPlacement: async (_workingDirectory: string, _shell: IShell, start = true) => {
+			starts.push(start);
+			return { sandboxed: true as const };
+		},
+		placement: async () => {
+			awaitingHost = true;
+			return { sandboxed: true as const };
+		},
+	});
+	const tool = createShellTool(new ShellLocator(() => undefined), new CommandParser(), protection, planned);
+	const args = { command: 'echo hi' };
+	assert.equal(await tool.needsApproval!(context, args), undefined);
+	assert.deepEqual(await tool.protectedReasons!(context, args), []);
+	assert.deepEqual(await tool.alwaysReasons!(context, args), []);
+	assert.deepEqual(starts, [true], '普通命令审批时以 start=true 预热沙箱进程');
+	assert.deepEqual(await tool.alwaysReasons!(context, { ...args, outside_sandbox: true }), ['在沙箱外执行']);
+	assert.deepEqual(starts, [true, false], 'outside_sandbox 不启动沙箱进程');
+	assert.equal(awaitingHost, false, '审批判定不应等待沙箱进程就绪');
+
+	const failed: Sandbox = Object.assign(Object.create(Sandbox.prototype) as Sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		placement: async () => ({ sandboxed: false as const, reason: '启动沙箱失败：boom' }),
+		run: () => { throw new Error('不应执行命令'); },
+	});
+	const failedTool = createShellTool(new ShellLocator(() => undefined), new CommandParser(), protection, failed);
+	await assert.rejects(async () => { await failedTool.execute(context, { command: 'echo hi > marker' }); }, /启动沙箱失败：boom/);
+	assert.equal(existsSync(join(directory, 'marker')), false);
+});
+
 test('沙箱没打开时命令照旧按文字判断', async () => {
 	const sandbox = new Sandbox({ workingDirectories: () => [] });
-	assert.deepEqual(await sandbox.placement(process.cwd(), new ShellLocator(() => undefined).current()), { sandboxed: false, reason: '沙箱未开启' });
+	const shell = new ShellLocator(() => undefined).current();
+	assert.deepEqual(await sandbox.placement(process.cwd(), shell), { sandboxed: false, reason: '沙箱未开启' });
+	assert.deepEqual(await sandbox.plannedPlacement(process.cwd(), shell), { sandboxed: false, reason: '沙箱未开启' });
 });
 
 // 要在装好沙箱的电脑上跑：REMAN_SANDBOX_TEST_DIR 指向沙箱账户读得到的目录（不能在临时目录里）。

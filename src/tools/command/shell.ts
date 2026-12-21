@@ -74,12 +74,13 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 	const check = (workingDirectory: string, command: string) => checkCommand(parser, shells.current(), command, { directory: workingDirectory, workingDirectory, protection });
 	const sandboxReady = () => sandbox.state().kind === 'ready';
 	const logins = new LoginShells();
-	// 审批前就要定下在哪里执行，执行时照这个来：沙箱进程在审批之后出了问题，也不会不经审批改到沙箱外执行。
+	// 审批不该等沙箱进程就绪：首次启动要给工作目录设 ACL，目录大时要几十秒；这里只快速判断计划放在哪里，沙箱进程在后台初始化。
+	// 到沙箱外执行的（outside_sandbox）不必为它启动沙箱进程，也无需等就绪。
 	const placements = new WeakMap<Record<string, unknown>, Promise<Placement>>();
 	const placement = (context: IToolContext, args: Record<string, unknown>): Promise<Placement> => {
 		let decided = placements.get(args);
 		if (!decided) {
-			decided = sandbox.placement(context.workingDirectory, shells.current())
+			decided = sandbox.plannedPlacement(context.workingDirectory, shells.current(), args['outside_sandbox'] !== true)
 				.then(where => !where.sandboxed ? 'local' : args['outside_sandbox'] === true ? 'outside' : 'sandbox');
 			placements.set(args, decided);
 		}
@@ -147,7 +148,14 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 			if (!existsSync(workingDirectory) || !statSync(workingDirectory).isDirectory()) throw invalid(promptText().tools.shell.errorWorkingDirectory(workingDirectory));
 			const shell = shells.current();
 			if (await placement(context, args) !== 'sandbox') return runCommand(shell, command, workingDirectory, timeoutMs, context.signal, context.liveOutput, logins);
-			const where = await sandbox.placement(workingDirectory, shell);
+			// 沙箱进程首次就绪可能要设整棵工作目录的 ACL（大目录几十秒），这是运行环境准备，不是命令执行；不计入转后台和脚本超时。
+			const resumeClock = context.clock?.pause();
+			let where;
+			try {
+				where = await sandbox.placement(workingDirectory, shell);
+			} finally {
+				resumeClock?.();
+			}
 			if (!where.sandboxed) throw invalid(promptText().tools.shell.errorSandboxRequired(where.reason));
 			const result = await collect(onOutput => {
 				let running: ISandboxCommand;

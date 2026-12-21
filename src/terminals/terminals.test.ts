@@ -9,6 +9,7 @@ import { Runtime } from '../runtime.ts';
 import { addAi, chinesePrompts, isolateHome, realPath } from '../testing.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { DEFAULT_MAX_TERMINALS } from './limits.ts';
+import { killPty } from './terminals.ts';
 
 const isBash = new ShellLocator(() => undefined).current().kind === 'bash';
 
@@ -286,6 +287,27 @@ test('关闭正在执行命令的终端：shell 和命令都结束，不留进�
 	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, close: true }), `已关闭终端 ${terminalId}`);
 	assert.equal(await exited(shell), true);
 	assert.equal(await exited(command), true);
+});
+
+test('终端还没输出就立刻关闭：进程没发 exit 时也释放 node-pty 的管道', { skip: process.platform !== 'win32' }, async () => {
+	let killed = false;
+	let released = 0;
+	const pty = {
+		pid: 0x7fffffff,
+		_agent: {
+			_ptyNative: { kill: () => { killed = true; } },
+			_pty: 1,
+			_useConptyDll: true,
+			_conoutSocketWorker: { dispose: () => { released++; } },
+			_inSocket: { destroy: () => { released++; }, on: () => undefined },
+		},
+	} as unknown as Parameters<typeof killPty>[0];
+	await killPty(pty);
+	assert.equal(killed, true);
+	assert.equal(released, 2);
+	// 之后 onExit 再来一次也不重复释放。
+	await killPty(pty);
+	assert.equal(released, 2);
 });
 
 /** 等屏幕快照里出现 marker，返回快照内容。 */

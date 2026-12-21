@@ -182,8 +182,12 @@ export class Sandbox {
 		void this.doUninstall();
 	}
 
-	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
-	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+	/**
+	 * 审批前判断命令计划放在哪里：只看配置和已知失败，不等沙箱进程就绪。
+	 * 首次启动沙箱进程要给工作目录设 ACL（目录很大时要几十秒），若在这里等，审批卡片和通知都会迟迟不出现。
+	 * start 为 true 时顺手启动沙箱进程，让它在等待审批期间初始化；本来就到沙箱外执行时传 false，不必等也不需要启动。
+	 */
+	async plannedPlacement(workingDirectory: string, shell: IShell, start = true): Promise<SandboxPlacement> {
 		const state = this.current.kind === 'checking' ? await this.check() : this.current;
 		if (state.kind !== 'ready') return { sandboxed: false, reason: stateReason(state) };
 		// 命令前面要用 export 设环境变量。
@@ -191,6 +195,23 @@ export class Sandbox {
 		const key = directoryKey(workingDirectory);
 		const failure = this.failures.get(key) ?? dataOverlap(workingDirectory, this.options.data);
 		if (failure) return { sandboxed: false, reason: failure };
+		if (start) this.host(workingDirectory);
+		return { sandboxed: true };
+	}
+
+	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
+	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+		const planned = await this.plannedPlacement(workingDirectory, shell, false);
+		if (!planned.sandboxed) return planned;
+		const error = await this.host(workingDirectory).ready;
+		if (error === undefined) return { sandboxed: true };
+		this.failures.set(directoryKey(workingDirectory), `启动沙箱失败：${error}`);
+		this.options.onChange?.();
+		return { sandboxed: false, reason: `启动沙箱失败：${error}` };
+	}
+
+	private host(workingDirectory: string): Host {
+		const key = directoryKey(workingDirectory);
 		let host = this.hosts.get(key);
 		if (!host) {
 			host = new Host(this.config(workingDirectory), this.network, () => {
@@ -198,11 +219,7 @@ export class Sandbox {
 			}, () => this.prune());
 			this.hosts.set(key, host);
 		}
-		const error = await host.ready;
-		if (error === undefined) return { sandboxed: true };
-		this.failures.set(key, `启动沙箱失败：${error}`);
-		this.options.onChange?.();
-		return { sandboxed: false, reason: `启动沙箱失败：${error}` };
+		return host;
 	}
 
 	/** 在工作目录的沙箱进程里执行 bash 命令；先用 placement 确认放得进沙箱。 */
