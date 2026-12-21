@@ -34,3 +34,12 @@ export function parseNotificationDirective(search: string): INotificationDirecti
 		...(terminalId ? { terminalId } : {}),
 	};
 }
+
+/**
+ * 通知点击后要去的站内路径：有合法 path 用 path，否则用调用方给的回退路径（App 整页加载时用上次停留的页面）。
+ * 没有 path 也没有回退时返回 undefined（例如只有 terminalId 的接管通知只打开工作台终端，不跳走）。
+ */
+export function notificationTargetPath(directive: INotificationDirective, fallbackPath?: string): string | undefined {
+	if (directive.path !== undefined && isRestorablePath(directive.path)) return directive.path;
+	return fallbackPath;
+}

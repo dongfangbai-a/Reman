@@ -192,6 +192,14 @@ struct RuntimeState {
 	main_focused: AtomicBool,
 	/// 已连上通知流的实例：运行时 ID -> 进程 PID（PID 变了要重新连）。
 	notification_subscribers: Mutex<HashMap<String, u32>>,
+	/// 每个实例通知流已收到的位置：只在同一个 PID 内有效；PID 变或实例停止时清掉。
+	notification_cursors: Mutex<HashMap<String, NotificationCursor>>,
+}
+
+#[derive(Clone, Copy)]
+struct NotificationCursor {
+	pid: u32,
+	last_id: u64,
 }
 
 impl RuntimeState {
@@ -227,6 +235,7 @@ impl RuntimeState {
 			stopping: AtomicBool::new(false),
 			main_focused: AtomicBool::new(true),
 			notification_subscribers: Mutex::new(HashMap::new()),
+			notification_cursors: Mutex::new(HashMap::new()),
 		}
 	}
 }
@@ -1388,6 +1397,9 @@ fn sync_notification_subscribers(app: &AppHandle) {
 			.collect()
 	};
 	let mut to_spawn: Vec<(String, RuntimeInfo)> = Vec::new();
+	if let Ok(mut cursors) = state.notification_cursors.lock() {
+		cursors.retain(|id, cursor| running.get(id).map(|info| info.pid) == Some(cursor.pid));
+	}
 	if let Ok(mut subscribers) = state.notification_subscribers.lock() {
 		subscribers.retain(|id, pid| running.get(id).map(|info| info.pid) == Some(*pid));
 		for (id, info) in &running {
@@ -1408,6 +1420,27 @@ fn runtime_is_subscribed(app: &AppHandle, id: &str, pid: u32) -> bool {
 	entries.iter().any(|entry| entry.config.id == id && entry.status == RuntimeStatus::Running && entry.info.as_ref().map(|info| info.pid) == Some(pid))
 }
 
+/// 这个实例当前 PID 已经收到的最后一条通知 id；PID 变了或没有记录时从 0 开始（服务端补发本进程最近通知）。
+fn notification_cursor(app: &AppHandle, id: &str, pid: u32) -> u64 {
+	let state = app.state::<RuntimeState>();
+	let Ok(cursors) = state.notification_cursors.lock() else { return 0 };
+	match cursors.get(id) {
+		Some(cursor) if cursor.pid == pid => cursor.last_id,
+		_ => 0,
+	}
+}
+
+/// 记录已收到的通知位置；更新前先核对当前实例仍是同一个 PID，旧线程退出前不能写回旧值。
+fn update_notification_cursor(app: &AppHandle, id: &str, pid: u32, last_id: u64) {
+	let state = app.state::<RuntimeState>();
+	let Ok(entries) = state.entries.lock() else { return };
+	if !entries.iter().any(|entry| entry.config.id == id && entry.status == RuntimeStatus::Running && entry.info.as_ref().map(|info| info.pid) == Some(pid)) {
+		return;
+	}
+	let Ok(mut cursors) = state.notification_cursors.lock() else { return };
+	cursors.insert(id.to_string(), NotificationCursor { pid, last_id });
+}
+
 fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) {
 	thread::spawn(move || {
 		let client = match reqwest::blocking::Client::builder()
@@ -1426,10 +1459,10 @@ fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) 
 				return;
 			}
 		};
-		let mut last_id: u64 = 0;
+		let mut last_id: u64 = notification_cursor(&app, &id, info.pid);
 		let mut warned = false;
 		while runtime_is_subscribed(&app, &id, info.pid) {
-			let url = format!("http://127.0.0.1:{}/v1/notifications/stream?after={}", info.port, last_id);
+			let url = format!("http://127.0.0.1:{}/v1/notifications/stream?client=desktop&after={}", info.port, last_id);
 			match client.get(&url).bearer_auth(&info.token).send() {
 				Ok(response) if response.status().is_success() => {
 					warned = false;
@@ -1438,7 +1471,6 @@ fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) 
 					let mut line = String::new();
 					let mut event_name = String::new();
 					let mut data = String::new();
-					let mut event_id: Option<u64> = None;
 					loop {
 						line.clear();
 						match reader.read_line(&mut line) {
@@ -1448,13 +1480,13 @@ fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) 
 								if trimmed.is_empty() {
 									if event_name == "notification" {
 										if let Ok(notification) = serde_json::from_str::<DesktopNotification>(&data) {
-											last_id = event_id.unwrap_or(notification.id).max(last_id);
+											last_id = notification.id.max(last_id);
 											handle_desktop_notification(&app, &id, notification);
+											update_notification_cursor(&app, &id, info.pid, last_id);
 										}
 									}
 									event_name.clear();
 									data.clear();
-									event_id = None;
 								} else if let Some(rest) = trimmed.strip_prefix("event:") {
 									event_name = rest.trim().to_string();
 								} else if let Some(rest) = trimmed.strip_prefix("data:") {
@@ -1462,8 +1494,6 @@ fn spawn_notification_subscriber(app: AppHandle, id: String, info: RuntimeInfo) 
 										data.push('\n');
 									}
 									data.push_str(rest.trim_start());
-								} else if let Some(rest) = trimmed.strip_prefix("id:") {
-									event_id = rest.trim().parse().ok();
 								}
 							}
 						}

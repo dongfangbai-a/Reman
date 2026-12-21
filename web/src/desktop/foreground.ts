@@ -25,14 +25,3 @@ export function pageInForeground(): boolean {
 	if (isDesktop()) return focused;
 	return document.visibilityState === 'visible' && document.hasFocus();
 }
-
-/** 把桌面壳窗口带到最前面：系统通知被点开时用，窗口可能被别的应用挡着、最小化或缩在托盘里。 */
-export function showDesktopWindow(): void {
-	if (!isDesktop()) return;
-	const appWindow = getCurrentWindow();
-	void (async () => {
-		await appWindow.show();
-		await appWindow.unminimize();
-		await appWindow.setFocus();
-	})().catch(error => console.error('显示窗口失败：', error));
-}

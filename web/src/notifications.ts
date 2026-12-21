@@ -1,147 +1,124 @@
-import { useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { useNavigate } from 'react-router';
-import { api } from './api/client.ts';
-import { useNotificationSettings } from './api/notifications.ts';
-import { onMessageCreated } from './api/events.ts';
-import { conversationKey, conversationPath, queryKeys, refKey, refTarget } from './api/keys.ts';
-import { useMemberStates } from './api/member.ts';
-import { useMembers } from './api/queries.ts';
-import type { IConversationSummary, IGroup, IMessage, MemberStatus } from './api/types.ts';
-import { messagePreview } from './chat/preview.ts';
-import { pageInForeground, showDesktopWindow } from './desktop/foreground.ts';
+import { pageInForeground } from './desktop/foreground.ts';
 import { isDesktop } from './desktop/platform.ts';
-import { useInbox } from './inbox/inbox.ts';
-import { notifyHumanIds } from './perspective/notifyHumans.ts';
+import { notificationTargetPath, type INotificationDirective } from './lib/notificationDirective.ts';
+import { isLoopbackHost, NotificationLeader, type IChannel, type ILockManager, type IServerNotification } from './lib/notificationLeader.ts';
 import { usePreferences } from './stores.ts';
-import { approvalSubject, useToolLabel } from './timeline/approvalText.ts';
 import { openTerminal } from './workbench/tabs.ts';
 
-/** 系统通知只在页面不在前台、浏览器允许通知时发；桌面壳里由桌面壳订阅各运行时的通知流并弹原生通知，网页端不再重复弹。 */
-function canNotify(): boolean {
-	return !isDesktop() && !pageInForeground() && 'Notification' in window && Notification.permission === 'granted';
+let coordinator: NotificationLeader | undefined;
+let navigateCurrent: ((path: string) => void) | undefined;
+
+function applyDirective(notification: IServerNotification): void {
+	const directive: INotificationDirective = {
+		...(notification.path ? { path: notification.path } : {}),
+		...(notification.openOverview ? { overview: true } : {}),
+		...(notification.openTerminalId ? { terminalId: notification.openTerminalId } : {}),
+	};
+	if (directive.overview) usePreferences.getState().set({ overviewOpen: true });
+	if (directive.terminalId) openTerminal(directive.terminalId);
+	const target = notificationTargetPath(directive);
+	if (target) navigateCurrent?.(target);
 }
 
-/** 发系统通知，点击时把窗口带到前面并执行 open。同一个 tag 的新通知替换旧的。 */
-function notify(title: string, body: string, tag: string, open: () => void): void {
-	const notification = new Notification(title, { body, tag });
-	notification.onclick = () => {
-		showDesktopWindow();
+function showBrowserNotification(notification: IServerNotification): void {
+	const shown = new Notification(notification.title, { body: notification.body, tag: notification.tag });
+	shown.onclick = () => {
 		window.focus();
-		open();
-		notification.close();
+		applyDirective(notification);
+		shown.close();
 	};
+}
+
+function browserLeader(): NotificationLeader {
+	if (coordinator) return coordinator;
+	const createChannel = (): IChannel | undefined => {
+		if (typeof BroadcastChannel === 'undefined') return undefined;
+		const channel = new BroadcastChannel('reman-notifications');
+		return {
+			postMessage: message => channel.postMessage(message),
+			addEventListener: (type, listener) => channel.addEventListener(type, listener as unknown as EventListener),
+			removeEventListener: (type, listener) => channel.removeEventListener(type, listener as unknown as EventListener),
+			close: () => channel.close(),
+		};
+	};
+	const locks: ILockManager | undefined = typeof navigator !== 'undefined' && 'locks' in navigator && navigator.locks
+		? { request: async (name, options, callback) => { await navigator.locks.request(name, options as LockOptions, async () => { await callback(); }); } }
+		: undefined;
+	coordinator = new NotificationLeader({
+		createChannel,
+		locks,
+		createEventSource: url => {
+			const source = new EventSource(url);
+			return {
+				addEventListener: (type, listener) => source.addEventListener(type, listener as EventListener),
+				close: () => source.close(),
+			};
+		},
+		streamUrl: after => `/v1/notifications/stream?client=browser${after ? `&after=${encodeURIComponent(after)}` : '&after=latest'}`,
+		isSupported: () => typeof Notification !== 'undefined',
+		getPermission: () => typeof Notification === 'undefined' ? 'denied' : Notification.permission,
+		isVisible: () => document.visibilityState === 'visible',
+		hasFocus: () => document.hasFocus(),
+		pageInForeground,
+		isLoopback: () => isLoopbackHost(location.hostname),
+		showNotification: showBrowserNotification,
+	});
+	return coordinator;
 }
 
 /** 浏览器只允许在用户点击时请求通知权限，所以在打开通知时请求。返回是否允许了。 */
 export async function requestNotificationPermission(): Promise<boolean> {
+	if (typeof Notification === 'undefined') return false;
 	const permission = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
+	coordinator?.notifyPermissionChanged();
 	return permission === 'granted';
 }
 
 /**
- * 打开了待处理通知时，有新的审批或接管请求就发系统通知：审批点击打开那个成员的时间线并展开概况栏，
- * 接管请求点击打开工作台、切到那个终端。
+ * 浏览器端通知：只有 leader 标签连运行时通知流并弹通知；其余标签通过 BroadcastChannel / Web Locks 协调。
+ * 桌面壳里直接跳过，由桌面壳原生通知负责。浏览器有支持且获得权限后保持一条 SSE，设置开关由运行时过滤。
  */
-export function useInboxNotifications(): void {
-	const settings = useNotificationSettings().data?.settings;
-	const enabled = settings?.inboxNotifications ?? false;
-	const inbox = useInbox();
-	const members = useMembers();
-	const label = useToolLabel();
+export function useBrowserNotifications(): void {
 	const navigate = useNavigate();
-	const seen = useRef<Set<string> | undefined>(undefined);
-	const keys = inbox.items.map(item => item.key).join(' ');
-
 	useEffect(() => {
-		if (inbox.isPending) return;
-		const known = seen.current;
-		seen.current = new Set(inbox.items.map(item => item.key));
-		// 第一次加载到的是已经在等的，不通知。
-		if (!known || !enabled || !canNotify()) return;
-		for (const item of inbox.items) {
-			if (known.has(item.key)) continue;
-			const name = members.data?.find(member => member.memberId === item.memberId)?.name ?? '成员';
-			if (item.kind === 'approval') {
-				const subject = approvalSubject(item.approval.toolName, item.approval.arguments);
-				notify(`${name} 等待你审批`, `${label(item.approval.toolName)}${subject && `：${subject}`}`, item.key, () => {
-					usePreferences.getState().set({ overviewOpen: true });
-					navigate(`/members/${item.memberId}`);
-				});
-			} else {
-				notify(`${name} 请你接管终端 ${item.terminalId}`, item.request, item.key, () => openTerminal(item.terminalId));
-			}
-		}
-	}, [keys, inbox.isPending, enabled, members.data, label, navigate]);
-}
-
-/**
- * 按设置给要提醒的真人收到的消息发系统通知，它自己发的不提醒。「私聊和 @」是发给它的私聊和 @ 它的群消息。
- * 点击用这个真人的视角打开对话并跳到那条消息；同一个对话的新通知替换旧的。
- */
-export function useMessageNotifications(): void {
-	const settings = useNotificationSettings().data?.settings;
-	const members = useMembers();
-	const queryClient = useQueryClient();
-	const navigate = useNavigate();
-	const latest = useRef({ settings, members: members.data, navigate });
-	latest.current = { settings, members: members.data, navigate };
-
-	useEffect(() => onMessageCreated(event => {
-		const { settings, members, navigate } = latest.current;
-		const mode = settings?.messageNotifications ?? 'off';
-		const chosen = settings?.notifyHumans ?? undefined;
-		if (mode === 'off' || !canNotify()) return;
-		const humans = notifyHumanIds(members ?? [], chosen);
-		const receivers = event.memberIds.filter(memberId => humans.has(memberId));
-		if (receivers.length === 0) return;
-		void api<{ message: IMessage }>('GET', `/v1/messages/${event.messageId}`).then(({ message }) => {
-			const group = message.conversation.kind === 'group';
-			const mentions = (memberId: string) => message.mentionAll || message.mentionedMemberIds.includes(memberId);
-			// 收到这条消息的要提醒的真人里，按设置该提醒的第一个；点名了谁优先提醒谁。
-			const candidates = receivers.filter(memberId => memberId !== message.senderMemberId && (mode === 'all' || !group || mentions(memberId)));
-			const human = candidates.find(mentions) ?? candidates[0];
-			if (!human) return;
-			const memberById = new Map((latest.current.members ?? []).map(member => [member.memberId, member]));
-			const sender = memberById.get(message.senderMemberId)?.name ?? '未知成员';
-			const key = refKey(message.conversation);
-			const title = group ? groupName(queryClient, message, human) ?? '群聊' : sender;
-			const preview = messagePreview(message, memberById, false);
-			const body = group ? `${mentions(human) ? `[有人@${memberById.get(human)?.name ?? ''}] ` : ''}${sender}：${preview}` : preview;
-			const path = conversationPath(human, refTarget(message.conversation, human), message.messageId);
-			notify(title, body, `message-${human}-${key}`, () => latest.current.navigate(path));
+		if (isDesktop() || typeof Notification === 'undefined') return;
+		const nav = (path: string) => navigate(path);
+		navigateCurrent = nav;
+		const leader = browserLeader();
+		const onFocus = () => leader.notifyFocus();
+		const onVisibility = () => {
+			const visible = document.visibilityState === 'visible';
+			leader.setVisible(visible);
+			leader.notifyPermissionChanged();
+			if (visible && document.hasFocus()) leader.notifyFocus();
+		};
+		const onPageHide = () => leader.unload();
+		const onPageShow = (event: PageTransitionEvent) => {
+			if (!event.persisted) return;
+			leader.start();
+			leader.setVisible(document.visibilityState === 'visible');
+		};
+		window.addEventListener('focus', onFocus);
+		document.addEventListener('visibilitychange', onVisibility);
+		window.addEventListener('pagehide', onPageHide);
+		window.addEventListener('pageshow', onPageShow);
+		let permissionStatus: PermissionStatus | undefined;
+		const onPermissionChange = () => leader.notifyPermissionChanged();
+		void navigator.permissions?.query({ name: 'notifications' as PermissionName }).then(status => {
+			permissionStatus = status;
+			status.addEventListener('change', onPermissionChange);
 		}, () => undefined);
-	}), [queryClient]);
-}
-
-/** 群名：先找这个真人的对话列表，再找群聊列表。 */
-function groupName(queryClient: QueryClient, message: IMessage, human: string): string | undefined {
-	if (message.conversation.kind !== 'group') return undefined;
-	const { groupId } = message.conversation;
-	const key = refKey(message.conversation);
-	return queryClient.getQueryData<IConversationSummary[]>(queryKeys.conversations(human))?.find(item => conversationKey(human, item.target) === key)?.name
-		?? queryClient.getQueryData<IGroup[]>(queryKeys.groups)?.find(item => item.groupId === groupId)?.name;
-}
-
-/** 打开了出错通知时，AI 成员出错停止就发系统通知，点击打开它的时间线。 */
-export function useFailureNotifications(): void {
-	const settings = useNotificationSettings().data?.settings;
-	const enabled = settings?.failureNotifications ?? false;
-	const states = useMemberStates();
-	const members = useMembers();
-	const navigate = useNavigate();
-	const previous = useRef<Map<string, MemberStatus> | undefined>(undefined);
-
-	useEffect(() => {
-		if (!states.data) return;
-		const known = previous.current;
-		previous.current = new Map([...states.data.values()].map(state => [state.memberId, state.status]));
-		// 第一次加载到的是已经出错的成员，不通知。
-		if (!known || !enabled || !canNotify()) return;
-		for (const state of states.data.values()) {
-			if (state.status !== 'failed' || known.get(state.memberId) === 'failed') continue;
-			const name = members.data?.find(member => member.memberId === state.memberId)?.name ?? '成员';
-			notify(`${name} 因出错停止`, state.error ?? '', `failed-${state.memberId}`, () => navigate(`/members/${state.memberId}`));
-		}
-	}, [states.data, enabled, members.data, navigate]);
+		leader.start();
+		return () => {
+			window.removeEventListener('focus', onFocus);
+			document.removeEventListener('visibilitychange', onVisibility);
+			window.removeEventListener('pagehide', onPageHide);
+			window.removeEventListener('pageshow', onPageShow);
+			permissionStatus?.removeEventListener('change', onPermissionChange);
+			leader.stop();
+			if (navigateCurrent === nav) navigateCurrent = undefined;
+		};
+	}, [navigate]);
 }

@@ -84,8 +84,8 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 同时最多运行 5 个实例（含默认运行时）。托盘右键只列出其他正在运行的实例，点击切换；桌面端是单窗口，切换时窗口导航到目标运行时，其他实例继续在后台运行。
 - 会话 Cookie 名带端口（`reman_token_<端口>`，旧的无端口 `reman_token` 仍兼容），同一浏览器可以同时打开多个不同端口的运行时，互不覆盖。
 - 当前正在使用的实例不能停止或删除，默认实例不能编辑或删除；运行中的实例进程意外退出时会被标成启动失败。
-- 桌面壳为每个正在运行的实例保持一条通知流订阅（`/v1/notifications/stream`），用 Windows 原生 toast 弹出：当前正在看的实例且窗口有焦点时不弹，窗口失焦/最小化/缩到托盘时弹，其他后台实例始终弹；标题带实例名前缀。toast 通过 `activationType="protocol"` 指向 `reman://notification`，安装器注册 `reman` 协议；点通知（包括收进操作中心后再点）会经单实例插件把目标交给已运行的桌面壳，把窗口带到前面、切到对应实例并打开目标页面（审批展开概况栏，接管终端打开工作台终端）。运行时已停止时弹提示，不切换。
-- 通知开关（待处理、成员出错、真人消息和要提醒的真人）存在各自数据目录的 `notifications.json`，网页端设置页和桌面壳共用；旧版本存在浏览器 localStorage 里的偏好会在网页端第一次读设置时迁移过去。桌面壳里网页端不再重复弹浏览器通知，浏览器里仍用现有网页端通知。
+- 桌面壳为每个正在运行的实例保持一条通知流订阅（`/v1/notifications/stream?client=desktop`），用 Windows 原生 toast 弹出：当前正在看的实例且窗口有焦点时不弹，窗口失焦/最小化/缩到托盘时弹，其他后台实例始终弹；标题带实例名前缀。订阅按实例保存 `(pid, last_id)` 游标：首次启动/PID 变化从 `after=0` 开始补发本进程最近通知，同 PID 重连用 `after=<last_id>`。toast 通过 `activationType="protocol"` 指向 `reman://notification`，安装器注册 `reman` 协议；点通知（包括收进操作中心后再点）会经单实例插件把目标交给已运行的桌面壳，把窗口带到前面、切到对应实例并打开目标页面（审批展开概况栏，接管终端打开工作台终端）。运行时已停止时弹提示，不切换。
+- 通知开关（待处理、成员出错、真人消息和要提醒的真人）存在各自数据目录的 `notifications.json`，网页端设置页和桌面壳共用；旧版本存在浏览器 localStorage 里的偏好会在网页端第一次读设置时迁移过去。桌面壳里网页端不连通知流、不弹浏览器通知；浏览器里也消费同一条通知流，同一来源只有一个 leader 标签（最近聚焦的标签，BroadcastChannel + Web Locks 协调）连流和弹通知，多标签不会重复。本机浏览器在 `presence.desktop > 0` 时让桌面壳弹原生通知，经隧道打开的远程页面仍由浏览器自己弹。
 
 开发时可以用环境变量隔离：
 
@@ -122,7 +122,7 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 
 桌面壳通知由 Rust 侧直接生成 Windows toast XML 并用 `ToastNotificationManager` 显示，AppUserModelID 用应用标识 `work.mingyue.reman`，不再依赖 `tauri-plugin-notification`。toast 的 `activationType="protocol"` 指向 `reman://notification?runtime=<实例>&path=<站内路径>&overview=1&terminal=<终端>`：安装器在 `Software\Classes\reman` 注册协议（卸载时删除），点击 toast 或操作中心里的通知都会启动带 URI 的进程，单实例插件把 URI 交给已运行的桌面壳，再执行切换实例、打开目标页面。冷启动时只会起默认运行时，若目标是默认实例就直接打开目标页，其他实例未运行时记录日志并打开默认页。已运行的桌面壳收到单实例转发、但目标运行时已停止时弹提示框说明无法打开。
 
-当前正在看的实例且主窗口有焦点时不弹（页面里已有实时状态），其他后台实例、窗口失焦/最小化/缩到托盘时都弹；`CloseRequested` 隐藏到托盘时也会把焦点标记清掉。网页端在桌面壳里不创建通知，设置页桌面分支跳过浏览器权限检查；`on_permission_request` 仍只对通知返回 Allow，供 WebView2 页面使用。
+当前正在看的实例且主窗口有焦点时不弹（页面里已有实时状态），其他后台实例、窗口失焦/最小化/缩到托盘时都弹；`CloseRequested` 隐藏到托盘时也会把焦点标记清掉。网页端在桌面壳里不创建通知流、不弹通知，设置页桌面分支跳过浏览器权限检查；`on_permission_request` 仍只对通知返回 Allow，供 WebView2 页面使用。浏览器里也消费 `/v1/notifications/stream?client=browser`：同一来源只有一个 leader 标签连流和弹通知（BroadcastChannel + Web Locks 选最近聚焦的标签，游标 `<epoch>:<id>` 交接），页面不在前台且权限允许才弹，回环地址在 `presence.desktop > 0` 时让桌面壳弹；没有 BroadcastChannel / Web Locks 的旧浏览器退回每标签独立。
 
 WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），浏览器里的「页面不在前台」用 `document.visibilityState + document.hasFocus()`；桌面壳的焦点跟踪在 `web/src/desktop/foreground.ts`。
 

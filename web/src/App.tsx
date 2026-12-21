@@ -9,7 +9,7 @@ import { RuntimesPage } from './desktop/RuntimesPage.tsx';
 import { Shell } from './layout/Shell.tsx';
 import { recallLastPath, rememberLastPath } from './lib/lastPath.ts';
 import { useIsPhone } from './lib/media.ts';
-import { parseNotificationDirective } from './lib/notificationDirective.ts';
+import { notificationTargetPath, parseNotificationDirective } from './lib/notificationDirective.ts';
 import { CreateFirstHuman } from './members/CreateFirstHuman.tsx';
 import { MembersHome } from './members/MembersHome.tsx';
 import { MemberTimelinePage } from './members/MemberTimelinePage.tsx';
@@ -53,7 +53,7 @@ export function App() {
 			if (directive.overview) usePreferences.getState().set({ overviewOpen: true });
 			if (directive.terminalId) openTerminal(directive.terminalId);
 			const saved = recallLastPath();
-			navigate(directive.path ?? (saved && saved !== '/' ? saved : '/'), { replace: true });
+			navigate(notificationTargetPath(directive, saved && saved !== '/' ? saved : '/') ?? '/', { replace: true });
 			return;
 		}
 		if (!restored.current) {

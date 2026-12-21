@@ -5,6 +5,7 @@ import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelResponse } from '../models/client.ts';
@@ -1467,7 +1468,7 @@ test('通知设置接口和通知流：读写设置、推送成品通知，未�
 		clearTimeout(timer);
 		controller.abort();
 	}
-	const line = text.split('\n').find(item => item.startsWith('data: '));
+	const line = text.split('\n\n').find(block => block.includes('event: notification'))?.split('\n').find(item => item.startsWith('data: '));
 	assert.ok(line, `没有收到通知数据：${text}`);
 	const notification = JSON.parse(line.slice('data: '.length)) as { kind: string; title: string; body: string; path: string };
 	assert.equal(notification.kind, 'message');
@@ -1475,3 +1476,153 @@ test('通知设置接口和通知流：读写设置、推送成品通知，未�
 	assert.equal(notification.body, '你好');
 	assert.match(notification.path, new RegExp(`^/as/${human.memberId}/direct/${ai.memberId}\\?message=\\d+$`));
 });
+
+test('通知流协议：epoch:id 补发、after=latest、Last-Event-ID 优先、epoch 不一致、旧数字和 presence', async t => {
+	const runtime = testRuntime(t);
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安');
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const opened: { close(): void }[] = [];
+	t.after(async () => {
+		for (const connection of opened) connection.close();
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const settings = await fetch(`${base}/v1/notification-settings`, {
+		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
+	});
+	assert.equal(settings.status, 200);
+	const send = (text: string) => runtime.messages.send(ai.memberId, { kind: 'direct', memberId: human.memberId }, text);
+	const open = async (path: string, extra: Record<string, string> = {}) => {
+		const controller = new AbortController();
+		const response = await fetch(`${base}${path}`, { headers: { ...headers, ...extra }, signal: controller.signal });
+		assert.equal(response.status, 200);
+		const connection = { stream: new TestSse(response), close: () => controller.abort() };
+		opened.push(connection);
+		return connection;
+	};
+	const epoch = runtime.events.epoch;
+
+	send('one');
+	await delay(30);
+	const latest = await open('/v1/notifications/stream?client=browser&after=latest');
+	await latest.stream.waitFor(event => presence(event, 0));
+	await delay(50);
+	assert.equal(latest.stream.events.some(isNotification), false, 'after=latest 不应补发旧通知');
+	send('two');
+	const second = await latest.stream.waitFor(isNotification);
+	assert.equal(second.id, `${epoch}:2`);
+	assert.equal(notificationBody(second).body, 'two');
+
+	const replay = await open(`/v1/notifications/stream?client=browser&after=${encodeURIComponent(`${epoch}:1`)}`);
+	const replayed = await replay.stream.waitFor(isNotification);
+	assert.equal(replayed.id, `${epoch}:2`);
+
+	const header = await open('/v1/notifications/stream?client=browser&after=latest', { 'Last-Event-ID': `${epoch}:1` });
+	const fromHeader = await header.stream.waitFor(isNotification);
+	assert.equal(fromHeader.id, `${epoch}:2`);
+
+	const legacy = await open('/v1/notifications/stream?client=browser&after=1');
+	const legacyEvent = await legacy.stream.waitFor(isNotification);
+	assert.equal(legacyEvent.id, `${epoch}:2`);
+
+	const mismatch = await open('/v1/notifications/stream?client=browser&after=old:1');
+	await mismatch.stream.waitFor(event => presence(event, 0));
+	await delay(50);
+	assert.equal(mismatch.stream.events.some(isNotification), false, 'epoch 不一致不应补发');
+	send('three');
+	const third = await mismatch.stream.waitFor(isNotification);
+	assert.equal(third.id, `${epoch}:3`);
+	assert.equal(notificationBody(third).body, 'three');
+
+	const beforeDesktop = latest.stream.events.length;
+	const desktop = await open('/v1/notifications/stream?client=desktop');
+	const initialPresence = await desktop.stream.waitFor(event => presence(event, 1));
+	assert.equal(initialPresence.id, undefined, 'presence 事件不能带 id');
+	await latest.stream.waitForAfter(beforeDesktop, event => presence(event, 1));
+	const beforeClose = latest.stream.events.length;
+	desktop.close();
+	await latest.stream.waitForAfter(beforeClose, event => presence(event, 0));
+});
+
+interface SseEvent {
+	readonly id?: string;
+	readonly event: string;
+	readonly data: string;
+}
+
+class TestSse {
+	readonly events: SseEvent[] = [];
+	private buffer = '';
+	private done = false;
+
+	constructor(response: Response) {
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		void (async () => {
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					this.buffer += decoder.decode(value, { stream: true });
+					let end = this.buffer.indexOf('\n\n');
+					while (end >= 0) {
+						const block = this.buffer.slice(0, end);
+						this.buffer = this.buffer.slice(end + 2);
+						const event = parseSseBlock(block);
+						if (event) this.events.push(event);
+						end = this.buffer.indexOf('\n\n');
+					}
+				}
+			} catch {
+				// 请求被 abort。
+			} finally {
+				this.done = true;
+			}
+		})();
+	}
+
+	waitFor(predicate: (event: SseEvent) => boolean, timeoutMs = 3000): Promise<SseEvent> {
+		return this.waitForAfter(0, predicate, timeoutMs);
+	}
+
+	async waitForAfter(start: number, predicate: (event: SseEvent) => boolean, timeoutMs = 3000): Promise<SseEvent> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const found = this.events.slice(start).find(predicate);
+			if (found) return found;
+			if (this.done) throw new Error(`SSE 流已结束，事件：${JSON.stringify(this.events)}`);
+			if (Date.now() > deadline) throw new Error(`等 SSE 事件超时：${JSON.stringify(this.events)}`);
+			await delay(10);
+		}
+	}
+}
+
+function parseSseBlock(block: string): SseEvent | undefined {
+	let id: string | undefined;
+	let event = '';
+	const data: string[] = [];
+	for (const line of block.split('\n')) {
+		if (!line || line.startsWith(':')) continue;
+		if (line.startsWith('id: ')) id = line.slice(4);
+		else if (line.startsWith('event: ')) event = line.slice(7);
+		else if (line.startsWith('data: ')) data.push(line.slice(6));
+	}
+	if (!event) return undefined;
+	return { ...(id !== undefined ? { id } : {}), event, data: data.join('\n') };
+}
+
+function isNotification(event: SseEvent): boolean {
+	return event.event === 'notification';
+}
+
+function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string } {
+	return JSON.parse(event.data);
+}
+
+function presence(event: SseEvent, desktop: number): boolean {
+	if (event.event !== 'presence') return false;
+	return (JSON.parse(event.data) as { desktop: number }).desktop === desktop;
+}

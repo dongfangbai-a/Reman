@@ -105,6 +105,8 @@ export class RuntimeServer {
 	private readonly maxPendingEventBytes: number;
 	/** 试运行事件路由的独立令牌：不给完整的访问令牌，只允许 POST /v1/external/trial。 */
 	private readonly trialToken = randomBytes(32).toString('base64url');
+	/** 通知流的连接：response -> 客户端类型。只有 desktop 计入 presence。 */
+	private readonly notificationClients = new Map<ServerResponse, 'desktop' | 'browser'>();
 
 	constructor(runtime: Runtime, token: string, webDirectory?: string, maxPendingEventBytes = MAX_PENDING_EVENT_BYTES) {
 		this.runtime = runtime;
@@ -728,27 +730,71 @@ export class RuntimeServer {
 		}
 	}
 
-	/** 桌面壳订阅的通知流：先补发 after（Last-Event-ID 优先）之后的最近通知，再推新的。 */
+	/**
+	 * 桌面壳/浏览器订阅的通知流：先发 presence（不带 id），再按游标补发最近通知，最后推新的。
+	 * 游标 id 是 `<epoch>:<notification.id>`；Last-Event-ID 优先于 URL 的 after=；after=latest 或 epoch 不一致不补历史。
+	 */
 	private streamNotifications(request: IncomingMessage, response: ServerResponse, url: URL): void {
 		response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
 		response.flushHeaders();
 		const notifications = this.runtime.notifications;
-		const raw = request.headers['last-event-id']?.toString() || url.searchParams.get('after') || '0';
-		const after = /^\d+$/.test(raw) ? Number(raw) : 0;
-		const send = (notification: { readonly id: number }) => {
+		const epoch = this.runtime.events.epoch;
+		const clientKind = url.searchParams.get('client') === 'desktop' ? 'desktop' : 'browser';
+		const desktopBefore = this.desktopNotificationCount();
+		this.notificationClients.set(response, clientKind);
+		if (this.desktopNotificationCount() !== desktopBefore) this.broadcastNotificationPresence();
+		else this.sendNotificationPresence(response);
+		const send = (text: string) => {
 			if (response.destroyed) return;
-			response.write(`id: ${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+			response.write(text);
 			if (response.writableLength > this.maxPendingEventBytes) response.destroy();
 		};
-		for (const notification of notifications.since(after)) send(notification);
-		const unsubscribe = notifications.subscribe(send);
-		const heartbeat = setInterval(() => {
-			if (!response.destroyed) response.write(': heartbeat\n\n');
-		}, HEARTBEAT_MS);
+		let header = request.headers['last-event-id']?.toString();
+		const query = url.searchParams.get('after');
+		let after: number | null | undefined;
+		if (header) after = parseResume(header, epoch);
+		else if (query === 'latest') after = null;
+		else if (query) after = parseResume(query, epoch);
+		else after = 0;
+		if (after !== null && after !== undefined) {
+			for (const notification of notifications.since(after)) {
+				send(`id: ${epoch}:${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+			}
+		}
+		const unsubscribe = notifications.subscribe(notification => {
+			send(`id: ${epoch}:${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+		});
+		const heartbeat = setInterval(() => send(': heartbeat\n\n'), HEARTBEAT_MS);
 		request.on('close', () => {
 			clearInterval(heartbeat);
 			unsubscribe();
+			if (this.notificationClients.delete(response) && clientKind === 'desktop') this.broadcastNotificationPresence();
 		});
+	}
+
+	/** 当前有几个桌面壳通知连接。 */
+	private desktopNotificationCount(): number {
+		let desktop = 0;
+		for (const kind of this.notificationClients.values()) if (kind === 'desktop') desktop++;
+		return desktop;
+	}
+
+	/** 给单个连接发当前 presence。 */
+	private sendNotificationPresence(response: ServerResponse): void {
+		const text = `event: presence\ndata: ${JSON.stringify({ desktop: this.desktopNotificationCount() })}\n\n`;
+		this.writeNotificationPresence(response, text);
+	}
+
+	/** 桌面壳连接数量变了：向所有连接广播；不带 id，不能冲掉浏览器的通知游标。 */
+	private broadcastNotificationPresence(): void {
+		const text = `event: presence\ndata: ${JSON.stringify({ desktop: this.desktopNotificationCount() })}\n\n`;
+		for (const [response] of this.notificationClients) this.writeNotificationPresence(response, text);
+	}
+
+	private writeNotificationPresence(response: ServerResponse, text: string): void {
+		if (response.destroyed) return;
+		response.write(text);
+		if (response.writableLength > this.maxPendingEventBytes) response.destroy();
 	}
 
 	/**
