@@ -67,7 +67,7 @@ function TerminalLimits() {
 	return (
 		<section className="rounded-xl border border-line bg-raised p-5">
 			<h2 className="mb-1 font-semibold">终端</h2>
-			<div className="mb-3 text-[13px] text-fg-2">AI 成员合计最多同时开几个终端，只算 shell 还在跑的，退出即释放。真人自己建的另有 20 个上限，不能配。</div>
+			<div className="mb-3 text-[13px] text-fg-2">AI成员合计最多同时开几个终端，仅算未退出的。用户打开的终端有20个的固定上限。</div>
 			<div className="flex items-center gap-2">
 				<input
 					key={status?.maxAiTerminals}

@@ -69,7 +69,6 @@ function Connected() {
 				<Route path="settings/usage" element={<UsageSettings />} />
 				<Route path="settings/tools" element={<ToolDefaultsSettings />} />
 				<Route path="settings/skills" element={<SkillsSettings />} />
-				<Route path="settings/skills/new" element={<SkillEditor />} />
 				<Route path="settings/skills/import" element={<SkillImport />} />
 				<Route path="settings/skills/:name" element={<SkillPage />} />
 				<Route path="settings/skills/:name/edit" element={<SkillEditor />} />

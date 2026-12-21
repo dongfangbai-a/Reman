@@ -9,7 +9,7 @@ const TINTS = ['#e7664b', '#d9822b', '#3f9a5f', '#2f8fa3', '#4a74d8', '#7d5fd3',
 export function Avatar({ member, size = 32, className }: { member: Pick<IMember, 'memberId' | 'name' | 'avatar' | 'type'> | undefined; size?: number; className?: string }) {
 	const style = { width: size, height: size, fontSize: Math.round(size * 0.42) };
 	if (member?.avatar) {
-		return <img src={`/v1/members/${member.memberId}/avatar?v=${member.avatar}`} alt="" style={style} className={clsx('avatar object-cover', className)} />;
+		return <img src={`/v1/members/${member.memberId}/avatar?v=${member.avatar}`} alt="" draggable={false} style={style} className={clsx('avatar object-cover', className)} />;
 	}
 	return (
 		<div

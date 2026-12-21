@@ -57,8 +57,7 @@ export function UsageSettings() {
 	return (
 		<SettingsPage>
 			<BackLink to="/settings" label="设置" />
-			<h1 className="mb-2 text-xl font-semibold">用量</h1>
-			<p className="mb-6 text-[13px] text-fg-2">AI 成员请求模型用掉的 token，按请求开始的时间算进这段时间。</p>
+			<h1 className="mb-6 text-xl font-semibold">用量</h1>
 			<div className="space-y-4">
 				<section className="rounded-xl border border-line bg-raised p-5">
 					<div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -87,7 +86,7 @@ export function UsageSettings() {
 	);
 }
 
-/** 四个数字：请求次数、输入、其中命中缓存、输出。 */
+/** 四个数字：请求次数、输入、命中缓存、输出。 */
 function Totals({ usage }: { usage: IUsageTotals }) {
 	const hit = hitRate(usage);
 	return (
@@ -95,7 +94,7 @@ function Totals({ usage }: { usage: IUsageTotals }) {
 			<div className="grid grid-cols-2 gap-x-4 gap-y-3 @[26rem]:grid-cols-4">
 				<Stat label="请求" value={String(usage.requests)} />
 				<Stat label="输入" value={formatTokens(usage.inputTokens)} />
-				<Stat label="其中命中缓存" value={hit} detail={formatTokens(usage.cachedTokens)} />
+				<Stat label="命中缓存" value={hit} detail={formatTokens(usage.cachedTokens)} />
 				<Stat label="输出" value={formatTokens(usage.outputTokens)} />
 			</div>
 		</div>

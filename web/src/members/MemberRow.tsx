@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { CircleAlert } from 'lucide-react';
-import type { ReactNode } from 'react';
+import type { DragEvent, MouseEvent, ReactNode } from 'react';
 import { Link } from 'react-router';
 import type { IGroup, IMemberFolderState, IMemberState, IMember, MemberOverview, MemberResult } from '../api/types.ts';
 import { StepText, useStep } from '../chat/activity.tsx';
@@ -14,9 +14,9 @@ import { StatusDot } from '../ui/StatusDot.tsx';
 
 /**
  * 成员列表的一行，样子和对话列表一样：头像带状态圆点；第一行是 AI 标签、名字、备注、时间；第二行是预览，右边是角标。
- * 右键打开菜单，手机上长按。
+ * 右键打开菜单，手机上长按；给了 drag 时整行可以拖到别的分组。
  */
-export function MemberRow({ member, overview, state, pending, folder, notify, words, selected, memberById, groupById, onMenu }: {
+export function MemberRow({ member, overview, state, pending, folder, notify, words, selected, picked, memberById, groupById, onMenu, onClick, drag }: {
 	member: IMember;
 	overview: MemberOverview | undefined;
 	state: IMemberState | undefined;
@@ -26,10 +26,17 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 	/** 是要提醒的真人：第二行写它的未读。 */
 	notify: boolean;
 	words: readonly string[];
+	/** 是当前打开的成员：深色底。 */
 	selected: boolean;
+	/** 多选选中：蓝色虚线框（和分组的放下目标一致），不改底色。 */
+	picked: boolean;
 	memberById: Map<string, IMember>;
 	groupById: Map<string, IGroup>;
 	onMenu: (point: IPoint) => void;
+	/** 点击这一行：列表用来处理 Ctrl/Shift 多选；普通点击不拦，让链接照常跳转。 */
+	onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+	/** 拖动：dragging 是这一行正在被拖（变淡），开始和结束由列表处理。 */
+	drag?: { readonly dragging: boolean; readonly onDragStart: (event: DragEvent<HTMLElement>) => void; readonly onDragEnd: () => void };
 }) {
 	const step = useStep(member.memberId, state);
 	const trigger = useMenuTrigger(onMenu);
@@ -61,11 +68,16 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 	const noteInFirstLine = member.type === 'ai' || !!unread;
 
 	return (
-		<div className="mx-1.5" {...trigger}>
+		<div className={clsx('mx-1.5 my-0.5', drag?.dragging && 'opacity-40')} draggable={!!drag} onDragStart={drag?.onDragStart} onDragEnd={drag?.onDragEnd} {...trigger}>
 			<Link
 				// 真人进它的视角，打开这个视角上次打开的对话。
 				to={member.type === 'ai' ? `/members/${member.memberId}` : entry(member.memberId)}
-				className={clsx('flex gap-2.5 rounded-lg px-2.5 py-2', selected ? 'bg-selected' : 'hover:bg-hover')}
+				// 拖这一行时不让浏览器按链接来拖（那样拖出的是网址）。
+				draggable={drag ? false : undefined}
+				onClick={onClick}
+				// Shift/Ctrl/⌘ 点击是多选：不让浏览器顺手把一段文字选中，也不让这一行拿到焦点（按着修饰键点击，获得焦点的链接会显出浏览器默认的黑色焦点框）。
+				onMouseDown={event => { if (event.shiftKey || event.ctrlKey || event.metaKey) event.preventDefault(); }}
+				className={clsx('flex gap-2.5 rounded-lg px-2.5 py-2', selected ? 'bg-selected' : 'hover:bg-hover', picked && 'outline-1 outline-dashed outline-accent -outline-offset-1')}
 			>
 				<div className="relative shrink-0">
 					<Avatar member={member} size={38} />
@@ -107,7 +119,7 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 export function DeletedMemberRow({ member, words, selected, onMenu }: { member: IMember; words: readonly string[]; selected: boolean; onMenu: (point: IPoint) => void }) {
 	const trigger = useMenuTrigger(onMenu);
 	return (
-		<div className="mx-1.5" {...trigger}>
+		<div className="mx-1.5 my-0.5" {...trigger}>
 			<Link to={`/members/${member.memberId}`} className={clsx('flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px]', selected ? 'bg-selected' : 'hover:bg-hover')}>
 				<Avatar member={member} size={28} className="opacity-60" />
 				<div className="flex min-w-0 flex-1 items-baseline gap-2">

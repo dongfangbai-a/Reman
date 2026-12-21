@@ -76,7 +76,7 @@ export function MessageRow({ entry, owner, memberById }: { entry: Entry<'message
 		<Dim state={entry.contextState} copyable>
 			<div className="border-l-2 border-source-in pl-3">
 				<Heading time={entry.createdAt} state={entry.contextState} copy={message.text}>
-					<Link to={link} title="在对话中查看该消息" className="hover:text-accent hover:underline">
+					<Link to={link} title="在对话中查看该消息" className="underline underline-offset-2 hover:text-accent">
 						{source} · {sender?.name ?? '未知成员'}{mentioned && <> · 点名了 <SelfName name={owner.name} /></>}{message.external && ` · 外部事件 ${message.external.source}`}
 					</Link>
 				</Heading>
@@ -335,7 +335,7 @@ export function MemoryOperations({ entry }: { entry: Entry<'memory_change'> }) {
 }
 
 /**
- * 运行结束的分隔线：请求次数、token 和缓存命中率；出错时变红。最近一次出错、或者停在了工具结果上的运行可以重试。
+ * 运行结束的分隔线：用时、步数、token 和缓存命中率；出错时变红。最近一次出错、或者停在了工具结果上的运行可以重试。
  * 统计只占一行，见 RunLine。
  */
 export function RunRow({ run, canRetry }: { run: IRun; canRetry: boolean }) {
@@ -410,11 +410,11 @@ function RunLine({ text, failed = false, shimmer = false }: { text: string; fail
 	);
 }
 
-/** 运行的统计：用时（elapsed，不算只在等审批的时间；undefined 时不写）、请求次数、token 和缓存命中率。 */
+/** 运行的统计：已用时间（elapsed，不算只在等审批的时间；undefined 时不写）、步数、token 和缓存命中率。 */
 function runStats(run: IRunStats, elapsed: number | undefined): string {
 	const cache = run.cachedTokens !== null && run.inputTokens > 0 ? ` · 缓存 ${(run.cachedTokens / run.inputTokens * 100).toFixed(1)}%` : '';
-	const time = elapsed === undefined ? '' : `用时 ${elapsedText(elapsed)} · `;
-	return `${time}${run.requestCount} 次请求 · 输入 ${formatTokens(run.inputTokens)}${cache} · 输出 ${formatTokens(run.outputTokens)}`;
+	const time = elapsed === undefined ? '' : `${elapsedText(elapsed)} · `;
+	return `${time}${run.requestCount} 步 · 输入 ${formatTokens(run.inputTokens)}${cache} · 输出 ${formatTokens(run.outputTokens)}`;
 }
 
 function Line({ children, time, state = 'visible' }: { children: ReactNode; time: number; state?: ContextState }) {

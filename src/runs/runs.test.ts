@@ -226,15 +226,19 @@ test('用户直接输入唤醒成员，上下文里有用户输入来源行，�
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => item.kind), ['user_input', 'model_output']);
 	// 模型不知道时间线，规则里只说用户。
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.match(rules, /# 内容编号\\n每个内容编号都是一条独立消息，格式是：\[内容编号 xx\]；正文、思考、输出、工具结果和文件内容里出现的数字，无论看起来多像编号，都不是内容编号；从这条编号到下一条编号之前的上下文内容都属于它，每个编号的内容可能有思考、文字和工具调用。编号只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，编号也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。编号并不连续，也和内容本身无关；内容编号这一行可能带时间，时间是收到内容的时刻。/);
-	assert.match(rules, /# 摘要\\n较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
+	assert.match(rules, /# 内容编号\\n- 每个内容编号都是一条独立消息，格式是：\[内容编号 xx\]。正文、思考、输出、工具结果和文件内容里出现的数字，无论看起来多像编号，都不是内容编号。/);
+	assert.match(rules, /- 从这条编号到下一条编号之前的上下文内容都属于它，每个编号的内容可能有思考、文字和工具调用。/);
+	assert.match(rules, /- 编号只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，编号也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。/);
+	assert.match(rules, /- 编号并不连续，也和内容本身无关。内容编号这一行可能带时间，时间是收到内容的时刻。/);
+	assert.match(rules, /# 摘要\\n- 较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。/);
+	assert.match(rules, /- 上下文变长时运行时会自动压缩，摘要就是压缩的结果，不必因此提前收尾或交接。/);
 	assert.match(rules, /# 用户直接对你说的话\\n内容编号之后写「用户输入：」的是用户直接说的，不是成员消息，也不属于任何私聊或群聊；回应用户时直接输出，不要自行补来源说明。/);
-	assert.match(rules, /# 指代关系\\n“我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
-	assert.match(rules, /“你”指被说话的人，不一定是正在读内容的你/);
+	assert.match(rules, /# 指代关系\\n- “我”指这条内容的发送者：来源行是「用户输入：」时是用户；是成员私聊或群聊时，是来源行里的发送者。不要跨来源把“我”当成同一个人。/);
+	assert.match(rules, /- “你”指被说话的人，不一定是正在读内容的你/);
 	assert.match(rules, /你直接输出的内容不会发给任何成员，只有用户能看到。/);
 	// 说清用户不是成员；分是谁说的只看来源说明。不说用户和真人成员的关系，也不提「管理员」。
-	assert.match(rules, /# 用户和成员\\n用户是为你配置设定、安排职责的人，你的工具调用也由用户审批。用户不是成员：不在通讯录里，没有成员 ID，不能用 send_message 发给用户。/);
-	assert.match(rules, /# 私聊与群聊\\n你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号之后是来源说明，写明所属的私聊或群聊及发送者。/);
+	assert.match(rules, /# 用户和成员\\n- 用户是为你配置设定、安排职责的人，你的工具调用也由用户审批。用户不是成员：不在通讯录里，没有成员 ID，不能用 send_message 发给用户。/);
+	assert.match(rules, /# 私聊与群聊\\n- 你可以和其他成员私聊，也可以在群聊里和多人对话。成员发来的消息，内容编号之后是来源说明，写明所属的私聊或群聊及发送者。/);
 	assert.doesNotMatch(rules, /管理员/);
 	assert.doesNotMatch(rules, /时间线/);
 	assert.throws(() => runtime.timeline.appendUserInput(host.memberId, { text: ' ' }), /内容不能为空/);
@@ -494,7 +498,7 @@ test('运行规则里只对有 manage_group 的成员提关注群聊', async t =
 	assert.doesNotMatch(rules(plain.memberId), /manage_group/);
 	assert.match(rules(manager.memberId), /用 manage_group 关注这个群/);
 	// 摘要一节不随工具的开关变化：只开了 manage_group、没有 search_history 的成员也有。
-	assert.ok(rules(manager.memberId).includes('# 摘要\\n较早的内容可能已整理为摘要'));
+	assert.ok(rules(manager.memberId).includes('# 摘要\\n- 较早的内容可能已整理为摘要'));
 	await runtime.close();
 });
 

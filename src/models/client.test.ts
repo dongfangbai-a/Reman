@@ -107,6 +107,35 @@ test('流里报响应失败：原因开头带着状态码的照状态码算能�
 	await assert.rejects(respondWith(t, failed('服务繁忙'), true), { retryable: true });
 });
 
+test('流里报错（error 事件）：原因原样带上，能重试', async t => {
+	await assert.rejects(respondWith(t, [{ type: 'error', message: 'upstream reset' }], true), { code: 'stream_error', message: '模型服务报错：upstream reset', retryable: true });
+});
+
+test('流读到一半连接断了：按连接中断报错，能重试', async t => {
+	// 网关重启时连接会在流读到一半断开，SDK 读流时直接抛出 undici 的 terminated，不会包成 APIConnectionError。
+	const server = createServer((_request, response) => {
+		response.writeHead(200, { 'content-type': 'text/event-stream' });
+		response.write(`event: response.output_item.added
+data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'in_progress', content: [] } })}
+
+`);
+		setTimeout(() => response.socket?.destroy(), 30);
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const { port } = server.address() as AddressInfo;
+	await assert.rejects(new OpenAIModelClient().respond({
+		connection: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'test' },
+		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [],
+	}, new AbortController().signal, () => {}, () => {}), (error: unknown) => {
+		const failure = error as { code?: string; retryable?: boolean; message?: string };
+		return failure.code === 'network' && failure.retryable === true && /^连接模型服务中断：/.test(failure.message ?? '');
+	});
+});
+
 test('请求打到算出来的完整地址：域名补 /v1/responses，完整地址原样，不再拼 /responses', async t => {
 	const paths: string[] = [];
 	const server = createServer((request, response) => {
