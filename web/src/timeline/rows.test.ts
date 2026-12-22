@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IModelOutputItem, IOptimizationRequestRecord, TimelineEntry } from '../api/types.ts';
-import { buildRows, liveOptimizationBlocks, reasoningText, reuseRows, type Row } from './rows.ts';
+import { buildRows, liveOptimizationBlocks, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
 
 let nextId = 1;
 
@@ -106,4 +106,17 @@ test('进行中的压缩显示哪些块：已完成的请求按先后，加上�
 	assert.deepEqual(shape(null, [], 11), [[1, undefined, 11, false]]);
 	// 活动里还没写第几次请求、已有完成的请求：流式块是下一次，已完成的都算「后面还有请求」，和流式块的编号口径一致。
 	assert.deepEqual(shape(null, [record(11)], 12), [[1, 11, undefined, true], [2, undefined, 12, false]]);
+});
+
+
+test('时间线分别统计新方案的两个数组和旧方案的混合数组，原始输出不改写', () => {
+	const context = [{ op: 'summarize' }, { op: 'prune' }];
+	const memory = [{ op: 'memory_add' }, { op: 'memory_replace' }];
+	const label = (plan: unknown) => opsText(proposalOps(JSON.stringify(plan))!);
+	assert.equal(label({ ops: context, memory }), '摘要 1 条 · 删除 1 处 · 记忆 2 处');
+	assert.equal(label({ ops: [...context, ...memory] }), '摘要 1 条 · 删除 1 处 · 记忆 2 处');
+	assert.equal(label({ ops: [], memory: Array(660).fill(memory[0]) }), '摘要 0 条 · 删除 0 处 · 记忆 660 处');
+	assert.equal(label({ ops: Array(589).fill(memory[0]) }), '摘要 0 条 · 删除 0 处 · 记忆 589 处');
+	assert.equal(label({ ops: [null, { op: 'unknown' }], memory: [] }), '摘要 0 条 · 删除 0 处 · 记忆 0 处 · 其他 2 项');
+	for (const invalid of ['{', 'null', '{"ops":{},"memory":[]}', '{"ops":[],"memory":null}']) assert.equal(proposalOps(invalid), undefined);
 });

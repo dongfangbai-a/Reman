@@ -216,16 +216,20 @@ export interface IPromptText {
 		toolNotRun: string;
 		/** 第二次请求里运行时指令的开头和结尾：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。 */
 		retryHead: string;
+		retryWithoutMemory(count: number): string;
+		replayOmitted: string;
+		retryMemory(max: number): string;
 		lowReduction(freed: number, after: number): string;
 		previousReduction(freed: number, after: number): string;
 		retryTail: string;
 		scope: {
+			counts(included: number, eligible: number): string;
 			boundary(boundary: number): string;
 			leftOut: string;
 			summaryShare(share: string): string;
 		};
 		memory: {
-			heading: string;
+			heading(max: number): string;
 			keep: string;
 			ops: string;
 			limit(limit: number, hardLimit: number): string;
@@ -237,17 +241,23 @@ export interface IPromptText {
 		problems: {
 			invalidJson: string;
 			toolCalled(names: string): string;
-			idsNeedNumbers(op: string): string;
-			label(numbers: string): string;
-			notProcessable(number: number): string;
-			notExist(number: number): string;
-			duplicated(number: number): string;
-			emptySummary(label: string): string;
-			missingField(op: string): string;
+			noUsableContext: string;
+			idsNeedNumbers(count: number): string;
+			notProcessable(count: number): string;
+			notExist(count: number): string;
+			duplicated(count: number): string;
+			numberList(numbers: string, remaining: number): string;
+			emptySummary(count: number): string;
+			invalidOps(count: number): string;
+			memoryPosition(index: number): string;
+			invalidEdit: string;
 			memoryTooLong(label: string, length: number, hardLimit: number): string;
 			operationFailed(label: string, message: string): string;
-			unknownOperation(snippet: string): string;
 			missingCompaction: string;
+			invalidStructure: string;
+			memoryOnly(count: number): string;
+			memoryLimit(count: number, max: number): string;
+			memoryForbidden: string;
 			summariesUnhandled(share: string): string;
 			summariesNotShorter: string;
 			listSeparator: string;

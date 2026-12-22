@@ -126,7 +126,7 @@ test('换了模型或压缩之后重新生成快照，不追加说明', async t 
 	const names = (request: IModelRequest) => request.tools.map(tool => tool.name);
 	// 第二次回复的时候去掉了修改文件（write_file、edit_file），回复报告的输入到了七成，运行结束时马上压缩，删掉第一次的问答。
 	model.script = request => {
-		if (request.textFormat) return [say(JSON.stringify({ ops: [{ op: 'prune', ids: [1] }] }))];
+		if (request.textFormat) return [say(JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [] }))];
 		if (model.requests.length === 1) return [say('你好')];
 		if (model.requests.length > 2) return [];
 		configure([], ['files']);

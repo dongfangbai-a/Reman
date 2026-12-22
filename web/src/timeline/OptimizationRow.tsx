@@ -8,7 +8,7 @@ import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
-import { liveOptimizationBlocks, type CompactionCard, type Row } from './rows.ts';
+import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
@@ -20,6 +20,12 @@ export interface IRecordRetry {
 	readonly problem: string | null;
 	readonly run: () => Promise<unknown>;
 }
+
+const RETRY_MODE: Record<NonNullable<IOptimizationRequestRecord['retryMode']>, string> = {
+	full: '重问时带回了原方案和纠正提示。',
+	feedback_only: '重问时只追加纠正提示，未带回原方案。',
+	context_only: '重问时只要求摘要或删除，未带回原方案，禁止修改长期记忆。',
+};
 
 const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
 	before_request: '运行中发送请求前，输入已达上下文的七成',
@@ -51,6 +57,9 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	const title = (
 		<span title={status === 'failed' && error ? `${fullTime(endedAt)}\n${error}` : fullTime(endedAt)} className="min-w-0 truncate">
 			<span className={status === 'failed' ? 'text-danger' : status === 'completed' ? 'text-fg-2' : 'text-fg-3'}>{label}</span>
+			{status === 'completed' && (appliedRequestId === undefined ? requests.at(-1) : requests.find(r => r.requestId === appliedRequestId))?.memorySkipped && (
+				<span className="text-warning">，记忆修改已跳过</span>
+			)}
 			<span className="ml-2">{details}</span>
 		</span>
 	);
@@ -182,10 +191,10 @@ function problemsKind(optimization: IOptimization, index: number): ProblemsKind 
 
 /** 一次请求的经过：思考、输出、不合规的地方，自动重试过的写一行原因。没有可显示的思考时不写思考。 */
 function RequestSteps({ request, problems, openedThinking }: { request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number> }) {
-	const count = request.problems.length;
+	const count = request.problemCount ?? request.problems.length;
 	const problemLabel = {
 		rejected: <span className="text-danger">{count} 处不合规，整份方案均未执行</span>,
-		skipped: <span className="text-warning">跳过 {count} 处不合规的操作</span>,
+		skipped: <span className="text-warning">{count} 处不合规，{request.memorySkipped ? '已执行可用压缩操作，记忆修改整组跳过' : '仅执行可用操作'}</span>,
 		failed: <span className="text-danger">{count} 处不合规，未执行</span>,
 		pending: <span className="text-warning">{count} 处不合规</span>,
 	}[problems];
@@ -196,10 +205,14 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}
 			{request.error && <div className="break-words py-0.5 pl-[18px] text-xs text-danger">{request.error}</div>}
 			{count > 0 && (
-				<Expandable label={problemLabel}>
-					<ul className="space-y-0.5 text-fg-2">{request.problems.map((problem, index) => <li key={index} className="whitespace-pre-wrap break-words">{problem}</li>)}</ul>
-				</Expandable>
+				<>
+					<div className="break-words py-0.5 pl-[18px] text-xs text-fg-2">{request.problems[0]}</div>
+					<Expandable label={problemLabel}>
+						{request.problems.length > 1 ? <ul className="space-y-0.5 break-words text-fg-2">{request.problems.slice(1).map((problem, index) => <li key={index} className="whitespace-pre-wrap break-words">{problem}</li>)}</ul> : undefined}
+					</Expandable>
+				</>
 			)}
+			{request.retryMode && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{RETRY_MODE[request.retryMode]}</div>}
 			{request.retries.length > 0 && <div className="py-0.5 pl-[18px] text-xs text-fg-3">已重试 {request.retries.length} 次：{request.retries.join('；')}</div>}
 		</>
 	);
@@ -278,27 +291,6 @@ function usageText(requests: readonly IOptimizationRequestRecord[]): string {
 	if (cachedReports.length > 0 && input > 0) parts.push(`缓存 ${(cached / input * 100).toFixed(1)}%`);
 	parts.push(`输出 ${formatTokens(output)}`);
 	return parts.join(' · ');
-}
-
-/** 输出是要求的方案格式（{ "ops": [...] }）时返回这些操作，否则是 undefined。 */
-function proposalOps(output: string): readonly { op?: unknown }[] | undefined {
-	try {
-		const ops = (JSON.parse(output) as { ops?: unknown } | null)?.ops;
-		return Array.isArray(ops) ? ops as { op?: unknown }[] : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** 方案里的操作按种类数：摘要、删除、记忆，其他的写在最后；是 0 的不写。 */
-function opsText(ops: readonly { op?: unknown }[]): string {
-	const count = (match: (op: unknown) => boolean) => ops.filter(item => match(item?.op)).length;
-	const summaries = count(op => op === 'summarize');
-	const prunes = count(op => op === 'prune');
-	const memory = count(op => op === 'memory_add' || op === 'memory_replace');
-	const other = ops.length - summaries - prunes - memory;
-	const parts = [summaries && `摘要 ${summaries} 条`, prunes && `删除 ${prunes} 处`, memory && `记忆 ${memory} 处`, other && `其他 ${other} 项`].filter(Boolean);
-	return parts.length > 0 ? parts.join(' · ') : '无操作';
 }
 
 /** 格式化的 JSON：缩进两格，只有数字、文字的数组（比如编号）写在一行。 */

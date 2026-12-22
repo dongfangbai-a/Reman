@@ -143,6 +143,12 @@ interface IPruning {
 export interface IOptimizationRequestRecord {
 	/** 合规但减少得太少，单列重问原因。error 记录请求本身失败的原因，回退成功时也保留。 */
 	readonly retryReason?: string;
+	/** 首次方案的重问方式：完整回放、仅反馈问题、仅纠正压缩且禁写记忆。 */
+	readonly retryMode?: 'full' | 'feedback_only' | 'context_only';
+	/** 记忆校验失败，整组记忆修改不执行。压缩部分仍可采用。 */
+	readonly memorySkipped?: boolean;
+	/** 校验问题总数（编号按分类去重），不含整体诊断。 */
+	readonly problemCount?: number;
 	readonly error?: string;
 	readonly requestId: number;
 	readonly reasoning: string;

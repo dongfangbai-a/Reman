@@ -1,5 +1,6 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { errorMessage } from '../common/errors.ts';
+import { isRecord } from '../common/json.ts';
 import { clipEnd } from '../common/text.ts';
 import { promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
@@ -10,7 +11,7 @@ import { MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, t
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
-import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
+import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
 import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
@@ -53,6 +54,16 @@ export interface ICheckedProposal {
 	readonly context: readonly ContextOperation[];
 	readonly memory: readonly MemoryOperation[];
 	readonly problems: readonly string[];
+	/** 只按结构和上下文操作判断重问和回退。记忆问题单独处理。 */
+	readonly contextInvalid: boolean;
+	readonly memorySkipped?: boolean;
+	/** 纠错指令空间不足时减少编号示例，时间线仍保留各类前 30 个。 */
+	readonly problemLines?: (limit: number) => string[];
+	/** 汇总前的问题数，不包含整体诊断。 */
+	readonly problemCount?: number;
+	/** 纯记忆方案的操作数，只用于纠错。 */
+	readonly memoryOnly?: number;
+	readonly omitReplay?: boolean;
 	readonly lowReduction?: ILowReduction;
 }
 
@@ -102,7 +113,11 @@ const MAX_SUMMARY_RATIO = 0.7;
 const RECENT_RATIO = 0.05;
 /** 能处理的摘要超过上下文长度的这个比例时，这次必须合并、精简或删掉其中一部分。 */
 const SUMMARY_SHARE_LIMIT = 0.25;
-const SNIPPET_LENGTH = 40;
+const MAX_MEMORY_EDITS = 4;
+const MAX_REPLAY_PROBLEMS = 8;
+const MAX_NUMBER_EXAMPLES = 30;
+const MAX_FEEDBACK_CHARS = 1_500;
+const MAX_REPLAY_TOKENS = 8_192;
 /**
  * 校准比值（模型报告的实际输入 ÷ 同一份输入的估算）要在这个范围里才用来校准。
  * 超出说明模型报告的数字和估算对不上，倍数关系不可信：这时不校准，仍按「实际加上之后新增的估算」算。
@@ -364,7 +379,7 @@ export class Optimizer {
 			const processable = partial ? included.filter(group => !group.protected) : open;
 			const share = summaryShare(processable, contextWindow);
 			const boundary = included.find(group => group.protected)?.number;
-			const task = developerMessage(this.taskText(memory, boundary, partial, share, feedback));
+			const task = developerMessage(this.taskText(memory, feedback, { boundary, partial, share, included: included.length, eligible: processable.length }));
 			const instruction = estimateTokens([task]);
 			const firstEstimate = carried + instruction;
 			const measured = partial ? Math.ceil(scale * firstEstimate) : inputTokens + Math.ceil(scale * instruction);
@@ -374,7 +389,7 @@ export class Optimizer {
 		let plan = measure(included, before);
 		if (plan.measured > limit && groups.length > 1) {
 			// 先按分段说明的最小长度选最长前缀，至少留一组。界线和摘要占比取决于最后带了哪些组。
-			const minTask = estimateTokens([developerMessage(this.taskText(memory, undefined, true, undefined, feedback))]);
+			const minTask = estimateTokens([developerMessage(this.taskText(memory, feedback, { partial: true }))]);
 			let carried = fixed;
 			included = [];
 			for (let i = 0; i < groups.length - 1; i++) {
@@ -407,86 +422,77 @@ export class Optimizer {
 		};
 	}
 
-	/**
-	 * 检查模型给出的方案：每个操作单独检查，记下不合规的地方。记忆的操作按顺序在当前内容上试一遍，
-	 * 可以暂时超过上限，但不能超过兜底。摘要合计的长度、要不要处理旧摘要按整份方案检查。
-	 */
-	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[]): ICheckedProposal {
-		// 压缩不执行工具：模型调了工具说明它没在做压缩任务，方案按未产出处理，不从跑偏的回答里挑操作执行。
+	/** 先检查压缩，再试算长期记忆。即使服务仅保证 JSON，也不接受缺少任一数组的旧方案。 */
+	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
+		const pr = promptText().compaction.problems;
+		const reject = (message: string): ICheckedProposal => ({ context: [], memory: [], contextInvalid: true, problems: [message] });
 		const calls = output.filter(item => item.type === 'function_call');
 		if (calls.length > 0) {
-			const names = [...new Set(calls.map(item => String(item['name'] ?? '?')))].join(promptText().compaction.problems.listSeparator);
-			return { context: [], memory: [], problems: [promptText().compaction.problems.toolCalled(names)] };
+			const names = [...new Set(calls.map(item => String(item['name'] ?? '?')))];
+			return reject(pr.toolCalled(clipEnd(names.join(pr.listSeparator), 200)));
 		}
-		let ops: unknown;
+		let plan: unknown;
 		try {
-			ops = (JSON.parse(outputText(output)) as { ops?: unknown } | null)?.ops;
+			plan = JSON.parse(outputText(output));
 		} catch {
-			ops = undefined;
+			return reject(pr.invalidJson);
 		}
-		if (!Array.isArray(ops)) return { context: [], memory: [], problems: [promptText().compaction.problems.invalidJson] };
+		if (!isRecord(plan)) return { ...reject(pr.invalidStructure), omitReplay: true };
+		const { ops, memory } = plan;
+		// 只为诊断统计纯记忆输出，不把错放在 ops 里的操作转换成可执行的记忆修改。
+		const isEdit = (item: unknown) => isRecord(item) && (item.op === 'memory_add' || item.op === 'memory_replace');
+		const hasOnlyEdits = (value: unknown) => Array.isArray(value) && value.every(isEdit);
+		const extraFields = Object.keys(plan).some(key => key !== 'ops' && key !== 'memory');
+		const count = (Array.isArray(ops) ? ops.length : 0) + (Array.isArray(memory) ? memory.length : 0);
+		if (count && (ops === undefined || hasOnlyEdits(ops)) && (memory === undefined || hasOnlyEdits(memory))) {
+			const problems = extraFields ? [pr.invalidStructure, pr.memoryOnly(count)] : [pr.memoryOnly(count)];
+			if (count > MAX_MEMORY_EDITS) problems.push(pr.memoryLimit(count, MAX_MEMORY_EDITS));
+			return { context: [], memory: [], contextInvalid: true, problems, memoryOnly: count, omitReplay: true };
+		}
+		if (!Array.isArray(ops) || !Array.isArray(memory) || extraFields) {
+			return { ...reject(pr.invalidStructure), omitReplay: true };
+		}
 		const context: ContextOperation[] = [];
-		const memoryOperations: MemoryOperation[] = [];
-		const problems: string[] = [];
-		const pr = promptText().compaction.problems;
+		const problems = new ContextProblems();
+		if (!ops.length) return reject(pr.missingCompaction);
 		const used = new Set<number>();
-		let memory = this.memories.read(memberId);
-		for (const op of ops as Record<string, unknown>[]) {
-			if (op?.['op'] === 'summarize' || op?.['op'] === 'prune') {
-				const numbers = Array.isArray(op['ids']) ? [...new Set(op['ids'].map(toNumber))] : [];
-				if (numbers.length === 0 || numbers.some(number => !Number.isInteger(number))) {
-					problems.push(promptText().compaction.problems.idsNeedNumbers(String(op['op'])));
-					continue;
-				}
-				const label = pr.label(numbers.join(pr.listSeparator));
-				const wrong = numbers.map(number => !request.groups.has(number) ? (request.numbers.has(number) ? pr.notProcessable(number) : pr.notExist(number))
-					: used.has(number) ? pr.duplicated(number) : undefined).filter(problem => problem !== undefined);
-				if (wrong.length > 0) {
-					problems.push(...wrong);
-					continue;
-				}
-				if (op['op'] === 'summarize') {
-					const summary = typeof op['summary'] === 'string' ? op['summary'].trim() : '';
-					if (!summary) {
-						problems.push(pr.emptySummary(label));
-						continue;
-					}
-					context.push({ op: 'summarize', numbers, summary, keywords: readKeywords(op['keywords']) });
-				} else {
-					context.push({ op: 'prune', numbers });
-				}
-				numbers.forEach(number => used.add(number));
-			} else if (op?.['op'] === 'memory_add' || op?.['op'] === 'memory_replace') {
-				const operation: MemoryOperation | undefined = op['op'] === 'memory_add'
-					? typeof op['text'] === 'string' ? { op: 'add', text: op['text'] } : undefined
-					: typeof op['old_text'] === 'string' && typeof op['new_text'] === 'string' ? { op: 'replace', oldText: op['old_text'], newText: op['new_text'] } : undefined;
-				if (!operation) {
-					problems.push(pr.missingField(String(op['op'])));
-					continue;
-				}
-				const label = operation.op === 'add' ? `memory_add「${snippet(operation.text)}」` : `memory_replace「${snippet(operation.oldText)}」`;
-				try {
-					const next = applyMemoryOperation(memory, operation);
-					if (next.length > MEMORY_HARD_LIMIT) {
-						problems.push(pr.memoryTooLong(label, next.length, MEMORY_HARD_LIMIT));
-						continue;
-					}
-					memory = next;
-					memoryOperations.push(operation);
-				} catch (error) {
-					// 只取原因那句：不带开头的「记忆更新失败」，也不带后面的全文说明和全文。
-					const t = promptText().tools.manageMemory;
-					const reason = errorMessage(error).split('\n')[0]!.replace(t.failed, '').replace(t.latestMemory, '').trim();
-					problems.push(pr.operationFailed(label, reason));
-				}
-			} else {
-				problems.push(pr.unknownOperation(snippet(JSON.stringify(op))));
+		for (const op of ops) {
+			if (!isRecord(op) || (op.op !== 'summarize' && op.op !== 'prune')) {
+				problems.count('invalidOps');
+				continue;
 			}
+			const numbers = Array.isArray(op['ids']) ? [...new Set(op['ids'].map(toNumber))] : [];
+			if (!numbers.length || numbers.some(number => !Number.isSafeInteger(number))) {
+				problems.count('idsNeedNumbers');
+				continue;
+			}
+			let invalid = false;
+			for (const number of numbers) {
+				if (!request.groups.has(number)) {
+					const kind = request.numbers.has(number) ? 'notProcessable' : 'notExist';
+					problems.number(kind, number);
+				} else if (used.has(number)) {
+					problems.number('duplicated', number);
+				} else continue;
+				invalid = true;
+			}
+			if (invalid) continue;
+			if (op['op'] === 'summarize') {
+				const summary = typeof op['summary'] === 'string' ? op['summary'].trim() : '';
+				if (!summary) {
+					problems.count('emptySummary');
+					continue;
+				}
+				context.push({ op: 'summarize', numbers, summary, keywords: readKeywords(op['keywords']) });
+			} else {
+				context.push({ op: 'prune', numbers });
+			}
+			numbers.forEach(number => used.add(number));
 		}
-		if (!ops.some(op => op?.['op'] === 'summarize' || op?.['op'] === 'prune')) problems.push(promptText().compaction.problems.missingCompaction);
+		if (!context.length) return { context: [], memory: [], ...problems.result([], pr.noUsableContext) };
 		const unitsOf = (operation: ContextOperation) => operation.numbers.flatMap(number => request.groups.get(number)!);
 		if (request.summaryShare !== undefined && !context.some(operation => unitsOf(operation).some(unit => unit.kind === 'summary'))) {
-			problems.push(promptText().compaction.problems.summariesUnhandled(percent(request.summaryShare)));
+			problems.general.push(pr.summariesUnhandled(percent(request.summaryShare)));
 		}
 		// 摘要的长度按整份方案算，不能靠跳过某一条满足：不够短时一条都不执行。放在最前面，压缩失败时的报错只取前几条。
 		const replaced = totalTokens(context.flatMap(unitsOf));
@@ -494,72 +500,102 @@ export class Optimizer {
 			? summaryMessage({ text: operation.summary, keywords: operation.keywords, ...timeRange(unitsOf(operation)) }, 0) : []);
 		const written = estimateTokens(summaries);
 		if (summaries.length && written >= replaced * MAX_SUMMARY_RATIO) {
-			problems.unshift(promptText().compaction.problems.summariesNotShorter);
-			return { context: [], memory: memoryOperations, problems };
+			problems.general.unshift(pr.summariesNotShorter);
+			return { context: [], memory: [], ...problems.result([]) };
 		}
-		// 只评估整份合规方案。未触及的组不含最近内容，复用上面的编号集合和摘要估算。
-		if (request.chunkTokens === undefined && !problems.length) {
+		const edits = this.checkMemory(memberId, memory, allowMemory);
+		const checked = { context, memory: edits.operations, ...problems.result(edits.problems) };
+		// 记忆整组跳过也照常判断压缩幅度，有效的压缩操作仍可作为备选。
+		if (request.chunkTokens === undefined && !checked.contextInvalid) {
 			let remaining = 0;
 			for (const [number, units] of request.groups) if (!used.has(number)) remaining += totalTokens(units);
 			const lowReduction = assessReduction(request, replaced - written, remaining);
-			if (lowReduction) return { context, memory: memoryOperations, problems, lowReduction };
+			if (lowReduction) return { ...checked, lowReduction };
 		}
-		return { context, memory: memoryOperations, problems };
+		return checked;
 	}
 
-	/**
-	 * 第二次请求的输入：第一次的请求，加上模型这次的输出和不合规的地方。输出和平时带回模型的输出一样：思考和文字一起带回，
-	 * 压缩请求带着工具定义，有的服务要求这样的请求产出的思考在后续请求里一起带回；没有文字时都不带。
-	 * 模型调用了工具时，调用也带回，每个调用后面补一条说明：压缩不执行工具，没有结果。让它看到「调了工具但被拒绝」，下一轮才老实输出方案。
-	 * 最后是运行时的指令（developer 角色）：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。
-	 * 只在这次压缩里用，不进时间线。
-	 */
-	retryInput(request: IOptimizationRequest, output: readonly IModelOutputItem[], problems: readonly string[], retryReason?: string, reportedInput?: number): object[] | undefined {
-		const replayed = output.filter(item => item.type === 'reasoning' || item.type === 'message');
-		const calls = output.filter(item => item.type === 'function_call');
-		const replay = [
-			...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
-			...calls.map(replayOutput),
-			...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: promptText().compaction.toolNotRun })),
-		];
-		const head = retryReason ?? [promptText().compaction.retryHead, ...problems.map(problem => `- ${problem}`)].join('\n');
-		const feedback = developerMessage([head, '', promptText().compaction.retryTail].join('\n'));
-		const extra = [...replay, feedback];
-		// 回放只追加到首请求之后。报告值只能收紧预算，分母必须包含工具和首请求最终的任务说明。
+	/** 记忆可以依赖前面的修改。任何一项无效都丢弃整组，不能只执行其中的有效项。 */
+	private checkMemory(memberId: string, edits: readonly unknown[], allowed: boolean): { operations: MemoryOperation[]; problems: string[] } {
+		const pr = promptText().compaction.problems;
+		if (!edits.length) return { operations: [], problems: [] };
+		if (!allowed) return { operations: [], problems: [pr.memoryForbidden] };
+		if (edits.length > MAX_MEMORY_EDITS) return { operations: [], problems: [pr.memoryLimit(edits.length, MAX_MEMORY_EDITS)] };
+		const operations = edits.map((edit): MemoryOperation | undefined => {
+			if (!isRecord(edit)) return undefined;
+			const fields = Object.keys(edit).length;
+			if (edit.op === 'memory_add' && fields === 2 && typeof edit.text === 'string') return { op: 'add', text: edit.text };
+			if (edit.op === 'memory_replace' && fields === 3 && typeof edit.old_text === 'string' && typeof edit.new_text === 'string') {
+				return { op: 'replace', oldText: edit.old_text, newText: edit.new_text };
+			}
+			return undefined;
+		});
+		const { problems } = simulateMemory(this.memories.read(memberId), operations);
+		return { operations: problems.length ? [] : operations.filter(op => op !== undefined), problems };
+	}
+
+	/** 重问保留第一次的完整输入。异常方案只反馈问题，纯记忆方案的纠错还要禁写记忆。 */
+	retryInput(
+		request: IOptimizationRequest, output: readonly IModelOutputItem[],
+		proposal: Pick<ICheckedProposal, 'problems' | 'memoryOnly' | 'omitReplay' | 'problemLines' | 'memorySkipped'>, retryReason?: string, reportedInput?: number,
+	): { input: object[]; mode: NonNullable<IOptimizationRequestRecord['retryMode']> } | undefined {
+		const t = promptText().compaction;
+		// 普通重问仍允许记忆修改。先为每类问题和结尾留空间，必要时仅缩短编号列表。
+		const feedback = (omitted: boolean) => {
+			const tail = `\n\n${t.retryTail}`;
+			const limit = MAX_FEEDBACK_CHARS - tail.length;
+			const format = (issues: readonly string[]) => [
+				...omitted ? [t.replayOmitted] : [], retryReason ?? t.retryHead,
+				...issues.map(problem => `- ${problem}`),
+				...proposal.memorySkipped ? [t.retryMemory(MAX_MEMORY_EDITS)] : [],
+			].join('\n');
+			let head = proposal.memoryOnly ? t.retryWithoutMemory(proposal.memoryOnly) : format(proposal.problems);
+			if (proposal.problemLines && head.length > limit) {
+				for (let n = MAX_NUMBER_EXAMPLES - 1; n >= 0 && head.length > limit; n--) head = format(proposal.problemLines(n));
+			}
+			return developerMessage((head.length > limit ? clipEnd(head, limit - 2) : head) + tail);
+		};
 		const reported = reportedInput !== undefined && Number.isFinite(reportedInput) && reportedInput > 0 ? reportedInput : 0;
 		const budget = Math.min(request.retryBudget, request.contextWindow - reported);
 		const scale = Math.max(budgetScale(request.inputTokens, request.before), budgetScale(reported, request.firstEstimate));
-		const fits = (items: object[]) => Math.ceil(scale * estimateTokens(items)) < budget;
-		if (fits(extra)) return [...request.input, ...extra];
-		// 没有备选，超大且不合规的输出本身放不下时只带问题，仍有一次纠正机会。
-		if (!retryReason && fits([feedback])) return [...request.input, feedback];
-		return undefined;
+		// 有效的低压缩方案沿用原有重问预算。若原文含无效记忆，异常回放仍受大小限制。
+		const validBackup = !!retryReason && !proposal.memorySkipped;
+		if (!proposal.omitReplay && !proposal.memoryOnly) {
+			// 思考和文字一起带回，工具调用配齐未执行结果。放不下时整体省略，避免留下孤立调用。
+			const replayed = output.filter(item => item.type === 'reasoning' || item.type === 'message');
+			const calls = output.filter(item => item.type === 'function_call');
+			const replay = [
+				...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
+				...calls.map(replayOutput),
+				...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: t.toolNotRun })),
+			];
+			const tokens = estimateTokens(replay);
+			const withinLimit = validBackup || Math.ceil(scale * tokens) <= Math.min(MAX_REPLAY_TOKENS, request.contextWindow * 0.05);
+			if (replay.length && withinLimit) {
+				const message = feedback(false);
+				if (Math.ceil(scale * (tokens + estimateTokens([message]))) < budget) {
+					return { input: [...request.input, ...replay, message], mode: 'full' };
+				}
+			}
+		}
+		if (validBackup) return undefined;
+		const message = feedback(true);
+		if (Math.ceil(scale * estimateTokens([message])) >= budget) return undefined;
+		return { input: [...request.input, message], mode: proposal.memoryOnly ? 'context_only' : 'feedback_only' };
 	}
 
 	/**
 	 * 执行检查过的方案里合规的操作，之后刷新记忆的快照，工具列表、运行环境和通讯录的快照下次请求重新生成。
 	 * 最后看要不要放回计划：计划没做完、最近一份计划原文又被这次处理掉了时，在时间线末尾放回一条计划说明。
 	 */
-	apply(memberId: string, request: IOptimizationRequest, proposal: ICheckedProposal): void {
+	apply(memberId: string, request: IOptimizationRequest, proposal: ICheckedProposal): string[] {
 		const order = new Map([...request.groups.keys()].map((number, index) => [number, index]));
-		this.db.transaction(() => {
-			let memory = this.memories.read(memberId);
-			const memoryApplied: MemoryOperation[] = [];
-			for (const operation of proposal.memory) {
-				// 检查以后用户可能改过记忆，再试一遍，不行的跳过。
-				try {
-					const next = applyMemoryOperation(memory, operation);
-					if (next.length > MEMORY_HARD_LIMIT) continue;
-					memory = next;
-					memoryApplied.push(operation);
-				} catch {
-					// 跳过。
-				}
-			}
-			// 记忆的修改先写进时间线，排在这次的摘要前面：和成员的上下文一样，记忆在开头，时间线的内容在后面。
-			if (memoryApplied.length > 0) {
-				this.memories.write(memberId, memory, true);
-				this.timeline.appendMemoryChange(memberId, { operations: memoryApplied, length: memory.length });
+		return this.db.transaction(() => {
+			// 核对关键词或等待第二次请求期间用户可能改过记忆。写入前按最新内容重新试算整组。
+			const memory = simulateMemory(this.memories.read(memberId), proposal.memory);
+			if (proposal.context.length && proposal.memory.length && !memory.problems.length) {
+				this.memories.write(memberId, memory.text, true);
+				this.timeline.appendMemoryChange(memberId, { operations: proposal.memory, length: memory.text.length });
 			}
 			this.memories.refresh(memberId);
 			this.snapshots.refresh(memberId);
@@ -587,6 +623,7 @@ export class Optimizer {
 				this.db.run('UPDATE member_states SET optimized_at = ? WHERE member_id = ?', Date.now(), memberId);
 				this.plans.restore(memberId);
 			}
+			return memory.problems;
 		});
 	}
 
@@ -647,18 +684,20 @@ export class Optimizer {
 		return found();
 	}
 
-	/**
-	 * 任务说明。boundary 是第一个不能处理的编号；按位置说，编号不完全按先后。不说它们是不是接下来要处理的：
-	 * 运行时不理解内容。leftOut 是后面还有内容这次没带上。summaryShare 是超过上限时能处理的摘要占的比例。
-	 */
-	private taskText(memory: string, boundary: number | undefined, leftOut: boolean, summaryShare: number | undefined, feedback: string | undefined): string {
+	/** 分段预选时只估算最短说明。最终请求按实际带入的分组写数量和第一条不能处理的位置。 */
+	private taskText(memory: string, feedback: string | undefined, range: {
+		partial: boolean; included?: number; eligible?: number; boundary?: number; share?: number;
+	}): string {
+		const t = promptText().compaction;
+		const { included, eligible, boundary, partial, share } = range;
 		const scope = [
+			...included !== undefined && eligible !== undefined ? [t.scope.counts(included, eligible)] : [],
 			...feedback ? [feedback] : [],
-			...boundary !== undefined ? [promptText().compaction.scope.boundary(boundary)] : [],
-			...leftOut ? [promptText().compaction.scope.leftOut] : [],
-			...summaryShare !== undefined ? [promptText().compaction.scope.summaryShare(percent(summaryShare))] : [],
+			...boundary !== undefined ? [t.scope.boundary(boundary)] : [],
+			...partial ? [t.scope.leftOut] : [],
+			...share !== undefined ? [t.scope.summaryShare(percent(share))] : [],
 		];
-		return [promptText().compaction.taskHead, promptText().compaction.operations, ...scope, '', promptText().compaction.principles, '', memory, '', promptText().compaction.output].join('\n');
+		return [t.taskHead, ...scope, '', t.operations, '', t.principles, '', memory, '', t.output].join('\n');
 	}
 }
 
@@ -695,6 +734,85 @@ function groupUnits<T extends IUnitShape>(units: readonly T[], seenThrough: numb
 		if (total >= recentTokens) break;
 	}
 	return groups;
+}
+
+/** 只改临时字符串。失败原因标明位置，不把记忆全文或操作中的文字带进问题记录。 */
+function simulateMemory(text: string, edits: readonly (MemoryOperation | undefined)[]) {
+	const pr = promptText().compaction.problems;
+	const problems: string[] = [];
+	for (const [index, edit] of edits.entries()) {
+		const label = pr.memoryPosition(index + 1);
+		if (!edit) {
+			problems.push(pr.operationFailed(label, pr.invalidEdit));
+			continue;
+		}
+		try {
+			const next = applyMemoryOperation(text, edit);
+			if (next.length > MEMORY_HARD_LIMIT) problems.push(pr.memoryTooLong(label, next.length, MEMORY_HARD_LIMIT));
+			else text = next;
+		} catch (error) {
+			const t = promptText().tools.manageMemory;
+			const reason = errorMessage(error).split('\n')[0]!.replace(t.failed, '').replace(t.latestMemory, '').trim();
+			problems.push(pr.operationFailed(label, reason));
+		}
+	}
+	return { text, problems };
+}
+
+type NumberProblem = 'notExist' | 'notProcessable' | 'duplicated';
+type OperationProblem = 'invalidOps' | 'idsNeedNumbers' | 'emptySummary';
+
+/** 同类编号按首次出现顺序去重。分类总数用于校验，展示条数不影响重问和错误计数。 */
+class ContextProblems {
+	readonly general: string[] = [];
+	private readonly numbers = new Map<NumberProblem, Set<number>>();
+	private readonly counts = new Map<OperationProblem, number>();
+
+	count(kind: OperationProblem): void {
+		this.counts.set(kind, (this.counts.get(kind) ?? 0) + 1);
+	}
+
+	number(kind: NumberProblem, id: number): void {
+		let ids = this.numbers.get(kind);
+		if (!ids) {
+			ids = new Set();
+			this.numbers.set(kind, ids);
+		}
+		ids.add(id);
+	}
+
+	result(memoryProblems: string[], conclusion?: string) {
+		const pr = promptText().compaction.problems;
+		const general = conclusion ? [conclusion, ...this.general] : this.general;
+		const counted = [...this.counts].map(([kind, count]) => pr[kind](count));
+		const numbered = [...this.numbers].map(([kind, ids]) => {
+			const examples: number[] = [];
+			for (const id of ids) {
+				examples.push(id);
+				if (examples.length === MAX_NUMBER_EXAMPLES) break;
+			}
+			return { label: pr[kind](ids.size), count: ids.size, examples };
+		});
+		const problemLines = (limit: number) => [
+			...general, ...counted,
+			...numbered.map(({ label, count, examples }) => {
+				const shown = examples.slice(0, limit);
+				return shown.length ? label + pr.numberList(shown.join(pr.listSeparator), count - shown.length) : label;
+			}),
+			...memoryProblems,
+		];
+		const problems = problemLines(MAX_NUMBER_EXAMPLES);
+		let contextCount = this.general.length;
+		for (const count of this.counts.values()) contextCount += count;
+		for (const ids of this.numbers.values()) contextCount += ids.size;
+		const total = contextCount + memoryProblems.length;
+		return {
+			problems, contextInvalid: contextCount > 0, memorySkipped: memoryProblems.length > 0,
+			...(numbered.length ? { problemLines } : {}),
+			...(total !== problems.length ? { problemCount: total } : {}),
+			omitReplay: contextCount > MAX_REPLAY_PROBLEMS,
+		};
+	}
 }
 
 /** 同一份输入的校准值和估算值。上游少计思考时，新增说明和回放仍至少按原估算计。 */
@@ -771,7 +889,7 @@ function memoryTask(current: string, snapshot: string): string {
 		: current === snapshot
 			? t.same(current.length)
 			: t.current(current.length, current);
-	return [t.heading, t.keep, t.ops, t.limit(MEMORY_LIMIT, MEMORY_HARD_LIMIT), `- ${state}`].join('\n');
+	return [t.heading(MAX_MEMORY_EDITS), t.keep, t.ops, t.limit(MEMORY_LIMIT, MEMORY_HARD_LIMIT), `- ${state}`].join('\n');
 }
 
 /** 按各部分的比例把 total 分下去，取整后加起来正好等于 total（余数给小数部分最大的）。 */
@@ -829,19 +947,14 @@ export function outputText(output: readonly IModelOutputItem[]): string {
 	return output.filter(item => item.type === 'message').map(item => messageText(item['content'])).join('').trim();
 }
 
-function snippet(text: string): string {
-	const flat = text.replace(/\s+/g, ' ').trim();
-	return clipEnd(flat, SNIPPET_LENGTH);
-}
-
-const IDS = { type: 'array', items: { type: 'integer' } };
+const IDS = { type: 'array', minItems: 1, items: { type: 'integer' } };
 
 const OUTPUT_FORMAT: Record<string, unknown> = {
 	type: 'json_schema',
 	name: 'context_optimization',
 	strict: true,
 	schema: {
-		type: 'object', additionalProperties: false, required: ['ops'],
+		type: 'object', additionalProperties: false, required: ['ops', 'memory'],
 		properties: {
 			ops: {
 				type: 'array',
@@ -850,12 +963,20 @@ const OUTPUT_FORMAT: Record<string, unknown> = {
 					anyOf: [
 						{
 							type: 'object', additionalProperties: false, required: ['op', 'ids', 'summary', 'keywords'],
-							properties: { op: { type: 'string', enum: ['summarize'] }, ids: IDS, summary: { type: 'string' }, keywords: { type: 'array', items: { type: 'string' } } },
+							properties: { op: { type: 'string', enum: ['summarize'] }, ids: IDS, summary: { type: 'string' }, keywords: { type: 'array', minItems: 1, maxItems: MAX_KEYWORDS, items: { type: 'string' } } },
 						},
 						{
 							type: 'object', additionalProperties: false, required: ['op', 'ids'],
 							properties: { op: { type: 'string', enum: ['prune'] }, ids: IDS },
 						},
+					],
+				},
+			},
+			memory: {
+				type: 'array',
+				maxItems: MAX_MEMORY_EDITS,
+				items: {
+					anyOf: [
 						{
 							type: 'object', additionalProperties: false, required: ['op', 'text'],
 							properties: { op: { type: 'string', enum: ['memory_add'] }, text: { type: 'string' } },
@@ -876,8 +997,6 @@ const OUTPUT_FORMAT: Record<string, unknown> = {
  * 有的服务（如 DeepSeek）要求这时提示词里出现「json」，OUTPUT 里有。
  */
 export const JSON_OBJECT_FORMAT: Record<string, unknown> = { type: 'json_object' };
-
-/** 方案的格式，总是写进任务说明：用 json_object 时只能靠它。 */
 
 /** 模型的标识：供应商 ID 和模型名。和 ContextSnapshots 里的写法一样。 */
 function modelKey(model: IModelRef | undefined): string | undefined {

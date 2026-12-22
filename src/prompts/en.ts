@@ -223,19 +223,18 @@ The time only tells you when something happened; it is not a deadline for the ta
 		terminalClosedByMember: (before: string, member: string) => `${before} That terminal was closed by member ${member}.`,
 	},
 	compaction: {
-		taskHead: `[Context compaction task] This is not a normal conversation turn; output only a compaction plan.
-The context is about to run out and must be reduced substantially. Deal with finished matters first.
+		taskHead: `[Context compaction task] Output only a compaction plan.
+Your primary task is to substantially shorten the working context. In ops, use eligible content numbers for at least one summarize or prune operation. Normally return an empty memory array. Plans with only memory edits are rejected in full.
 
 Goals:
-- This is not a summary of the whole history; compact locally the content whose original text is no longer needed. The compacted context is the basis you keep working from.
-- A summary is memory for you to keep working with, not an overview for bystanders. Information that may later be needed to answer, decide, call tools, keep editing, verify results, or trace who is responsible must keep enough detail.
-- Keep the order of events, who is related to whom, key decisions and the reasons behind them, unfinished items, work in progress, and tool results likely to be used again directly.`,
+- Compact finished matters locally when the original text is no longer needed. A summary replaces the selected content in your working context, separate from long-term memory. Retain the detail needed to answer, decide, call tools, edit, verify results and trace responsibility.
+- Keep the order of events, relationships, key decisions and their reasons, unfinished work and tool results still needed directly.`,
 		operations: `Operations:
 - Use the content number at the start of the content to say which content to handle: the number is a message of its own, and the context content from it up to but not including the next number belongs to it, including but not limited to the thinking, text and tool calls in between; the task description at the end belongs to no number.
 - summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
 - prune: delete low-value content outright, keeping no summary.
 - The same content number may appear in only one operation.
-- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. A number that does not exist discards the whole plan.
+- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. An invalid number invalidates the entire operation containing it.
 - The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:
@@ -249,25 +248,32 @@ Goals:
 - A plan you wrote with update_plan does not need its original text kept for the plan's sake: after compaction, unfinished plans are put back into the context.
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
-		output: `Output: output only one JSON object, with no other text, in the form {"ops": [operation, ...]}, containing at least one operation. Do not call any tool: the plan is the only output. Each operation is one of:
+		output: `Output one JSON object of the form {"ops": [compaction operation, ...], "memory": []}. Both arrays are required. No other top-level fields are allowed. Do not call any tool or output any other text.
+Only these operations belong in ops:
 - {"op": "summarize", "ids": [number, ...], "summary": "summary text", "keywords": ["keyword", ...]}
 - {"op": "prune", "ids": [number, ...]}
+Only if long-term memory needs updating, put these operations in memory:
 - {"op": "memory_add", "text": "content to add"}
-- {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}`,
+- {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}
+Check that ops is nonempty, each operation targets eligible numbers and the summaries substantially reduce the total. Never turn history, work progress, logs or one-off conclusions into a series of memory edits.`,
 
 		toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
 		lowReduction: (freed, after) => `Your proposal would reduce the context by only about ${freed}%, leaving it at about ${after}% of the window. Much of the eligible content remains untouched. The proposal is on hold. Compact more old summaries of completed work, old tool output and content no longer needed verbatim.`,
 		previousReduction: (freed, after) => `- The previous compaction reduced the context by only about ${freed}%, leaving it at about ${after}% of the window. Next time, please compact more old summaries of completed work, old tool output and content no longer needed verbatim, leaving enough room for further work.`,
 		retryHead: 'The last attempt did not meet the requirements, and none of it was carried out:',
+		retryWithoutMemory: count => `The previous plan contained only ${count} long-term memory edits. It was rejected and its output is omitted. Return only the two top-level arrays ops and memory. Use eligible content numbers for at least one summarize or prune operation in ops. Prioritize finished work, old summaries and repeated tool output. Do not modify long-term memory this time. Return "memory": [].`,
+		replayOmitted: 'The previous output is omitted. Regenerate the plan from the original context and the issues below.',
+		retryMemory: max => `If needed, include up to ${max} additions or replacements in memory. Otherwise return an empty array.`,
 		retryTail: 'Output the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.',
 
 		scope: {
+			counts: (included, eligible) => `This input includes ${included} numbered groups. ${eligible} are eligible for compaction.`,
 			boundary: (boundary: number) => `- Content numbered ${boundary} and after it is recent content and must not be handled this time.`,
 			leftOut: '- The context is too long, so only part of it is provided this time; more content follows it.',
 			summaryShare: (share: string) => `- Earlier summaries already take about ${share} of the context length, more than a quarter: this time you must merge, trim or delete some of them.`,
 		},
 		memory: {
-			heading: 'Memory:',
+			heading: max => `Optional long-term memory edits (at most ${max} entries in memory):`,
 			keep: '- The "# Your memory" section at the start is the long-term memory you wrote yourself, you maintain it, and it is not compacted. Write only content that remains valid long term, will be used repeatedly, and must survive the end of the current task, such as stable preferences, agreements, divisions of work, facts and lessons; leave task progress, one-off details and short-term conclusions to summaries.',
 			ops: '- memory_add: append text to the end of memory. memory_replace: replace old_text in memory with new_text; old_text must match the current memory text exactly and appear only once; an empty new_text deletes it.',
 			limit: (limit: number, hardLimit: number) => `- Memory is limited to ${limit} characters. You may go over for now, but after your edits it must not exceed ${hardLimit} characters; when over the limit you may also merge or trim existing memory.`,
@@ -278,17 +284,23 @@ Goals:
 		problems: {
 			invalidJson: 'The output is not the required JSON format',
 			toolCalled: (names: string) => `The output called tools (${names}); no tool may be called in this task`,
-			idsNeedNumbers: (op: string) => `${op}: ids must be content numbers`,
-			label: (numbers: string) => `Content numbers ${numbers}`,
-			notProcessable: (number: number) => `Content number ${number} is not in the range that may be handled`,
-			notExist: (number: number) => `Content number ${number} does not exist`,
-			duplicated: (number: number) => `Content number ${number} appears in two operations`,
-			emptySummary: (label: string) => `${label}: the summary is empty`,
-			missingField: (op: string) => `${op}: missing fields`,
+			noUsableContext: 'No summarize or prune operation can be applied',
+			idsNeedNumbers: count => `Operations missing valid content numbers: ${count}`,
+			notProcessable: count => `Ineligible content numbers in summarize or prune operations (${count})`,
+			notExist: count => `Nonexistent content numbers in summarize or prune operations (${count})`,
+			duplicated: count => `Content numbers repeated across operations (${count})`,
+			numberList: (numbers, remaining) => `: ${numbers}${remaining ? ` (${remaining} more not shown)` : ''}`,
+			emptySummary: count => `Empty summaries: ${count}`,
+			invalidOps: count => `Invalid operations in ops (${count}). Only summarize and prune are allowed`,
+			memoryPosition: index => `Memory edit ${index}`,
+			invalidEdit: 'Use memory_add or memory_replace with exactly the required fields and types',
 			memoryTooLong: (label: string, length: number, hardLimit: number) => `${label}: memory would hold ${length} characters after the change, over the limit of ${hardLimit}`,
 			operationFailed: (label: string, message: string) => `${label}: ${message}`,
-			unknownOperation: (snippet: string) => `Unrecognized operation: ${snippet}`,
-			missingCompaction: 'There is no operation that summarizes or deletes content',
+			missingCompaction: 'Missing compaction. Include at least one summarize or prune operation in ops',
+			invalidStructure: 'Return exactly two arrays, ops and memory. Use "memory": [] when no edits are needed',
+			memoryOnly: count => `No summarize or prune operation. The plan contains only ${count} long-term memory edits and cannot shorten the context`,
+			memoryLimit: (count, max) => `There are ${count} proposed memory edits. The limit is ${max}. All memory edits are skipped`,
+			memoryForbidden: 'Memory edits are disabled for this correction. Return an empty memory array',
 			summariesUnhandled: (share: string) => `Earlier summaries take about ${share} of the context length, more than a quarter, but this plan handles none of them`,
 			summariesNotShorter: 'The summaries in this plan are not substantially shorter than the content they replace and delete',
 			listSeparator: ', ',

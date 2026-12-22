@@ -233,19 +233,17 @@ ${autonomyOn(canCreateMembers, canWatch)}
 	/** 压缩任务的四段说明。压缩会直接改上下文，措辞改动等于改压缩行为，改之前先想清楚。 */
 	compaction: {
 		taskHead: `【上下文压缩任务】本次不是正常对话，只输出压缩方案。
-上下文即将用尽，必须显著缩减，优先处理已完成的事项。
+首要任务是显著缩短当前上下文。ops 中必须用实际可处理的内容编号完成至少一项 summarize 或 prune。通常让 memory 为空数组，只有记忆修改的方案会被整份拒绝。
 
 目标：
-- 不是为整个历史撰写总结，而是对已不需要原文的内容做局部压缩。压缩后的上下文即是你后续继续工作的基础。
-- 摘要是供你自己继续完成任务使用的记忆，不是写给旁观者的概述。后续可能用于答复、决策、调用工具、继续修改、验证结果或追溯责任的信息，均须保留足够的细节。
-- 保留先后顺序、人物关系、关键决策及依据、未完成的事项、正在推进的工作，以及后续可能直接使用的工具结果。
-`,
+- 对已完成、不再需要原文的事项做局部压缩。摘要代替所选原文留在工作上下文里，供你继续工作，与长期记忆分开。后续答复、决策、调用工具、修改、验证或追溯责任所需的细节都要保留。
+- 保留先后顺序、人物关系、关键决策及依据、未完成的事项、正在推进的工作，以及后续可能直接使用的工具结果。`,
 		operations: `操作：
 - 用内容开头的内容编号指明要处理的内容：编号是一条单独的消息，从它到下一条编号之前的上下文内容都属于它，包括但不限于其中的思考、正文和工具调用；最后的任务说明不属于任何编号。
 - summarize：用一条摘要代替一条或多条内容。ids 为内容编号中的数字，summary 为摘要正文，keywords 为 1 到 10 个关键词。
 - prune：直接删除低价值内容，不保留摘要。
 - 同一内容编号只能出现在一个操作中。
-- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。写了不存在的编号，整份方案都不会执行。
+- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。包含无效编号的整项操作会被跳过。
 - 一份方案中的摘要合计必须显著短于其代替和删除的内容；对很短的内容单独做摘要没有意义。
 - 关键词供日后查找被代替内容的原文：须原样取自被代替的内容（消息、工具调用及结果、你的输出），不取自思考；选择日后查找原文时会用到的具体词语，如文件名、函数名、命令、错误信息片段、ID、专有名词，不用泛化的词语。`,
 		principles: `原则：
@@ -259,27 +257,33 @@ ${autonomyOn(canCreateMembers, canWatch)}
 - 你用 update_plan 写下的计划，无需为保留计划而保留其原文：压缩后，未完成的计划会重新放入上下文。
 - 图片和文件的摘要应描述可见内容或文件用途，不得声称看到了不存在的信息。含图片的内容被摘要时，建议在摘要中记下图片的文件名或路径，便于回看。
 - 此前整理的摘要也按同样标准处理：同一事项的旧摘要与后续内容，在事项完成后可合并为一条；已完成事项的摘要可进一步精简，失去价值的可删除。重新摘要时，须保留旧摘要中仍有用的具体信息和原话。`,
-		output: `输出：只输出一个 JSON 对象，不含其他文字，格式为 {"ops": [操作, ...]}，至少包含一个操作。不要调用任何工具，方案是唯一的输出。每个操作为以下之一：
+		output: `只输出一个 JSON 对象，格式为 {"ops": [压缩操作, ...], "memory": []}。两个数组都必填，不得添加其他顶层字段。不要调用任何工具，不写其他文字。
+ops 只允许以下操作：
 - {"op": "summarize", "ids": [编号, ...], "summary": "摘要正文", "keywords": ["关键词", ...]}
 - {"op": "prune", "ids": [编号, ...]}
+仅当确需维护长期记忆时，才在 memory 中填写以下操作：
 - {"op": "memory_add", "text": "添加的内容"}
-- {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}`,
+- {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}
+输出前检查 ops 非空、每项有可处理的编号、摘要合计显著缩短。不要把历史、工作进度、日志或一次性结论逐条写进记忆。`,
 
 		toolNotRun: '上下文压缩任务不得调用工具，没有执行任何工具。',
 		lowReduction: (freed, after) => `上次方案预计只减少约 ${freed}% 的上下文，整理后仍占窗口约 ${after}%，还有较多可整理的内容未处理。方案暂未执行，请更充分地处理已完成事项的旧摘要、旧工具输出和不再需要原文的内容。`,
 		previousReduction: (freed, after) => `- 上次上下文整理只减少了约 ${freed}% 的上下文，整理后仍约占窗口的 ${after}%。下一次请更充分地处理已完成事项的旧摘要、旧工具输出和不再需要保留原文的内容，留出足够的后续空间。`,
 		retryHead: '上次的输出存在以下不符合要求之处，整份方案均未执行：',
+		retryWithoutMemory: count => `上份方案只有 ${count} 项长期记忆操作，未执行，原输出未附上。顶层只能有 ops 和 memory 两个数组。请用可处理的真实内容编号，在 ops 中至少给出一项 summarize 或 prune。优先整理已完成事项、旧摘要和重复的工具输出。本次禁止修改长期记忆，必须输出 "memory": []。`,
+		replayOmitted: '上次输出未附在本次请求中，请根据原始上下文和以下问题重新生成方案。',
+		retryMemory: max => `确需修改长期记忆时，可以在 memory 中提出最多 ${max} 项新增或替换，否则请填空数组。`,
 		retryTail: '请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。',
 
-		/** 压缩任务里按位置说明范围的三句。 */
 		scope: {
+			counts: (included, eligible) => `本次提供 ${included} 个带编号的内容分组，其中 ${eligible} 个允许处理。`,
 			boundary: (boundary: number) => `- 内容编号 ${boundary} 及排在其后的内容是最近的内容，本次不得处理。`,
 			leftOut: '- 上下文过长，本次只提供了其中一部分，其后还有内容。',
 			summaryShare: (share: string) => `- 此前整理的摘要已占上下文长度的约 ${share}，超过四分之一：本次必须合并、精简或删除其中一部分。`,
 		},
 		/** 压缩任务里关于记忆的说明。 */
 		memory: {
-			heading: '记忆：',
+			heading: max => `长期记忆（可选，memory 最多 ${max} 项）：`,
 			keep: '- 开头「# 你的记忆」是你自己记录的长期记忆，不会被压缩，由你维护。只有长期有效、以后还会反复用到、不应随当前任务结束而消失的内容才写进记忆，例如稳定的偏好、约定、分工、事实和教训；临时进度、一次性细节和短期结论留在摘要里。',
 			ops: '- memory_add：在记忆末尾添加 text。memory_replace：将记忆中的 old_text 替换为 new_text；old_text 必须与记忆当前内容中的原文一致且只出现一次；new_text 为空表示删除。',
 			limit: (limit: number, hardLimit: number) => `- 记忆上限为 ${limit} 字。本次可以暂时超出，但修改后不得超过 ${hardLimit} 字；超出上限时，可一并合并、删减已有的记忆。`,
@@ -291,17 +295,23 @@ ${autonomyOn(canCreateMembers, canWatch)}
 		problems: {
 			invalidJson: '输出不符合要求的 JSON 格式',
 			toolCalled: (names: string) => `输出中调用了工具（${names}）；这个任务不得调用任何工具`,
-			idsNeedNumbers: (op: string) => `${op} 的 ids 须为内容编号`,
-			label: (numbers: string) => `内容编号 ${numbers}`,
-			notProcessable: (number: number) => `内容编号 ${number} 不在可处理范围内`,
-			notExist: (number: number) => `不存在内容编号 ${number}`,
-			duplicated: (number: number) => `内容编号 ${number} 出现在两个操作中`,
-			emptySummary: (label: string) => `${label} 的摘要为空`,
-			missingField: (op: string) => `${op} 缺少字段`,
+			noUsableContext: '没有任何可执行的摘要或删除操作',
+			idsNeedNumbers: count => `有 ${count} 项摘要或删除操作缺少有效的内容编号`,
+			notProcessable: count => `摘要或删除操作引用了 ${count} 个本次不允许处理的内容编号`,
+			notExist: count => `摘要或删除操作引用了 ${count} 个不存在的内容编号`,
+			duplicated: count => `有 ${count} 个内容编号被不同操作重复引用`,
+			numberList: (numbers, remaining) => `：${numbers}${remaining ? `，其余 ${remaining} 个未列出` : ''}`,
+			emptySummary: count => `有 ${count} 项摘要正文为空`,
+			invalidOps: count => `ops 中有 ${count} 项无效操作，只允许 summarize 和 prune`,
+			memoryPosition: index => `第 ${index} 项记忆修改`,
+			invalidEdit: '只允许字段完整且格式正确的 memory_add 或 memory_replace',
 			memoryTooLong: (label: string, length: number, hardLimit: number) => `${label}：修改后记忆共 ${length} 字，超过 ${hardLimit} 字上限`,
 			operationFailed: (label: string, message: string) => `${label}：${message}`,
-			unknownOperation: (snippet: string) => `无法识别的操作：${snippet}`,
-			missingCompaction: '缺少摘要或删除内容的操作',
+			missingCompaction: '缺少摘要或删除内容的操作，ops 至少需要一项 summarize 或 prune',
+			invalidStructure: '方案必须且只能包含 ops 和 memory 两个数组，无记忆修改时请用 "memory": []',
+			memoryOnly: count => `缺少摘要或删除操作，方案只有 ${count} 项长期记忆修改，无法缩短上下文`,
+			memoryLimit: (count, max) => `本次提出 ${count} 项记忆修改，最多允许 ${max} 项，整组记忆修改均不执行`,
+			memoryForbidden: '本次纠错禁止修改长期记忆，memory 必须为空数组',
 			summariesUnhandled: (share: string) => `此前整理的摘要占上下文长度的约 ${share}，超过四分之一，但本方案未处理其中任何一条`,
 			summariesNotShorter: '本方案中的摘要合计未显著短于其代替和删除的内容',
 			listSeparator: '、',

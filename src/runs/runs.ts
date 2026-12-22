@@ -999,6 +999,7 @@ export class Runs {
 		const memberId = member.memberId;
 		const modelKey = `${model.provider.id}\n${model.entry.model}`;
 		let input = built.input;
+		const tools = this.snapshots.current(member).tools;
 		let backup: { proposal: ICheckedProposal; requestId: number } | undefined;
 		for (const attempt of [1, 2] as const) {
 			signal.throwIfAborted();
@@ -1008,7 +1009,7 @@ export class Runs {
 			let requestId = 0;
 			let response: IModelResponse | undefined;
 			// 先准备好本地输入才建请求行。本地错误、校验错误和中止不能回退。
-			const base = { ...this.requestBase(member, model), input: this.resources.materialize(input, model.entry.vision), tools: this.snapshots.current(member).tools };
+			const base = { ...this.requestBase(member, model), input: this.resources.materialize(input, model.entry.vision), tools };
 			while (!response) {
 				const objectOnly = this.jsonSchemaRejected.has(modelKey);
 				const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId));
@@ -1038,27 +1039,35 @@ export class Runs {
 			}
 			// 上游请求已经完成。之后核对关键词或应用时即使被中止，也不能留下 running 请求。
 			this.completeRequest(requestId, response);
-			const proposal = this.optimizer.check(memberId, built, response.output);
+			const proposal = this.optimizer.check(memberId, built, response.output, requests[0]?.retryMode !== 'context_only');
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? promptText().compaction.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			requests[index] = {
 				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries,
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
 				...(retryReason ? { retryReason } : {}),
+				...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}),
+				...(proposal.memorySkipped ? { memorySkipped: true } : {}),
 			};
-			if (attempt === 1 && (proposal.problems.length || low)) {
+			if (attempt === 1 && (proposal.contextInvalid || low)) {
 				if (low) backup = { proposal, requestId };
-				const retry = this.optimizer.retryInput(built, response.output, proposal.problems, retryReason, response.usage?.inputTokens);
+				const retry = this.optimizer.retryInput(built, response.output, proposal, retryReason, response.usage?.inputTokens);
 				if (!retry) {
 					if (backup) return { ...backup, fallbackReason: '重问会超出窗口，已采用第一次方案' };
 					throw new ModelError('optimization', '重问会超出模型上下文窗口，无法重新请求整理方案', false);
 				}
+				requests[index] = { ...requests[index]!, retryMode: retry.mode };
 				this.publishRunStats(memberId, runId);
-				input = retry;
+				input = retry.input;
 				continue;
 			}
-			if (backup && (proposal.problems.length || !proposal.context.length)) return { ...backup, fallbackReason: '第二次方案不合规，已采用第一次方案' };
-			if (!proposal.context.length) throw new ModelError('optimization', `压缩未给出可用的操作：${proposal.problems.slice(0, 3).join('；')}`, false);
+			if (backup && (proposal.contextInvalid || !proposal.context.length)) return { ...backup, fallbackReason: '第二次方案不合规，已采用第一次方案' };
+			if (!proposal.context.length) {
+				const reason = requests[0]?.retryMode === 'context_only' && proposal.memoryOnly
+					? '两次方案均只有长期记忆修改，缺少可用的摘要或删除操作。上下文和长期记忆均未修改。'
+					: proposal.problems.slice(0, 3).join('；');
+				throw new ModelError('optimization', reason, false);
+			}
 			return { proposal, requestId };
 		}
 		throw new Error('缺少整理方案');
@@ -1092,7 +1101,16 @@ export class Runs {
 					...(fallbackReason ? { fallbackReason } : {}),
 				};
 				const itemId = this.timeline.appendOptimization(memberId, result);
-				this.optimizer.apply(memberId, built, verified);
+				const memoryProblems = this.optimizer.apply(memberId, built, verified);
+				if (memoryProblems.length) {
+					// 校验后记忆可能被用户改过。只更新实际采用的请求，保留原有压缩诊断和计数。
+					const index = requests.findIndex(request => request.requestId === requestId);
+					const applied = requests[index]!;
+					requests[index] = {
+						...applied, memorySkipped: true, problems: [...applied.problems, ...memoryProblems],
+						problemCount: (applied.problemCount ?? applied.problems.length) + memoryProblems.length,
+					};
+				}
 				// 应用后和下一次检查使用相同的用量口径。只取形状，沿用已有 token 缓存。
 				const units = this.context.unitInfos(memberId);
 				const prefix = this.context.prefix(member);
