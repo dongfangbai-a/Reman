@@ -133,7 +133,8 @@ test('换了模型或压缩之后重新生成快照，不追加说明', async t 
 		return { output: [say('在')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 	};
 	runtime.runs.start();
-	await send('你好');
+	// 第一组足够长，第二次报告 7.5 万时按正常倍率校准，整理后回到七成以下。
+	await send('你好'.repeat(14_000));
 	await send('在吗');
 	assert.ok(names(model.requests[1]!).includes('edit_file'));
 	assert.ok(model.requests[2]!.textFormat);

@@ -41,8 +41,8 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { status, error, startedAt, endedAt, estimate, requests, trigger } = row.entry.optimization;
-	const label = status === 'completed' ? '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
+	const { status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId } = row.entry.optimization;
+	const label = status === 'completed' ? stopReason ? '已整理，仍需压缩' : '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
 	const details = [
 		shortTime(endedAt),
 		estimate.after !== null && `约 ${formatTokens(estimate.before)} → ${formatTokens(estimate.after)}`,
@@ -57,11 +57,15 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	return (
 		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
 			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], usageText(requests)].join(' · ')}</div>
+			{stopReason && <div className="py-0.5 text-xs text-warning">{stopReason}</div>}
+			{schedule?.until && <div className="py-0.5 text-xs text-warning">已进入 7 分钟冷却期，至 {fullTime(schedule.until)} 暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
+			{lowReduction && <div className="py-0.5 text-xs text-warning">采用的方案预计减少约 {lowReduction.freedPercent}%，整理后约占窗口的 {lowReduction.afterPercent}%。</div>}
+			{fallbackReason && <div className="py-0.5 text-xs text-warning">{fallbackReason}</div>}
 			{requests.length === 1
 				? <RequestSteps request={requests[0]!} problems={problemsKind(row.entry.optimization, 0)} openedThinking={openedThinking} />
 				: requests.map((request, index) => (
 					<div key={request.requestId}>
-						<div className="py-0.5 text-xs text-fg-3">第 {index + 1} 次请求</div>
+						<div className="py-0.5 text-xs text-fg-3">第 {index + 1} 次请求{request.requestId === appliedRequestId && ' · 已采用'}</div>
 						<div className="pl-4"><RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} /></div>
 					</div>
 				))}
@@ -171,7 +175,8 @@ function Frame({ open, onToggle, title, trailing, children }: { open: boolean; o
 type ProblemsKind = 'rejected' | 'skipped' | 'failed' | 'pending';
 
 function problemsKind(optimization: IOptimization, index: number): ProblemsKind {
-	if (index < optimization.requests.length - 1) return 'rejected';
+	const applied = optimization.appliedRequestId ?? optimization.requests.at(-1)?.requestId;
+	if (optimization.requests[index]?.requestId !== applied) return 'rejected';
 	return optimization.status === 'completed' ? 'skipped' : 'failed';
 }
 
@@ -188,6 +193,8 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 		<>
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
+			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}
+			{request.error && <div className="break-words py-0.5 pl-[18px] text-xs text-danger">{request.error}</div>}
 			{count > 0 && (
 				<Expandable label={problemLabel}>
 					<ul className="space-y-0.5 text-fg-2">{request.problems.map((problem, index) => <li key={index} className="whitespace-pre-wrap break-words">{problem}</li>)}</ul>

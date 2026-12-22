@@ -1,5 +1,6 @@
 import { invalid } from '../common/errors.ts';
-import { promptText } from '../prompts/index.ts';
+import { clockAt, fullTime } from '../timeline/clock.ts';
+import { promptLanguage, promptText } from '../prompts/index.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import type { Timeline } from '../timeline/timeline.ts';
@@ -115,7 +116,13 @@ export class Plans {
 		// 清空了（全部完成时也清空）。
 		if (items.length === 0) return;
 		if (row.shown_item_id !== null && this.timeline.get(memberId, row.shown_item_id)?.contextState === 'visible') return;
-		const itemId = this.timeline.appendPlan(memberId, items);
+		// 固定写下放回时的事实。后续请求即使切换语言、时区，或关闭时间感知也复用原文。
+		const restoredAt = Date.now();
+		const minutes = Math.max(0, Math.floor((restoredAt - row.updated_at) / 60_000));
+		const time = (at: number) => fullTime(clockAt(at), promptLanguage());
+		const times = promptText().tools.plans.restored(time(row.updated_at), time(restoredAt), minutes);
+		const text = [planNoteHead(), times, JSON.stringify({ items })].join('\n');
+		const itemId = this.timeline.appendPlan(memberId, items, text);
 		this.db.run('UPDATE plans SET shown_item_id = ? WHERE member_id = ?', itemId, memberId);
 	}
 

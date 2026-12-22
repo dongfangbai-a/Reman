@@ -369,7 +369,7 @@ export class ContextBuilder {
 			case 'user_input': return this.describer.userInput(item.input);
 			case 'reminder': return this.describer.reminder(item.reminder);
 			case 'change_notice': return item.notice.text;
-			case 'plan': return planNoteText(item.plan.items);
+			case 'plan': return typeof item.plan.text === 'string' ? item.plan.text : planNoteText(item.plan.items);
 		}
 	}
 }

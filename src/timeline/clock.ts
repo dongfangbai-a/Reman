@@ -24,9 +24,15 @@ export function clockAt(at: number): IClock {
 }
 
 /** 完整的时间，到分钟：2026-11-01 20:05 周日（America/Chicago，UTC-06:00）。 */
-export function fullTime(clock: IClock): string {
+export function fullTime(clock: IClock, language: 'zh' | 'en' = 'zh'): string {
 	const local = localTime(clock.at, clock.timeZone);
-	return `${formatLocal({ ...local, second: 0 })} ${weekdayName(weekday(local))}（${clock.timeZone}，${formatOffset(offset(clock.at, clock.timeZone))}）`;
+	const minute = formatLocal({ ...local, second: 0 });
+	const zone = formatOffset(offset(clock.at, clock.timeZone));
+	if (language === 'en') {
+		const day = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday(local) - 1];
+		return `${minute} ${day} (${clock.timeZone}, ${zone})`;
+	}
+	return `${minute} ${weekdayName(weekday(local))}（${clock.timeZone}，${zone}）`;
 }
 
 /**

@@ -14,6 +14,8 @@ export type MemberStatus = 'idle' | 'running' | 'waiting_approval' | 'paused' | 
  * 两种都可以重试；正在运行时 activity 是在做什么。
  */
 export interface IMemberState {
+	/** 整理冷却期间才有，时间为毫秒时间戳。低占用失败仅冷却自动整理。 */
+	readonly compactionCooldown?: { readonly until: number; readonly blocksReplies: boolean };
 	readonly memberId: string;
 	/** 运行时算的工作状态：running / optimizing / waiting_tasks / pending / quiescent（彻底空闲）。不跟着 status 重取时用 work.changed 事件更新。 */
 	readonly state: WorkState;

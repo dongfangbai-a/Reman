@@ -266,6 +266,8 @@ ${autonomyOn(canCreateMembers, canWatch)}
 - {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}`,
 
 		toolNotRun: '上下文压缩任务不得调用工具，没有执行任何工具。',
+		lowReduction: (freed, after) => `上次方案预计只减少约 ${freed}% 的上下文，整理后仍占窗口约 ${after}%，还有较多可整理的内容未处理。方案暂未执行，请更充分地处理已完成事项的旧摘要、旧工具输出和不再需要原文的内容。`,
+		previousReduction: (freed, after) => `- 上次上下文整理只减少了约 ${freed}% 的上下文，整理后仍约占窗口的 ${after}%。下一次请更充分地处理已完成事项的旧摘要、旧工具输出和不再需要保留原文的内容，留出足够的后续空间。`,
 		retryHead: '上次的输出存在以下不符合要求之处，整份方案均未执行：',
 		retryTail: '请按要求的格式，重新输出完整的方案：只输出一个 JSON 对象，不要调用任何工具，不写其他文字。',
 
@@ -310,6 +312,12 @@ ${autonomyOn(canCreateMembers, canWatch)}
 	tools: {
 		plans: {
 			noteHead: '上下文已整理。以下是你用 update_plan 写下的当前计划：',
+			restored: (updated, restored, minutes) => {
+				const days = Math.floor(minutes / 1440);
+				const hours = Math.floor(minutes / 60) % 24;
+				const duration = [days && `${days} 天`, hours && `${hours} 小时`, minutes % 60 && `${minutes % 60} 分钟`].filter(Boolean).join(' ');
+				return `上次修改：${updated}\n这次整理：${restored}\n${duration ? `到这次整理时已 ${duration} 未更新。` : '到这次整理时距上次修改不到 1 分钟。'}`;
+			},
 			itemsNotArray: 'items 必须是数组',
 			tooMany: (max: number, count: number) => `计划最多 ${max} 项，本次有 ${count} 项`,
 			position: (index: number) => `第 ${index} 项`,

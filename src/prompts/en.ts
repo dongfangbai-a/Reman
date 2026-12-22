@@ -256,6 +256,8 @@ Goals:
 - {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}`,
 
 		toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
+		lowReduction: (freed, after) => `Your proposal would reduce the context by only about ${freed}%, leaving it at about ${after}% of the window. Much of the eligible content remains untouched. The proposal is on hold. Compact more old summaries of completed work, old tool output and content no longer needed verbatim.`,
+		previousReduction: (freed, after) => `- The previous compaction reduced the context by only about ${freed}%, leaving it at about ${after}% of the window. Next time, please compact more old summaries of completed work, old tool output and content no longer needed verbatim, leaving enough room for further work.`,
 		retryHead: 'The last attempt did not meet the requirements, and none of it was carried out:',
 		retryTail: 'Output the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.',
 
@@ -296,6 +298,11 @@ Goals:
 	tools: {
 		plans: {
 			noteHead: 'Context has been compacted. This is your current plan, written with update_plan:',
+			restored: (updated, restored, minutes) => {
+				const part = (n: number, unit: string) => n ? `${n} ${unit}${n === 1 ? '' : 's'}` : '';
+				const duration = [part(Math.floor(minutes / 1440), 'day'), part(Math.floor(minutes / 60) % 24, 'hour'), part(minutes % 60, 'minute')].filter(Boolean).join(' ');
+				return `Last updated: ${updated}\nCompacted: ${restored}\nAt compaction the plan had been unchanged for ${duration || 'less than 1 minute'}.`;
+			},
 			itemsNotArray: 'items must be an array',
 			tooMany: (max: number, count: number) => `A plan has at most ${max} items; this one has ${count}`,
 			position: (index: number) => `Item ${index}`,

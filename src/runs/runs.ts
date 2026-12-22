@@ -5,16 +5,18 @@ import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
 import type { IMember, Members } from '../members/members.ts';
+import { promptText } from '../prompts/index.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
 import type { IResolvedModel, ModelConfig } from '../models/config.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
+import { CompactionSchedule, OPTIMIZE_RATIO, compactionProgress, type IRounds } from './compaction.ts';
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, IBuiltContext } from './context.ts';
 import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
-import { JSON_OBJECT_FORMAT, outputText, reasoningText, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
+import { JSON_OBJECT_FORMAT, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 
 export type RunKind = 'response' | 'optimization';
@@ -99,7 +101,7 @@ export interface IActivityCall {
 /**
  * 正在运行的成员在做什么：model 是在等模型回复（思考或写字），tools 是在执行工具，optimizing 是在整理上下文。
  * output 是请求模型时模型正在输出的那一项：思考、文字，或者工具调用和工具名；还没开始输出、模型服务不说、
- * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规、重新请求时是 2，
+ * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规或减少量过小、重新请求时是 2，
  * 不在整理上下文时是 null。optimizationRequests 是整理上下文时已经完成的请求，按先后：进行中就能看到每次请求的思考、
  * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。run 是这次运行到现在为止的统计，每次请求完成时更新。
  * since 是这一步开始的时间，开始输出另一项不算换了一步。
@@ -122,6 +124,8 @@ interface IActiveRun {
 	done: Promise<void>;
 	/** 中止的原因，记进运行。 */
 	stopReason?: string;
+	/** 只在本次回复确实被整理拦截时，检查整理请求期间新到的唤醒。 */
+	blockedThrough?: number;
 	/** 是不是缓存过期前整理触发的运行。 */
 	readonly fromIdle: boolean;
 }
@@ -165,18 +169,6 @@ const EMPTY_REPLY: IModelOutputItem = { type: 'message', role: 'assistant', cont
 const MAX_CONCURRENT_CALLS = 8;
 /** models.json 没写 contextWindow 时按这个算。 */
 const DEFAULT_CONTEXT_WINDOW = 128_000;
-/** 输入到了上下文长度的这个比例就压缩：每次请求前，和回复运行正常结束时。 */
-const OPTIMIZE_RATIO = 0.7;
-/** 压缩请求放得下全部内容时，最多连续压几轮。 */
-const MAX_OPTIMIZE_ROUNDS = 3;
-/**
- * 分段压缩不限轮数，看进展：一轮让它带的这一段里能处理的内容缩小不到这个比例算没有进展。分段压缩多半出现在
- * 换了上下文更短的模型之后，命中不了缓存，缩小得太少不值得；按要求压时一份方案的摘要合计不超过它们代替的和删掉的内容的七成，
- * 正常一轮能省四到八成。
- */
-const MIN_CHUNK_PROGRESS = 0.2;
-/** 分段压缩连续这么多轮没有进展就停：给模型一次容错。 */
-const MAX_STALLED_ROUNDS = 2;
 /**
  * 没看过的内容攒到上下文长度的这个比例时，不管是不是会唤醒的内容都开始运行：
  * 没看过的内容不能压缩，再攒下去就放不下了；这个比例以内，看过的旧内容压缩以后，新内容连同规则、工具定义还放得下。
@@ -190,8 +182,6 @@ const OMIT_RATIO = 0.45;
 /** 历史满这么多才能手动压缩，太少时压缩没有意义；上下文长度的 MANUAL_MIN_RATIO 更小时按它算。 */
 const MANUAL_MIN_HISTORY = 48_000;
 const MANUAL_MIN_RATIO = 0.6;
-/** 压缩失败后（不论什么时机），这么久内运行结束时不压缩，请求前只在放不下时压缩；成功一次就不再等。手动压缩不受影响。 */
-const OPTIMIZE_COOLDOWN_MS = 7 * 60 * 1000;
 /** 缓存过期前整理：每隔这么久看一次有没有成员停下来够久了。 */
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
 /**
@@ -223,8 +213,7 @@ export class Runs {
 	/** 算 prompt_cache_key 用的盐：同一个数据目录恒定，不同数据目录不同。 */
 	private readonly cacheSalt: string;
 	private readonly active = new Map<string, IActiveRun>();
-	/** 运行结束时的压缩失败的时间。 */
-	private readonly optimizeFailedAt = new Map<string, number>();
+	private readonly compaction: CompactionSchedule;
 	/** 拒绝了 json_schema 的模型（供应商 ID 和模型名）：压缩直接用 json_object。只记在内存里，重启后再试。 */
 	private readonly jsonSchemaRejected = new Set<string>();
 	private readonly activities = new Map<string, IMemberActivity>();
@@ -237,7 +226,7 @@ export class Runs {
 	/** 缓存过期前整理：每个成员的整理机会。只在内存里，运行时重启后清空：重启后成员要先运行一次才有机会。 */
 	private readonly idleStates = new Map<string, IIdleState>();
 	private idleTimer: NodeJS.Timeout | undefined;
-	/** 缓存过期前整理计时用的时钟；测试里可以拨。 */
+	/** 整理和冷却计时共用一个时钟，测试里可以拨。 */
 	private readonly now: () => number;
 
 	constructor(
@@ -258,6 +247,7 @@ export class Runs {
 		this.resources = resources;
 		this.cacheSalt = cacheSalt;
 		this.now = now;
+		this.compaction = new CompactionSchedule(db, events, now, memberId => this.reminder(memberId));
 	}
 
 	/** 开始调度：先处理启动前留下的唤醒，之后每当时间线有新内容就检查是否要开始运行。 */
@@ -272,6 +262,8 @@ export class Runs {
 		// 上次运行的进程被强杀时，可能只写下了工具调用、没来得及写结果。补齐之后才唤醒成员，保证调用和结果一一对应。
 		this.timeline.repairUnseenToolResults();
 		this.timeline.wakeCompleteToolRounds();
+		const members = this.members.list();
+		for (const member of members) if (member.type === 'ai' && !member.deleted) this.compaction.restore(member.memberId);
 		this.started = true;
 		this.unsubscribe = this.events.subscribe(item => {
 			if (item.event.type === 'timeline.appended') this.reminder(item.event.memberId);
@@ -287,7 +279,7 @@ export class Runs {
 			}
 		}, IDLE_CHECK_INTERVAL_MS);
 		this.idleTimer.unref();
-		for (const member of this.members.list()) this.reminder(member.memberId);
+		for (const member of members) this.reminder(member.memberId);
 	}
 
 	/** 中止所有运行并等它们结束。 */
@@ -298,6 +290,7 @@ export class Runs {
 		clearInterval(this.idleTimer);
 		this.idleTimer = undefined;
 		this.idleStates.clear();
+		this.compaction.close();
 		for (const run of this.active.values()) this.abort(run, '运行时退出');
 		await this.idle();
 		// 正常退出前也补一次：不把缺结果留给下次启动。
@@ -406,6 +399,7 @@ export class Runs {
 
 	/** 成员恢复后：有要处理的内容就开始运行。 */
 	wake(memberId: string): void {
+		if (this.started) this.compaction.restore(memberId);
 		this.reminder(memberId);
 	}
 
@@ -420,7 +414,14 @@ export class Runs {
 	retry(memberId: string): void {
 		this.members.requireAi(memberId);
 		if (!this.started) throw invalid('运行时尚未开始调度');
+		if (this.cooldown(memberId)?.blocksReplies) throw invalid('上下文整理冷却中，请等待冷却结束或手动整理上下文');
 		this.reminder(memberId, true);
+	}
+
+	/** 最近一次整理进入的冷却，独立于成员的工作状态。 */
+	cooldown(memberId: string): { until: number; blocksReplies: boolean } | undefined {
+		const until = this.compaction.until(memberId);
+		return until ? { until, blocksReplies: !!this.compaction.get(memberId).blocksReplies } : undefined;
 	}
 
 	/**
@@ -569,7 +570,13 @@ export class Runs {
 	private noteSettings(memberId: string): void {
 		const state = this.idleStates.get(memberId);
 		const member = this.members.get(memberId);
-		if (!state || !member || member.type !== 'ai' || member.deleted) return;
+		if (!member || member.deleted) {
+			this.compaction.remove(memberId);
+			return;
+		}
+		if (member.type !== 'ai') return;
+		this.compaction.restore(memberId);
+		if (!state) return;
 		const previous = state.settings;
 		const settings = member.idleCompaction;
 		if (settings.enabled === previous.enabled && settings.tokens === previous.tokens && settings.idleMinutes === previous.idleMinutes) return;
@@ -594,6 +601,7 @@ export class Runs {
 		if (!settings.enabled) return 'off';
 		if (member.paused) return 'paused';
 		if (this.restartBarrier) return 'barrier';
+		if (this.compaction.until(member.memberId)) return 'cooling';
 		let model: IResolvedModel;
 		try {
 			model = this.models.resolve(member.model);
@@ -602,7 +610,6 @@ export class Runs {
 		}
 		const units = this.context.unitInfos(member.memberId);
 		if (this.optimizer.inputTokens(member, this.context.prefix(member), units) < settings.tokens) return 'below';
-		if (this.optimizeCoolingDown(member.memberId)) return 'cooling';
 		if (!this.optimizer.canOptimize(member.memberId, windowOf(model), units)) return 'nothing';
 		return undefined;
 	}
@@ -695,7 +702,21 @@ export class Runs {
 		if (!this.started || this.restartBarrier || this.active.has(memberId)) return;
 		const member = this.members.get(memberId);
 		if (!member || member.type !== 'ai' || member.deleted || member.paused) return;
+		const state = this.compaction.get(memberId);
+		const cooling = this.compaction.until(memberId);
+		if (cooling && state.blocksReplies) return;
 		if (!this.hasPendingWake(memberId) && !(continueStopped && this.stoppedOnToolResults(memberId))) return;
+		// 低占用时失败的手动/空闲整理只冷却自动整理，输入后来涨到七成也要等到期。
+		if (cooling && this.optimizer.inputTokens(member, this.context.prefix(member)) >= this.contextWindow(member) * OPTIMIZE_RATIO) {
+			this.compaction.defer(memberId);
+			return;
+		}
+		const blocked = state.blockedThrough && state.blockedThrough > this.seenThrough(memberId) ? state.blockedThrough : undefined;
+		// 独立整理触发冷却时可能没有被拦的回复，冷却期间新积压的工作同样只有一次恢复机会。
+		const expired = state.until && !cooling && !state.recovered && (blocked || this.timeline.hasWakeBefore(memberId, state.until));
+		// 旧唤醒在模型看到之前一直存在，不能让一条计划说明、静默消息或重启重放出错的运行。
+		if (blocked && !continueStopped && !expired && !this.timeline.hasPendingWake(memberId, blocked)) return;
+		if (expired) this.compaction.claim(memberId, this.timeline.latestItemId(memberId));
 		this.launch(memberId, 'response', (runId, signal) => this.respond(memberId, runId, signal));
 	}
 
@@ -724,6 +745,9 @@ export class Runs {
 			} else if (status === 'stopped') {
 				// 暂停后收尾期间就恢复了：恢复时它还在运行，没接着运行，这里再看一次。仍在暂停、被删除时 reminder 不运行。
 				this.reminder(memberId, true);
+			} else if (status === 'failed') {
+				// 整理过程中又有新唤醒，旧的待办由 reminder 里记下的位置挡住。
+				if (run.blockedThrough && this.timeline.hasPendingWake(memberId, run.blockedThrough)) this.reminder(memberId);
 			} else if (status === 'completed') {
 				if (this.hasPendingWake(memberId)) {
 					this.reminder(memberId);
@@ -778,19 +802,9 @@ export class Runs {
 			// 每次请求重新读成员：改了模型从下一次请求开始用新的，运行中途也一样。
 			const member = this.members.requireAi(memberId);
 			const model = this.models.resolve(member.model);
-			// 判断要不要压缩时拼好的上下文，后面没有变动就直接用。
-			let built = await this.ensureRoom(runId, member, model, signal);
-			// 开头的内容不变，除了快照重新生成的时候：换了模型、压缩之后、运行时重启，用户改了设定或记忆。
-			// 其他时候能用的工具、运行环境和通讯录有变动，和上一次请求时比，在时间线里追加一条说明，上下文要重新拼。
-			await this.snapshots.prepare(member);
-			const notice = this.snapshots.changes(member);
-			if (notice) {
-				this.db.transaction(() => this.timeline.appendChangeNotice(memberId, notice));
-				built = undefined;
-			}
-			built ??= this.context.build(memberId);
+			const { built, prefix, tools } = await this.ensureRoom(runId, member, model, signal);
+			signal.throwIfAborted();
 			const { seenThroughItemId } = built;
-			const prefix = this.context.prefix(member);
 			const input = this.context.input(prefix, built);
 			// 记下这次输入的估算，请求结束后和模型报告的实际输入一起作为校准的锚点（见 Optimizer.noteRequestStart）。
 			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, this.optimizer.estimate(member, prefix, built.units));
@@ -804,7 +818,7 @@ export class Runs {
 			const response = await this.request(requestId, signal, {
 				...this.requestBase(member, model),
 				input: this.resources.materialize(input, model.entry.vision),
-				tools: this.snapshots.current(member).tools,
+				tools,
 			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
 				.catch(error => {
 					// 出错、停止：这次没有可用的锚点，丢掉，仍用上一次的。
@@ -854,30 +868,10 @@ export class Runs {
 		}
 	}
 
-	/**
-	 * 请求前：没看过的内容太多时先拿掉一部分，输入到了七成就先压缩；压缩失败后的冷却时间里只在放不下时压缩。
-	 * 压缩失败或压完仍偏长时，只要还放得下就照常请求；放不下这次运行就失败。
-	 * 返回最后判断时拼好的上下文，请求直接用；压缩出错后照常请求时没有，请求时再拼。
-	 */
-	private async ensureRoom(runId: number, member: IMember, model: IResolvedModel, signal: AbortSignal): Promise<IBuiltContext | undefined> {
-		const max = windowOf(model);
-		this.omitOverflow(member, max);
-		if (this.optimizeCoolingDown(member.memberId)) {
-			const built = this.context.build(member.memberId);
-			if (this.optimizer.inputTokens(member, this.context.prefix(member), built.units) <= max) return built;
-		}
-		let room: { inputTokens: number; built: IBuiltContext };
-		try {
-			room = await this.optimizeRounds(runId, member, model, signal, 'before_request');
-		} catch (error) {
-			if (signal.aborted || this.optimizer.inputTokens(member, this.context.prefix(member)) > max) throw error;
-			// 压缩这一轮没成功，但上下文还装得下：这次不压缩，接着请求。只记一行，不打堆栈，
-			// 否则日志里看着像崩了（压缩失败本来就是把问题交给模型再试一次之后才出现的）。
-			console.error(`这次不压缩：${errorMessage(error)}`);
-			return undefined;
-		}
-		if (room.inputTokens > max) throw new ModelError('context', `上下文过长（估算约 ${room.inputTokens} token），压缩后仍超过模型上限 ${max}`, false);
-		return room.built;
+	/** 先固定本次要发的历史，再准备快照。等待期间到达的内容留给下一次，有变动说明才重拼。 */
+	private async ensureRoom(runId: number, member: IMember, model: IResolvedModel, signal: AbortSignal) {
+		this.omitOverflow(member, windowOf(model));
+		return this.optimizeRounds(runId, member, model, signal, 'before_request');
 	}
 
 	/**
@@ -918,39 +912,45 @@ export class Runs {
 		this.backlogs.delete(memberId);
 	}
 
-	/**
-	 * 输入到了七成就压缩，直到低于七成。压缩请求放得下全部内容时最多连续 3 轮，某一轮没有变短就停；
-	 * 分段压缩时每段一轮，连续两轮这一段缩小不到两成就停。没有可以处理的内容时也停下。返回停下时估算的输入，和估算时拼好的上下文。
-	 * 每一轮的判断、估算和压缩请求用同一份拼好的上下文。
-	 */
+	/** 每轮重建后再用相同的上下文和前缀判断、发请求。重建不重置连压上限。 */
 	private async optimizeRounds(
-		runId: number, member: IMember, model: IResolvedModel, signal: AbortSignal, trigger: IOptimization['trigger'],
-	): Promise<{ inputTokens: number; built: IBuiltContext }> {
+		runId: number, member: IMember, model: IResolvedModel, signal: AbortSignal, trigger: 'before_request' | 'after_run',
+	): Promise<{ built: IBuiltContext; prefix: object[]; tools: IModelRequest['tools'] }> {
 		const max = windowOf(model);
-		let previous = Infinity;
-		let rounds = 0;
-		let stalled = 0;
-		let chunkTokens: number | undefined;
+		const rounds = { full: 0, stalled: 0 };
+		const memberId = member.memberId;
 		for (;;) {
-			const prefix = this.context.prefix(member);
-			const built = this.context.build(member.memberId);
-			const inputTokens = this.optimizer.inputTokens(member, prefix, built.units);
-			const stop = { inputTokens, built };
-			if (inputTokens < max * OPTIMIZE_RATIO) return stop;
-			// 有没有变短、缩小了多少，前后都按全部内容估算：压缩前的 inputTokens 用的是模型报告的实际用量，和压缩后的估算比不准。
-			const estimate = this.optimizer.estimate(member, prefix, built.units);
-			if (chunkTokens !== undefined) {
-				// 上一轮是分段压缩：中间有一轮有进展就重新算。
-				stalled = previous - estimate < chunkTokens * MIN_CHUNK_PROGRESS ? stalled + 1 : 0;
-				if (stalled >= MAX_STALLED_ROUNDS) return stop;
-			} else if (estimate >= previous) {
-				return stop;
+			let built = this.context.build(memberId);
+			if (trigger === 'before_request') {
+				await this.snapshots.prepare(member);
+				signal.throwIfAborted();
+				const notice = this.snapshots.changes(member);
+				if (notice) {
+					this.db.transaction(() => this.timeline.appendChangeNotice(memberId, notice));
+					built = this.context.build(memberId);
+				}
 			}
-			previous = estimate;
-			const request = this.optimizer.request(member, prefix, max, built.units);
-			if (!request || (request.chunkTokens === undefined && ++rounds > MAX_OPTIMIZE_ROUNDS)) return stop;
-			chunkTokens = request.chunkTokens;
-			await this.optimizeOnce(runId, member, model, request, signal, trigger, estimate);
+			const prefix = this.context.prefix(member);
+			const inputTokens = this.optimizer.inputTokens(member, prefix, built.units);
+			const room = { built, prefix, tools: this.snapshots.current(member).tools };
+			if (inputTokens < max * OPTIMIZE_RATIO) return room;
+			const request = this.optimizer.request(member, prefix, max, built.units, inputTokens);
+			if (!request) {
+				if (inputTokens > max) throw new ModelError('context', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过模型上限 ${max}`, false);
+				return room;
+			}
+			if (this.compaction.until(memberId)) {
+				if (trigger === 'before_request') {
+					this.wakeBlockedTools(memberId);
+					this.compaction.defer(memberId);
+				}
+				throw new ModelError('optimization', '上下文整理冷却中，请等待冷却结束或手动整理上下文', false);
+			}
+			const result = await this.optimizeOnce(runId, member, model, request, signal, trigger, rounds, trigger === 'before_request' ? built.seenThroughItemId : undefined);
+			if (result.stopReason) {
+				if (trigger === 'before_request') this.active.get(memberId)!.blockedThrough = built.seenThroughItemId;
+				throw new ModelError('context', result.stopReason, false);
+			}
 		}
 	}
 
@@ -968,7 +968,7 @@ export class Runs {
 		const units = this.context.units(memberId);
 		const request = this.optimizer.request(member, prefix, windowOf(model), units);
 		if (!request) return;
-		await this.optimizeOnce(runId, member, model, request, signal, 'manual', this.optimizer.estimate(member, prefix, units));
+		await this.optimizeOnce(runId, member, model, request, signal, 'manual');
 	}
 
 	/** 缓存过期前整理：和手动压缩一样压一轮，时机记成 idle。 */
@@ -989,114 +989,166 @@ export class Runs {
 			}
 			return;
 		}
-		await this.optimizeOnce(runId, member, model, request, signal, 'idle', this.optimizer.estimate(member, prefix, units));
+		await this.optimizeOnce(runId, member, model, request, signal, 'idle');
 	}
 
-	/**
-	 * 请模型压缩一次。方案有不合规的地方时整份不执行，带着这次的输出和不合规的地方再请求一次；
-	 * 第二次合规的执行、不合规的跳过，一个都用不上时报错。结束时写压缩记录：完成的和结果在同一个事务里、排在结果前面，
-	 * 出错、停止的也写。before 是整理前按全部内容的估算。
-	 * 服务拒绝 json_schema 时，这次请求改用 json_object 马上重新请求，记住这个模型不支持，被拒的那次算一次自动重试。
-	 * 出错后一段时间内请求前、运行结束时不再压缩（见 optimizeCoolingDown），成功一次就不再等。
-	 */
-	private async optimizeOnce(
-		runId: number, member: IMember, model: IResolvedModel, built: IOptimizationRequest, signal: AbortSignal, trigger: IOptimization['trigger'], before: number,
-	): Promise<void> {
+	/** 一轮最多征求两份方案。首份合规但压得少时保留备选，第二次上游出错也能用。 */
+	private async chooseProposal(
+		runId: number, member: IMember, model: IResolvedModel, built: IOptimizationRequest, signal: AbortSignal, requests: IOptimizationRequestRecord[],
+	): Promise<{ proposal: ICheckedProposal; requestId: number; fallbackReason?: string }> {
 		const memberId = member.memberId;
-		const startedAt = Date.now();
-		const requests: IOptimizationRequestRecord[] = [];
-		const record = (status: IOptimization['status'], error: string | null, after: number | null): IOptimization => ({
-			trigger, status, error, startedAt, endedAt: Date.now(), estimate: { before, after }, requests,
-			// 只在分段时写：不是分段的记录不带这一项，形状和以前一样。
-			...(built.partialTokens !== undefined ? { partialTokens: built.partialTokens } : {}),
-		});
+		const modelKey = `${model.provider.id}\n${model.entry.model}`;
 		let input = built.input;
-		// 这次请求已经推送出来的思考：请求中途出错、停止时记下这部分；自动重试会从头再来。
-		let streamed = '';
-		try {
-			const modelKey = `${model.provider.id}\n${model.entry.model}`;
-			for (const attempt of [1, 2] as const) {
-				// 上一次请求不合规、重新请求：它已完成的经过和「第几次请求」一起带给网页端，不分两条活动发。
-				this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
-				const index = requests.length;
-				const retries: string[] = [];
-				let requestId = 0;
-				let response: IModelResponse | undefined;
-				while (!response) {
-					const objectOnly = this.jsonSchemaRejected.has(modelKey);
-					const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId));
-					requests[index] = { requestId, reasoning: '', output: null, problems: [], retries, inputTokens: null, cachedTokens: null, outputTokens: null };
-					streamed = '';
-					try {
-						response = await this.request(requestId, signal, {
-							...this.requestBase(member, model),
-							input: this.resources.materialize(input, model.entry.vision),
-							// 和正常请求保持一样的工具列表，前面的内容一致，才有机会命中缓存。
-							// 不带 tool_choice：不同模型供应商的处理不同，设置none时，有些供应商会把工具定义直接剔除，导致压缩时无法命中缓存。
-							// 模型可能因此真的调用工具，那时输出不是 JSON，校验会判不合规再请求一次。
-							tools: this.snapshots.current(member).tools,
-							textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat,
-						}, (kind, delta, tryNumber) => {
-							// 输出的是方案的 JSON，生成中看没有意义，只推思考。
-							if (kind !== 'reasoning') return;
-							streamed += delta;
-							this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt: tryNumber, kind, delta });
-						}, () => undefined, error => {
-							retries.push(error);
-							streamed = '';
-						});
-					} catch (error) {
-						if (objectOnly || !schemaRejected(error)) throw error;
+		let backup: { proposal: ICheckedProposal; requestId: number } | undefined;
+		for (const attempt of [1, 2] as const) {
+			signal.throwIfAborted();
+			this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
+			const index = requests.length;
+			const retries: string[] = [];
+			let requestId = 0;
+			let response: IModelResponse | undefined;
+			// 先准备好本地输入才建请求行。本地错误、校验错误和中止不能回退。
+			const base = { ...this.requestBase(member, model), input: this.resources.materialize(input, model.entry.vision), tools: this.snapshots.current(member).tools };
+			while (!response) {
+				const objectOnly = this.jsonSchemaRejected.has(modelKey);
+				const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId));
+				requests[index] = { requestId, reasoning: '', output: null, problems: [], retries, inputTokens: null, cachedTokens: null, outputTokens: null };
+				let streamed = '';
+				try {
+					// 工具列表保持一致以命中缓存，不实际执行工具。服务不支持 schema 时降级计入本次重试。
+					response = await this.request(id, signal, { ...base, textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat }, (kind, delta, tryNumber) => {
+						if (kind !== 'reasoning') return;
+						streamed += delta;
+						this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt: tryNumber, kind, delta });
+					}, () => undefined, error => {
+						retries.push(error);
+						streamed = '';
+					});
+				} catch (error) {
+					requests[index] = { ...requests[index]!, reasoning: streamed, error: errorText(error) };
+					if (signal.aborted) throw error;
+					if (!objectOnly && schemaRejected(error)) {
 						this.jsonSchemaRejected.add(modelKey);
 						retries.push(error.message);
+						continue;
 					}
+					if (backup && error instanceof ModelError) return { ...backup, fallbackReason: '第二次请求出错，已采用第一次方案' };
+					throw error;
 				}
-				const proposal = this.optimizer.check(memberId, built, response.output);
-				requests[index] = {
-					requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries,
-					inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
-				};
-				if (proposal.problems.length > 0 && attempt === 1) {
-					this.completeRequest(requestId, response);
-					// 这次请求也完成了：统计跟着更新，不用等重新请求的那一次结束。
-					this.publishRunStats(memberId, runId);
-					input = this.optimizer.retryInput(built, response.output, proposal.problems);
-					continue;
-				}
-				if (proposal.context.length === 0) {
-					this.completeRequest(requestId, response);
-					throw new ModelError('optimization', `压缩未给出可用的操作：${proposal.problems.slice(0, 3).join('；')}`, false);
-				}
-				// 这次请求的经过也推给网页端：核对关键词可能要分批读很多旧的原文，这段时间里它已经在显示。
-				this.publishOptimizationRequests(memberId, requests.slice());
-				// 摘要的关键词先核对好再执行：可能要分批读很多旧的原文，不放在事务里。
-				const verified = await this.optimizer.verifyKeywords(memberId, built, proposal, signal);
-				this.db.transaction(() => {
-					this.completeRequest(requestId, response);
-					const itemId = this.timeline.appendOptimization(memberId, record('completed', null, null));
-					this.optimizer.apply(memberId, built, verified);
-					this.timeline.updateOptimization(memberId, itemId, record('completed', null, this.optimizer.estimate(member, this.context.prefix(member))));
-				});
-				// 回复运行中途的压缩：这次请求的 token 也算进这次运行，压缩完成时更新「运行中」那一行，不用等下一次请求。
-				this.publishRunStats(memberId, runId);
-				this.optimizeFailedAt.delete(memberId);
-				return;
 			}
+			// 上游请求已经完成。之后核对关键词或应用时即使被中止，也不能留下 running 请求。
+			this.completeRequest(requestId, response);
+			const proposal = this.optimizer.check(memberId, built, response.output);
+			const low = proposal.lowReduction;
+			const retryReason = attempt === 1 && low ? promptText().compaction.lowReduction(low.freedPercent, low.afterPercent) : undefined;
+			requests[index] = {
+				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries,
+				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
+				...(retryReason ? { retryReason } : {}),
+			};
+			if (attempt === 1 && (proposal.problems.length || low)) {
+				if (low) backup = { proposal, requestId };
+				const retry = this.optimizer.retryInput(built, response.output, proposal.problems, retryReason, response.usage?.inputTokens);
+				if (!retry) {
+					if (backup) return { ...backup, fallbackReason: '重问会超出窗口，已采用第一次方案' };
+					throw new ModelError('optimization', '重问会超出模型上下文窗口，无法重新请求整理方案', false);
+				}
+				this.publishRunStats(memberId, runId);
+				input = retry;
+				continue;
+			}
+			if (backup && (proposal.problems.length || !proposal.context.length)) return { ...backup, fallbackReason: '第二次方案不合规，已采用第一次方案' };
+			if (!proposal.context.length) throw new ModelError('optimization', `压缩未给出可用的操作：${proposal.problems.slice(0, 3).join('；')}`, false);
+			return { proposal, requestId };
+		}
+		throw new Error('缺少整理方案');
+	}
+
+	/** 只核对、应用最终采用的一份。整理记录和生效的结果放在同一个事务里，记录排在结果前面。 */
+	private async optimizeOnce(
+		runId: number, member: IMember, model: IResolvedModel, built: IOptimizationRequest, signal: AbortSignal, trigger: IOptimization['trigger'],
+		rounds: IRounds = { full: 0, stalled: 0 }, through?: number,
+	): Promise<IOptimization> {
+		const memberId = member.memberId;
+		const startedAt = this.now();
+		const requests: IOptimizationRequestRecord[] = [];
+		const record = (status: IOptimization['status'], error: string | null): IOptimization => ({
+			trigger, status, error, startedAt, endedAt: this.now(), estimate: { before: built.before, after: null }, requests,
+			...(built.partialTokens !== undefined ? { partialTokens: built.partialTokens } : {}),
+		});
+		let saved: { itemId: number; final: IOptimization & { schedule: NonNullable<IOptimization['schedule']> } };
+		try {
+			if (built.overBudget) throw new ModelError('context', `最早一组内容和整理说明超出整理预算（模型上限 ${built.contextWindow} 的 80%）`, false);
+			const { proposal, requestId, fallbackReason } = await this.chooseProposal(runId, member, model, built, signal, requests);
+			this.publishOptimizationRequests(memberId, requests.slice());
+			signal.throwIfAborted();
+			const verified = await this.optimizer.verifyKeywords(memberId, built, proposal, signal);
+			signal.throwIfAborted();
+			saved = this.db.transaction(() => {
+				const result: IOptimization = {
+					...record('completed', null),
+					...(requests[0]?.retryReason ? { appliedRequestId: requestId } : {}),
+					...(proposal.lowReduction ? { lowReduction: proposal.lowReduction } : {}),
+					...(fallbackReason ? { fallbackReason } : {}),
+				};
+				const itemId = this.timeline.appendOptimization(memberId, result);
+				this.optimizer.apply(memberId, built, verified);
+				// 应用后和下一次检查使用相同的用量口径。只取形状，沿用已有 token 缓存。
+				const units = this.context.unitInfos(memberId);
+				const prefix = this.context.prefix(member);
+				const after = this.optimizer.estimate(member, prefix, units);
+				const input = this.optimizer.inputTokens(member, prefix, units);
+				const max = built.contextWindow;
+				const high = input >= max * OPTIMIZE_RATIO;
+				const needsMore = input > max || (high && this.optimizer.canOptimize(memberId, max, units));
+				const freed = built.before - after;
+				const outcome = compactionProgress(rounds, built.chunkTokens, freed, !!proposal.lowReduction, needsMore);
+				const limit = input > max ? `超过模型上限 ${max}` : `未降至模型上限 ${max} 的 70% 以下`;
+				const stopReason = outcome.reason ? `${outcome.reason}，上下文仍约 ${input} token，${limit}` : undefined;
+				const endedAt = this.now();
+				const schedule = this.compaction.next(memberId, { ...result, endedAt }, {
+					...outcome, high, needsMore, freed, blockedThrough: stopReason ? through : undefined,
+				});
+				if (stopReason && through) this.wakeBlockedTools(memberId);
+				const final = { ...result, endedAt, schedule, stopReason, estimate: { before: built.before, after } };
+				this.timeline.updateOptimization(memberId, itemId, final);
+				return { itemId, final };
+			});
 		} catch (error) {
 			const stopped = signal.aborted;
 			const reason = stopped ? this.active.get(memberId)?.stopReason ?? '已暂停' : errorText(error);
-			const last = requests.at(-1);
-			if (last && last.output === null) requests[requests.length - 1] = { ...last, reasoning: streamed };
-			this.db.transaction(() => this.timeline.appendOptimization(memberId, record(stopped ? 'stopped' : 'failed', reason, null)));
-			if (!stopped) this.optimizeFailedAt.set(memberId, Date.now());
+			const failed = record(stopped ? 'stopped' : 'failed', reason);
+			const schedule = stopped ? undefined : this.compaction.next(memberId, failed, {
+				high: built.inputTokens >= built.contextWindow * OPTIMIZE_RATIO, blockedThrough: through,
+			});
+			const itemId = this.db.transaction(() => {
+				if (through && !stopped) this.wakeBlockedTools(memberId);
+				return this.timeline.appendOptimization(memberId, { ...failed, schedule });
+			});
+			if (schedule && this.started && !this.members.get(memberId)?.deleted) this.compaction.set(memberId, itemId, schedule);
+			if (through && !stopped) {
+				this.active.get(memberId)!.blockedThrough = through;
+				throw new ModelError('optimization', `上下文整理失败：${reason}`, false);
+			}
 			throw error;
 		}
+		if (this.started && !this.members.get(memberId)?.deleted) this.compaction.set(memberId, saved.itemId, saved.final.schedule);
+		this.publishRunStats(memberId, runId);
+		return saved.final;
+	}
+
+	/** 请求前整理被拦时，模型还没读到的工具结果也算待处理内容。重试只读结果，不执行工具。 */
+	private wakeBlockedTools(memberId: string): void {
+		const row = this.db.get<{ request_id: number }>(`
+			SELECT request_id FROM timeline_items WHERE member_id = ? AND kind = 'tool_result'
+				AND item_id > ? AND context_state = 'visible' ORDER BY item_id DESC LIMIT 1`, memberId, this.seenThrough(memberId));
+		if (row) this.timeline.wakeToolRoundIfComplete(memberId, row.request_id);
 	}
 
 	/** 运行结束时要不要马上压缩：输入到了七成，有可以处理的内容，不在失败后的冷却时间里。 */
 	private shouldOptimizeAfterRun(memberId: string): boolean {
 		const member = this.members.get(memberId);
-		if (!member || member.type !== 'ai' || member.paused || this.optimizeCoolingDown(memberId)) return false;
+		if (!member || member.type !== 'ai' || member.paused || this.compaction.until(memberId)) return false;
 		let model: IResolvedModel;
 		try {
 			model = this.models.resolve(member.model);
@@ -1107,15 +1159,6 @@ export class Runs {
 		const units = this.context.unitInfos(memberId);
 		return this.optimizer.inputTokens(member, this.context.prefix(member), units) >= max * OPTIMIZE_RATIO
 			&& this.optimizer.canOptimize(memberId, max, units);
-	}
-
-	/**
-	 * 压缩失败后的冷却时间里：不论是哪个时机失败的，运行结束时不再压缩，请求前只在放不下时压缩。
-	 * 失败多半是模型服务的问题，马上再试多半还是失败；手动压缩不受影响。
-	 */
-	private optimizeCoolingDown(memberId: string): boolean {
-		const failedAt = this.optimizeFailedAt.get(memberId);
-		return failedAt !== undefined && Date.now() - failedAt < OPTIMIZE_COOLDOWN_MS;
 	}
 
 	/**

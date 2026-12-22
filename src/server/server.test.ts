@@ -6,10 +6,12 @@ import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runtimeDirectories } from '../dataDirectory.ts';
+import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelResponse } from '../models/client.ts';
-import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, chinesePrompts, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -1626,3 +1628,69 @@ function presence(event: SseEvent, desktop: number): boolean {
 	if (event.event !== 'presence') return false;
 	return (JSON.parse(event.data) as { desktop: number }).desktop === desktop;
 }
+
+test('磁盘重启恢复冷却，成员状态保留 pending，运行重试报错，截止时只恢复一次', async t => {
+	const directory = chinesePrompts(temporaryDirectory(t));
+	let now = Date.now();
+	let replies = 0;
+	let proposals = 0;
+	const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
+		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => now,
+		models: testModels([{ model: 'fake', contextWindow: 100_000 }]),
+		modelClient: { async respond(request) {
+			if (request.textFormat) proposals++;
+			else replies++;
+			return { output: [], usage: undefined };
+		} },
+	});
+	const first = open();
+	const human = first.members.createHuman('张三');
+	const { memberId } = addAi(first, '沈安');
+	try {
+		first.runs.start();
+		for (let n = 0; n < 2; n++) {
+			first.runs.pause(memberId);
+			for (let i = 0; i < 22; i++) first.messages.send(human.memberId, { kind: 'direct', memberId }, '讨论'.repeat(1000));
+			first.runs.resume(memberId);
+			await first.runs.idle();
+		}
+		for (let n = 0; n < 2; n++) {
+			first.runs.retry(memberId);
+			await first.runs.idle();
+		}
+		assert.deepEqual([replies, proposals], [1, 6]);
+	} finally {
+		await first.close();
+	}
+	const second = open();
+	second.runs.start();
+	const server = new RuntimeServer(second, 'local-test');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const headers = { Authorization: 'Bearer local-test' };
+	try {
+		const states = await (await fetch(`${base}/v1/member-states`, { headers })).json() as { states: { state: string; status: string; compactionCooldown: unknown }[] };
+		const state = states.states[0]!;
+		assert.equal(state.state, 'pending');
+		assert.equal(state.status, 'failed');
+		assert.deepEqual(state.compactionCooldown, { until: now + 420_000, blocksReplies: true });
+		const response = await fetch(`${base}/v1/members/${memberId}/retry`, { method: 'POST', headers });
+		assert.equal(response.status, 400);
+		assert.match(await response.text(), /冷却/);
+		assert.deepEqual([replies, proposals], [1, 6]);
+	} finally {
+		await server.close();
+		await second.close();
+	}
+	now += 420_000;
+	for (let n = 0; n < 2; n++) {
+		const runtime = open();
+		try {
+			runtime.runs.start();
+			await runtime.runs.idle();
+			assert.equal(runtime.runs.cooldown(memberId), undefined);
+			assert.deepEqual([replies, proposals], [1, 8]);
+		} finally {
+			await runtime.close();
+		}
+	}
+});

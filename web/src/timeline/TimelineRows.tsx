@@ -338,7 +338,7 @@ export function MemoryOperations({ entry }: { entry: Entry<'memory_change'> }) {
  * 运行结束的分隔线：用时、步数、token 和缓存命中率；出错时变红。最近一次出错、或者停在了工具结果上的运行可以重试。
  * 统计只占一行，见 RunLine。
  */
-export function RunRow({ run, canRetry }: { run: IRun; canRetry: boolean }) {
+export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: boolean; retryProblem?: string }) {
 	const [error, setError] = useState<string>();
 	// 用时不算只在等审批的时间；等过审批的，悬停时写出来。
 	const waited = run.waitedMs >= 1000 ? `\n另等待审批 ${elapsedText(run.waitedMs)}` : '';
@@ -361,7 +361,7 @@ export function RunRow({ run, canRetry }: { run: IRun; canRetry: boolean }) {
 				<div className="group/copy mt-1 flex flex-wrap items-center justify-center gap-2 text-xs">
 					{failed && <span className="whitespace-pre-wrap break-words">{run.error}</span>}
 					{failed && run.error && <CopyButton text={run.error} className="-mx-1" />}
-					{canRetry && <TextButton onClick={() => void retry()}>重试</TextButton>}
+					{canRetry && <TextButton problem={retryProblem} onClick={() => void retry()}>重试</TextButton>}
 					{error && <span>重试失败：{error}</span>}
 				</div>
 			)}

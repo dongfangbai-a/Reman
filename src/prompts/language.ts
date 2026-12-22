@@ -216,6 +216,8 @@ export interface IPromptText {
 		toolNotRun: string;
 		/** 第二次请求里运行时指令的开头和结尾：列出不合规的地方，并写明只输出 JSON 方案、不要调用任何工具。 */
 		retryHead: string;
+		lowReduction(freed: number, after: number): string;
+		previousReduction(freed: number, after: number): string;
 		retryTail: string;
 		scope: {
 			boundary(boundary: number): string;
@@ -255,6 +257,7 @@ export interface IPromptText {
 	tools: {
 		plans: {
 			noteHead: string;
+			restored(updated: string, restored: string, minutes: number): string;
 			itemsNotArray: string;
 			tooMany(max: number, count: number): string;
 			position(index: number): string;

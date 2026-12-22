@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setPromptLanguage } from '../prompts/index.ts';
+import { clockAt, fullTime } from '../timeline/clock.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { addAi, pinChineseLanguage, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
@@ -148,5 +150,47 @@ test('放回计划：计划没做完、最近一份计划原文不在上下文�
 	plans.restore(ai.memberId);
 	assert.equal(notes().length, 2);
 	assert.equal(planNoteText(PLAN), '上下文已整理。以下是你用 update_plan 写下的当前计划：\n{"items":[{"text":"订会议室","status":"in_progress"},{"text":"发通知","status":"pending"}]}');
+	await runtime.close();
+});
+
+test('计划说明保存实际修改和整理时刻、完整经过时长，关闭时间感知仍保留，换语言后不重写', async t => {
+	const start = Date.UTC(2026, 10, 1, 6, 59, 50);
+	t.mock.timers.enable({ apis: ['Date'], now: start });
+	const runtime = testRuntime(t, { models: testModels() });
+	t.after(async () => { setPromptLanguage('zh'); await runtime.close(); });
+	const { memberId } = addAi(runtime, 'Rae', { timeAwareness: false });
+	const items = [{ text: 'Check', status: 'pending' }] as const;
+	runtime.plans.update(memberId, items, null);
+	t.mock.timers.tick((1440 + 60 + 2) * 60_000 + 15_000);
+	runtime.plans.restore(memberId);
+	const note = runtime.timeline.all(memberId).at(-1)!;
+	assert.ok(note.kind === 'plan');
+	assert.equal(note.wakes, false);
+	assert.equal(note.time, undefined);
+	assert.equal(runtime.plans.get(memberId).updatedAt, start);
+	assert.equal(note.plan.text, `上下文已整理。以下是你用 update_plan 写下的当前计划：\n上次修改：${fullTime(clockAt(start))}\n这次整理：${fullTime(clockAt(Date.now()))}\n到这次整理时已 1 天 1 小时 2 分钟 未更新。\n${JSON.stringify({ items })}`);
+	setPromptLanguage('en');
+	const { context } = runtime.runs as unknown as { context: import('../runs/context.ts').ContextBuilder };
+	assert.ok(JSON.stringify(context.units(memberId)).includes('上次修改'));
+	runtime.timeline.setContextState(memberId, [note.itemId], 'pruned', null);
+	runtime.plans.restore(memberId);
+	const en = runtime.timeline.all(memberId).at(-1)!;
+	assert.ok(en.kind === 'plan');
+	assert.match(en.plan.text!, /1 day 1 hour 2 minutes/);
+	assert.doesNotMatch(en.plan.text!, /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/);
+	assert.equal(runtime.plans.get(memberId).updatedAt, start);
+});
+
+test('旧计划没有文本或文本类型损坏时，按事项拼旧格式', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	const { memberId } = addAi(runtime, '沈安');
+	runtime.timeline.appendPlan(memberId, PLAN);
+	const id = runtime.timeline.appendPlan(memberId, PLAN);
+	runtime.db.run('UPDATE timeline_items SET payload_json = ? WHERE item_id = ?', JSON.stringify({ items: PLAN, text: 42 }), id);
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '查看计划' });
+	await runtime.runs.idle();
+	assert.equal(model.requests[0]!.input.filter(raw => (raw as any).content?.[0]?.text === planNoteText(PLAN)).length, 2);
 	await runtime.close();
 });

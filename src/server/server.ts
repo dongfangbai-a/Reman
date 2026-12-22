@@ -466,18 +466,19 @@ export class RuntimeServer {
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
 				const state = work.snapshot(member.memberId).state;
+				const compactionCooldown = runs.cooldown(member.memberId);
 				if (runs.isRunning(member.memberId)) {
 					return {
 						memberId: member.memberId,
-						state,
+						state, compactionCooldown,
 						status: approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running',
 						error: null,
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
-				if (member.paused) return { memberId: member.memberId, state, status: 'paused', error: null, activity: null };
+				if (member.paused) return { memberId: member.memberId, state, compactionCooldown, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, state, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
+				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。

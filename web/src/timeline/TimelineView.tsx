@@ -19,6 +19,7 @@ import { ModelPill } from '../chat/ModelPill.tsx';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog } from '../layout/uiState.ts';
 import { issueHint } from '../members/folderIssues.ts';
+import { fullTime } from '../lib/format.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { forgetScroll, recallScroll, rememberScroll, restoreScroll, type IScrollPosition } from '../lib/scrollMemory.ts';
 import { usePreferences } from '../stores.ts';
@@ -107,6 +108,11 @@ function FolderNotice({ folder }: { folder: IMemberFolderState }) {
 	);
 }
 
+function retryProblem(state: IMemberState | undefined) {
+	const cooldown = state?.compactionCooldown;
+	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : undefined;
+}
+
 /**
  * 顶部：左边是状态，右边是操作。在成员页中间时名字后面还有模型和目录标签。
  * 设置齿轮两处都有：视角页里对话顶部的齿轮打开的是私聊对方的设置，AI 视角和真人私聊时，这里是打开这个 AI 设置的唯一地方。
@@ -179,7 +185,12 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
 					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
-					<TextButton tone="danger" className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+					<TextButton tone="danger" problem={retryProblem(state)} className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+				</div>
+			)}
+			{state?.compactionCooldown && !member.deleted && (
+				<div className="border-t border-line px-4 py-2 text-xs text-warning">
+					整理冷却至 {fullTime(state.compactionCooldown.until)}，{state.compactionCooldown.blocksReplies ? '暂停自动整理和运行' : '暂停自动整理，七成以下可运行'}，可手动整理。
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}
@@ -629,6 +640,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							member={member}
 							memberById={memberById}
 							canRetry={row.kind === 'run' && row.run.runId === latestFailed}
+							retryProblem={row.kind === 'run' && row.run.runId === latestFailed ? retryProblem(state) : undefined}
 							retry={!member.deleted && row.kind === 'optimization' && row.key === latestRecord && row.entry.optimization.status === 'failed' ? retryRecord : undefined}
 						/>
 					))}
@@ -700,7 +712,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
  * 时间线的一行。行的对象和其他属性都没变时跳过重画（排行时内容没变的行沿用上一次的对象），
  * 所以属性里只放这一行要的：展开状态是布尔，回调不跟着渲染变，运行中的那段才有 live、streamRequestId。
  */
-const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retry }: {
+const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retryProblem, retry }: {
 	row: Row;
 	className: string | undefined;
 	open: boolean;
@@ -711,12 +723,13 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 	member: IMember;
 	memberById: Map<string, IMember>;
 	canRetry: boolean;
+	retryProblem?: string;
 	retry: IRecordRetry | undefined;
 }) {
 	const content = (() => {
 		switch (row.kind) {
 			case 'run':
-				return <RunRow run={row.run} canRetry={canRetry} />;
+				return <RunRow run={row.run} canRetry={canRetry} retryProblem={retryProblem} />;
 			case 'process':
 				return <ProcessBlock steps={row.steps} context={context} open={open} onToggle={() => onToggle(row.key)} live={live} streamRequestId={streamRequestId} />;
 			case 'sent':
