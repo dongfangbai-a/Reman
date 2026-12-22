@@ -8,9 +8,8 @@ import { useNow } from '../lib/useNow.ts';
 import { Avatar } from '../ui/Avatar.tsx';
 import { MemberNote } from '../ui/MemberNote.tsx';
 import { isRunning, RUNNING, StepText, useSteps, type IStep } from './activity.tsx';
+import { arrangeActivityAvatars } from './activityAvatars.ts';
 
-/** 一行里最多叠几个头像。 */
-const MAX_AVATARS = 4;
 /** 一行里写的成员换人至少隔这么久，免得一直闪。 */
 const HOLD_MS = 4000;
 
@@ -52,6 +51,7 @@ export function ActivityBar({ memberIds, memberById, onOpenTimeline }: {
 	const shown = rows.find(row => row.member.memberId === featured) ?? rows[0]!;
 	const shownStep = steps.get(shown.member.memberId) ?? RUNNING;
 	const others = rows.length - 1;
+	const { avatars, extra } = arrangeActivityAvatars(rows, shown.member.memberId);
 
 	return (
 		<Popover.Root open={open} onOpenChange={setOpen}>
@@ -62,11 +62,15 @@ export function ActivityBar({ memberIds, memberById, onOpenTimeline }: {
 						title="查看正在运行的成员"
 						className="flex h-8 max-w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] text-fg-2 hover:bg-hover"
 					>
-						<span className="flex shrink-0 -space-x-1.5">
-							{rows.slice(0, MAX_AVATARS).map(row => <Avatar key={row.member.memberId} member={row.member} size={20} className="rounded-full ring-2 ring-page" />)}
-							{rows.length > MAX_AVATARS && (
-								<span className="flex size-5 items-center justify-center rounded-full bg-selected text-[10px] text-fg-2 ring-2 ring-page">+{rows.length - MAX_AVATARS}</span>
+						<span className="flex shrink-0 items-center">
+							{extra > 0 && (
+								<span className="relative z-0 -mr-1 flex size-5 items-center justify-center rounded-full bg-selected text-[10px] text-fg-2 ring-2 ring-page">+{extra}</span>
 							)}
+							{avatars.map((row, index) => (
+								<span key={row.member.memberId} className={clsx('relative flex', index > 0 && '-ml-1.5')} style={{ zIndex: index + 1 }}>
+									<Avatar member={row.member} size={20} className="rounded-full ring-2 ring-page" />
+								</span>
+							))}
 						</span>
 						<span className={clsx('min-w-0 truncate', shownStep.waiting && 'font-medium text-attention')}>
 							{shown.member.name} <StepText step={shownStep} />

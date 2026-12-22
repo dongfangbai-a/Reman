@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Suspense, useEffect, useRef } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef } from 'react';
 import { matchPath, Navigate, Outlet, useLocation, useMatch, useNavigate } from 'react-router';
 import { api } from '../api/client.ts';
 import { queryKeys } from '../api/keys.ts';
@@ -7,11 +7,12 @@ import { useMembers } from '../api/queries.ts';
 import { useTerminals } from '../api/system.ts';
 import { useSearchFocus } from '../chat/searchFocus.ts';
 import { isPhone, useIsPhone } from '../lib/media.ts';
+import { perspectiveIdFromPath, planRevealNavigation, residualTimelineToClear, type IRememberedTimeline } from './navigation.ts';
 import { MemberList } from '../members/MemberList.tsx';
 import { MemberSettingsDialog } from '../members/MemberSettingsDialog.tsx';
 import { NewHumanDialog, SectionNameDialog } from '../members/NewDialogs.tsx';
 import { useBrowserNotifications } from '../notifications.ts';
-import { useNotifyUnread, useTrackUnreadJump } from '../perspective/notifyHumans.ts';
+import { useNotifyUnread, useTrackUnreadJump, useUnreadHumans } from '../perspective/notifyHumans.ts';
 import { PerspectiveProvider } from '../perspective/perspective.tsx';
 import { PerspectiveList } from '../perspective/PerspectiveList.tsx';
 import { SettingsList } from '../settings/SettingsList.tsx';
@@ -44,12 +45,13 @@ export function Shell() {
 	}, [perspective?.memberId]);
 	useRememberLocation(page, pathname, perspective?.memberId, match?.params['*'] ?? '');
 	useTrackUnreadJump(page === 'perspective' ? perspective?.memberId : undefined);
+	const unreadHumans = useUnreadHumans();
 	useUnreadTitle();
 	useBrowserNotifications();
 	useSearchShortcut(page);
 	useTrackTerminals();
 	const panesPage = perspective || page !== 'perspective' ? page : 'members';
-	useRevealCenterOnNavigate(panesPage);
+	useRevealCenterOnNavigate(panesPage, unreadHumans);
 
 	if (perspectiveId && members.isSuccess && !perspective) return <Navigate to="/as" replace />;
 	// 全面屏横屏时刘海那一侧不压内容；没有刘海时这两个值是 0。
@@ -144,9 +146,9 @@ function wideOf(page: Page, workbenchOpen: boolean, timelineOpen: boolean): Wide
  * 功能区是不是盖在中间上：手机上开着就是整屏盖着；电脑上按常态（不算最大化）的宽度放不下中间的最窄宽度时，从右边滑出盖着。
  * 读的是现在的设置和窗口宽度，和 Panes 的算法一样。
  */
-function coversCenter(page: Page): boolean {
-	const { workbenchOpen, timelineOpen, overviewOpen, listCollapsed, listWidth, wideWidth, overviewWidth } = usePreferences.getState();
-	const wide = wideOf(page, workbenchOpen, timelineOpen);
+function coversCenter(page: Page, timeline = usePreferences.getState().timelineOpen): boolean {
+	const { workbenchOpen, overviewOpen, listCollapsed, listWidth, wideWidth, overviewWidth } = usePreferences.getState();
+	const wide = wideOf(page, workbenchOpen, timeline);
 	if (!wide && !overviewOpen) return false;
 	if (isPhone()) return true;
 	return !fitPanes(window.innerWidth, { list: listCollapsed ? 0 : listWidth, wide: wide ? wideWidth : 0, overview: overviewOpen ? overviewWidth : 0 }).docked;
@@ -243,25 +245,39 @@ function useUnreadTitle(): void {
 
 /**
  * 点了要在中间显示的东西（成员、对话、设置页这类）时让中间露出来，不然中间被藏着、盖着，看上去就是点了没反应：
- * - 功能区盖在中间上（窄窗口里从右边滑出、手机上整屏）时，几栏一起收起，等于用右上角的开关关掉。跳转前后的页面有一边盖着就算：
- *   视角页的时间线盖着中间，切到成员页时不显示，但不关掉的话回来还盖着。
+ * - 功能区盖在中间上（窄窗口里从右边滑出、手机上整屏）时，几栏一起收起，等于用右上角的开关关掉。
+ *   例外：覆盖布局下视角页 → 成员页时把时间线打开状态先关掉并记在内存里，从成员页回到同一视角同一对话时在首次绘制前恢复
+ *   （目标视角有未读、或离开期间打开过工作台/概况时不恢复）；停靠布局不关、不记、不恢复（见 planRevealNavigation）。
  * - 工作台最大化时恢复常态；恢复后放不下、要盖在中间上时，按上一条收起。
  * - 各栏占一栏、中间露着时不动。
  * 看的是有没有跳转（location.key 每次跳转都变），不是地址变没变：点现在开着的那个也算。
  * 页面加载时自己做的跳转（重定向）不算：那时使用者还没在页面上点过、按过键，刷新后保持原样。
  */
-function useRevealCenterOnNavigate(page: Page): void {
-	const { key } = useLocation();
-	const previous = useRef({ key, page });
-	useEffect(() => {
+function useRevealCenterOnNavigate(page: Page, unreadPerspectives: readonly string[]): void {
+	const { key, pathname } = useLocation();
+	const previous = useRef({ key, page, pathname });
+	const rememberedTimeline = useRef<IRememberedTimeline | undefined>(undefined);
+	const unreadNow = useRef(unreadPerspectives);
+	unreadNow.current = unreadPerspectives;
+	useLayoutEffect(() => {
 		const from = previous.current;
-		previous.current = { key, page };
-		if (from.key === key) return;
+		previous.current = { key, page, pathname };
+		const preferences = usePreferences.getState();
+		if (from.key === key) {
+			// 非视角页上残留的 timelineOpen 只在它会盖住中间的布局里收掉；停靠布局保留，刷新后进视角页时间线仍在。
+			if (residualTimelineToClear(pageOf(pathname), preferences.timelineOpen, coversCenter('perspective', true))) preferences.set({ timelineOpen: false });
+			return;
+		}
 		if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
-		const { workbenchMaximized, set } = usePreferences.getState();
-		if (coversCenter(from.page) || coversCenter(page)) set({ workbenchOpen: false, timelineOpen: false, overviewOpen: false, workbenchMaximized: false });
-		else if (workbenchMaximized) set({ workbenchMaximized: false });
-	}, [key, page]);
+		const covered = coversCenter(from.page) || coversCenter(page);
+		const unreadDestination = page === 'perspective' && unreadNow.current.includes(perspectiveIdFromPath(pathname) ?? '');
+		const plan = planRevealNavigation({
+			fromPage: from.page, toPage: page, fromPathname: from.pathname, toPathname: pathname,
+			preferences, remembered: rememberedTimeline.current, unreadDestination, covered,
+		});
+		rememberedTimeline.current = plan.remembered;
+		if (plan.change) preferences.set(plan.change);
+	}, [key, page, pathname]);
 }
 
 /**

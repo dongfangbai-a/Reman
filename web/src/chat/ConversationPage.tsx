@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { Settings } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Navigate, useParams } from 'react-router';
 import { api } from '../api/client.ts';
 import { conversationKey, queryKeys, sameTarget } from '../api/keys.ts';
@@ -12,7 +12,7 @@ import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog, openTimelineColumn, useFocus } from '../layout/uiState.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { usePerspective } from '../perspective/perspective.tsx';
-import { draftKey } from '../stores.ts';
+import { draftKey, usePreferences } from '../stores.ts';
 import { Avatar, GroupAvatar } from '../ui/Avatar.tsx';
 import { BackButton } from '../ui/BackLink.tsx';
 import { IconButton } from '../ui/Button.tsx';
@@ -20,6 +20,7 @@ import { AiTag, MemberNote } from '../ui/MemberNote.tsx';
 import { SelfName } from '../ui/SelfName.tsx';
 import { StatusDot } from '../ui/StatusDot.tsx';
 import { ActivityBar } from './ActivityBar.tsx';
+import { forgetTimelineMember, rememberTimelineMember, resolveTimelineMember } from './timelineMember.ts';
 import { Composer, DropHint, useFileDrop, type IComposerHandle, type IOutgoing } from './Composer.tsx';
 import { DirectoryPill } from './DirectoryPill.tsx';
 import { GroupSettingsDialog } from './GroupSettingsDialog.tsx';
@@ -44,15 +45,14 @@ function Conversation({ target }: { target: ConversationTarget }) {
 	const composer = useRef<IComposerHandle>(null);
 	const [pending, setPending] = useState<readonly IPendingMessage[]>([]);
 	const states = useMemberStates();
-	/** 在这个对话里点过的成员（群聊的头像、运行状态行），右边的时间线显示它。 */
-	const [picked, setPicked] = useState<string>();
 	const [groupSettings, setGroupSettings] = useState(false);
 
 	// 成员表和打开时间线的回调不跟着渲染变：消息列表里的每条消息据此跳过重画。
 	const memberById = useMemo(() => new Map((members.data ?? []).map(member => [member.memberId, member])), [members.data]);
 	const key = conversationKey(perspective.memberId, target);
-	// 草稿和发送历史都记在这个 key 上：翻历史时翻不到别的对话的内容。
+	// 草稿、发送历史、时间线选中成员都记在这个「视角|对话」key 上：换对话不会串。
 	const composerKey = draftKey(perspective.memberId, key);
+	const storedTimelineMember = usePreferences(state => state.timelineMembers[composerKey]);
 	const summary = conversations.data?.find(item => sameTarget(item.target, target));
 	const peer = target.kind === 'direct' ? memberById.get(target.memberId) : undefined;
 	const readonlyReason = perspective.type !== 'human'
@@ -88,16 +88,28 @@ function Conversation({ target }: { target: ConversationTarget }) {
 	};
 
 	const aiPeer = peer?.type === 'ai';
-	// 右边时间线一栏显示谁：点过的成员；私聊时对方是 AI 就是对方，对方是真人而视角是 AI 时是这个 AI 自己；群聊没点过时，AI 视角显示自己的。
-	const timelineMemberId = picked ?? (aiPeer ? peer.memberId : perspective.type === 'ai' ? perspective.memberId : undefined);
-	useEffect(() => {
+	// 右边时间线一栏显示谁：这个对话上次点过的成员；没有时私聊 AI 对方、AI 视角自己，群聊真人视角空着。
+	const defaultTimelineMember = aiPeer ? peer.memberId : perspective.type === 'ai' ? perspective.memberId : undefined;
+	const timeline = resolveTimelineMember(storedTimelineMember, defaultTimelineMember, memberId => memberById.get(memberId), members.data !== undefined);
+	const timelineMemberId = timeline.memberId;
+	useLayoutEffect(() => {
 		useFocus.setState({ conversationTimeline: timelineMemberId });
-		return () => useFocus.setState({ conversationTimeline: undefined });
 	}, [timelineMemberId]);
-	const openTimeline = useCallback((memberId: string) => {
-		setPicked(memberId);
-		openTimelineColumn();
+	useLayoutEffect(() => () => {
+		useFocus.setState({ conversationTimeline: undefined });
 	}, []);
+	useEffect(() => {
+		if (!timeline.clearStored) return;
+		const current = usePreferences.getState().timelineMembers;
+		const next = forgetTimelineMember(current, composerKey);
+		if (next !== current) usePreferences.getState().set({ timelineMembers: next });
+	}, [timeline.clearStored, composerKey]);
+	const openTimeline = useCallback((memberId: string) => {
+		const current = usePreferences.getState().timelineMembers;
+		const next = rememberTimelineMember(current, composerKey, memberId);
+		if (next !== current) usePreferences.getState().set({ timelineMembers: next });
+		openTimelineColumn();
+	}, [composerKey]);
 	const openSettings = () => {
 		if (peer) openMemberDialog({ kind: 'settings', memberId: peer.memberId });
 		else setGroupSettings(true);
