@@ -154,3 +154,52 @@ test('供应商的 endpointMode 不写按 auto 算，只能是 auto 或 exact；
 	assert.throws(() => save({ baseUrl: 'http://x.test/v1?key=1' }), /不能带查询或锚点/);
 	assert.throws(() => save({ baseUrl: 'http://x.test/v1#top' }), /不能带查询或锚点/);
 });
+
+test('压缩模型：缺省跟随对话、开关只影响跟随全局的成员、显式选择不继承思考强度', () => {
+	const providers = [{ id: 'only', baseUrl: 'https://example.test', apiKey: 'key', models: [{ model: 'a' }, { model: 'b' }] }];
+	const base = { defaultModel: { provider: 'only', model: 'a' }, providers };
+	let stored: unknown = base;
+	const config = new ModelConfig(() => stored, value => stored = value);
+	const dialogue = config.resolve(null);
+	const global = { mode: 'global' } as const;
+	const custom = { mode: 'custom', provider: 'only', model: 'a' } as const;
+	const selection = { provider: 'only', model: 'b', reasoning: 'low' };
+	assert.equal(config.resolveCompaction(global, dialogue, 'high').model, dialogue);
+	for (const enabled of [true, false]) {
+		const compactionModel = { ...selection, enabled };
+		config.update({ ...base, compactionModel });
+		assert.deepEqual(config.update(base).compactionModel, compactionModel);
+		const resolve = (choice?: typeof custom | typeof global) => {
+			const result = config.resolveCompaction(choice, dialogue, 'high');
+			return [result.model.entry.model, result.reasoningEffort, result.source];
+		};
+		assert.deepEqual(resolve(), ['a', 'high', 'conversation']);
+		assert.deepEqual(resolve(global), enabled ? ['b', 'low', 'global'] : ['a', 'high', 'conversation']);
+		assert.deepEqual(resolve(custom), ['a', null, 'custom']);
+		const remove = () => config.update({ ...base, providers: [{ ...providers[0], models: [{ model: 'a' }] }] });
+		if (enabled) assert.throws(remove, /全局压缩模型不存在/);
+		else assert.equal(remove().compactionModel, undefined);
+	}
+	for (const invalid of [null, {}, selection, { enabled: true }, { ...selection, enabled: true, reasoning: 'off' }, { ...selection, enabled: false, extra: 1 }]) {
+		assert.throws(() => config.update({ ...base, compactionModel: invalid }), /compactionModel/);
+	}
+});
+
+test('压缩供应商的密钥失效时，仅在使用该模型时拒绝，配置列表不暴露密钥', () => {
+	const secrets = Secrets.temporary();
+	const file = {
+		defaultModel: { provider: 'first', model: 'a' },
+		compactionModel: { enabled: true, provider: 'second', model: 'b' },
+		providers: [
+			{ id: 'first', baseUrl: 'https://first.test', apiKey: secrets.encrypt('test-chat'), models: [{ model: 'a' }] },
+			{ id: 'second', baseUrl: 'https://second.test', apiKey: Secrets.temporary().encrypt('test-cheap'), models: [{ model: 'b' }] },
+		],
+	};
+	const config = new ModelConfig(() => file, undefined, secrets);
+	const chat = config.resolve(null);
+	assert.equal(chat.entry.model, 'a');
+	assert.equal(config.resolveCompaction(undefined, chat, 'high').model, chat);
+	assert.throws(() => config.resolveCompaction({ mode: 'global' }, chat, 'low'), /压缩模型.*不可用.*重新填写/);
+	assert.throws(() => config.resolveCompaction({ mode: 'custom', provider: 'second', model: 'b' }, chat, null), /成员设置 → 压缩模型/);
+	assert.doesNotMatch(JSON.stringify(config.list()), /test-cheap|test-chat|enc:v1/);
+});

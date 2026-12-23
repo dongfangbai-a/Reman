@@ -22,6 +22,7 @@ import { MAX_TERMINALS_PER_MEMBER } from '../../../src/terminals/limits.ts';
 import { RULE_LABELS, RULE_TITLES, directoryValue, fromMember, newFormFilled, newMemberForm, sameForm, templateForm, toDefinition, toolsForm, type IAiForm } from './aiForm.ts';
 import { suggestMemberName } from './memberNames.ts';
 import { MemberPicker } from './MemberPicker.tsx';
+import { CompactionModelField } from './CompactionModelField.tsx';
 import { ModelSelects } from './ModelSelects.tsx';
 import { PromptAndMemory } from './PromptAndMemory.tsx';
 import { PromptSection } from './PromptSection.tsx';
@@ -145,6 +146,7 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 		});
 	}, [member, namesLoaded]);
 
+	const missingCompaction = form.compactionMode === 'custom' && !form.compactionModel;
 	const dirty = member ? !sameForm(form, base) : form.name.trim().length > 0;
 	// 记忆单独保存，没保存的记忆也算没保存的修改。
 	const [memoryDirty, setMemoryDirty] = useState(false);
@@ -265,6 +267,9 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 						<Row label="模型">
 							<ModelSelects model={form.model} reasoning={form.reasoning} onModel={model => update({ model })} onReasoning={reasoning => update({ reasoning })} />
 						</Row>
+						<Row label="压缩模型" help="用于自动、手动和缓存过期前的上下文整理。单独指定时不受全局开关影响。">
+							<CompactionModelField form={form} update={update} />
+						</Row>
 						<Row label="工作目录">
 							<WorkingDirectorySection form={form} update={update} member={member} />
 						</Row>
@@ -345,7 +350,7 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 									: dirty && <span className="text-fg-2">{member ? '有未保存的修改' : '填写完成后即可新建'}</span>}
 						</div>
 						{member && <Button className={buttonClass} disabled={saving || !dirty && !stale && !error} onClick={discard}>放弃修改</Button>}
-						<Button className={buttonClass} variant="primary" disabled={saving || !dirty && !stale} onClick={() => void save()}>{member ? '保存' : '新建'}</Button>
+						<Button className={buttonClass} variant="primary" disabled={saving || missingCompaction || !dirty && !stale} onClick={() => void save()}>{member ? '保存' : '新建'}</Button>
 					</>
 				);
 				return saveBarTarget

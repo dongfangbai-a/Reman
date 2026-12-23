@@ -8,6 +8,9 @@ export interface IAiForm {
 	readonly description: string;
 	readonly model: string;
 	readonly reasoning: string;
+	readonly compactionMode: 'conversation' | 'global' | 'custom';
+	readonly compactionModel: string;
+	readonly compactionReasoning: string;
 	readonly prompt: string;
 	/** 可设置的工具：有没有、审批方式。工具列表加载前为空。 */
 	readonly tools: Readonly<Record<string, { readonly enabled: boolean; readonly policy: ToolPolicy }>>;
@@ -32,6 +35,7 @@ export interface IAiForm {
 
 export const EMPTY_FORM: IAiForm = {
 	name: '', description: '', model: '', reasoning: '', prompt: '', tools: {}, skills: [],
+	compactionMode: 'conversation', compactionModel: '', compactionReasoning: '',
 	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, autonomy: false, maxTerminals: DEFAULT_MAX_TERMINALS, idleCompaction: DEFAULT_IDLE_COMPACTION,
 	customDirectory: false, workingDirectory: '',
 };
@@ -62,6 +66,9 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
 		description: member.description,
 		model: member.model ? modelKey(member.model.provider, member.model.model) : '',
 		reasoning: member.reasoningEffort ?? '',
+		compactionMode: member.compactionModel?.mode ?? 'conversation',
+		compactionModel: member.compactionModel?.mode === 'custom' ? modelKey(member.compactionModel.provider, member.compactionModel.model) : '',
+		compactionReasoning: member.compactionModel?.mode === 'custom' ? member.compactionModel.reasoning ?? '' : '',
 		prompt: member.prompt,
 		tools: tools ? { ...missingGroups(member, tools), ...toolsForm(tools) } : {},
 		skills: member.skills,
@@ -115,6 +122,14 @@ export function toDefinition(form: IAiForm, nameOf: (memberId: string) => string
 		definition.model = { provider, name };
 	}
 	if (form.reasoning) definition.reasoning = form.reasoning;
+	if (form.compactionMode === 'global') definition.compactionModel = { mode: 'global' };
+	if (form.compactionMode === 'custom') {
+		const [provider, model] = form.compactionModel.split('\n');
+		definition.compactionModel = {
+			mode: 'custom', provider: provider ?? '', model: model ?? '',
+			...(form.compactionReasoning ? { reasoning: form.compactionReasoning } : {}),
+		};
+	}
 	if (form.dmMode === 'all') definition.directMessage = 'all';
 	if (form.dmMode === 'allow') definition.directMessage = { allow: form.dmMemberIds.map(nameOf) };
 	if (form.dmMode === 'deny') definition.directMessage = { deny: form.dmMemberIds.map(nameOf) };

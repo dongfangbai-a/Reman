@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { errorMessage, invalid } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { undecryptable, type Secrets } from '../common/secrets.ts';
+import { selectionProblem, type IGlobalCompactionModel, type MemberCompactionModel } from './compaction.ts';
 import { ModelError } from './client.ts';
 import type { EndpointMode } from './endpoint.ts';
 
@@ -50,6 +51,7 @@ export interface IResolvedModel {
 
 /** 给前端看的配置：key 不给原文，只给末几位（key 短时不给）；undecryptable 是加密保存的值解不开。 */
 export interface IModelList {
+	readonly compactionModel?: IGlobalCompactionModel;
 	readonly defaultModel: IModelRef | undefined;
 	readonly providers: readonly (Omit<IProvider, 'apiKey'> & { readonly apiKey: { readonly preview: string; readonly undecryptable: boolean } })[];
 	readonly error: string | undefined;
@@ -59,11 +61,12 @@ export interface IModelList {
 type StoredProvider = Omit<IProvider, 'apiKey'> & { readonly apiKey: string };
 
 interface IModelsFile<P> {
+	readonly compactionModel?: IGlobalCompactionModel;
 	readonly defaultModel: IModelRef | undefined;
 	readonly providers: readonly P[];
 }
 
-const TOP_FIELDS = ['defaultModel', 'providers'];
+const TOP_FIELDS = ['defaultModel', 'providers', 'compactionModel'];
 const PROVIDER_FIELDS = ['id', 'name', 'baseUrl', 'endpointMode', 'apiKey', 'models'];
 const MODEL_FIELDS = ['model', 'displayName', 'contextWindow', 'maxOutputTokens', 'vision'];
 const PROVIDER_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -109,6 +112,25 @@ export class ModelConfig {
 		const parsed = this.parse();
 		const target = ref ?? parsed.defaultModel;
 		if (!target) throw new ModelError('config', 'models.json 未设置默认模型 defaultModel', false);
+		return this.resolveIn(parsed, target);
+	}
+
+	/** 只在需要整理时取一次。关闭全局设置时才跟随对话，指定的模型失效时直接报错。 */
+	resolveCompaction(choice: MemberCompactionModel | undefined, conversation: IResolvedModel, effort: string | null) {
+		const follow = { model: conversation, reasoningEffort: effort, source: 'conversation' as const };
+		if (!choice) return follow;
+		const parsed = this.parse(choice.mode === 'global');
+		const target = choice.mode === 'global' ? parsed.compactionModel : choice;
+		if (!target || ('enabled' in target && !target.enabled)) return follow;
+		try {
+			return { model: this.resolveIn(parsed, target), reasoningEffort: target.reasoning ?? null, source: choice.mode };
+		} catch (error) {
+			const where = choice.mode === 'global' ? '设置 → 模型' : '成员设置 → 压缩模型';
+			throw new ModelError('config', `压缩模型 ${target.provider} / ${target.model} 不可用，请在「${where}」中检查。${errorMessage(error)}`, false);
+		}
+	}
+
+	private resolveIn(parsed: IModelsFile<IProvider>, target: IModelRef): IResolvedModel {
 		const provider = parsed.providers.find(item => item.id === target.provider);
 		if (!provider) throw new ModelError('config', `models.json 中不存在供应商 ${target.provider}`, false);
 		const entry = provider.models.find(model => model.model === target.model);
@@ -126,8 +148,8 @@ export class ModelConfig {
 
 	list(): IModelList {
 		try {
-			const parsed = this.parse();
-			return { defaultModel: parsed.defaultModel, providers: parsed.providers.map(publicProvider), error: undefined };
+			const parsed = this.parse(true);
+			return { ...parsed, providers: parsed.providers.map(publicProvider), error: undefined };
 		} catch (error) {
 			return { defaultModel: undefined, providers: [], error: errorMessage(error) };
 		}
@@ -163,9 +185,9 @@ export class ModelConfig {
 	 */
 	update(value: unknown): IModelList {
 		if (!this.save) throw invalid('模型配置不能修改');
-		let current: readonly StoredProvider[] = [];
+		let current: IModelsFile<StoredProvider> | undefined;
 		try {
-			current = parseFile(this.read()).providers;
+			current = parseFile(this.read());
 		} catch {
 			// 原来的文件有误时，没有可以沿用的 key。
 		}
@@ -174,10 +196,11 @@ export class ModelConfig {
 			if (!isRecord(provider)) return provider;
 			const apiKey = provider['apiKey'];
 			if (apiKey !== undefined) return typeof apiKey === 'string' && this.secrets ? { ...provider, apiKey: this.secrets.encrypt(apiKey) } : provider;
-			const previous = current.find(item => item.id === provider['id']);
+			const previous = current?.providers.find(item => item.id === provider['id']);
 			return previous ? { ...provider, apiKey: previous.apiKey } : provider;
 		});
-		const next = { ...value, providers };
+		// 旧客户端更新供应商时不带新字段，沿用原设置，避免静默关闭专用模型。
+		const next = { ...current?.compactionModel ? { compactionModel: current.compactionModel } : {}, ...value, providers };
 		let parsed: IModelsFile<StoredProvider>;
 		try {
 			parsed = parseFile(next);
@@ -187,6 +210,12 @@ export class ModelConfig {
 		const fallback = parsed.defaultModel;
 		if (fallback && !parsed.providers.some(provider => provider.id === fallback.provider && provider.models.some(model => model.model === fallback.model))) {
 			throw invalid(`默认模型不存在：供应商 ${fallback.provider} 的 ${fallback.model}`);
+		}
+		const selection = parsed.compactionModel;
+		if (selection && !parsed.providers.some(provider => provider.id === selection.provider && provider.models.some(entry => entry.model === selection.model))) {
+			if (selection.enabled) throw invalid(`全局压缩模型不存在：${selection.provider} / ${selection.model}，请先更换或关闭专用模型`);
+			// 关闭时保留的上次选择随模型或供应商一起删除。
+			delete next.compactionModel;
 		}
 		this.save(next);
 		return this.list();
@@ -201,9 +230,9 @@ export class ModelConfig {
 		}
 	}
 
-	/** 检查配置，key 解密。 */
-	private parse(): IModelsFile<IProvider> {
-		const parsed = parseFile(this.read());
+	/** 只有模型设置页和跟随全局的整理需要解析全局压缩设置，单独写错该字段不能妨碍正常对话。 */
+	private parse(includeCompaction = false): IModelsFile<IProvider> {
+		const parsed = parseFile(this.read(), includeCompaction);
 		const secrets = this.secrets;
 		if (!secrets) return parsed;
 		return { ...parsed, providers: parsed.providers.map(provider => ({ ...provider, apiKey: secrets.decrypt(provider.apiKey) ?? null })) };
@@ -233,7 +262,7 @@ export class ModelConfig {
 	}
 }
 
-function parseFile(value: unknown): IModelsFile<StoredProvider> {
+function parseFile(value: unknown, includeCompaction = true): IModelsFile<StoredProvider> {
 	if (!isRecord(value)) throw configError('内容必须是一个对象');
 	unknownFields(value, TOP_FIELDS, '');
 	if (!Array.isArray(value['providers'])) throw configError('providers 必须是数组');
@@ -249,7 +278,10 @@ function parseFile(value: unknown): IModelsFile<StoredProvider> {
 		}
 		defaultModel = { provider: ref['provider'], model: ref['model'] };
 	}
-	return { defaultModel, providers };
+	if (!includeCompaction || value.compactionModel === undefined) return { defaultModel, providers };
+	const problem = selectionProblem(value.compactionModel, 'global');
+	if (problem) throw configError(problem);
+	return { defaultModel, providers, compactionModel: value.compactionModel as IGlobalCompactionModel };
 }
 
 function parseProvider(value: unknown, path: string): StoredProvider {

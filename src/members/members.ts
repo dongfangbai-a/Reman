@@ -36,6 +36,8 @@ export interface IMember {
 	readonly prompt: string;
 	/** 使用哪个供应商的哪个模型；null 表示用 models.json 里的默认模型。 */
 	readonly model: IModelRef | null;
+	/** 省略时整理沿用对话模型及思考强度。 */
+	readonly compactionModel?: IMemberDefinition['compactionModel'];
 	/** 思考强度；null 表示不指定，由模型服务决定。 */
 	readonly reasoningEffort: string | null;
 	/** 有哪些可设置的工具；null 表示用新成员的默认设置。 */
@@ -410,6 +412,7 @@ export class Members {
 			prompt: row.prompt,
 			model: row.model_provider !== null && row.model !== null ? { provider: row.model_provider, model: row.model } : null,
 			reasoningEffort: row.reasoning_effort,
+			...(definition.compactionModel ? { compactionModel: definition.compactionModel } : {}),
 			tools: row.tools_json === null ? null : JSON.parse(row.tools_json) as string[],
 			skills: row.skills_json === null ? this.defaultSkills() : JSON.parse(row.skills_json) as string[],
 			timeAwareness: row.type !== 'ai' || definition.timeAwareness !== false,

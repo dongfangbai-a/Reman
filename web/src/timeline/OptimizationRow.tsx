@@ -4,6 +4,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
+import { REASONING_LABELS } from '../members/aiForm.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
@@ -27,6 +28,8 @@ const RETRY_MODE: Record<NonNullable<IOptimizationRequestRecord['retryMode']>, s
 	context_only: '重问时只要求摘要或删除，未带回原方案，禁止修改长期记忆。',
 };
 
+const MODEL_SOURCE = { conversation: '跟随对话模型', global: '跟随全局设置', custom: '单独指定' };
+
 const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
 	before_request: '运行中发送请求前，输入已达上下文的七成',
 	after_run: '运行结束时，输入已达上下文的七成',
@@ -47,7 +50,7 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId } = row.entry.optimization;
+	const { compactionModel, status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId } = row.entry.optimization;
 	const label = status === 'completed' ? stopReason ? '已整理，仍需压缩' : '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
 	const details = [
 		shortTime(endedAt),
@@ -66,6 +69,11 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	return (
 		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
 			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], usageText(requests)].join(' · ')}</div>
+			{compactionModel && (
+				<div className="break-words py-0.5 text-xs text-fg-3">
+					压缩模型 · {compactionModel.provider} / {compactionModel.model} · 思考：{compactionModel.reasoning ? REASONING_LABELS[compactionModel.reasoning] ?? compactionModel.reasoning : '不指定'} · {MODEL_SOURCE[compactionModel.source]}
+				</div>
+			)}
 			{stopReason && <div className="py-0.5 text-xs text-warning">{stopReason}</div>}
 			{schedule?.until && <div className="py-0.5 text-xs text-warning">已进入 7 分钟冷却期，至 {fullTime(schedule.until)} 暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
 			{lowReduction && <div className="py-0.5 text-xs text-warning">采用的方案预计减少约 {lowReduction.freedPercent}%，整理后约占窗口的 {lowReduction.afterPercent}%。</div>}

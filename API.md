@@ -32,7 +32,11 @@
 | `GET /v1/providers/:providerId/upstream-models` | 拉取供应商的模型列表，用来挑选要添加的模型 |
 | `POST /v1/models/test` | 测试一个已添加的模型能不能用：`{ provider, model }`（模型名可能带 `/`，所以放在请求体里），用已保存的地址和 key 发一次请求，60 秒超时。能用时返回 `{ ok: true, reply, firstOutputMs, totalMs, usage }`，`reply` 是回复的文字（可能为空），`firstOutputMs`、`usage` 服务没报告时为 `null`；不能用时也正常返回 `{ ok: false, error }`，`error` 是给人看的原因，包括供应商或模型不存在、key 解不开。缺 `provider` 或 `model` 时报错（400）。不算运行，不进时间线 |
 
+`GET /v1/models` 及 `PUT /v1/models` 支持可选 `compactionModel`，形如 `{ "enabled": true, "provider": "p", "model": "small", "reasoning": "low" }`。`reasoning` 可省略。旧客户端 PUT 省略整个字段时保留已有设置。要关闭请提交 `enabled: false` 并保留模型引用，删除关闭状态下的目标模型时同步清除引用。启用时不得删除所选模型或供应商。
+
 ## 成员
+
+AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，`{ "mode": "global" }` 跟随全局，全局关闭时跟随对话。`{ "mode": "custom", "provider": "p", "model": "small", "reasoning": "low" }` 为成员单独指定，独立于全局开关。专用模型不传 `reasoning` 时由供应商决定。只改对话模型的快捷接口保留该设置。完整替换 `definition` 时请带回要保留的字段。
 
 | 接口 | 说明 |
 |---|---|
@@ -118,7 +122,7 @@
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
 | `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件；附件内容已丢失（资源文件读不到）时返回 404 |
 | `GET /v1/members/:memberId/context` | 上下文用量，见下。只读在上下文里的条目的形状，每个单元的估算有缓存：运行时不为每次查询重读全部内容 |
-| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 是和 `tools` 一一对应的每个工具的估算 token，`toolsTokens` 是它们的合计，token 仍按处理前的原始上下文估算；`totalTokens` 是各项估算的合计，`calibratedTokens` 是按上下文用量的口径算出来的合计（和成员页的上下文环同一条路、同一个数），`calibrationBasis` 说明它是怎么算的：`anchor` 按上次请求模型报告的实际输入校准，`record` 没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）、按库里最近一次请求报告的实际加上之后新增内容的估算，`scaled` 压缩之后还没有新的请求、按压缩时那次请求报告的实际和压缩前后的估算折算（压缩是别的模型做的不折算），`estimate` 没有可参照的实际输入、全部按估算（这时两个合计相等）；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
+| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 是和 `tools` 一一对应的每个工具的估算 token，`toolsTokens` 是它们的合计，token 仍按处理前的原始上下文估算；`totalTokens` 是各项估算的合计，`calibratedTokens` 是按上下文用量的口径算出来的合计（和成员页的上下文环同一条路、同一个数），`calibrationBasis` 说明它是怎么算的：`anchor` 按上次请求模型报告的实际输入校准，`record` 没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）、按库里最近一次请求报告的实际加上之后新增内容的估算，`scaled` 从最近一次成功整理记录恢复当前对话模型的校准比值，按最新可见内容折算（使用专用模型或图片转占位时沿用整理前的对话比值），`estimate` 没有可参照的实际输入、全部按估算（这时两个合计相等）；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
 | `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
 | `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
@@ -148,6 +152,9 @@
 - `status`：`completed` 完成、`failed` 出错、`stopped` 停止；`error` 是出错、停止的原因，完成时是 `null`。
 - `startedAt`、`endedAt`：开始和结束的时间。
 - `estimate`：整理前后的估算，`before` 和 `after`（token），前后都按全部内容估算；出错、停止时 `after` 是 `null`。
+- `compactionModel` 可选，记录实际解析的 `provider`、`model`、`reasoning`（不指定时为 `null`）和 `source`（`conversation`、`global`、`custom`）。引用无法解析时，错误写入 `error`，不向其他模型发起整理请求。
+- `compactionRatio` 是采用的压缩请求报告输入与对应估算的比值。使用专用模型或按图片占位重新估算时，`conversationCalibration` 保存对话侧的 `provider`、`model`、整理后位置 `throughItemId`、校准后输入 `tokens` 和有效时的 `ratio`，整理后原始估算为 `estimate.after`。重启后只用当前对话模型匹配的对话侧比值和最新可见内容估算，缺少可靠依据时使用原始估算。
+- `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一供应商、模型和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
 - `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
 - `requests`：每次请求一项，按先后，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；请求中途出错、停止的是已经推送出来的部分）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`retries` 自动重试过的错误，按先后（服务不支持 `json_schema`、改用 `json_object` 重新请求的也在里面）；`inputTokens`、`cachedTokens`、`outputTokens`，没报告时是 `null`。
 
@@ -167,7 +174,7 @@
 上下文用量 `GET /v1/members/:memberId/context` 返回 `{ context }`：
 
 - `contextWindow`：上下文长度。
-- `usedTokens`：下一次请求的输入。以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算），压缩之后也一样，不回到整体估算。校准比值小于 1 时不低于其余内容（去掉思考）的估算：实测模型对这部分内容的计数和估算差在 1% 到 3%，压缩把思考压掉以后单一比值会低估。模型报告的数字和估算对不上（比值超出 0.1 到 3）、刚启动时没有可用的校准比值，改按库里的记录算：库里有当前模型做的、压缩之后完成的回复请求（报告 0 的不算），就用它报告的实际输入加上之后新增内容的估算——这一路只算新增的单元，之后前缀的变化（记忆、成员设定、工具定义、通讯录）不计入：前缀增长（加工具、记忆变长）时偏低，缩小（删工具、缩短记忆）后偏高；偏低不是无害的：请求前的压缩判断用同一个数，实际超过窗口时会以「上下文过长」失败，而它又不会自动压缩，要等到有一次装得下的请求给出新的锚点，或用户手动压缩、减工具；没有、而最近一条成功的压缩记录在，就用压缩请求报告的实际输入 ÷ 这次请求输入的估算折算（记录里有 `partialTokens` 就用它，否则用 `estimate.before`；压缩是别的模型做的、或者压缩记录不完整时不折算）；这些都不成立时才全部按估算。旧的分段记录没有 `partialTokens`，只能拿 `estimate.before` 当分母：分子分母不是同一份输入，会低估一次（`shouldOptimizeAfterRun` 判否、`ensureRoom` 的守卫偏松），下一次压缩写出 `partialTokens` 或任意一次成功的回复请求给出锚点后恢复。
+- `usedTokens`：下一次请求的输入。以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算），压缩之后也一样，不回到整体估算。校准比值小于 1 时不低于其余内容（去掉思考）的估算：实测模型对这部分内容的计数和估算差在 1% 到 3%，压缩把思考压掉以后单一比值会低估。模型报告的数字和估算对不上（比值超出 0.1 到 3）、刚启动时没有可用的校准比值，改按库里的记录算：库里有当前模型做的、压缩之后完成的回复请求（报告 0 的不算），就用它报告的实际输入加上之后新增内容的估算——这一路只算新增的单元，之后前缀的变化（记忆、成员设定、工具定义、通讯录）不计入：前缀增长（加工具、记忆变长）时偏低，缩小（删工具、缩短记忆）后偏高；偏低不是无害的：请求前的压缩判断用同一个数，实际超过窗口时会以「上下文过长」失败，而它又不会自动压缩，要等到有一次装得下的请求给出新的锚点，或用户手动压缩、减工具；否则在最近一条成功的整理记录中优先读取 `conversationCalibration`。没有该字段的同模型记录，使用压缩请求报告的实际输入 ÷ 这次请求输入的估算折算（记录里有 `partialTokens` 就用它，否则用 `estimate.before`；压缩是别的模型做的、或者压缩记录不完整时不折算）；这些都不成立时才全部按估算。旧的分段记录没有 `partialTokens`，只能拿 `estimate.before` 当分母：分子分母不是同一份输入，会低估一次（`shouldOptimizeAfterRun` 判否、`optimizeRounds` 的守卫偏松），下一次压缩写出 `partialTokens` 或任意一次成功的回复请求给出锚点后恢复。
 - `categories`：各部分的用量，按估算的比例分摊，加起来等于 `usedTokens`。`system` 规则、成员设定、运行环境和通讯录；`tools` 工具定义；`memory` 记忆；`incoming` 收到的内容；`toolCalls` 工具调用和结果；`outputs` 输出的文字和思考；`summaries` 摘要。
 - `historyTokens`：后四项的合计，也就是能压缩的部分。
 - `optimizeProblem`：现在不能手动压缩的原因，能压缩时是 `null`。

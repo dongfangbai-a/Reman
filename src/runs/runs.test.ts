@@ -919,7 +919,10 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
 	assert.ok(record?.kind === 'optimization');
 	const { requests, estimate, ...rest } = record.optimization;
-	assert.deepEqual({ ...rest, startedAt: 0, endedAt: 0 }, { trigger: 'before_request', status: 'completed', error: null, startedAt: 0, endedAt: 0, schedule: {} });
+	assert.deepEqual({ ...rest, startedAt: 0, endedAt: 0 }, {
+		trigger: 'before_request', status: 'completed', error: null, startedAt: 0, endedAt: 0, schedule: {},
+		compactionModel: { source: 'conversation', provider: 'test', model: 'fake', reasoning: null },
+	});
 	assert.deepEqual(requests.map(request => ({ ...request, requestId: 0 })), [1, 2].map(attempt => ({
 		...(attempt === 1 ? { retryMode: 'full' } : {}),
 		requestId: 0, reasoning: '', output: JSON.stringify({ ops: [{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }], memory: [] }),
@@ -1402,7 +1405,7 @@ test('分段压缩连续两轮这一段缩小不到两成就停，压完仍放�
 	assert.equal(optimizations.length, 2);
 	const [last] = runtime.runs.list(host.memberId);
 	assert.equal(last!.status, 'failed');
-	assert.match(last!.error!, /分段整理连续两轮.*超过模型上限 100000/);
+	assert.match(last!.error!, /分段整理连续两轮.*超过对话模型上限 100000/);
 	assert.equal(runtime.runs.cooldown(host.memberId)?.blocksReplies, true);
 	await runtime.close();
 });
@@ -3354,7 +3357,7 @@ test('到七成只有最近内容允许读取，超过窗口拒绝；变动说�
 	runtime.timeline.appendUserInput(memberId, { text: '第二次' });
 	await runtime.runs.idle();
 	assert.equal(model.requests.length, 1);
-	assert.match(runtime.runs.stopReason(memberId)!.error, /超过模型上限 100000/);
+	assert.match(runtime.runs.stopReason(memberId)!.error, /超过对话模型上限 100000/);
 	assert.equal(runtime.runs.cooldown(memberId), undefined);
 });
 

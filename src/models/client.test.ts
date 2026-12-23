@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
-import { OpenAIModelClient, type IModelResponse, type ModelOutputStart } from './client.ts';
+import { ModelError, OpenAIModelClient, type IModelResponse, type ModelOutputStart } from './client.ts';
 
 /** 本地的流式服务：按顺序发出这些事件，end 时随后正常结束连接（不报错），否则一直挂着。发完调 sent。 */
 async function respondWith(
@@ -79,7 +79,10 @@ test('开始输出一项时说是思考、文字还是工具调用和工具名�
 });
 
 test('服务返回错误状态：说明里状态码只写一次，没有内容时只写状态码；按状态判断能不能重试', async t => {
-	const replies: [number, string][] = [[401, JSON.stringify({ error: { message: 'Incorrect API key provided' } })], [503, '']];
+	const replies: [number, string][] = [
+		[401, JSON.stringify({ error: { message: 'Incorrect API key provided' } })], [503, ''],
+		[400, JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Invalid request' } })],
+	];
 	const server = createServer((_request, response) => {
 		const [status, body] = replies.shift()!;
 		response.writeHead(status, { 'content-type': 'application/json' });
@@ -97,6 +100,7 @@ test('服务返回错误状态：说明里状态码只写一次，没有内容�
 	}, new AbortController().signal, () => {}, () => {});
 	await assert.rejects(request(), { code: 'http_401', message: '模型服务返回 401：Incorrect API key provided', retryable: false });
 	await assert.rejects(request(), { code: 'http_503', message: '模型服务返回 503', retryable: true });
+	await assert.rejects(request(), { code: 'http_400', inputTooLong: true, retryable: false });
 });
 
 test('流里报响应失败：原因开头带着状态码的照状态码算能不能重试，没带的能重试', async t => {
@@ -105,6 +109,23 @@ test('流里报响应失败：原因开头带着状态码的照状态码算能�
 	await assert.rejects(respondWith(t, failed(rejected), true), { code: 'response_failed', message: `模型响应失败：${rejected}`, retryable: false });
 	await assert.rejects(respondWith(t, failed('<429> Too many requests'), true), { retryable: true });
 	await assert.rejects(respondWith(t, failed('服务繁忙'), true), { retryable: true });
+});
+
+test('流式 response.failed 和 error 事件能保留仅由上游错误码指出的超窗', async t => {
+	const error = { code: 'context_length_exceeded', message: 'Invalid request' };
+	await assert.rejects(respondWith(t, [{ type: 'response.failed', response: { error } }], true), { inputTooLong: true });
+	await assert.rejects(respondWith(t, [{ type: 'error', ...error }], true), { inputTooLong: true });
+});
+
+test('只认明确的输入超窗，普通 400、输出限制、鉴权、网络和限流错误不改变预算', () => {
+	for (const [code, message] of [
+		['http_400', 'unsupported json_schema'], ['http_400', 'max_output_tokens exceeds the maximum context length'],
+		['http_400', 'Input exceeds 50 MB'], ['http_413', 'Payload Too Large'], ['http_401', 'context_length_exceeded'], ['http_429', 'input too long'],
+		['response_failed', '<429> context_length_exceeded'], ['network', 'input too long'], ['context', '输入过长'],
+	] as const) assert.equal(new ModelError(code, message, false).inputTooLong, false, message);
+	for (const message of ['context_length_exceeded', 'prompt is too long', '输入超过模型上下文窗口', 'Your input exceeds the context window of this model.']) {
+		assert.equal(new ModelError('http_400', message, false).inputTooLong, true, message);
+	}
 });
 
 test('流里报错（error 事件）：原因原样带上，能重试', async t => {

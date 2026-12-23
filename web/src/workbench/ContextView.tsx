@@ -87,7 +87,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 const CALIBRATION_LABELS: Record<IContextPreview['calibrationBasis'], string> = {
 	anchor: '按上次请求校准',
 	record: '按上次请求',
-	scaled: '按压缩前校准',
+	scaled: '按整理记录校准',
 	estimate: '估算',
 };
 
@@ -95,7 +95,7 @@ function calibrationNote(data: IContextPreview): string {
 	const total = `各项估算合计约 ${formatTokens(data.totalTokens)} token`;
 	if (data.calibrationBasis === 'anchor') return `按上次请求模型报告的实际输入校准（之后的增减按估算折算），约 ${formatTokens(data.calibratedTokens)} token，和成员页的上下文环同一个数；${total}`;
 	if (data.calibrationBasis === 'record') return `没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）：按库里上次请求报告的实际输入，加上之后新增内容的估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
-	if (data.calibrationBasis === 'scaled') return `压缩之后还没有新的请求：按压缩时那次请求报告的实际输入和压缩前后的估算折算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
+	if (data.calibrationBasis === 'scaled') return `根据最近一次整理记录中适用于当前对话模型的校准比值，折算当前上下文约 ${formatTokens(data.calibratedTokens)} token。使用专用模型整理时沿用整理前的对话比值。${total}`;
 	return `没有可参照的实际输入，全部按估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
 }
 

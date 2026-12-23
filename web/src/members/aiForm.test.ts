@@ -108,3 +108,16 @@ test('自主协作默认关：表单默认关，保存时只在开启时写进�
 	assert.equal(toDefinition(EMPTY_FORM, id => id).autonomy, undefined);
 	assert.equal(toDefinition({ ...EMPTY_FORM, autonomy: true }, id => id).autonomy, true);
 });
+
+test('压缩模型：新成员跟随对话，模板复制来源，切换对话模型不丢专用选择', () => {
+	const save = (form: IAiForm) => toDefinition(form, id => id).compactionModel;
+	assert.equal(save(newMemberForm()), undefined);
+	const compactionModel = { mode: 'custom', provider: 'cheap', model: 'small', reasoning: 'low' } as const;
+	const form = templateForm({ ...template, compactionModel }, undefined);
+	assert.deepEqual(save({ ...form, model: '', reasoning: 'max' }), compactionModel);
+	assert.deepEqual(save({ ...form, compactionReasoning: '' }), { mode: 'custom', provider: 'cheap', model: 'small' });
+	assert.deepEqual(save({ ...form, compactionMode: 'global' }), { mode: 'global' });
+	assert.deepEqual(save(templateForm({ ...template, compactionModel: { mode: 'global' } }, undefined)), { mode: 'global' });
+	assert.equal(save({ ...form, compactionMode: 'conversation' }), undefined);
+	assert.ok(filled({ ...loaded(EMPTY_FORM), compactionMode: 'custom' }, undefined));
+});

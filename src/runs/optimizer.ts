@@ -11,19 +11,34 @@ import { MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, t
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
-import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
+import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
-import { developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
+import { compactionInput, developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens } from './tokens.ts';
+
+interface ICompactionTarget {
+	readonly ref: IModelRef;
+	readonly window: number;
+	readonly crossModel: boolean;
+	readonly dedicated: boolean;
+	readonly omitImages?: (input: readonly object[]) => readonly object[];
+}
 
 export interface IOptimizationRequest {
 	readonly input: object[];
 	/** inputTokens 用校准值，before 是全部按估算算的输入。 */
 	readonly inputTokens: number;
 	readonly before: number;
+	/** 对话窗口。 */
 	readonly contextWindow: number;
+	/** 压缩模型的窗口和首请求预算倍率。 */
+	readonly compactionWindow: number;
+	readonly compactionScale: number;
+	readonly separateCalibration: boolean;
+	/** 独立预算时保留整理前的对话倍率，供同模型首次分段和整理后的对话校准使用。 */
+	readonly conversationRatio?: number;
 	/** 最早一组不能拆开，连这组也放不下时不发请求。 */
 	readonly overBudget: boolean;
 	/** 首次实际带上的整份输入（含工具和任务说明）的原始估算，以及按校准口径预留的重问空间。 */
@@ -86,16 +101,17 @@ interface IAnchor {
 }
 
 /**
- * 一次用量是怎么算出来的：anchor 是按内存里的锚点校准（上次请求报告的实际 ÷ 估算）；
- * record 是没有可用的锚点（运行时刚启动、换过模型、模型没报告过用量、报告的数字和估算对不上）时，
- * 按库里最近一次请求报告的实际加上之后新增的估算；scaled 是压缩之后、还没有新的请求（刚重启就压缩过）时，
- * 按压缩请求报告的实际和压缩前后的估算折算；estimate 是连这些记录都没有（没请求过），全部按估算。
+ * anchor 用内存中的对话锚点校准。record 用库中最近一次对话请求的实际输入加上之后新增的估算。
+ * scaled 从整理记录恢复当前对话模型的校准比值，按最新可见内容折算。专用模型或图片转占位时
+ * 沿用整理前的对话比值，其他同模型记录可以用整理请求的实际输入与估算之比。缺少依据时用 estimate。
  */
 export type UsageBasis = 'anchor' | 'record' | 'scaled' | 'estimate';
 
 export interface IMeasuredUsage {
 	readonly tokens: number;
 	readonly basis: UsageBasis;
+	/** 原始校准比值，避免每轮应用非思考部分的下限后比值漂移。 */
+	readonly ratio?: number;
 }
 
 /** 一个编号和它管着的内容：没调用工具的回复没有编号，跟着前面最近的编号。protected 是不能处理。 */
@@ -107,6 +123,8 @@ interface IGroup<T extends IUnitShape = IUnitShape> {
 
 /** 压缩请求不超过上下文长度的这个比例，留下的给输出和兜底的第二次请求。 */
 const REQUEST_RATIO = 0.8;
+/** 跨模型无实测依据时，先按估算的 1.25 倍预留，首请求的原始估算最多占窗口 64%。 */
+const INITIAL_CROSS_MODEL_SCALE = 1.25;
 /** 一份方案里摘要的估算合计，要小于它们代替的和删掉的内容的这个比例才执行。 */
 const MAX_SUMMARY_RATIO = 0.7;
 /** 最近的内容不能处理：没看过的内容，和它前面按组往前累计到上下文长度这个比例的内容。 */
@@ -193,10 +211,7 @@ export class Optimizer {
 		return this.measure(member, prefix, units).tokens;
 	}
 
-	/**
-	 * 这份输入按上下文用量的口径是多少、怎么算出来的。预览用：和成员页的上下文环走同一条路（measure 的三条路都覆盖），
-	 * 两个页面显示同一个数。
-	 */
+	/** 预览和整理共用对话侧的用量与校准依据，和成员页的上下文环一致。 */
 	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
 		return this.measure(member, prefix, units);
 	}
@@ -230,13 +245,7 @@ export class Optimizer {
 		if (anchor && anchor.model === modelKey(current) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
 			const ratio = anchor.real / anchor.estimate;
 			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
-				const fixed = this.fixedTokens(member, prefix);
-				const { other, thinking } = splitTokens(units);
-				const now = fixed + other + thinking;
-				// 估算没变时正好是模型报告的数字；压缩后估算变短，扣掉的也按同一个比值折算。
-				// 比值小于 1 时（上游少计）不低于其余内容的估算：它们一定被计入（实测文本的计数和估算差在 1% 到 3%）。
-				// 压缩把思考压掉以后，单一比值会把剩下那部分也按平均比值折算，低于实际；这里挡住。
-				return { tokens: Math.max(0, Math.round(Math.max(ratio * now, fixed + other))), basis: 'anchor' };
+				return { tokens: this.calibratedTokens(member, prefix, units, ratio), basis: 'anchor', ratio };
 			}
 		}
 		// 没有可用的锚点（运行时刚启动、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
@@ -257,14 +266,15 @@ export class Optimizer {
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
 		`, member.memberId, current.provider, current.model) : undefined;
 		if (last && Number.isFinite(last.input_tokens) && last.ended_at > this.optimizedAt(member.memberId)) {
-			return { tokens: last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id))), basis: 'record' };
+			const tokens = last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id)));
+			return { tokens, basis: 'record', ratio: calibrationRatio(tokens, this.estimate(member, prefix, units)) };
 		}
 		// 压缩之后、还没有新的请求（运行时刚启动，内存里没有锚点，库里的回复请求又都结束在压缩之前）：
-		// 压缩请求自己报告过实际输入，压缩前后的估算也都记在压缩记录里，按它们的比值折算现在的估算。
+		// 从成功记录恢复对话侧校准比值。专用模型报的数字不能用作对话模型的实测值。
 		// 不这样做的话会回到全部估算：实测一个成员重启后显示 1.5M，模型报告的实际约 41 万，偏高 3.7 倍，
 		// 每轮运行结束都误判成「到了七成」，陷入反复压缩。
-		const scaled = this.scaledAfterCompaction(member, units, prefix, current);
-		if (scaled !== null) return { tokens: scaled, basis: 'scaled' };
+		const ratio = this.scaledAfterCompaction(member, current);
+		if (ratio !== null) return { tokens: this.calibratedTokens(member, prefix, units, ratio), basis: 'scaled', ratio };
 		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
 	}
 
@@ -285,17 +295,23 @@ export class Optimizer {
 			return null;
 		}
 		// 合法 JSON 但形状不对的记录（旧数据、手改过）同样不能用：下面每一处读取都按「可能是别的形状」处理。
-		return parsed && typeof parsed === 'object' ? parsed as { estimate?: unknown; requests?: unknown; partialTokens?: unknown; appliedRequestId?: unknown; lowReduction?: Partial<ILowReduction> } : undefined;
+		return parsed && typeof parsed === 'object' ? parsed as { conversationCalibration?: IOptimization['conversationCalibration']; estimate?: unknown; requests?: unknown; partialTokens?: unknown; appliedRequestId?: unknown; lowReduction?: Partial<ILowReduction> } : undefined;
 	}
 
 	/**
-	 * 压缩之后、还没有新的请求时，按压缩记录折算出现在这次输入的用量：比值 = 压缩请求报告的实际 ÷ 压缩前的估算，
-	 * 乘上现在的估算。压缩记录里没有可用的数字（没压缩过、压缩出错了、模型没报告用量）时返回 null。
-	 * 比值超出 CALIBRATION_MIN..CALIBRATION_MAX 说明对不上，不折算。
-	 * 压缩是别的模型做的也不折算：比值来自另一种计数方式，拿它乘现在的估算可能低估好几倍（锚点那条路同样挡着）。
+	 * 取压缩后可用的对话校准比值。专用模型用独立保存的对话侧记录。
+	 * 默认跟随对话的同模型请求和旧记录仍按当时实际输入与对应估算折算。
 	 */
-	private scaledAfterCompaction(member: IMember, units: readonly IUnitShape[], prefix: readonly object[], current: IModelRef | undefined): number | null {
+	private scaledAfterCompaction(member: IMember, current: IModelRef | undefined): number | null {
 		const record = this.lastCompleted(member.memberId);
+		// 跨模型整理的请求用量只属于压缩模型，即使后来切换对话模型也不能用它折算。
+		const saved = record?.conversationCalibration;
+		if (saved !== undefined) {
+			if (!saved || !current || saved.provider !== current.provider || saved.model !== current.model
+				|| !Number.isSafeInteger(saved.throughItemId) || saved.throughItemId <= 0 || saved.throughItemId > this.timeline.latestItemId(member.memberId)
+				|| !Number.isFinite(saved.tokens) || saved.tokens < 0 || !validRatio(saved.ratio)) return null;
+			return saved.ratio;
+		}
 		const estimate = record?.estimate && typeof record.estimate === 'object' ? record.estimate as { before?: unknown } : undefined;
 		const requests = Array.isArray(record?.requests)
 			? record.requests.filter((request): request is { requestId?: unknown; inputTokens?: unknown } => !!request && typeof request === 'object')
@@ -320,9 +336,12 @@ export class Optimizer {
 		// 回退时不能用被拒绝的第二份方案报告的输入。旧记录沿用最后一个有效值。
 		const real = (applied ? [applied] : requests).flatMap(request => Number.isFinite(request.inputTokens) ? [request.inputTokens as number] : []).at(-1);
 		if (real === undefined) return null;
-		const ratio = real / (denominator as number);
-		if (ratio < CALIBRATION_MIN || ratio > CALIBRATION_MAX) return null;
-		// 和锚点那条路一样：比值小于 1 时不低于其余内容的估算（压缩把思考压掉以后，单一比值会把剩下的也按平均折算）。
+		return calibrationRatio(real, denominator as number) ?? null;
+	}
+
+	/** 按当前可见单元重算，覆盖上次整理后到达的内容、计划、记忆和快照变化。 */
+	calibratedTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], ratio: number): number {
+		// 压缩把思考压掉后，平均比值可能低估其余内容，以下限保护。
 		const fixed = this.fixedTokens(member, prefix);
 		const { other, thinking } = splitTokens(units);
 		return Math.max(0, Math.round(Math.max(ratio * (fixed + other + thinking), fixed + other)));
@@ -356,23 +375,65 @@ export class Optimizer {
 		return groupUnits(units, seenThrough, lastRequestId, contextWindow * this.recentRatio);
 	}
 
+	/** 最近一次可信的压缩用量，或更近的一次上游超窗。只读预算字段，跳过无关错误和中止。 */
+	private compactionHistory(memberId: string, target: ICompactionTarget) {
+		return this.db.get<{ ratio: number | null; rejected: number | null }>(`
+			SELECT json_extract(payload_json, '$.compactionRatio') AS ratio,
+				json_extract(payload_json, '$.compactionOverflow.firstEstimate') AS rejected
+			FROM timeline_items
+			WHERE member_id = ? AND kind = 'optimization' AND CASE WHEN json_valid(payload_json) THEN
+				json_extract(payload_json, '$.compactionModel.provider') = ? AND json_extract(payload_json, '$.compactionModel.model') = ?
+				AND CASE json_extract(payload_json, '$.status')
+					WHEN 'completed' THEN json_type(payload_json, '$.compactionRatio') IN ('real', 'integer')
+						AND ratio BETWEEN ? AND ?
+					WHEN 'failed' THEN json_extract(payload_json, '$.compactionOverflow.window') = ?
+						AND json_type(payload_json, '$.compactionOverflow.firstEstimate') = 'integer' AND rejected BETWEEN 1 AND ?
+				END END
+			ORDER BY item_id DESC LIMIT 1`, memberId, target.ref.provider, target.ref.model, CALIBRATION_MIN, CALIBRATION_MAX, target.window, Number.MAX_SAFE_INTEGER);
+	}
+
 	/**
-	 * 压缩请求：正常的上下文不变，最后加一条任务说明。请求不超过上下文长度的八成：全部放得下就全带上；
+	 * 压缩请求：沿用对话的分组和快照，按目标模型准备输入，末尾追加任务。请求不超过压缩窗口的八成。
 	 * 放不下时按先后从最早的开始带，带到放不下为止（分段压缩），至少带一组能处理的。
 	 * 没有可以处理的内容时返回 undefined。
 	 */
-	request(member: IMember, prefix: readonly object[], contextWindow: number, units: readonly ContextUnit[] = this.context.units(member.memberId), inputTokens = this.inputTokens(member, prefix, units)): IOptimizationRequest | undefined {
+	request(
+		member: IMember, prefix: readonly object[], contextWindow: number, units: readonly ContextUnit[] = this.context.units(member.memberId),
+		inputTokens = this.inputTokens(member, prefix, units), target?: ICompactionTarget,
+	): IOptimizationRequest | undefined {
 		const groups = this.groups(member.memberId, units, contextWindow);
 		const open = groups.filter(group => !group.protected);
 		if (open.length === 0) return undefined;
-		const limit = contextWindow * REQUEST_RATIO;
+		const compactionWindow = target?.window ?? contextWindow;
+		const limit = compactionWindow * REQUEST_RATIO;
 		const { freedPercent, afterPercent } = this.lastCompleted(member.memberId)?.lowReduction ?? {};
 		const feedback = typeof freedPercent === 'number' && typeof afterPercent === 'number' && Number.isFinite(freedPercent) && Number.isFinite(afterPercent)
 			? promptText().compaction.previousReduction(clampPercent(freedPercent), clampPercent(afterPercent)) : undefined;
 		const memory = memoryTask(this.memories.read(member.memberId), this.memories.snapshot(member.memberId));
 		const fixed = this.fixedTokens(member, prefix);
 		const before = fixed + totalTokens(units);
-		const scale = budgetScale(inputTokens, before);
+		// 分组和校验始终引用原始单元。按目标模型重放时只替换要发的输入和预算，不改变内容编号或对话侧估算。
+		const converted = new Map<ContextUnit, { input: readonly object[]; tokens: number }>();
+		if (target) {
+			for (const unit of units) {
+				const replay = target.crossModel ? compactionInput(unit, target.ref) : unit.input;
+				const input = target.omitImages && hasImages(unit) ? target.omitImages(replay) : replay;
+				if (input !== unit.input) converted.set(unit, { input, tokens: estimateTokens(input) });
+			}
+		}
+		const cost = (unit: ContextUnit) => converted.get(unit)?.tokens ?? unit.tokens.other + unit.tokens.thinking;
+		const groupCost = (group: IGroup<ContextUnit>) => group.units.reduce((sum, unit) => sum + cost(unit), 0);
+		const targetEstimate = converted.size ? units.reduce((sum, unit) => sum + cost(unit), fixed) : before;
+		const separate = target && (target.dedicated || converted.size > 0);
+		const conversationRatio = separate ? this.measured(member, prefix, units).ratio : undefined;
+		const history = target && this.compactionHistory(member.memberId, target);
+		// 同模型可以借用对话倍率。跨模型即使模型同名也独立起算，且两者都只乘实际要发的内容。
+		const initial = target?.crossModel ? INITIAL_CROSS_MODEL_SCALE : conversationRatio ?? 1;
+		let scale = separate ? Math.max(1, history?.ratio ?? initial) : budgetScale(inputTokens, before);
+		// 上游没有给出用量也能缩段。把被拒的首请求估算当作窗口上界，下次至多带它的八成。
+		// 不把该上界写成实测值。重复超窗继续缩小，取得有效压缩用量后自然解除。
+		if (history?.rejected) scale = Math.max(scale, compactionWindow / history.rejected);
+		const targetTokens = separate || history?.rejected ? Math.ceil(scale * targetEstimate) : inputTokens;
 		// 整份历史已经校准，只换算新增的说明。分段时按实际带上的前缀和说明一起换算。
 		const measure = (included: typeof groups, carried: number) => {
 			const partial = included.length < groups.length;
@@ -382,11 +443,11 @@ export class Optimizer {
 			const task = developerMessage(this.taskText(memory, feedback, { boundary, partial, share, included: included.length, eligible: processable.length }));
 			const instruction = estimateTokens([task]);
 			const firstEstimate = carried + instruction;
-			const measured = partial ? Math.ceil(scale * firstEstimate) : inputTokens + Math.ceil(scale * instruction);
+			const measured = partial ? Math.ceil(scale * firstEstimate) : targetTokens + Math.ceil(scale * instruction);
 			return { partial, processable, share, task, firstEstimate, measured };
 		};
 		let included = groups;
-		let plan = measure(included, before);
+		let plan = measure(included, targetEstimate);
 		if (plan.measured > limit && groups.length > 1) {
 			// 先按分段说明的最小长度选最长前缀，至少留一组。界线和摘要占比取决于最后带了哪些组。
 			const minTask = estimateTokens([developerMessage(this.taskText(memory, feedback, { partial: true }))]);
@@ -394,7 +455,7 @@ export class Optimizer {
 			included = [];
 			for (let i = 0; i < groups.length - 1; i++) {
 				const group = groups[i]!;
-				const next = carried + tokensOf(group);
+				const next = carried + groupCost(group);
 				if (i > 0 && Math.ceil(scale * (next + minTask)) > limit) break;
 				included.push(group);
 				carried = next;
@@ -402,16 +463,17 @@ export class Optimizer {
 			for (;;) {
 				plan = measure(included, carried);
 				if (plan.measured <= limit || included.length === 1) break;
-				carried -= tokensOf(included.pop()!);
+				carried -= groupCost(included.pop()!);
 			}
 		}
 		const { partial, processable, share, task, firstEstimate, measured } = plan;
 		// 任务说明是运行时的指令，用 developer 角色：上下文里用户说过的话同样是 user 消息，任务不能和它们同级。
 		// 位置必须在末尾：缓存按前缀匹配，挪到开头就全失效了。
-		const carried = partial ? included.flatMap(group => group.units.flatMap(unit => unit.input)) : units.flatMap(unit => unit.input);
+		const carried = (partial ? included.flatMap(group => group.units) : units).flatMap(unit => converted.get(unit)?.input ?? unit.input);
 		return {
 			input: [...prefix, ...carried, task],
-			inputTokens, contextWindow, before, overBudget: measured > limit, firstEstimate, retryBudget: contextWindow - measured,
+			inputTokens, contextWindow, before, compactionWindow, compactionScale: scale, separateCalibration: !!separate, conversationRatio,
+			overBudget: measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
 			textFormat: OUTPUT_FORMAT,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			numbers: new Set(groups.map(group => group.number)),
@@ -556,8 +618,8 @@ export class Optimizer {
 			return developerMessage((head.length > limit ? clipEnd(head, limit - 2) : head) + tail);
 		};
 		const reported = reportedInput !== undefined && Number.isFinite(reportedInput) && reportedInput > 0 ? reportedInput : 0;
-		const budget = Math.min(request.retryBudget, request.contextWindow - reported);
-		const scale = Math.max(budgetScale(request.inputTokens, request.before), budgetScale(reported, request.firstEstimate));
+		const budget = Math.min(request.retryBudget, request.compactionWindow - reported);
+		const scale = Math.max(request.compactionScale, budgetScale(reported, request.firstEstimate));
 		// 有效的低压缩方案沿用原有重问预算。若原文含无效记忆，异常回放仍受大小限制。
 		const validBackup = !!retryReason && !proposal.memorySkipped;
 		if (!proposal.omitReplay && !proposal.memoryOnly) {
@@ -570,7 +632,7 @@ export class Optimizer {
 				...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: t.toolNotRun })),
 			];
 			const tokens = estimateTokens(replay);
-			const withinLimit = validBackup || Math.ceil(scale * tokens) <= Math.min(MAX_REPLAY_TOKENS, request.contextWindow * 0.05);
+			const withinLimit = validBackup || Math.ceil(scale * tokens) <= Math.min(MAX_REPLAY_TOKENS, request.compactionWindow * 0.05);
 			if (replay.length && withinLimit) {
 				const message = feedback(false);
 				if (Math.ceil(scale * (tokens + estimateTokens([message]))) < budget) {
@@ -813,6 +875,22 @@ class ContextProblems {
 			omitReplay: contextCount > MAX_REPLAY_PROBLEMS,
 		};
 	}
+}
+
+function hasImages(unit: ContextUnit): boolean {
+	if (unit.kind === 'request') return unit.items.some(item => item.kind === 'tool_result' && item.result.images?.length);
+	if (unit.kind !== 'incoming') return false;
+	return unit.input.some(item => 'content' in item && Array.isArray(item.content) && item.content.some(part => part.type === 'input_image'));
+}
+
+function validRatio(ratio: unknown): ratio is number {
+	return typeof ratio === 'number' && ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX;
+}
+
+export function calibrationRatio(real: number | null, estimate: number): number | undefined {
+	if (real === null || estimate < CALIBRATION_MIN_ESTIMATE) return undefined;
+	const ratio = real / estimate;
+	return validRatio(ratio) ? ratio : undefined;
 }
 
 /** 同一份输入的校准值和估算值。上游少计思考时，新增说明和回放仍至少按原估算计。 */

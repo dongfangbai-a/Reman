@@ -167,6 +167,12 @@ export class RuntimeServer {
 		this.route('PUT', '/v1/models', (_, body) => {
 			const list = models.update(body);
 			events.emit({ type: 'models.changed' });
+			// 配置已经保存，更新索引失败不能让用户以为设置未生效。
+			try {
+				memberFolders.refreshCompactionWarnings();
+			} catch (error) {
+				console.error('刷新成员压缩模型警告失败：', error);
+			}
 			return list;
 		});
 		this.route('GET', '/v1/providers/:providerId/upstream-models', async ({ providerId }) => ({

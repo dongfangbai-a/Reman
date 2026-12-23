@@ -25,7 +25,7 @@ type OmissionItem = Extract<TimelineItem, { kind: 'omission' }>;
  */
 export type ContextUnit =
 	| { readonly kind: 'incoming'; readonly number: number; readonly requestId: null; readonly items: readonly [IncomingItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
-	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly origin?: IModelRef; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'summary'; readonly number: number; readonly requestId: null; readonly items: readonly [SummaryItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens };
 
@@ -60,6 +60,7 @@ interface IPlacedUnit {
 	readonly before: boolean;
 	/** 这次请求是不是别的模型产生的（只对请求单元有意义）。 */
 	readonly foreign: boolean;
+	readonly origin?: IModelRef;
 	readonly runId: number;
 }
 
@@ -301,7 +302,8 @@ export class ContextBuilder {
 		for (const [requestId, { itemIds, place, firstNumber }] of requests) {
 			const info = requestInfo.get(requestId);
 			const foreign = !!info && !!target && (info.provider !== target.provider || info.model !== target.model);
-			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign, runId: info?.run_id ?? 0 });
+			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign,
+				origin: info && { provider: info.provider, model: info.model }, runId: info?.run_id ?? 0 });
 		}
 		const order = (requestId: number | null) => requestId ?? Number.MAX_SAFE_INTEGER;
 		placed.sort((left, right) => order(left.place.requestId) - order(right.place.requestId)
@@ -318,7 +320,7 @@ export class ContextBuilder {
 			const group = entry.itemIds.map(itemId => items.get(itemId) as RunItem);
 			const { input, number } = requestInput(group, entry.foreign);
 			return {
-				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, items: group, itemIds: entry.itemIds, input,
+				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, origin: entry.origin, items: group, itemIds: entry.itemIds, input,
 				tokens: unitTokens('request', number !== null, input),
 			};
 		}
@@ -374,7 +376,12 @@ export class ContextBuilder {
 	}
 }
 
-
+/** 同一批内容可能交给另一个模型整理。按原请求的来源决定思考怎么带，编号和工具结果仍然成组。 */
+export function compactionInput(unit: ContextUnit, target: IModelRef): readonly object[] {
+	if (unit.kind !== 'request') return unit.input;
+	const foreign = unit.origin?.provider !== target.provider || unit.origin.model !== target.model;
+	return requestInput(unit.items, foreign).input;
+}
 
 /**
  * 一次请求的输出和工具结果，以及这次请求的编号：调用了工具的请求在输入最前面加一条只有编号的用户消息，

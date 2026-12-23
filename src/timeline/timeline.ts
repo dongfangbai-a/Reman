@@ -180,6 +180,25 @@ export interface ICompactionState {
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
+	/** 整轮固定使用的模型和强度，旧记录省略。 */
+	readonly compactionModel?: {
+		readonly source: 'conversation' | 'global' | 'custom';
+		readonly provider: string;
+		readonly model: string;
+		readonly reasoning: string | null;
+	};
+	/** 单独估算压缩请求时保留的对话侧用量依据。没有可靠校准时省略 ratio。 */
+	readonly conversationCalibration?: {
+		readonly provider: string;
+		readonly model: string;
+		readonly throughItemId: number;
+		readonly ratio?: number;
+		readonly tokens: number;
+	};
+	/** 实际采用的压缩请求的报告值与对应估算之比，只用于该压缩模型的预算。 */
+	readonly compactionRatio?: number;
+	/** 上游明确拒绝过长输入时，记下压缩窗口和本轮首请求估算，供下轮缩段。 */
+	readonly compactionOverflow?: { readonly window: number; readonly firstEstimate: number };
 	readonly schedule?: ICompactionState;
 	/** 方案已生效，但连压停止时仍需整理。 */
 	readonly stopReason?: string;
