@@ -170,8 +170,8 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					{!member.deleted && <StatusDot status={status} className="absolute -bottom-0.5 -right-0.5 size-2 ring-2 ring-page" />}
 				</div>
 				<span ref={nameRef} className="min-w-0 truncate font-semibold">{member.name}</span>
-				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。 */}
-				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden">
+				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。手机上模型标签移到了输入框底部一行，状态也只留头像上的圆点。 */}
+				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden max-md:hidden">
 					<span className={status === 'failed' && !member.deleted ? 'text-danger' : 'text-fg-3'}>{member.deleted ? '已删除' : STATUS_LABELS[status]}</span>
 					{/* 用量取到后「·」始终占着位置，圆环不显示时只是看不见：这样圆环显示时多占的宽度固定是 RING_SPACE，不会因为状态文字在不在而变。 */}
 					{showRing && <span aria-hidden className={clsx('text-fg-3', !ringFits && 'invisible')}>·</span>}
@@ -182,7 +182,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 						{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
 					</span>
 				)}
-				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} /></span>}
+				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden max-md:hidden"><ModelPill member={member} /></span>}
 				{mode === 'center' && !member.deleted && <DirectoryPill member={member} onOpenSettings={openSettings} />}
 				{mode === 'center' && !member.deleted && <IdleCompactionPill member={member} />}
 				<div ref={spacerRef} className="flex-1" />

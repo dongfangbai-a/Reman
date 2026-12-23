@@ -11,6 +11,7 @@ import type { ConversationTarget, IGroup, IMember } from '../api/types.ts';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog, openTimelineColumn, useFocus } from '../layout/uiState.ts';
 import { errorMessage } from '../lib/errors.ts';
+import { useIsPhone } from '../lib/media.ts';
 import { usePerspective } from '../perspective/perspective.tsx';
 import { draftKey, usePreferences } from '../stores.ts';
 import { Avatar, GroupAvatar } from '../ui/Avatar.tsx';
@@ -38,6 +39,7 @@ export function ConversationPage() {
 
 function Conversation({ target }: { target: ConversationTarget }) {
 	const perspective = usePerspective();
+	const phone = useIsPhone();
 	const queryClient = useQueryClient();
 	const members = useMembers();
 	const group = useGroup(target.kind === 'group' ? target.groupId : undefined);
@@ -134,7 +136,8 @@ function Conversation({ target }: { target: ConversationTarget }) {
 				<AiTag member={peer} />
 				<span className={clsx('truncate font-semibold', target.kind === 'direct' && 'shrink-0')}>{title}</span>
 				<MemberNote member={peer} className="text-[13px]" />
-				{aiPeer && !peer.deleted && <span className="flex min-w-0 @max-[30rem]:hidden"><ModelPill member={peer} /></span>}
+				{/* 手机上模型标签和成员时间线一样放到输入框底部一行中间，顶部不再显示。只读视角没有输入框，标签仍留在顶部，不然就看不到了。 */}
+				{aiPeer && !peer.deleted && <span className={clsx('flex min-w-0 @max-[30rem]:hidden', readonlyReason === undefined && 'max-md:hidden')}><ModelPill member={peer} /></span>}
 				{aiPeer && !peer.deleted && <DirectoryPill member={peer} onOpenSettings={openSettings} />}
 				<div className="flex-1" />
 				{target.kind === 'direct' && peer && <IconButton label="成员设置" onClick={openSettings}><Settings size={17} /></IconButton>}
@@ -163,7 +166,10 @@ function Conversation({ target }: { target: ConversationTarget }) {
 						mentionCandidates={mentionCandidates}
 						className="center-column px-5 pb-4 pt-1"
 						onSend={send}
-					/>
+					>
+						{/* 手机上顶部放不下模型标签：放到输入框底部一行中间（附件和发送按钮之间）。群聊没有模型标签，不放。 */}
+						{phone && aiPeer && !peer.deleted && <ModelPill member={peer} tall side="top" />}
+					</Composer>
 				)
 				: <div className="border-t border-line px-5 py-3 text-center text-[13px] text-fg-3">{readonlyReason}</div>}
 			{drop.dragging && <DropHint />}
