@@ -19,8 +19,8 @@ interface IGroupState {
 	readonly name: string;
 	/** 「群名」(ID)。 */
 	readonly label: string;
-	/** 创建者在通讯录里的写法。创建者不会变：不能退群，被删除时群跟着解散。 */
-	readonly owner: string;
+	/** 创建者的成员 ID。创建者不会变：不能退群，被删除时群跟着解散。 */
+	readonly ownerId: string;
 	readonly watching: boolean;
 	/** 群成员 ID 到通讯录里的写法，按群里的顺序。 */
 	readonly members: ReadonlyMap<string, string>;
@@ -137,7 +137,7 @@ export class ContextSnapshots {
 		// 沙箱正在检查、安装或卸载时不算变动，有了结果再比。
 		const sandbox = settling(this.dependencies.sandbox.state().kind) ? previous.sandbox : now.sandbox;
 		stored.state = { ...now, sandbox };
-		return describeChanges(previous, stored.state);
+		return describeChanges(previous, stored.state, member);
 	}
 
 	/** 压缩之后调用：下次请求重新生成。 */
@@ -185,7 +185,7 @@ export class ContextSnapshots {
 			});
 			const labels = new Map(entries);
 			const label = promptText().directory.groupLabel(promptText().directory.quote(group.name), group.groupId);
-			const state: IGroupState = { name: group.name, label, owner: labels.get(group.ownerMemberId)!, watching: own.watching, members: labels };
+			const state: IGroupState = { name: group.name, label, ownerId: group.ownerMemberId, watching: own.watching, members: labels };
 			return [[group.groupId, state] as const];
 		});
 		const contacts = [...everyone.values()]
@@ -214,7 +214,8 @@ function addressBook(state: IState): string {
 		text.groupsHeading,
 	];
 	for (const group of state.groups.values()) {
-		lines.push(`- ${groupSummary(group)}`, text.membersLine([...group.members.values()].join(text.listSeparator)));
+		const summary = text.groupSummaryLine(group.label, group.members.get(group.ownerId)!, group.watching);
+		lines.push(`- ${summary}`, text.membersLine([...group.members.values()].join(text.listSeparator)));
 	}
 	if (state.groups.size === 0) lines.push(text.none);
 	lines.push('', text.directHeading);
@@ -222,11 +223,6 @@ function addressBook(state: IState): string {
 	if (state.contacts.size === 0) lines.push(text.none);
 	lines.push('', text.footer);
 	return lines.join('\n');
-}
-
-/** 群名和 ID、创建者、关注没有：通讯录和变动说明里新进的群都这样写。创建者写在群名后面，不埋在成员列表里。 */
-function groupSummary(group: IGroupState): string {
-	return promptText().directory.groupSummaryLine(group.label, group.owner, group.watching);
 }
 
 function modelKey(model: IModelRef | undefined): string | undefined {
@@ -243,90 +239,107 @@ function contactLabel(member: IMember): string {
 }
 
 /** 两次请求之间的变动：给模型的说明只陈述事实，给用户的概括一句话。没有变动时是 undefined。 */
-function describeChanges(previous: IState, now: IState): IChangeNotice | undefined {
-	const lines: string[] = [];
+function describeChanges(previous: IState, now: IState, member: IMember): IChangeNotice | undefined {
+	const sections: { title: string; text: string }[] = [];
 	const brief: string[] = [];
-
-	const changes = promptText().changes;
+	const { changes, directory, describe, autonomyOn, autonomyOff } = promptText();
+	const tools: string[] = [];
 	const addedTools = [...now.tools].filter(([name]) => !previous.tools.has(name));
 	const removedTools = [...previous.tools.keys()].filter(name => !now.tools.has(name));
 	if (addedTools.length > 0) {
-		lines.push(changes.addedTools, ...addedTools.map(([name, summary]) => changes.toolItem(name, summary)));
+		tools.push([changes.addedTools, ...addedTools.map(([name, summary]) => changes.toolItem(name, summary))].join('\n'));
 		brief.push(`新增工具 ${names(addedTools.map(([name]) => name))}`);
 	}
 	if (removedTools.length > 0) {
-		lines.push(changes.removedTools(removedTools.join(promptText().directory.listSeparator)));
+		tools.push([changes.removedTools, ...removedTools.map(name => `- ${name}`)].join('\n'));
 		brief.push(`工具 ${names(removedTools)} 不再可用`);
 	}
 
 	const addedSkills = [...now.skills].filter(([name]) => !previous.skills.has(name));
 	const removedSkills = [...previous.skills.keys()].filter(name => !now.skills.has(name));
 	if (addedSkills.length > 0) {
-		lines.push(changes.addedSkills, ...addedSkills.map(([name, description]) => changes.skillItem(name, description)));
+		tools.push([changes.addedSkills, ...addedSkills.map(([name, description]) => changes.skillItem(name, description))].join('\n'));
 		brief.push(`新增技能 ${names(addedSkills.map(([name]) => name))}`);
 	}
 	if (removedSkills.length > 0) {
-		lines.push(changes.removedSkills(removedSkills.join(promptText().directory.listSeparator)));
+		tools.push([changes.removedSkills, ...removedSkills.map(name => `- ${name}`)].join('\n'));
 		brief.push(`技能 ${names(removedSkills)} 不再可用`);
 	}
+	if (tools.length) sections.push({ title: changes.tools, text: tools.join('\n\n') });
 
+	const environment: string[] = [];
 	// 沙箱只关系到 shell。新增 shell 时它的说明（more_tools 的 describe）是现在的，已经写了沙箱。
 	if (now.sandbox !== previous.sandbox && now.tools.has('shell') && previous.tools.has('shell')) {
-		lines.push(now.sandbox ? changes.sandboxOn(sandboxRules()) : changes.sandboxOff);
+		environment.push(now.sandbox ? changes.sandboxOn(sandboxRules()) : changes.sandboxOff);
 		brief.push(now.sandbox ? '命令改为在沙箱中执行' : '命令不再在沙箱中执行');
 	}
 	const shell = now.shell;
 	if (shell.label !== previous.shell.label || shell.syntax !== previous.shell.syntax || shell.hint !== previous.shell.hint) {
-		lines.push(changes.shellChanged(shell.label, shell.syntax, shell.hint ?? ''));
+		environment.push(changes.shellChanged(shell.label, shell.syntax, shell.hint ?? ''));
 		brief.push(`shell 改用 ${shell.label}`);
 	}
 	if (now.workingDirectory !== previous.workingDirectory) {
-		lines.push(changes.workingDirectory(now.workingDirectory));
+		environment.push(changes.workingDirectory(now.workingDirectory));
 		brief.push(`工作目录改为 ${now.workingDirectory}`);
 	}
+	if (environment.length) sections.push({ title: changes.environment, text: environment.join('\n') });
 	if (now.timeAware !== previous.timeAware) {
-		lines.push(now.timeAware ? changes.timeOn : changes.timeOff);
+		sections.push({ title: changes.time, text: now.timeAware ? changes.timeOn : changes.timeOff });
 		brief.push(now.timeAware ? '开启时间感知' : '关闭时间感知');
 	}
 	if (now.autonomy !== previous.autonomy) {
-		lines.push(now.autonomy ? promptText().autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : promptText().autonomyOff);
+		const text = now.autonomy ? autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : autonomyOff;
+		sections.push({ title: changes.autonomy, text });
 		brief.push(now.autonomy ? '开启自主协作' : '关闭自主协作');
 	}
 
+	const contacts: string[] = [];
 	const joined: string[] = [];
 	const changed: string[] = [];
 	for (const [groupId, group] of now.groups) {
 		const before = previous.groups.get(groupId);
 		if (!before) {
-			lines.push(changes.groupJoined(groupSummary(group), [...group.members.values()].join(promptText().directory.listSeparator)));
+			// 开头的通讯录保留原格式。变动通知和消息一样在姓名和 ID 后标明本人。
+			const label = (id: string) => id === member.memberId ? `${contactLabel(member)} ${describe.viewerMarker}` : group.members.get(id)!;
+			const members = [...group.members.keys()].map(label).join(directory.listSeparator);
+			contacts.push(changes.groupJoined(group.label, label(group.ownerId), group.watching, members));
 			joined.push(`「${group.name}」`);
 			continue;
 		}
 		const added = [...group.members].filter(([memberId]) => !before.members.has(memberId)).map(([, label]) => label);
 		const left = [...before.members].filter(([memberId]) => !group.members.has(memberId)).map(([, label]) => label);
 		if (added.length === 0 && left.length === 0) continue;
-		const parts = [...added.length > 0 ? [changes.groupMemberAdded(added.join(promptText().directory.listSeparator))] : [], ...left.length > 0 ? [changes.groupMemberLeft(left.join(promptText().directory.listSeparator))] : []];
-		lines.push(changes.groupChanged(group.label, parts.join(changes.partSeparator)));
+		const parts: string[] = [];
+		if (added.length) parts.push(changes.groupMemberAdded(added.join(directory.listSeparator)));
+		if (left.length) parts.push(changes.groupMemberLeft(left.join(directory.listSeparator)));
+		contacts.push(changes.groupChanged(group.label, parts.join('\n')));
 		changed.push(`「${group.name}」`);
 	}
 	const gone = [...previous.groups].filter(([groupId]) => !now.groups.has(groupId)).map(([, group]) => group);
-	for (const group of gone) lines.push(changes.groupGone(group.label));
+	for (const group of gone) contacts.push(changes.groupGone(group.label));
 	if (joined.length > 0) brief.push(`加入群聊${names(joined)}`);
 	if (changed.length > 0) brief.push(`群聊${names(changed)}成员变动`);
 	if (gone.length > 0) brief.push(`已不在群聊${names(gone.map(group => `「${group.name}」`))}中`);
 
 	const addedContacts = [...now.contacts].filter(([memberId]) => !previous.contacts.has(memberId)).map(([, label]) => label);
 	const removedContacts = [...previous.contacts].filter(([memberId]) => !now.contacts.has(memberId)).map(([, label]) => label);
+	const direct: string[] = [];
 	if (addedContacts.length > 0) {
-		lines.push(changes.contactsAdded(addedContacts.join(promptText().directory.listSeparator)));
+		direct.push(changes.contactsAdded(addedContacts.join(directory.listSeparator)));
 		brief.push(`新增可私聊成员 ${names(addedContacts.map(contactName))}`);
 	}
 	if (removedContacts.length > 0) {
-		lines.push(changes.contactsRemoved(removedContacts.join(promptText().directory.listSeparator)));
+		direct.push(changes.contactsRemoved(removedContacts.join(directory.listSeparator)));
 		brief.push(`不再可私聊 ${names(removedContacts.map(contactName))}`);
 	}
+	if (direct.length) contacts.push(direct.join('\n'));
+	if (contacts.length) sections.push({ title: changes.contacts, text: contacts.join('\n\n') });
 
-	return lines.length > 0 ? { text: lines.join('\n'), brief: brief.join('；') } : undefined;
+	if (!sections.length) return undefined;
+	const text = sections.length === 1
+		? `${changes.heading} | ${sections[0]!.title}\n${sections[0]!.text}`
+		: [changes.heading, ...sections.map(section => `## ${section.title}\n${section.text}`)].join('\n\n');
+	return { text, brief: brief.join('；') };
 }
 
 /** 名字多时只写前几个和总数。 */

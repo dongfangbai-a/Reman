@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
+import { promptText, setPromptLanguage } from '../prompts/index.ts';
 import { addAi, chinesePrompts, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { toolSummary } from '../tools/tools.ts';
@@ -67,13 +68,18 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	const [first, second] = model.requests;
 	assert.deepEqual(second!.tools, first!.tools);
 	assert.equal(openingOf(second!.input), openingOf(first!.input));
-	const labels = new Map([[human.memberId, `张三(${human.memberId}，真人)`], [host.memberId, `沈安(${host.memberId}，AI，你自己)`]]);
+	const labels = new Map([[human.memberId, `张三(${human.memberId}，真人)`], [host.memberId, `沈安(${host.memberId}，AI) [你]`]]);
 	const text = [
-		'不再可用的工具：browser',
+		'运行时变动', '', '## 工具与技能',
+		'不再可用的工具：', '- browser', '',
 		'新增技能：',
 		'- drafts：写草稿的方法',
-		`新加入的群聊「项目组」(${group.groupId})，创建者：张三(${human.memberId}，真人)，未关注，成员：${group.members.map(membership => labels.get(membership.memberId)).join('、')}`,
-		`新增可私聊的成员：李四(${other.memberId}，真人)`,
+		'', '## 通讯录',
+		`新增群聊「项目组」(${group.groupId})`,
+		`- 创建者：张三(${human.memberId}，真人)`,
+		'- 关注状态：未关注',
+		`- 成员：${group.members.map(membership => labels.get(membership.memberId)).join('、')}`, '',
+		`- 新增可私聊成员：李四(${other.memberId}，真人)`,
 	].join('\n');
 	assert.equal(lastText(second!), text);
 	assert.deepEqual(notices(runtime, host.memberId), [{ text, brief: '工具 browser 不再可用；新增技能 drafts；加入群聊「项目组」；新增可私聊成员 李四', wakes: false }]);
@@ -83,13 +89,108 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	configure(['notes', 'drafts'], []);
 	await send('再问一次');
 	const browser = runtime.tools.get('browser')!;
-	assert.equal(lastText(model.requests.at(-1)!), `新增渐进式工具：\n- browser：${toolSummary(browser)}`);
+	assert.equal(lastText(model.requests.at(-1)!), `运行时变动 | 工具与技能\n新增渐进式工具：\n- browser：${toolSummary(browser)}`);
 	assert.deepEqual(model.requests.at(-1)!.tools, first!.tools);
 
 	await send('最后一次');
 	assert.equal(notices(runtime, host.memberId).length, 2);
 	await runtime.close();
 });
+
+for (const lang of ['zh', 'en'] as const) {
+	test(`运行时变动（${lang}）：五类变化合为一条，保留权限、沙箱规则和开头快照`, async t => {
+		const model = new FakeModel();
+		const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+		t.after(() => runtime.close());
+		setPromptLanguage(lang);
+		t.after(() => setPromptLanguage('zh'));
+		const zh = lang === 'zh';
+		const { runs, timeline } = runtime;
+		const { memberId } = addAi(runtime, '沈安', { tools: ['shell', 'browser'] });
+		const send = async () => {
+			timeline.appendUserInput(memberId, { text: '继续' });
+			await runs.idle();
+		};
+		let enabled = false;
+		t.mock.method(runtime.sandbox, 'state', () => ({ kind: enabled ? 'ready' : 'off' }));
+		t.mock.method(runtime.shells, 'current', () => enabled ? { kind: 'pwsh', label: 'PowerShell' } : { kind: 'bash', label: 'Bash' });
+		runs.start();
+		await send();
+		const first = model.requests[0]!;
+		assert.match(JSON.stringify(first.input[0]), zh ? /通知本身无需回复，也不代表有新任务/ : /require no reply and assign no new task/);
+		const directory = temporaryDirectory(t);
+		runtime.skills.create('drafts', 'Write drafts', '# Drafts');
+		enabled = true;
+		runtime.memberFolders.update(memberId, { definition: {
+			tools: ['shell'], skills: ['drafts'], workingDirectory: directory, timeAwareness: false, autonomy: true,
+		} });
+		const { memberId: human } = runtime.members.createHuman('张三');
+		const { groupId } = runtime.groups.create(memberId, '讨论', [human]);
+		runtime.groups.setWatching(groupId, memberId, true, 'self');
+		await send();
+		const updates = notices(runtime, memberId);
+		assert.equal(updates.length, 1);
+		assert.equal(updates[0]!.wakes, false);
+		const text = updates[0]!.text;
+		assert.deepEqual(text.split('\n').filter(line => line.startsWith('## ')), zh
+			? ['## 工具与技能', '## 运行环境', '## 时间感知', '## 自主协作权限', '## 通讯录']
+			: ['## Tools and skills', '## Environment', '## Time awareness', '## Autonomous collaboration', '## Contacts']);
+		assert.ok(text.startsWith(zh ? '运行时变动\n\n## ' : 'Runtime update\n\n## '));
+		assert.ok(text.includes(zh ? '- drafts：Write drafts' : '- drafts: Write drafts'));
+		assert.ok(text.includes('- browser'));
+		assert.ok(text.includes(promptText().tools.shell.sandboxRules));
+		assert.ok(text.includes('PowerShell') && text.includes(directory));
+		assert.ok(text.includes(promptText().changes.timeOff));
+		assert.ok(text.includes(promptText().autonomyOn(false, false)));
+		assert.ok(text.includes(zh ? `- 创建者：沈安(${memberId}，AI) [你]\n- 关注状态：已关注` : `- Creator: 沈安 (${memberId}, AI) [you]\n- Following: Yes`));
+		assert.ok(text.includes(zh ? `- 新增可私聊成员：张三(${human}，真人)` : `- Can now message directly: 张三 (${human}, human)`));
+		assert.deepEqual(model.requests[1]!.input.slice(0, first.input.length), first.input);
+		assert.deepEqual(model.requests[1]!.tools, first.tools);
+		assert.equal(lastText(model.requests[1]!), text);
+		runtime.plans.update(memberId, [{ text: '复核', status: 'pending' }], null);
+		runtime.plans.clear(memberId);
+		await send();
+		assert.deepEqual(notices(runtime, memberId).map(item => item.text), [text, promptText().tools.plans.clearedByUser]);
+	});
+
+	test(`通讯录变动（${lang}）：区分群成员变化、私聊权限变化和自己不再在群内`, async t => {
+		const model = new FakeModel();
+		const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+		t.after(() => runtime.close());
+		setPromptLanguage(lang);
+		t.after(() => setPromptLanguage('zh'));
+		const { groups, runs, memberFolders } = runtime;
+		const { memberId: owner } = runtime.members.createHuman('张三');
+		const { memberId: me } = addAi(runtime, '沈安', { directMessage: 'all' });
+		const { memberId: old } = addAi(runtime, '林岚', { directMessage: 'all' });
+		const { memberId: next } = addAi(runtime, '陈屿');
+		const { groupId } = groups.create(owner, '项目组', [me, old]);
+		const send = async () => {
+			runtime.timeline.appendUserInput(me, { text: '继续' });
+			await runs.idle();
+		};
+		runs.start();
+		await send();
+		groups.updateMembers(owner, groupId, [next], [old]);
+		memberFolders.update(next, { definition: { directMessage: 'all' } });
+		memberFolders.update(old, { definition: { directMessage: 'none' } });
+		await send();
+		groups.updateMembers(owner, groupId, [], [me]);
+		await send();
+		const zh = lang === 'zh';
+		const title = zh ? '运行时变动 | 通讯录' : 'Runtime update | Contacts';
+		const group = zh ? `群聊「项目组」(${groupId})` : `Group chat "项目组" (${groupId})`;
+		assert.deepEqual(notices(runtime, me).map(item => item.text), [
+			[title, group,
+				zh ? `- 新增成员：陈屿(${next}，AI)` : `- Members added: 陈屿 (${next}, AI)`,
+				zh ? `- 已不在群内的成员：林岚(${old}，AI)` : `- Members no longer in the group: 林岚 (${old}, AI)`, '',
+				zh ? `- 新增可私聊成员：陈屿(${next}，AI)` : `- Can now message directly: 陈屿 (${next}, AI)`,
+				zh ? `- 不再可私聊的成员：林岚(${old}，AI)` : `- Can no longer message directly: 林岚 (${old}, AI)`,
+			].join('\n'),
+			zh ? `${title}\n你已不在${group}中。` : `${title}\nYou are no longer in group chat "项目组" (${groupId}).`,
+		]);
+	});
+}
 
 test('上下文预览不生成、不存下快照：之后改了工具，下一次请求仍用新的', async t => {
 	const model = new FakeModel();
@@ -166,7 +267,7 @@ function received(request: IModelRequest): [string, string | undefined][] {
 		const text = String(item['content'][0].text);
 		const number = /^\[内容编号 \d+\](?: (时间：[^\n]*))?$/.exec(text);
 		if (number) { time = number[1]; continue; }
-		const body = /^张三\(\w+\) 私聊你：\n([\s\S]*)$/.exec(text);
+		const body = /^私聊 \| 发送者 张三\(\w+\) \| 接收者 沈安\(\w+\) \[你\]：\n([\s\S]*)$/.exec(text);
 		if (body) found.push([body[1]!, time]);
 	}
 	return found;
@@ -257,7 +358,7 @@ test('时间感知：关了之后收到的内容不带时间，下次请求前�
 	now += 30 * 60_000;
 	await send('二');
 	assert.deepEqual(received(model.requests[1]!).at(-1), ['二', undefined]);
-	const off = '系统已停止提供时间。上下文中已有的时间仅表示当时的时刻，不代表当前时刻。';
+	const off = '运行时变动 | 时间感知\n时间感知已关闭。上下文中已有的时间仅表示当时的时刻，不代表当前时刻。';
 	assert.equal(lastText(model.requests[1]!), off);
 	assert.deepEqual(model.requests[1]!.input.slice(0, model.requests[0]!.input.length), model.requests[0]!.input);
 	// 已经写下的时间不变。
@@ -273,7 +374,7 @@ test('时间感知：关了之后收到的内容不带时间，下次请求前�
 	// 再打开：之后收到的又带时间，下次请求前说明；规则等下次重新生成快照才加回来。
 	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'b' } } });
 	await send('四');
-	const on = '系统会不定期提供时间：写在收到的内容的内容编号之后，表示收到该内容的时刻。';
+	const on = '运行时变动 | 时间感知\n时间感知已开启。系统会不定期在内容编号之后提供该内容的接收时间。';
 	assert.equal(lastText(model.requests[3]!), on);
 	assert.ok(!rules(model.requests[3]!).includes('# 时间'));
 	// 和上下文里还留着的时间比：最晚的完整时间是一天前的，这条带完整的。
@@ -303,12 +404,13 @@ test('自主协作：开着时运行规则里有授权段；关掉后下次请�
 		await runtime.runs.idle();
 	};
 	const rules = (request: IModelRequest) => String((request.input[0] as Record<string, any>)['content'][0].text);
-	const on = '用户已授权你自主创建 AI 成员或群聊来协助工作：是否真的需要、需要几个、如何组织、何时沟通，由你根据任务自行决定；多人协作是为了更高质量、更高效率地完成工作，不要做「创建却不使用」这种无价值的事；你创建的 AI 成员和群聊都由你支配，你仍然是最终向用户负责的人；创建 AI 成员用 manage-members 技能，创建和管理群聊用 manage_group 工具；最终交付时无需清理 AI 成员或群聊，除非用户明确要求。';
-	const off = '用户已取消你自主创建 AI 成员或群聊的权限。你已经创建的 AI 成员和群聊仍然正常有效、可以继续管理，只是不能再新增；以后必须等用户明确提出，才能创建。';
+	const rule = '用户已授权你自主创建 AI 成员或群聊来协助工作：是否真的需要、需要几个、如何组织、何时沟通，由你根据任务自行决定；多人协作是为了更高质量、更高效率地完成工作，不要做「创建却不使用」这种无价值的事；你创建的 AI 成员和群聊都由你支配，你仍然是最终向用户负责的人；创建 AI 成员用 manage-members 技能，创建和管理群聊用 manage_group 工具；最终交付时无需清理 AI 成员或群聊，除非用户明确要求。';
+	const on = `运行时变动 | 自主协作权限\n${rule}`;
+	const off = '运行时变动 | 自主协作权限\n用户已取消你自主创建 AI 成员或群聊的权限。你已经创建的 AI 成员和群聊仍然正常有效、可以继续管理，只是不能再新增；以后必须等用户明确提出，才能创建。';
 	model.script = () => [say('好')];
 	runtime.runs.start();
 	await send('一');
-	assert.ok(rules(model.requests[0]!).includes(`# 自主协作\n${on}`));
+	assert.ok(rules(model.requests[0]!).includes(`# 自主协作\n${rule}`));
 
 	// 关掉：规则不改，开头不变，缓存不断；下次请求前说明。
 	runtime.memberFolders.update(host.memberId, { definition: { autonomy: false, skills: ['manage-members'], tools } });
@@ -329,7 +431,7 @@ test('自主协作：开着时运行规则里有授权段；关掉后下次请�
 	assert.ok(!rules(model.requests[3]!).includes('# 自主协作'));
 	runtime.memberFolders.setModel(host.memberId, null, null);
 	await send('五');
-	assert.ok(rules(model.requests[4]!).includes(`# 自主协作\n${on}`));
+	assert.ok(rules(model.requests[4]!).includes(`# 自主协作\n${rule}`));
 	assert.deepEqual(notices(runtime, host.memberId), [
 		{ text: off, brief: '关闭自主协作', wakes: false },
 		{ text: on, brief: '开启自主协作', wakes: false },

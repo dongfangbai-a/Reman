@@ -163,33 +163,32 @@ test('shell 工具说明：命令在工作目录执行，不需要先 cd', () =>
 
 test('变动说明也只分语言：模型看到的是事实说明，英文里没有中文', () => {
 	const enStrings = [
-		en.changes.addedTools, en.changes.toolItem('browser', 'open pages'), en.changes.removedTools('browser'),
-		en.changes.addedSkills, en.changes.skillItem('drafts', 'write drafts'), en.changes.removedSkills('drafts'),
+		en.changes.addedTools, en.changes.toolItem('browser', 'open pages'), en.changes.removedTools,
+		en.changes.addedSkills, en.changes.skillItem('drafts', 'write drafts'), en.changes.removedSkills,
 		en.changes.sandboxOn('rules'), en.changes.sandboxOff,
 		en.changes.shellChanged('bash', 'bash', ''), en.changes.workingDirectory('/work'),
 		en.changes.timeOn, en.changes.timeOff,
-		en.changes.groupJoined('"team" (G_1), creator: Alice', 'Alice'), en.changes.groupMemberAdded('Bob'),
+		en.changes.groupJoined('"team" (G_1)', 'Alice', false, 'Alice'), en.changes.groupMemberAdded('Bob'),
 		en.changes.groupMemberLeft('Bob'), en.changes.groupChanged('"team" (G_1)', 'Members added: Bob'),
 		en.changes.groupGone('"team" (G_1)'), en.changes.contactsAdded('Bob (M_2, human)'), en.changes.contactsRemoved('Bob'),
 	];
 	for (const text of enStrings) assert.doesNotMatch(text, CJK);
 	assert.equal(en.changes.toolItem('browser', 'open pages'), '- browser: open pages');
-	assert.equal(en.changes.partSeparator, '; ');
-	// 中文用顿号分隔列表、分号分隔分句。
+	assert.equal(en.changes.heading, 'Runtime update');
 	assert.equal(zh.changes.toolItem('browser', '打开网页'), '- browser：打开网页');
-	assert.equal(zh.changes.partSeparator, '；');
+	assert.equal(zh.changes.heading, '运行时变动');
 });
 
 test('条目描述也只分语言：消息、群聊事件、后台任务、定时、终端事件', () => {
 	const enStrings = [
-		en.describe.externalSource('ci', 'body'), en.describe.forwarded('ci'),
-		en.describe.groupLabel('team', 'G_1'), en.describe.sentDirect('Bob (M_2)'),
+		en.describe.externalSource('ci', 'body'),
+		en.describe.groupLabel('team', 'G_1'), en.describe.directMessage('Bob (M_2)', 'Alice (M_1) [you]'),
 		en.describe.groupMessage('Group chat "team" (G_1)', 'Bob (M_2) [you]', 'all'),
-		en.describe.receivedDirect('Bob (M_2)', undefined), en.describe.receivedDirect('Bob (M_2)', 'forwarded'),
+		en.describe.directMessage('Bob (M_2)', 'Alice (M_1) [you]', 'ci'),
 		en.describe.groupMessage('Group chat "team" (G_1)', 'Bob (M_2)', ['Alice (M_1) [you]'], 'ci'),
 		en.describe.memberLabel('Bob', 'M_2'), en.describe.unknownMember, en.describe.viewerMarker, en.describe.actorUser,
 		en.describe.attachmentLine(1, 'a.png', true, '2 kB', '/tmp/a.png'),
-		en.describeEvents.groupAdded('Alice', 'group'), en.describeEvents.groupRestored('group'),
+		en.describeEvents.groupAdded('Alice', 'group', 'Bob (M_2) [you]'), en.describeEvents.groupRestored('group'),
 		en.describeEvents.taskHead('B_1', 'shell'), en.describeEvents.taskRemaining(2, 'B_2 (shell)'),
 		en.describeEvents.taskCompleted('head', '', 'out'), en.describeEvents.taskFailed('head', '', 'out'),
 		en.describeEvents.stoppedInterrupted, en.describeEvents.beforeCancelled,
@@ -205,7 +204,7 @@ test('条目描述也只分语言：消息、群聊事件、后台任务、定�
 	// 引用的写法：中文用「」、英文用双引号；两者都保留 ID 的括号。
 	assert.equal(zh.describe.groupLabel('讨论组', 'G_1'), '群聊「讨论组」(G_1)');
 	assert.equal(en.describe.groupLabel('team', 'G_1'), 'Group chat "team" (G_1)');
-	assert.equal(zh.describe.receivedDirect('张三(M_2)', undefined), '张三(M_2) 私聊你');
+	assert.equal(zh.describe.directMessage('张三(M_2)', '沈安(M_1) [你]'), '私聊 | 发送者 张三(M_2) | 接收者 沈安(M_1) [你]：');
 	assert.equal(en.describeEvents.taskHead('B_1', 'shell'), 'Background task B_1 (tool shell)');
 });
 

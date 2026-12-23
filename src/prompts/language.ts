@@ -128,34 +128,37 @@ export interface IPromptText {
 	};
 	/** 运行环境变了时追加给模型的说明（只陈述事实）。给用户的概括另有一套，不走这里。 */
 	changes: {
+		heading: string;
+		tools: string;
+		environment: string;
+		time: string;
+		autonomy: string;
+		contacts: string;
 		addedTools: string;
 		toolItem(name: string, summary: string): string;
-		removedTools(names: string): string;
+		removedTools: string;
 		addedSkills: string;
 		skillItem(name: string, description: string): string;
-		removedSkills(names: string): string;
+		removedSkills: string;
 		sandboxOn(rules: string): string;
 		sandboxOff: string;
 		shellChanged(label: string, syntax: string, hint: string): string;
 		workingDirectory(directory: string): string;
 		timeOn: string;
 		timeOff: string;
-		groupJoined(summary: string, members: string): string;
+		groupJoined(label: string, owner: string, watching: boolean, members: string): string;
 		groupMemberAdded(members: string): string;
 		groupMemberLeft(members: string): string;
 		groupChanged(label: string, parts: string): string;
 		groupGone(label: string): string;
 		contactsAdded(labels: string): string;
 		contactsRemoved(labels: string): string;
-		partSeparator: string;
 	};
 	/** 条目描述：消息、群聊事件、后台任务、定时、终端事件。上下文和查历史用同一套说法。 */
 	describe: {
 		externalSource(source: string, body: string): string;
-		forwarded(source: string): string;
 		groupLabel(name: string, groupId: string): string;
-		sentDirect(peer: string): string;
-		receivedDirect(sender: string, forwarded: string | undefined): string;
+		directMessage(sender: string, recipient: string, source?: string): string;
 		groupMessage(group: string, sender: string, mentions: readonly string[] | 'all', source?: string): string;
 		memberLabel(name: string, memberId: string): string;
 		unknownMember: string;
@@ -166,12 +169,12 @@ export interface IPromptText {
 	};
 	/** 群聊事件、后台任务、定时、终端事件的说法。 */
 	describeEvents: {
-		groupAdded(actor: string, group: string): string;
-		groupRemoved(actor: string, group: string): string;
+		groupAdded(actor: string, group: string, viewer: string): string;
+		groupRemoved(actor: string, group: string, viewer: string): string;
 		groupDissolved(actor: string, group: string): string;
 		groupRestored(group: string): string;
-		groupWatched(actor: string, group: string): string;
-		groupUnwatched(actor: string, group: string): string;
+		groupWatched(actor: string, group: string, viewer: string): string;
+		groupUnwatched(actor: string, group: string, viewer: string): string;
 		taskHead(taskId: string, toolName: string): string;
 		taskRemaining(count: number, list: string): string;
 		/** 没有任何后台任务了：此后无法再唤醒它，第一行末尾的括号说明。 */

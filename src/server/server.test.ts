@@ -564,15 +564,15 @@ test('关注是成员的设置：不需要请求者，可以改任何 AI 成员�
 	})).json();
 	const describer = new Describer(runtime.members, runtime.groups);
 	const watchEvents = () => runtime.timeline.all(player.memberId).flatMap(item =>
-		item.kind === 'group_event' && (item.event.type === 'watched' || item.event.type === 'unwatched') ? [{ text: describer.groupEvent(item.event), wakes: item.wakes }] : []);
+		item.kind === 'group_event' && (item.event.type === 'watched' || item.event.type === 'unwatched') ? [{ text: describer.groupEvent(player.memberId, item.event), wakes: item.wakes }] : []);
 
 	const { group: changed } = await put(player.memberId, true);
 	assert.equal(changed.members.find((member: { memberId: string }) => member.memberId === player.memberId).watching, true);
 	// 用户改的记进时间线，写明是用户改的、以后会怎样，不唤醒；没变时不记。
 	await put(player.memberId, true);
-	assert.deepEqual(watchEvents(), [{ text: `用户为你关注了群聊「大群」(${group.groupId})，此后该群的每条新消息都会提醒你处理`, wakes: false }]);
+	assert.deepEqual(watchEvents(), [{ text: `群聊事件 | 「大群」(${group.groupId}) | 开启关注\n用户为北辰(${player.memberId}) [你] 开启了群聊关注。\n此后该群的每条新消息都会唤醒你。`, wakes: false }]);
 	await put(player.memberId, false);
-	assert.equal(watchEvents()[1]!.text, `用户取消了你对群聊「大群」(${group.groupId})的关注，此后该群只有点名你的消息会提醒你`);
+	assert.equal(watchEvents()[1]!.text, `群聊事件 | 「大群」(${group.groupId}) | 取消关注\n用户为北辰(${player.memberId}) [你] 取消了群聊关注。\n此后该群只有提及你的消息会唤醒你，其他消息会在你下次被唤醒时一并提供。`);
 
 	// 成员自己用工具改的，工具结果里已经写了，不记。
 	const context = { memberId: player.memberId, workingDirectory: '.', signal: new AbortController().signal };

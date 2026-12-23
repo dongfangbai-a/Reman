@@ -364,7 +364,7 @@ export class ContextBuilder {
 	private incomingText(viewerMemberId: string, item: IncomingItem): string {
 		switch (item.kind) {
 			case 'message': return this.describer.message(viewerMemberId, this.messages.get(item.messageId)!);
-			case 'group_event': return this.describer.groupEvent(item.event);
+			case 'group_event': return this.describer.groupEvent(viewerMemberId, item.event);
 			case 'task_result': return this.describer.taskResult(item.task);
 			case 'terminal_event': return this.describer.terminalEvent(item.event);
 			case 'external_event': return this.describer.externalEvent(item.external);

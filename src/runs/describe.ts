@@ -45,18 +45,20 @@ export class Describer {
 		return this.withAttachments(undefined, input.text, input.attachments).parts;
 	}
 
-	groupEvent(event: IGroupEvent): string {
-		const actor = event.actorMemberId === null ? promptText().describe.actorUser : this.member(event.actorMemberId);
-		const group = promptText().describe.groupLabel(event.groupName, event.groupId);
+	groupEvent(viewerMemberId: string, event: IGroupEvent): string {
+		const { describe, directory } = promptText();
+		const actor = event.actorMemberId === null ? describe.actorUser : this.member(event.actorMemberId);
+		const group = directory.groupLabel(directory.quote(event.groupName), event.groupId);
+		const viewer = this.member(viewerMemberId, viewerMemberId);
 		const t = promptText().describeEvents;
 		switch (event.type) {
-			case 'added': return t.groupAdded(actor, group);
-			case 'removed': return t.groupRemoved(actor, group);
+			case 'added': return t.groupAdded(actor, group, viewer);
+			case 'removed': return t.groupRemoved(actor, group, viewer);
 			case 'dissolved': return t.groupDissolved(actor, group);
 			case 'restored': return t.groupRestored(group);
 			// 写明以后会怎样，和通讯录开头对关注的说明一致。
-			case 'watched': return t.groupWatched(actor, group);
-			case 'unwatched': return t.groupUnwatched(actor, group);
+			case 'watched': return t.groupWatched(actor, group, viewer);
+			case 'unwatched': return t.groupUnwatched(actor, group, viewer);
 		}
 	}
 
@@ -115,18 +117,15 @@ export class Describer {
 		}
 	}
 
-	/** 群聊收发共用格式，只在自己的姓名和 ID 后做标记，点名名单沿用消息中的顺序。 */
+	/** 收发共用格式，只在自己的姓名和 ID 后做标记，点名名单沿用消息中的顺序。 */
 	private messageHead(viewerMemberId: string, message: IMessage): string {
 		const t = promptText().describe;
 		const { conversation, senderMemberId, external } = message;
+		const label = (id: string) => this.member(id, viewerMemberId);
 		if (conversation.kind === 'direct') {
-			if (senderMemberId === viewerMemberId) {
-				const peer = conversation.memberIds.find(memberId => memberId !== viewerMemberId)!;
-				return `${t.sentDirect(this.member(peer))}：`;
-			}
-			return `${t.receivedDirect(this.member(senderMemberId), external ? t.forwarded(external.source) : undefined)}：`;
+			const recipient = conversation.memberIds.find(id => id !== senderMemberId)!;
+			return t.directMessage(label(senderMemberId), label(recipient), external?.source);
 		}
-		const label = (id: string) => this.member(id) + (id === viewerMemberId ? ` ${t.viewerMarker}` : '');
 		const group = t.groupLabel(this.groups.name(conversation.groupId) ?? conversation.groupId, conversation.groupId);
 		return t.groupMessage(group, label(senderMemberId), message.mentionAll ? 'all' : message.mentionedMemberIds.map(label), external?.source);
 	}
@@ -153,8 +152,10 @@ export class Describer {
 		return { text: lines.join('\n'), parts };
 	}
 
-	member(memberId: string): string {
-		return promptText().describe.memberLabel(this.members.name(memberId) ?? promptText().describe.unknownMember, memberId);
+	member(memberId: string, viewerMemberId?: string): string {
+		const t = promptText().describe;
+		const label = t.memberLabel(this.members.name(memberId) ?? t.unknownMember, memberId);
+		return memberId === viewerMemberId ? `${label} ${t.viewerMarker}` : label;
 	}
 }
 

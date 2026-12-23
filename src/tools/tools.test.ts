@@ -1695,7 +1695,7 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	assert.equal(number['content'][0].text, `[内容编号 ${message!.itemId}] ${message!.time!.text}`);
 	const received = items.find(item => item['role'] === 'user' && String(item['content'][0].text).includes('看附件'))!;
 	assert.deepEqual(received['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22)), [
-		`张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
+		`私聊 | 发送者 张三(${human.memberId}) | 接收者 ${ai.name}(${ai.memberId}) [你]：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
 		'data:image/png;base64,',
 		`附件 2：doc.pdf（${file.size} B），路径 ${file.path}`,
 	]);
@@ -1779,7 +1779,7 @@ test('查历史不查上下文里看得到的内容：自己发的消息按发�
 	assert.deepEqual([await search({ keywords: ['会议纪要'] }), await search({ keywords: ['cat.png'] })], [none, none]);
 
 	leaveContext(runtime, ai.memberId);
-	assert.match(await search({ keywords: ['会议纪要'] }), /^找到 1 条.*\n\n\[.+\] 你私聊 张三\(M_\w+\)：\n会议纪要发你了$/s);
+	assert.match(await search({ keywords: ['会议纪要'] }), /^找到 1 条.*\n\n\[.+\] 私聊 \| 发送者 .+\(M_\w+\) \[你\] \| 接收者 张三\(M_\w+\)：\n会议纪要发你了$/s);
 	const found = await search({ keywords: ['cat.png'] });
 	assert.ok(found.startsWith('找到 1 条') && found.includes(`看看这张图\n\n附件 1：cat.png（图片，${PNG.length} B），路径 ${image.path}`), found);
 	// 只查含图片的：发出的消息和工具结果都没有图片。

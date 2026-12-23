@@ -36,7 +36,7 @@ test('查历史：关键词、限定对话和发送者、条数和顺序，包�
 		[
 			'找到 4 条：',
 			'工具 shell 的结果：\n狼人.txt',
-			'张三 私聊你：\n狼人杀规则发你了',
+			'私聊 | 发送者 张三 | 接收者 沈安 [你]：\n狼人杀规则发你了',
 			'群聊「大厅」 | 发送者 陈屿 | 提及 沈安 [你]：\n我觉得顾宁是狼人',
 			'群聊「大厅」 | 发送者 张三：\n今晚谁是狼人？',
 		].join('\n\n'),
@@ -141,14 +141,14 @@ test('查历史按给的时区：结果的时间按它写，开头写一次时�
 	// 01:30 当结束时间也包含第二次的 01:30。
 	assert.equal(await search({ start_time: '2026-11-01 01:30', end_time: '2026-11-01 01:30', timezone: CHICAGO, order: 'oldest' }), [
 		'找到 2 条，时区为 America/Chicago：',
-		'[2026-11-01 01:30:00 UTC-05:00] 张三 私聊你：\n第一次一点半',
-		'[2026-11-01 01:30:00 UTC-06:00] 张三 私聊你：\n第二次一点半',
+		'[2026-11-01 01:30:00 UTC-05:00] 私聊 | 发送者 张三 | 接收者 沈安 [你]：\n第一次一点半',
+		'[2026-11-01 01:30:00 UTC-06:00] 私聊 | 发送者 张三 | 接收者 沈安 [你]：\n第二次一点半',
 	].join('\n\n'));
 	assert.equal(await search({ start_time: '2026-11-01 10:00', end_time: '2026-11-01 10:00', timezone: CHICAGO }),
-		'找到 1 条，时区为 America/Chicago（UTC-06:00）：\n\n[2026-11-01 10:00:00] 张三 私聊你：\n上午十点');
+		'找到 1 条，时区为 America/Chicago（UTC-06:00）：\n\n[2026-11-01 10:00:00] 私聊 | 发送者 张三 | 接收者 沈安 [你]：\n上午十点');
 	// 同一时刻按别的时区写。
 	assert.equal(await search({ start_time: '2026-11-02', end_time: '2026-11-02', timezone: 'Asia/Shanghai' }),
-		'找到 1 条，时区为 Asia/Shanghai（UTC+08:00）：\n\n[2026-11-02 00:00:00] 张三 私聊你：\n上午十点');
+		'找到 1 条，时区为 Asia/Shanghai（UTC+08:00）：\n\n[2026-11-02 00:00:00] 私聊 | 发送者 张三 | 接收者 沈安 [你]：\n上午十点');
 	const result = await runtime.tools.call(context, 'search_history', JSON.stringify({ timezone: 'Mars/Base' }));
 	assert.equal(result.isError, true);
 	assert.match(result.output, /无法识别的时区「Mars\/Base」，须为 IANA 时区名/);
