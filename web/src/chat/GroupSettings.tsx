@@ -163,7 +163,7 @@ function MemberRow({ membership, member, self, isOwner, canRemove, canWatch, bus
 	);
 }
 
-function AddMembersDialog({ open, onOpenChange, candidates, busy, error, onAdd }: {
+export function AddMembersDialog({ open, onOpenChange, candidates, busy, error, onAdd }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	candidates: readonly IMember[];
@@ -173,8 +173,8 @@ function AddMembersDialog({ open, onOpenChange, candidates, busy, error, onAdd }
 }) {
 	const [selected, setSelected] = useState<string[]>([]);
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} title="添加成员" width="w-[560px]">
-			<MemberPicker candidates={candidates} selected={selected} onChange={setSelected} />
+		<Dialog open={open} onOpenChange={onOpenChange} title="添加成员" width="w-[42rem]" dense>
+			<MemberPicker candidates={candidates} selected={selected} onChange={setSelected} listClassName="max-h-72" />
 			{error && <div className="mt-3 text-[13px] text-danger">{error}</div>}
 			<div className="mt-4 flex justify-end">
 				<Button variant="primary" disabled={busy || selected.length === 0} onClick={() => onAdd(selected)}>添加 {selected.length > 0 ? `${selected.length} 人` : ''}</Button>

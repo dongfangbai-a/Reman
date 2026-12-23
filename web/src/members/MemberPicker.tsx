@@ -13,14 +13,15 @@ import { groupMembers, type IMemberGroup } from './memberGroups.ts';
 /**
  * 多选成员：可以按名字和备注筛选，AI 在前。左右两栏：左边已选（按加入顺序，新选的在前），右边其他成员，
  * 点一下在两栏之间移动，选中的成员不会从眼前跳走；容器窄于 20rem 时退回上下。showType：每行右侧显示 AI / 真人 标签，
- * 候选里只有 AI 时可以关掉。
+ * 候选里只有 AI 时可以关掉。listClassName：两栏列表的最大高度类，默认 max-h-64。
  * 右栏按成员页的分组显示、可以折叠（没有分组时和搜索时是平铺的）；左栏按加入顺序，不分组。
  */
-export function MemberPicker({ candidates, selected, onChange, showType = true }: {
+export function MemberPicker({ candidates, selected, onChange, showType = true, listClassName = 'max-h-64' }: {
 	candidates: readonly IMember[];
 	selected: readonly string[];
 	onChange: (selected: string[]) => void;
 	showType?: boolean;
+	listClassName?: string;
 }) {
 	const [filter, setFilter] = useState('');
 	const sections = useMemberSections().data ?? [];
@@ -65,7 +66,7 @@ export function MemberPicker({ candidates, selected, onChange, showType = true }
 	const column = (title: string, members: readonly IMember[], empty: string, groups?: readonly IMemberGroup[]) => (
 		<div className="flex min-w-0 flex-col overflow-hidden rounded-md border border-line">
 			<div className="shrink-0 border-b border-line bg-raised px-2.5 py-1 text-xs font-medium text-fg-3">{title}</div>
-			<div className="min-h-0 max-h-64 overflow-y-auto">
+			<div className={clsx('min-h-0 overflow-y-auto', listClassName)}>
 				{members.length === 0 && <div className="px-3 py-4 text-center text-[13px] text-fg-3">{empty}</div>}
 				{groups ? <MemberGroupList groups={groups} renderRow={row} /> : members.map(row)}
 			</div>

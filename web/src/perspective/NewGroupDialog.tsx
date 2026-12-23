@@ -41,14 +41,14 @@ export function NewGroupDialog({ open, onOpenChange }: { open: boolean; onOpenCh
 		}
 	};
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} title="新建群聊" width="w-[560px]">
+		<Dialog open={open} onOpenChange={onOpenChange} title="新建群聊" width="w-[42rem]" dense>
 			<form onSubmit={event => void submit(event)} className="space-y-4">
 				<Field label="群名">
 					<input value={name} onChange={event => setName(event.target.value)} className={INPUT_CLASS} />
 				</Field>
 				<div>
 					<div className="mb-1 text-[13px] font-medium">成员 <span className="font-normal text-fg-3">已选 {chosen.length} 人，<SelfName name={perspective.name} /> 是创建者</span></div>
-					<MemberPicker candidates={candidates} selected={chosen} onChange={setChosen} />
+					<MemberPicker candidates={candidates} selected={chosen} onChange={setChosen} listClassName="max-h-72" />
 				</div>
 				{error && <div className="text-[13px] text-danger">{error}</div>}
 				<div className="flex justify-end">
