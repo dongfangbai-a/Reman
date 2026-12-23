@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { canEditInstance, canRemoveInstance, canStartInstance, MAX_RUNNING_RUNTIMES, portLabel, runningCount, runtimeReturnPath, statusLabel, type IRuntimeInstance } from './runtimes.ts';
+import { canEditInstance, canRemoveInstance, canStartInstance, MAX_RUNNING_RUNTIMES, portLabel, runningCount, runtimeReturnPath, shortDataDir, statusLabel, type IRuntimeInstance } from './runtimes.ts';
 
 const instance = (change: Partial<IRuntimeInstance>): IRuntimeInstance => ({
 	id: 'rt-1', name: '演示', dataDir: 'D:\\Reman 演示', port: null, isDefault: false, active: false,
@@ -47,4 +47,17 @@ test('运行时：返回只回到站内原路径，否则回首页', () => {
 	assert.equal(runtimeReturnPath({ from: 'https://evil.example' }), '/');
 	assert.equal(runtimeReturnPath(null), '/');
 	assert.equal(runtimeReturnPath('x'), '/');
+});
+
+test('运行时：卡片上的数据目录只显示最后两段，默认路径下不带用户名', () => {
+	assert.equal(shortDataDir('C:\\Users\\liujia\\AppData\\Local\\Reman'), '…\\Local\\Reman');
+	assert.equal(shortDataDir('F:\\RemanData\\pf1'), '…\\RemanData\\pf1');
+	assert.equal(shortDataDir('F:\\pf1'), '…\\pf1');
+	assert.equal(shortDataDir('D:\\Reman 演示'), '…\\Reman 演示');
+	assert.equal(shortDataDir('C:\\'), 'C:\\');
+	assert.equal(shortDataDir('/home/user/reman'), '…\\user\\reman');
+	// 自定义目录的末两段本身就是用户名时仍会显示，这是固定取两段的取舍。
+	assert.equal(shortDataDir('F:\\liujia\\Reman'), '…\\liujia\\Reman');
+	assert.equal(shortDataDir('\\\\server\\share\\liujia\\Reman'), '…\\liujia\\Reman');
+	assert.equal(shortDataDir('C:\\Users\\liujia\\Reman', 0), '…\\Reman');
 });

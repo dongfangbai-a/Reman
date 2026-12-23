@@ -54,6 +54,17 @@ export function portLabel(instance: IRuntimeInstance): string {
 	return instance.runtimePort !== null ? `端口自动 · 当前 ${instance.runtimePort}` : '端口自动';
 }
 
+/**
+ * 运行时管理卡片上显示的数据目录：「…\」加最后两段，通常不带用户名，也看不到整条目录结构。
+ * 固定取最后两段：自定义目录的末两段本身就是用户名时（如 F:\liujia\Reman）仍会显示。
+ * 完整路径由复制按钮和悬停提示给出。盘符不算一段。
+ */
+export function shortDataDir(path: string, keep = 2): string {
+	const segments = path.split(/[\\/]+/).filter(part => part !== '' && !/^[A-Za-z]:$/.test(part));
+	if (segments.length === 0) return path;
+	return `…\\${segments.slice(-Math.max(1, keep)).join('\\')}`;
+}
+
 /** 只有停止或失败的自定义实例可以编辑。 */
 export function canEditInstance(instance: IRuntimeInstance): boolean {
 	return !instance.isDefault && (instance.status === 'stopped' || instance.status === 'failed');

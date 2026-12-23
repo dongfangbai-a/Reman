@@ -11,7 +11,7 @@ import { ConfirmDialog, Dialog, Field, INPUT_CLASS } from '../ui/Dialog.tsx';
 import { isDesktop } from './platform.ts';
 import {
 	addRuntime, canEditInstance, canRemoveInstance, canStartInstance, MAX_RUNNING_RUNTIMES, openRuntimeInBrowser, portLabel,
-	removeRuntime, runningCount, runtimeReturnPath, startAndSwitchRuntime, startRuntime, statusLabel, stopRuntime, switchRuntime, updateRuntime,
+	removeRuntime, runningCount, runtimeReturnPath, shortDataDir, startAndSwitchRuntime, startRuntime, statusLabel, stopRuntime, switchRuntime, updateRuntime,
 	type IRuntimeInstance,
 } from './runtimes.ts';
 import { useRuntimes } from './useRuntimes.ts';
@@ -191,7 +191,7 @@ function InstanceCard({ instance, instances, limitReached, busy, anyBusy, onStar
 						<span className="text-xs text-fg-3">{statusLabel(instance.status)}</span>
 					</div>
 					<div className="mt-2 min-w-0">
-						<CopyablePath path={instance.dataDir} />
+						<CopyablePath path={instance.dataDir} display={shortDataDir(instance.dataDir)} />
 					</div>
 					<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-3">
 						<span>{portLabel(instance)}</span>
