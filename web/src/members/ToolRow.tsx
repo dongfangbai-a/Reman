@@ -43,8 +43,9 @@ export function ToolRow({ tool, label = tool.name, tag, title = tool.description
 	return (
 		// 窄的时候（手机、窄对话框）换行：名字占一行，审批方式占一整行；宽的时候还是一行。
 		// 外面的 @container 给里面判宽窄用：容器查询只看祖先，元素量不到自己。
+		// 行高是「至少 40px」而不是固定 40px：内容放不下而换行时行会变高，不会压到下一行。
 		<div className="@container">
-			<div className="flex h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 @max-[22rem]:h-auto @max-[22rem]:min-h-10 @max-[22rem]:py-1.5">
+			<div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5">
 				<Switch checked={enabled} label={label} disabled={disabled} onChange={value => onChange({ enabled: value })} />
 				<div className="flex min-w-[8rem] flex-1 flex-wrap items-baseline gap-x-2" title={title}>
 					<span className={clsx('min-w-0 truncate font-mono text-[13px]', !enabled && 'text-fg-3')}>{label}</span>
@@ -58,7 +59,8 @@ export function ToolRow({ tool, label = tool.name, tag, title = tool.description
 					value={policy}
 					disabled={disabled || !enabled}
 					onChange={value => onChange({ policy: value as ToolPolicy })}
-					className="w-32 shrink-0 @max-[22rem]:order-last @max-[22rem]:w-full"
+					// 带额外按钮的行（浏览器一行的「清除浏览数据」）一行放不下：按钮带文字时 28rem 以上才放得下，所以换行的宽度从 22rem 提到 30rem。
+					className={clsx('w-32 shrink-0', children ? '@max-[30rem]:order-last @max-[30rem]:w-full' : '@max-[22rem]:order-last @max-[22rem]:w-full')}
 					options={tool.policies.map(item => item === 'auto' && tool.autoPolicy
 						? { value: item, label: tool.autoPolicy.label, description: tool.autoPolicy.description }
 						: item === 'allow' && tool.protectsData
