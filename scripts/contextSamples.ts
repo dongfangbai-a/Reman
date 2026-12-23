@@ -416,7 +416,7 @@ function label(item: object, callNames: ReadonlyMap<string, string>): string {
 	if (record['role'] === 'assistant') return `输出：${short(texts(record['content']))}`;
 	const text = firstText(record);
 	if (record['role'] === 'developer') {
-		if (text.startsWith('Your identity:')) return '身份和运行规则';
+		if (text.startsWith('# Identity')) return '身份和运行规则';
 	}
 	if (record['role'] === 'user' && OPENING.test(text)) {
 		const parts = { '# Member profile': '成员设定', '# Your memory': '记忆', '# Runtime environment': '运行环境', '# Contacts': '通讯录' };

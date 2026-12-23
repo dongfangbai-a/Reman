@@ -32,13 +32,15 @@ test('记忆说明写清由成员自己维护，只长期保留稳定内容', t 
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());
 	const description = runtime.tools.get('manage_memory')!.description;
-	assert.match(description, /You maintain memory yourself/);
-	assert.match(description, /do not ask the user to clear it or raise the limit/);
-	assert.match(description, /remains valid long term/);
-	assert.doesNotMatch(description, /still need later/);
+	assert.match(description, /"# Your memory" section at the start/);
+	assert.match(description, /never compacted into a summary/);
+	assert.match(description, /at most 3000 characters/);
+	assert.doesNotMatch(description, /You maintain memory yourself|remains valid long term|still need later/);
 	const rules = runtimeRules(false, false, false, false);
+	assert.match(rules, /# Memory\n/);
 	assert.match(rules, /Your memory is your own long-term record, maintained by you/);
 	assert.match(rules, /only what remains valid long term/);
+	assert.match(rules, /do not ask the user or other members to tidy it/);
 });
 
 test('记忆的修改：添加接在末尾；替换要求原文只出现一次，找不到时附上全文；删掉整行不留空行', () => {

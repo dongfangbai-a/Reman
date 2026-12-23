@@ -51,6 +51,32 @@ test('英文里固定术语只有一个说法，避免同义混用', () => {
 	assert.doesNotMatch(all, /\bsession\b/i);
 });
 
+test('运行规则按主题组织：记忆独立成节，后台任务和通讯录规则归到对应小节', () => {
+	const rules = runtimeRules(true, false, false, false);
+	const section = (title: string, next: string) => {
+		const start = rules.indexOf(`# ${title}\n`);
+		const end = rules.indexOf(`# ${next}\n`);
+		assert.ok(start >= 0 && end > start, title);
+		return rules.slice(start, end);
+	};
+	const how = section('How you work', 'Memory');
+	assert.match(how, /When something is done and verified/);
+	assert.doesNotMatch(how, /background task ID|Your memory is your own/);
+	const memory = section('Memory', 'Using tools');
+	assert.match(memory, /Your memory is your own long-term record/);
+	assert.match(memory, /Memory is a record from earlier/);
+	assert.match(memory, /Write to memory only what remains valid long term/);
+	const background = section('Background tasks, terminal events and reminders', 'When to send a message');
+	assert.match(background, /Only a tool call that returns a background task ID/);
+	assert.match(background, /Background task results report the state of a task/);
+	const users = section('Users and members', 'What the user says to you directly');
+	assert.match(users, /The "# Contacts" section lists the members and group chats/);
+	assert.match(users, /not a recipient list for the current content/);
+	const direct = section('Direct messages and group chats', 'Content from external sources');
+	assert.match(direct, /A message from another member carries a source line/);
+	assert.doesNotMatch(direct, /You can have direct messages with other members/);
+});
+
 test('旧配置和环境变量不再切换模型语言，成员原文和界面标签保留', async t => {
 	const directory = temporaryDirectory(t);
 	writeFileSync(join(directory, 'prompt.json'), '{"language":"zh"}');
@@ -73,7 +99,8 @@ test('旧配置和环境变量不再切换模型语言，成员原文和界面�
 	assert.equal(runtime.tools.get('send_message')!.label, '发送消息');
 	const preview = await runtime.runs.contextPreview(memberId);
 	const input = JSON.stringify(preview.items.map(item => item.value));
-	assert.match(input, /Your identity/);
+	assert.match(input, /# Identity\\n- Name: Rae\\n- Member ID: M_/);
+	assert.match(input, /# Memory\\n/);
 	assert.match(input, /# Runtime environment/);
 	assert.match(input, /# Contacts/);
 	assert.match(input, /# Background tasks, terminal events and reminders/);

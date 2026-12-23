@@ -128,7 +128,7 @@ export class ContextBuilder {
 		if (memory) sections.push(memory);
 		sections.push(snapshot.setting);
 		return [
-			developerMessage(`Your identity:\nname: ${member.name}\nmember_id: ${member.memberId}\n\n${runtimeRules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
+			developerMessage(`# Identity\n- Name: ${member.name}\n- Member ID: ${member.memberId}\n\n${runtimeRules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
 			userMessage(sections.join('\n\n')),
 		];
 	}

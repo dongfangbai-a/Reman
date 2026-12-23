@@ -463,7 +463,9 @@ test('开头：身份和规则是开发者消息，成员设定到通讯录是�
 
 	const input = model.requests[0]!.input as Record<string, any>[];
 	assert.deepEqual([input[0]!['role'], input[1]!['role'], input[2]!['role'], input[3]!['role'], input.length], ['developer', 'user', 'user', 'user', 4]);
-	assert.match(openingOf(input), /^# Member profile\n[\s\S]*你负责订会议室。\n\n# Your memory\n[\s\S]*张三喜欢周五开会\n\n# Runtime environment\n- Operating system: [\s\S]*\n\n# Contacts\n/);
+	assert.match(openingOf(input), /^# Member profile\n[\s\S]*你负责订会议室。\n\n# Your memory\n[\s\S]*张三喜欢周五开会\n\n# Runtime environment\n- Operating system: [^\n]+\n- Shell: [^\n]+; commands use [^\n]+ syntax\.\n(?:- In bash[^\n]+\n)?- Working directory: [^\n]+\.\n\n# Contacts\n\n## Group chats\n/);
+	assert.doesNotMatch(openingOf(input), /Shell commands run directly in this directory|Relative paths passed to write_file/);
+	assert.match(input[0]!['content'][0].text, /^# Identity\n- Name: 沈安\n- Member ID: M_/);
 	assert.doesNotMatch(openingOf(input), /Time:/);
 	// 编号是一条单独的消息，时间写在编号后面；正文是下一条。
 	assert.match(input[2]!['content'][0].text, /^\[content \d+\] Time: \d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z][a-z]{2} \([\w/]+, UTC[+-]\d{2}:\d{2}\)$/);
@@ -471,7 +473,7 @@ test('开头：身份和规则是开发者消息，成员设定到通讯录是�
 	await runtime.close();
 });
 
-test('通讯录：每个群写群名和 ID、创建者、关注没有，下一行是成员，自己注明「你自己」；然后是能私聊的成员', async t => {
+test('通讯录：每个群写群名和 ID、创建者、关注没有，下一行是成员，自己注明 [you]；然后是能私聊的成员', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
 	const human = runtime.members.createHuman('张三');
@@ -485,23 +487,20 @@ test('通讯录：每个群写群名和 ID、创建者、关注没有，下一�
 	await runtime.runs.idle();
 
 	// 同一时刻进群的按 ID 排，成员列表照群里的顺序写。两个 AI 成员默认不能私聊，能私聊的只有张三。
-	const labels = new Map([[human.memberId, `张三 (${human.memberId}, human)`], [host.memberId, `沈安 (${host.memberId}, AI, you)`], [other.memberId, `北辰 (${other.memberId}, AI)`]]);
+	const labels = new Map([[human.memberId, `张三 (${human.memberId}, human)`], [host.memberId, `沈安 (${host.memberId}, AI) [you]`], [other.memberId, `北辰 (${other.memberId}, AI)`]]);
 	const membersOf = (groupId: string) => runtime.groups.get(groupId)!.members.map(membership => labels.get(membership.memberId)).join(', ');
 	const opening = openingOf(model.requests[0]!.input);
 	assert.equal(opening.slice(opening.indexOf('# Contacts')), [
 		'# Contacts',
-		'Contacts only indicate that you have permission to contact these members or group chats; they are not a recipient list for replying to the current content. Do not treat a listed member as the default recipient of the current reply. For a group chat you follow, every new message wakes you; for a group chat you do not follow, only messages that mention you wake you, and other messages are provided the next time you are woken.',
 		'',
 		'## Group chats',
-		`- "项目组" (${theirs.groupId}), creator: 张三 (${human.memberId}, human), not followed`,
+		`- "项目组" (${theirs.groupId}) | Creator: 张三 (${human.memberId}, human) | Following: No`,
 		`  Members: ${membersOf(theirs.groupId)}`,
-		`- "小组" (${own.groupId}), creator: 沈安 (${host.memberId}, AI, you), followed`,
+		`- "小组" (${own.groupId}) | Creator: 沈安 (${host.memberId}, AI) [you] | Following: Yes`,
 		`  Members: ${membersOf(own.groupId)}`,
 		'',
-		'## Members you can message directly',
+		'## Direct contacts',
 		`- 张三 (${human.memberId}, human)`,
-		'',
-		'The list above is the contact list, not a source line.',
 	].join('\n'));
 	await runtime.close();
 });

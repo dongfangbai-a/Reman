@@ -43,10 +43,10 @@ export class Environment {
 		const lines = [
 			'# Runtime environment',
 			`- Operating system: ${OS_NAMES[process.platform] ?? process.platform}`,
-			`- The shell tool and terminals use ${shell.label}; commands are written in ${shell.syntax} syntax.`,
+			`- Shell: ${shell.label}; commands use ${shell.syntax} syntax.`,
 		];
 		if (shell.hint) lines.push(`- ${shell.hint}`);
-		lines.push(`- Working directory: ${this.workingDirectory(memberId)}. Shell commands run directly in this directory; a new terminal also starts in the working directory, and there is no need to cd to the working directory first. Relative paths passed to write_file and edit_file are resolved from it.`);
+		lines.push(`- Working directory: ${this.workingDirectory(memberId)}.`);
 		// 列出自己建的终端，压缩之后也不会忘了终端 ID。
 		const terminals = this.terminals.list().filter(terminal => terminal.createdBy === memberId);
 		if (terminals.length > 0) {

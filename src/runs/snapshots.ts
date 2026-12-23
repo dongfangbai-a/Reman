@@ -14,12 +14,7 @@ import type { Environment, IShellInfo } from './environment.ts';
 
 const formatMemberLabel = (name: string, memberId: string, notes: readonly string[]) => `${name} (${memberId}, ${notes.join(', ')})`;
 
-/*
-通讯录只表示你有主动联系这些成员或群聊的权限，不是回复当前内容的收件人名单；不要把列出的成员当作当前回复的默认收件人。关注的群聊中，每次有新消息系统会主动唤醒你；未关注的群聊中，只有点名你的消息会唤醒你；其他消息会在你下次被唤醒时一并提供。
-**/
-const CONTACTS_INTRO = 'Contacts only indicate that you have permission to contact these members or group chats; they are not a recipient list for replying to the current content. Do not treat a listed member as the default recipient of the current reply. For a group chat you follow, every new message wakes you; for a group chat you do not follow, only messages that mention you wake you, and other messages are provided the next time you are woken.';
-
-const formatGroupSummaryLine = (label: string, owner: string, watching: boolean) => `${label}, creator: ${owner}, ${watching ? 'followed' : 'not followed'}`;
+const formatGroupSummaryLine = (label: string, owner: string, watching: boolean) => `${label} | Creator: ${owner} | Following: ${watching ? 'Yes' : 'No'}`;
 
 const formatGroupJoined = (label: string, owner: string, watching: boolean, members: string) => `New group chat ${label}
 - Creator: ${owner}
@@ -151,7 +146,7 @@ export class ContextSnapshots {
 		// 沙箱正在检查、安装或卸载时不算变动，有了结果再比。
 		const sandbox = settling(this.dependencies.sandbox.state().kind) ? previous.sandbox : now.sandbox;
 		stored.state = { ...now, sandbox };
-		return describeChanges(previous, stored.state, member);
+		return describeChanges(previous, stored.state);
 	}
 
 	/** 压缩之后调用：下次请求重新生成。 */
@@ -193,9 +188,8 @@ export class ContextSnapshots {
 			if (group.dissolved || !own) return [];
 			const entries = group.members.map(membership => {
 				const profile = everyone.get(membership.memberId)!;
-				const notes = [profile.type === 'human' ? 'human' : 'AI'];
-				if (membership.memberId === member.memberId) notes.push('you');
-				return [membership.memberId, formatMemberLabel(profile.name, membership.memberId, notes)] as const;
+				const label = formatMemberLabel(profile.name, membership.memberId, [profile.type === 'human' ? 'human' : 'AI']);
+				return [membership.memberId, membership.memberId === member.memberId ? `${label} [you]` : label] as const;
 			});
 			const labels = new Map(entries);
 			const label = `"${group.name}" (${group.groupId})`;
@@ -222,7 +216,6 @@ export class ContextSnapshots {
 function addressBook(state: IState): string {
 	const lines = [
 		'# Contacts',
-		CONTACTS_INTRO,
 		'',
 		'## Group chats',
 	];
@@ -231,10 +224,9 @@ function addressBook(state: IState): string {
 		lines.push(`- ${summary}`, `  Members: ${[...group.members.values()].join(', ')}`);
 	}
 	if (state.groups.size === 0) lines.push('None');
-	lines.push('', '## Members you can message directly');
+	lines.push('', '## Direct contacts');
 	for (const label of state.contacts.values()) lines.push(`- ${label}`);
 	if (state.contacts.size === 0) lines.push('None');
-	lines.push('', 'The list above is the contact list, not a source line.');
 	return lines.join('\n');
 }
 
@@ -251,7 +243,7 @@ function contactLabel(member: IMember): string {
 }
 
 /** 两次请求之间的变动：给模型的说明只陈述事实，给用户的概括一句话。没有变动时是 undefined。 */
-function describeChanges(previous: IState, now: IState, member: IMember): IChangeNotice | undefined {
+function describeChanges(previous: IState, now: IState): IChangeNotice | undefined {
 	const sections: { title: string; text: string }[] = [];
 	const brief: string[] = [];
 	const tools: string[] = [];
@@ -311,10 +303,8 @@ function describeChanges(previous: IState, now: IState, member: IMember): IChang
 	for (const [groupId, group] of now.groups) {
 		const before = previous.groups.get(groupId);
 		if (!before) {
-			// 开头的通讯录保留原格式。变动通知和消息一样在姓名和 ID 后标明本人。
-			const label = (id: string) => id === member.memberId ? `${contactLabel(member)} [you]` : group.members.get(id)!;
-			const members = [...group.members.keys()].map(label).join(', ');
-			contacts.push(formatGroupJoined(group.label, label(group.ownerId), group.watching, members));
+			const members = [...group.members.values()].join(', ');
+			contacts.push(formatGroupJoined(group.label, group.members.get(group.ownerId)!, group.watching, members));
 			joined.push(`「${group.name}」`);
 			continue;
 		}

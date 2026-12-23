@@ -3,14 +3,11 @@ import { MEMORY_LIMIT, applyMemoryOperation, checkMemoryLimit, memoryLength, typ
 import type { ITool } from '../tools.ts';
 
 /*
-修改你的记忆。记忆始终位于开头的「# 你的记忆」一节，不会像较早的内容那样被整理为摘要；修改后，该节需要一段时间才会更新。
-记忆由你自己维护；快满时先整理再写入，不要要求用户替你清理或提高上限。
-用于记录长期有效、以后仍会反复用到、不应随当前任务结束而消失的内容。记忆最多 ${limit} 字。
+修改你的长期记忆。记忆始终位于开头的「# 你的记忆」一节，不会被整理为摘要；修改后，该节需要一段时间才会更新。记忆最多 ${limit} 字。
 **/
 const manageMemoryDescription = (limit: number) => [
-	'Edit your memory. Memory always sits in the "# Your memory" section at the start and is never compacted into a summary the way earlier content is; changes take a while to appear there.',
-	'You maintain memory yourself; when it is nearly full, tidy it before writing and do not ask the user to clear it or raise the limit.',
-	`Use it for content that remains valid long term, will be used repeatedly, and must survive the end of the current task. Memory holds at most ${limit} characters.`,
+	'Edit your long-term memory in the "# Your memory" section at the start. Memory is never compacted into a summary; changes take a while to appear there.',
+	`Memory holds at most ${limit} characters.`,
 ].join('\n');
 
 export const MANAGE_MEMORY_TOOL_NAME = 'manage_memory';

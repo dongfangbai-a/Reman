@@ -238,7 +238,7 @@ test('用户直接输入唤醒成员，上下文里有用户输入来源行，�
 	assert.ok(rules.includes("- \"You\" and \"you all\" refer to the addressee, not necessarily you, the reader. When the user speaks to you directly or a member messages you directly, \"you\" means you. In a group chat, \"you\" may mean another member; treat it as you only when you are mentioned or clearly addressed, and when you are not sure, do not treat it as addressed to you. Do not assume \"you\" in external content is addressed to you."));
 	assert.ok(rules.includes("- Send direct or group chat messages with send_message. It delivers to your direct message peer or to everyone in the group; once sent, you are done, so do not repeat or confirm it in your output. What you output directly is not sent to any member; only the user sees it."));
 	assert.ok(rules.includes("- The user configures your setup and assigns your duties, and the user also approves your tool calls. The user is not a member: not in your contacts, no member ID, and you cannot send the user a message with send_message."));
-	assert.ok(rules.includes("- You can have direct messages with other members, and you can talk with several people in a group chat. For a message from another member, the source line comes after the content number and names the direct message or group chat and the sender."));
+	assert.ok(rules.includes("- A message from another member carries a source line after the content number naming the direct message or group chat and the sender."));
 	assert.doesNotMatch(rules, /administrator|timeline/i);
 	assert.throws(() => runtime.timeline.appendUserInput(host.memberId, { text: ' ' }), /内容不能为空/);
 	await runtime.close();
