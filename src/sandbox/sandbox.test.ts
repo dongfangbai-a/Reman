@@ -111,7 +111,7 @@ test('沙箱里执行的不用审批，只能写工作目录、读不到令牌�
 	const directories = { dataDirectory: data, workspacesDirectory: join(data, 'workspaces') };
 	const sandbox = new Sandbox({ settingsPath: join(data, 'sandbox.json'), data: directories, workingDirectories: () => [workingDirectory] });
 	t.after(() => sandbox.shutdown());
-	const protection = new DataProtection({ ...directories, membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'), eventRoutesDirectory: join(data, 'event-routes'), customToolsDirectory: join(data, 'custom-tools') });
+	const protection = new DataProtection({ ...directories, membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'), eventRoutesDirectory: join(data, 'event-routes'), customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs') });
 	const tool = createShellTool(new ShellLocator(() => undefined), new CommandParser(), protection, sandbox);
 	const context = { memberId: 'M_1', workingDirectory, signal: new AbortController().signal };
 

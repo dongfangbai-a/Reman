@@ -291,7 +291,7 @@ test('成员的浏览器：打不开运行时的网页端，页面里也请求�
 	const protection = new DataProtection({
 		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
 		eventRoutesDirectory: join(data, 'event-routes'),
-		customToolsDirectory: join(data, 'custom-tools'),
+		customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs'),
 	});
 	const browsers = new Browsers(join(data, 'browsers'), undefined, new BrowserBlocklist(undefined, () => runtimePort));
 	t.after(async () => {

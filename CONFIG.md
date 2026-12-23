@@ -39,7 +39,7 @@ Linux 的 `~/.local/share/reman`（设了 `XDG_DATA_HOME` 时在它下面），`
 | `secret-key` | 加密配置里密钥的钥匙，第一次启动时生成；丢了或换了，配置里的密钥要重新填 |
 | `runtime.lock` | 数据目录的锁，保证同一时间只有一个运行时 |
 
-成员改数据目录里 `workspaces/` 以外的文件总要用户审批，读 `access-token`、`runtime.json`、`secret-key` 也要；成员的浏览器打不开网页端，用户还可以在设置里加禁止访问的网址。
+成员改数据目录里 `workspaces/` 以外的文件总要用户审批，读 `access-token`、`runtime.json`、`secret-key` 也要；`resources/`、`tool-outputs/` 里的文件是给成员读和处理的内容（附件、工具结果的图片、过长的结果），要审批的命令的参数碰到它们不算受保护，写它们仍要审批。成员的浏览器打不开网页端，用户还可以在设置里加禁止访问的网址。
 
 `models.json` 的 `apiKey`、`mcp.json` 里 `env` 和 `headers` 的值、`custom-tools.json` 里的密钥，运行时读到明文时加密写回原处，成为 `enc:v1:...`；手动编辑时照常写明文。这些文件被读到、拷走或提交到 git 都只露出密文，但挡不住同一个系统用户刻意去拿。令牌最好在网页端填，不经过成员。
 

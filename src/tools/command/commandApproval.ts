@@ -96,11 +96,11 @@ class Checker {
 		}
 	}
 
-	/** 不知道读还是写的词：碰到受保护的数据都算。看不清的跳过。 */
+	/** 不知道读还是写的词：碰到受保护的数据都算，但内容文件（resources/、tool-outputs/）是给成员读、处理的，可能是被读、被当参数传，不算；写由 access('write') 检查。看不清的跳过。 */
 	async touch(word: IWord, directories: Directories): Promise<void> {
 		for (const path of resolveWord(word, directories, this.options.workingDirectory, false) ?? []) {
 			const touch = await this.options.protection.touch(path);
-			if (touch) this.protectedReasons.add(touch.reason);
+			if (touch && !touch.readable) this.protectedReasons.add(touch.reason);
 		}
 	}
 }

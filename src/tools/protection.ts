@@ -22,6 +22,10 @@ export interface IDataDirectories {
 	readonly skillsDirectory: string;
 	readonly eventRoutesDirectory: string;
 	readonly customToolsDirectory: string;
+	/** 工具结果里的图片和消息附件：给成员读、处理的内容，写仍受保护，看不出读写的检查不算（见 commandApproval 的 touch）。 */
+	readonly resourcesDirectory: string;
+	/** 过长的工具结果存成的文件，同上。 */
+	readonly toolOutputsDirectory: string;
 }
 
 /** 一个路径碰到了运行时的什么数据，以及给用户看的说明。 */
@@ -29,6 +33,8 @@ export interface IDataTouch {
 	/** sensitive：读也要审批的（令牌和密钥、成员浏览器的数据、数据库），或者整个数据目录（数据目录本身或它的上级）；protected：受保护范围里的其他地方。 */
 	readonly kind: 'sensitive' | 'protected';
 	readonly reason: string;
+	/** 内容文件（resources/、tool-outputs/）：读它、把路径当参数传给看不出读写的命令不算受保护；写仍算。 */
+	readonly readable?: true;
 }
 
 /**
@@ -50,7 +56,10 @@ export class DataProtection {
 
 	/** 路径碰到了什么；没碰到运行时的数据、git 的钩子和配置时是 undefined。 */
 	async touch(path: string): Promise<IDataTouch | undefined> {
-		return await this.dataTouch(path) ?? gitTouch(path) ?? gitTouch(await realPath(path));
+		const data = await this.dataTouch(path);
+		// 内容文件（readable）只是不算修改运行时数据，不能盖住 git 钩子和配置的保护：让 git 的判断先来。
+		if (data && !data.readable) return data;
+		return gitTouch(path) ?? gitTouch(await realPath(path)) ?? data;
 	}
 
 	/** 读这些文件要审批的原因：只看敏感文件，受保护范围里的其他文件照常读。去掉重复的。 */
@@ -101,11 +110,15 @@ function gitTouch(path: string): IDataTouch | undefined {
 }
 
 function classify(directories: IDataDirectories, path: string): IDataTouch | undefined {
-	const { dataDirectory, workspacesDirectory, membersDirectory, skillsDirectory, eventRoutesDirectory, customToolsDirectory } = directories;
+	const { dataDirectory, workspacesDirectory, membersDirectory, skillsDirectory, eventRoutesDirectory, customToolsDirectory, resourcesDirectory, toolOutputsDirectory } = directories;
 	if (contains(path, dataDirectory)) return { kind: 'sensitive', reason: `涉及整个数据目录：${path}` };
 	if (!contains(dataDirectory, path) || contains(workspacesDirectory, path)) return undefined;
 	const sensitive = SENSITIVE.find(item => contains(join(dataDirectory, item.name), path));
 	if (sensitive) return { kind: 'sensitive', reason: `${sensitive.reason}：${relative(dataDirectory, path).split(sep).join('/')}` };
+	// 资源文件和工具结果文件是给成员读、处理的内容（附件、图片、过长的结果里写明路径让成员去看）：写受保护，但看不出读写的命令参数碰到它们不算改运行时数据。
+	if (contains(resourcesDirectory, path) || contains(toolOutputsDirectory, path)) {
+		return { kind: 'protected', reason: `修改运行时的数据：${relative(dataDirectory, path).split(sep).join('/')}`, readable: true };
+	}
 	const member = firstSegment(membersDirectory, path);
 	if (member && member !== 'INDEX.md') return { kind: 'protected', reason: `修改成员配置：${member}` };
 	const skill = firstSegment(skillsDirectory, path);

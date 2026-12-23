@@ -204,7 +204,7 @@ export class Runtime {
 		this.members = new Members(this.db, this.events, workspacesDirectory, () => this.skills.defaults());
 		const protection = this.protection = new DataProtection(options.dataDirectory === undefined ? undefined : {
 			dataDirectory: options.dataDirectory, workspacesDirectory, membersDirectory: options.membersDirectory, skillsDirectory: options.skillsDirectory,
-			eventRoutesDirectory, customToolsDirectory: customToolsDirectory!,
+			eventRoutesDirectory, customToolsDirectory: customToolsDirectory!, resourcesDirectory: options.resourcesDirectory, toolOutputsDirectory: options.toolOutputsDirectory,
 		});
 		const resources = this.resources = new Resources(options.resourcesDirectory);
 		this.attachments = new Attachments(this.db, resources);
