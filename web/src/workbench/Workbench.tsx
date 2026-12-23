@@ -10,6 +10,7 @@ import { useMembers } from '../api/queries.ts';
 import { useOutputtingTerminals, useTerminals } from '../api/system.ts';
 import type { IMember, ITerminalInfo } from '../api/types.ts';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
+import { fitPanes, useWindowWidth } from '../layout/panes.ts';
 import { copyText } from '../lib/clipboard.ts';
 import { useIsPhone } from '../lib/media.ts';
 import { usePreferences, type IOpenContext, type IOpenFile, type IOpenRepository, type IOpenTaskList } from '../stores.ts';
@@ -48,6 +49,14 @@ export function Workbench() {
 	const repositories = usePreferences(state => state.openRepositories);
 	const names = usePreferences(state => state.terminalNames);
 	const maximized = usePreferences(state => state.workbenchMaximized);
+	const windowWidth = useWindowWidth();
+	const listCollapsed = usePreferences(state => state.listCollapsed);
+	const listWidth = usePreferences(state => state.listWidth);
+	const wideWidth = usePreferences(state => state.wideWidth);
+	const overviewOpen = usePreferences(state => state.overviewOpen);
+	const overviewWidth = usePreferences(state => state.overviewWidth);
+	// 窗口放不下中间和工作台并排时，工作台直接顶替中间（已经占满中间，和最大化时一样），这时不显示最大化、恢复按钮。
+	const canMaximize = fitPanes(windowWidth, { list: listCollapsed ? 0 : listWidth, wide: wideWidth, overview: overviewOpen ? overviewWidth : 0 }).docked;
 	const set = usePreferences(state => state.set);
 	const queryClient = useQueryClient();
 	const phone = useIsPhone();
@@ -132,7 +141,7 @@ export function Workbench() {
 						</MenuContent>
 					</DropdownMenu.Root>
 				)}
-				{!phone && (
+				{!phone && canMaximize && (
 					<IconButton label={maximized ? '恢复' : '最大化'} className="size-7 shrink-0" onClick={() => set({ workbenchMaximized: !maximized })}>
 						{maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
 					</IconButton>
@@ -141,7 +150,7 @@ export function Workbench() {
 			{terminals.isError && <div className="px-4 py-3 text-[13px] text-danger">加载终端失败：{terminals.error.message}</div>}
 			{terminals.isSuccess && !selected && (
 				<div className="min-h-0 flex-1">
-					<CenteredMessage title="暂无终端" detail="AI 成员打开的终端将显示在此处，也可点击「＋」自行新建" />
+					<CenteredMessage title="还没有打开的内容" detail="AI 成员打开的终端，以及从对话或时间线里点开的文件、Git，和从时间线里点开的上下文、后台任务会显示在这里，也可点击「＋」新建终端。" />
 				</div>
 			)}
 			{/* 一个标签出错只换掉它的内容，标签栏还在：能切到别的、把它关掉。打开的标签记在浏览器里，整个工作台一起坏的话刷新后还是坏的。 */}

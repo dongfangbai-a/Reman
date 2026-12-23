@@ -21,15 +21,15 @@ export const CENTER_MIN_WIDTH = 440;
  */
 export const WIDE_WIDTH = { min: 360 } as const;
 export const OVERVIEW_WIDTH = { default: 320, min: 280, max: 480 } as const;
-/** 功能区盖在中间上时最多占窗口的比例。 */
+/** 概况栏单独浮在中间上时最多占窗口的比例。 */
 export const OVERLAY_RATIO = 0.9;
 
 export interface IPaneLayout {
-	/** 各栏实际的宽度；没打开的是 0。 */
+	/** 各栏实际的宽度；没打开的是 0。宽的那一栏顶替中间时，wide 是剩下的实际宽度（渲染时是 flex-1）。 */
 	readonly list: number;
 	readonly wide: number;
 	readonly overview: number;
-	/** 功能区占栏；放不下中间的最窄宽度时从右边滑出、盖在中间上。 */
+	/** 宽的那一栏和中间并排；放不下中间的最窄宽度时中间隐藏、宽的那一栏顶替中间（列表栏和概况栏仍各占一栏）。没有宽的那一栏时，概况栏浮在中间上。 */
 	readonly docked: boolean;
 }
 
@@ -42,7 +42,8 @@ export interface IPaneWidths {
 
 /**
  * 按窗口宽度算各栏实际的宽度：先用拖出来的宽度；放不下中间的最窄宽度时，依次把概况栏、宽的那一栏、列表栏挤到最窄，
- * 还放不下时功能区改成盖在中间上（用拖的宽度，加起来最多占窗口的 90%）。centerMin 是中间要留的宽度，终端最大化时中间隐藏，留终端的最窄宽度。
+ * 还放不下时宽的那一栏顶替中间（中间隐藏，列表栏和概况栏仍各占一栏）；没有宽的那一栏时概况栏浮在中间上（最多占窗口的 90%）。
+ * centerMin 是中间要留的宽度，终端最大化时中间隐藏，留终端的最窄宽度。
  */
 export function fitPanes(windowWidth: number, wanted: IPaneWidths, centerMin = CENTER_MIN_WIDTH): IPaneLayout {
 	const room = windowWidth - ICON_BAR_WIDTH;
@@ -51,14 +52,18 @@ export function fitPanes(windowWidth: number, wanted: IPaneWidths, centerMin = C
 	const overview = wanted.overview > 0 ? clamp(wanted.overview, OVERVIEW_WIDTH.min, OVERVIEW_WIDTH.max) : 0;
 	const docked = squeeze([[overview, OVERVIEW_WIDTH.min], [wide, WIDE_WIDTH.min], [list, LIST_WIDTH.min]], room - centerMin);
 	if (docked) return { list: docked[2]!, wide: docked[1]!, overview: docked[0]!, docked: true };
-	// 功能区盖在中间上：列表栏按没有功能区算，功能区加起来最多占窗口的 90%，先挤概况栏。
+	if (wide > 0) {
+		// 宽的那一栏顶替中间：宽度就是剩下的地方，不按拖出来的宽度算。只给它留够最窄宽度，不够时挤概况栏、列表栏；
+		// 连最窄宽度都留不出时把概况栏、列表栏压到最窄，剩下的全给它。
+		const replaced = squeeze([[overview, OVERVIEW_WIDTH.min], [WIDE_WIDTH.min, WIDE_WIDTH.min], [list, LIST_WIDTH.min]], room);
+		const [fittedOverview, fittedList] = replaced ? [replaced[0]!, replaced[2]!] : [Math.min(overview, OVERVIEW_WIDTH.min), Math.min(list, LIST_WIDTH.min)];
+		return { list: fittedList, wide: Math.max(0, room - fittedOverview - fittedList), overview: fittedOverview, docked: false };
+	}
+	// 没有宽的那一栏：概况栏浮在中间上，最多占窗口的 90%，列表栏按没有功能区算。
 	const [fittedList] = squeeze([[list, LIST_WIDTH.min]], room - centerMin) ?? [list > 0 ? LIST_WIDTH.min : 0];
 	const overlay = Math.floor(windowWidth * OVERLAY_RATIO);
-	const fitted = squeeze([[overview, OVERVIEW_WIDTH.min], [wide, WIDE_WIDTH.min]], overlay);
-	if (fitted) return { list: fittedList!, wide: fitted[1]!, overview: fitted[0]!, docked: false };
-	// 都挤到最窄也超过：宽的那一栏留最窄，概况栏用剩下的。
-	const narrowWide = wide > 0 ? Math.min(WIDE_WIDTH.min, overlay) : 0;
-	return { list: fittedList!, wide: narrowWide, overview: overview > 0 ? Math.max(0, Math.min(OVERVIEW_WIDTH.min, overlay - narrowWide)) : 0, docked: false };
+	const [fittedOverview] = squeeze([[overview, OVERVIEW_WIDTH.min]], overlay) ?? [Math.min(overview, overlay)];
+	return { list: fittedList!, wide: 0, overview: fittedOverview!, docked: false };
 }
 
 /** 依次把各栏挤到最窄，直到加起来不超过 room；挤到最窄也放不下时返回 undefined。宽度是 0 的栏不动。 */
