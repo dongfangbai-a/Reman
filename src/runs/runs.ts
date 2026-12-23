@@ -19,6 +19,9 @@ import { describeContextPreview, type IContextPreview } from './contextPreview.t
 import { JSON_OBJECT_FORMAT, calibrationRatio, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
 import { estimateTokens } from './tokens.ts';
 import type { ContextSnapshots } from './snapshots.ts';
+import { readUsageOverview, usageFailedCount, usageGroups, type IUsageOverview, type UsageGranularityInput, type UsageRange } from './usageOverview.ts';
+
+export type { IUsageBucket, IUsageKindGroup, IUsageOverview, IUsageSeriesPoint, IUsageSummary, IUsageWindow, UsageGranularity, UsageGranularityInput, UsageRange } from './usageOverview.ts';
 
 export type RunKind = 'response' | 'optimization';
 export type RunStatus = 'running' | 'completed' | 'failed' | 'stopped';
@@ -443,43 +446,7 @@ export class Runs {
 	 */
 	usage(query: { memberId?: string; since?: number; until?: number; groupBy?: UsageGroupBy } = {}): IUsage {
 		const groupBy = query.groupBy ?? 'model';
-		const conditions: string[] = [];
-		const params: (string | number)[] = [];
-		if (query.memberId !== undefined) {
-			conditions.push('run.member_id = ?');
-			params.push(query.memberId);
-		}
-		if (query.since !== undefined) {
-			conditions.push('request.started_at >= ?');
-			params.push(query.since);
-		}
-		if (query.until !== undefined) {
-			conditions.push('request.started_at < ?');
-			params.push(query.until);
-		}
-		const range = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '';
-		const groupColumns = groupBy === 'member'
-			? 'run.member_id AS member_id'
-			: 'request.provider AS provider, request.model AS model';
-		const rows = this.db.all<{
-			member_id: string | null; provider: string | null; model: string | null;
-			requests: number; input_tokens: number; cached_tokens: number; output_tokens: number;
-		}>(`
-			SELECT ${groupColumns}, COUNT(*) AS requests,
-				COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
-				COALESCE(SUM(request.cached_tokens), 0) AS cached_tokens,
-				COALESCE(SUM(request.output_tokens), 0) AS output_tokens
-			FROM model_requests request JOIN runs run ON run.run_id = request.run_id
-			WHERE request.status = 'completed'${range}
-			GROUP BY ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
-			ORDER BY input_tokens DESC, ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
-		`, ...params);
-		const groups: IUsageGroup[] = rows.map(row => ({
-			...this.usageTotals(row),
-			...groupBy === 'member'
-				? { key: row.member_id ?? '', memberId: row.member_id ?? undefined }
-				: { key: `${row.provider ?? ''}/${row.model ?? ''}`, provider: row.provider ?? undefined, model: row.model ?? undefined },
-		}));
+		const groups = usageGroups(this.db, groupBy, query.memberId, query.since, query.until);
 		const totals = groups.reduce(
 			(sum, item) => ({
 				requests: sum.requests + item.requests, inputTokens: sum.inputTokens + item.inputTokens,
@@ -487,18 +454,15 @@ export class Runs {
 			}),
 			{ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
 		);
-		// 只数失败和被停下的：还在跑的请求不是失败，它们成功后进合计。
-		const failed = this.db.get<{ failed: number }>(`
-			SELECT COUNT(*) AS failed FROM model_requests request JOIN runs run ON run.run_id = request.run_id
-			WHERE request.status IN ('failed', 'stopped')${range}`, ...params);
 		return {
-			...totals, failedRequests: failed?.failed ?? 0,
+			...totals, failedRequests: usageFailedCount(this.db, query.memberId, query.since, query.until),
 			since: query.since ?? null, until: query.until ?? null, groups,
 		};
 	}
 
-	private usageTotals(row: { requests: number; input_tokens: number; cached_tokens: number; output_tokens: number }): IUsageTotals {
-		return { requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens };
+	/** 用量看板：当前/上一周期合计、按请求类型拆分、模型/成员排行和连续分桶趋势，都在同一个读取快照里取。 */
+	usageOverview(query: { range: UsageRange; timeZone: string; granularity?: UsageGranularityInput }): IUsageOverview {
+		return this.db.readTransaction(reader => readUsageOverview(reader, query, this.now()));
 	}
 
 	/** 缓存过期前整理现在的状态：设置、还有没有机会、从什么时候开始计时（最后一次运行结束的时间）、机会用掉时的结果。 */

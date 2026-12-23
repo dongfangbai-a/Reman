@@ -77,6 +77,39 @@ test('用量接口：没有请求时是零，按成员过滤，成员不存在�
 	assert.deepEqual([window.usage.since, window.usage.until], [1000, 2000]);
 });
 
+test('用量看板接口：范围/时区/粒度校验，空库 all 返回空趋势和 day', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const call = (query: string) => fetch(`${base}/v1/usage/overview${query}`, { headers: { Authorization: 'Bearer secret' } });
+
+	const all = await call('?range=all&timeZone=America%2FChicago');
+	assert.equal(all.status, 200);
+	const body = await all.json() as { usage: Record<string, any> };
+	assert.equal(body.usage['range'], 'all');
+	assert.equal(body.usage['granularity'], 'day');
+	assert.deepEqual(body.usage['series'], []);
+	assert.equal(body.usage['previous'], null);
+	assert.deepEqual(body.usage['byKind'].map((item: { key: string }) => item.key), ['response', 'optimization']);
+	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 });
+
+	const week = await call('?range=7d&timeZone=America%2FChicago&granularity=year');
+	assert.equal(week.status, 200);
+	const weekBody = await week.json() as { usage: { granularity: string; series: unknown[]; previous: unknown } };
+	assert.equal(weekBody.usage.granularity, 'year');
+	assert.equal(weekBody.usage.series.length, 1);
+	assert.notEqual(weekBody.usage.previous, null);
+
+	assert.equal((await call('?range=90d&timeZone=America%2FChicago')).status, 400);
+	assert.equal((await call('?range=7d')).status, 400);
+	assert.equal((await call('?range=7d&timeZone=Mars%2FBase')).status, 400);
+	assert.equal((await call('?range=7d&timeZone=America%2FChicago&granularity=hour')).status, 400);
+});
+
 test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访问接口，Cookie 认证的修改请求要同源', async t => {
 	const web = join(temporaryDirectory(t), 'dist');
 	mkdirSync(join(web, 'assets'), { recursive: true });

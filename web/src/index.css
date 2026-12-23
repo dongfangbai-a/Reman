@@ -40,6 +40,16 @@
 	--c-series-5: #e87ba4;
 	--c-series-6: #008300;
 	--c-series-7: #8a5cf5;
+	/* 用量看板的图表配色和图表里的辅助文字：缓存命中输入、未命中输入、输出、上下文整理。只表示数据类别，不表示状态。 */
+	--c-usage-cached: #527be0;
+	--c-usage-uncached: #d97719;
+	--c-usage-output: #0b9384;
+	--c-usage-optimization: #8064d6;
+	--c-usage-aux: #637089;
+	--c-usage-grid: #e2e7ef;
+	--c-usage-fill: #f2f5fa;
+	--c-usage-tint: #e8efff;
+	--c-usage-pick: #335fcc;
 	color-scheme: light;
 }
 
@@ -77,6 +87,15 @@
 	--c-series-5: #d55181;
 	--c-series-6: #008300;
 	--c-series-7: #9d7bf0;
+	--c-usage-cached: #779df2;
+	--c-usage-uncached: #f5b863;
+	--c-usage-output: #43c7b5;
+	--c-usage-optimization: #b399f8;
+	--c-usage-aux: #abb5c7;
+	--c-usage-grid: #40434c;
+	--c-usage-fill: #1b1d23;
+	--c-usage-tint: #313b53;
+	--c-usage-pick: #a1bcff;
 	color-scheme: dark;
 }
 
@@ -113,6 +132,15 @@
 	--color-series-5: var(--c-series-5);
 	--color-series-6: var(--c-series-6);
 	--color-series-7: var(--c-series-7);
+	--color-usage-cached: var(--c-usage-cached);
+	--color-usage-uncached: var(--c-usage-uncached);
+	--color-usage-output: var(--c-usage-output);
+	--color-usage-optimization: var(--c-usage-optimization);
+	--color-usage-aux: var(--c-usage-aux);
+	--color-usage-grid: var(--c-usage-grid);
+	--color-usage-fill: var(--c-usage-fill);
+	--color-usage-tint: var(--c-usage-tint);
+	--color-usage-pick: var(--c-usage-pick);
 	--font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 	--font-mono: ui-monospace, "Cascadia Code", Consolas, "SF Mono", monospace;
 }

@@ -8,7 +8,7 @@ import { RuntimeError, invalid, notFound } from '../common/errors.ts';
 import { MEMBER_BROWSER_HEADER } from '../browsers/browsers.ts';
 import type { Broadcast } from '../common/events.ts';
 import { mimeType } from '../common/mime.ts';
-import { systemTimeZone } from '../common/time.ts';
+import { isTimeZone, systemTimeZone } from '../common/time.ts';
 import { parseDefinition, type IMemberDefinition } from '../members/definition.ts';
 import type { IMemberFiles } from '../members/folders.ts';
 import type { GitDiffArea } from '../git/git.ts';
@@ -539,6 +539,18 @@ export class RuntimeServer {
 			const groupBy = url.searchParams.get('groupBy') ?? 'model';
 			if (groupBy !== 'model' && groupBy !== 'member') throw invalid(`查询参数 groupBy 只能是 model 或 member`);
 			return { usage: runs.usage({ memberId, since: queryNumber(url, 'since'), until: queryNumber(url, 'until'), groupBy }) };
+		});
+		// 用量看板：按本地日历切当前/上一周期，返回合计、分桶趋势、请求类型、模型和成员排行。
+		this.route('GET', '/v1/usage/overview', (_, __, url) => {
+			const range = url.searchParams.get('range');
+			if (range !== '7d' && range !== '30d' && range !== 'all') throw invalid('查询参数 range 只能是 7d、30d 或 all');
+			const timeZone = url.searchParams.get('timeZone');
+			if (!timeZone || !isTimeZone(timeZone)) throw invalid('查询参数 timeZone 必须是有效的 IANA 时区名');
+			const granularity = url.searchParams.get('granularity') ?? 'auto';
+			if (granularity !== 'auto' && granularity !== 'day' && granularity !== 'week' && granularity !== 'month' && granularity !== 'year') {
+				throw invalid('查询参数 granularity 只能是 auto、day、week、month 或 year');
+			}
+			return { usage: runs.usageOverview({ range, timeZone, granularity }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
 			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),

@@ -10,8 +10,8 @@ export class ApiError extends Error {
 	}
 }
 
-/** 调运行时的接口。body 是 Blob 时原样发送，其他按 JSON 发送。认证靠 Cookie（开发时由代理带令牌），不在这里处理。 */
-export async function api<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+/** 调运行时的接口。body 是 Blob 时原样发送，其他按 JSON 发送。认证靠 Cookie（开发时由代理带令牌），不在这里处理。signal 用来取消请求。 */
+export async function api<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
 	let response: Response;
 	try {
 		const json = body !== undefined && !(body instanceof Blob);
@@ -19,8 +19,11 @@ export async function api<T>(method: string, path: string, body?: unknown, heade
 			method,
 			headers: json ? { 'Content-Type': 'application/json', ...headers } : headers,
 			body: json ? JSON.stringify(body) : body as Blob | undefined,
+			signal,
 		});
-	} catch {
+	} catch (error) {
+		// 主动取消的请求不是「连不上运行时」，原样抛出去，调用方按取消处理。
+		if (signal?.aborted) throw error;
 		throw new ApiError(0, 'network', '无法连接运行时');
 	}
 	return readResponse<T>(response.status, await response.text());

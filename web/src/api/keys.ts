@@ -66,8 +66,7 @@ export const queryKeys = {
 	contextUsage: (memberId: string) => ['contextUsage', memberId] as const,
 	idleCompaction: (memberId: string) => ['idleCompaction', memberId] as const,
 	contextPreview: (memberId: string) => ['contextPreview', memberId] as const,
-	// since 不传（全部）用 'all'，和 0（1970 年以来的全部）分开。
-	usage: (groupBy: string, since: number | undefined) => ['usage', groupBy, since ?? 'all'] as const,
+	usageOverview: (range: string, timeZone: string, granularity: string) => ['usage', 'overview', range, timeZone, granularity] as const,
 	approvals: ['approvals'] as const,
 	notificationSettings: ['notificationSettings'] as const,
 	codeCalls: (memberId: string, runId: number, callId: string) => ['codeCalls', memberId, runId, callId] as const,

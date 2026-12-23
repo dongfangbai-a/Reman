@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { subscribeEvents } from './api/events.ts';
 import { useMembers } from './api/queries.ts';
@@ -22,7 +22,6 @@ import { GeneralSettings } from './settings/GeneralSettings.tsx';
 import { CustomToolsSettings } from './settings/CustomToolsSettings.tsx';
 import { McpSettings } from './settings/McpSettings.tsx';
 import { ModelsSettings } from './settings/ModelsSettings.tsx';
-import { UsageSettings } from './settings/UsageSettings.tsx';
 import { ShellSettings } from './settings/ShellSettings.tsx';
 import { SkillEditor } from './settings/SkillEditor.tsx';
 import { SkillImport } from './settings/SkillImport.tsx';
@@ -31,6 +30,7 @@ import { SkillsSettings } from './settings/SkillsSettings.tsx';
 import { ToolDefaultsSettings } from './settings/ToolDefaultsSettings.tsx';
 import { usePreferences } from './stores.ts';
 import { CenteredMessage } from './ui/CenteredMessage.tsx';
+import { loadCode } from './ui/ErrorBoundary.tsx';
 import { openTerminal } from './workbench/tabs.ts';
 
 export function App() {
@@ -79,6 +79,9 @@ export function App() {
 	return <Connected />;
 }
 
+// 用量看板只在打开这个页面时才加载，不给其他页面增加首屏体积。
+const UsageSettings = lazy(() => loadCode(() => import('./settings/UsageSettings.tsx')).then(module => ({ default: module.UsageSettings })));
+
 function Connected() {
 	const queryClient = useQueryClient();
 	useEffect(() => subscribeEvents(queryClient), [queryClient]);
@@ -99,7 +102,7 @@ function Connected() {
 				<Route path="as/:perspectiveId/:kind/:targetId" element={<ConversationPage />} />
 				<Route path="settings" element={<SettingsHome />} />
 				<Route path="settings/models" element={<ModelsSettings />} />
-				<Route path="settings/usage" element={<UsageSettings />} />
+				<Route path="settings/usage" element={<Suspense fallback={<CenteredMessage title="正在加载…" />}><UsageSettings /></Suspense>} />
 				<Route path="settings/tools" element={<ToolDefaultsSettings />} />
 				<Route path="settings/skills" element={<SkillsSettings />} />
 				<Route path="settings/skills/import" element={<SkillImport />} />
