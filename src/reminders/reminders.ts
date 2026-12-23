@@ -64,6 +64,8 @@ export interface IReminderFired {
 	readonly repeat: string | null;
 	/** 重复的定时下一次的说明，如「11 月 3 日 周二 06:00」；一次性的是 null。 */
 	readonly next: string | null;
+	/** 新记录保留当时的重复设置和下一次触发时间。模型使用这些值，界面沿用 repeat 和 next。 */
+	readonly schedule?: Pick<IReminder, 'repeat' | 'time' | 'weekDays' | 'nextAt'>;
 	/** 比原定晚了多久。 */
 	readonly lateMs: number;
 }
@@ -176,7 +178,7 @@ export class Reminders {
 			if (memberId === undefined) {
 				const note = reminder.note.length > CANCEL_NOTE_LENGTH ? `${reminder.note.slice(0, CANCEL_NOTE_LENGTH)}…` : reminder.note;
 				this.timeline.appendChangeNotice(reminder.memberId, {
-					text: `用户取消了你的定时 ${reminder.reminderId}：${reminder.when}（${reminder.timeZone}），到时间后不会再提醒你。记录的事项：${note}`,
+					text: `Reminder | ${reminder.reminderId} | Cancelled\nThe user cancelled this reminder. It will no longer fire.\nSchedule: ${reminderSchedule(reminder)} (${reminder.timeZone})\n\nYour reminder note:\n${note}`,
 					brief: `用户取消了定时：${reminder.when}`,
 				});
 			}
@@ -207,6 +209,7 @@ export class Reminders {
 				this.timeline.appendReminder(row.member_id, {
 					reminderId: row.reminder_id, note: row.note, time: formatLocal(localTime(row.next_at, row.time_zone)), timeZone: row.time_zone,
 					repeat: row.repeat === 'none' ? null : reminder.when,
+					...nextAt !== undefined && { schedule: { repeat: row.repeat, time: row.time, weekDays: reminder.weekDays, nextAt } },
 					next: nextAt === undefined ? null : describeLocal(localTime(nextAt, row.time_zone), localTime(now, row.time_zone).year),
 					lateMs: Math.max(0, now - row.next_at),
 				});
@@ -305,10 +308,15 @@ export class Reminders {
 	}
 }
 
-/** 一个定时在给成员看的列表里的一行。 */
-export function describeReminder(reminder: IReminder): string {
-	const next = reminder.repeat === 'none' ? '' : `，下次时间 ${reminder.next}`;
-	return `${reminder.reminderId}：${reminder.when}（${reminder.timeZone}）${next}`;
+/** 只给模型和脚本的时间描述。界面继续使用本地化的 when 和 next。 */
+export function reminderSchedule(reminder: Pick<IReminder, 'repeat' | 'time' | 'weekDays'>): string {
+	const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+	switch (reminder.repeat) {
+		case 'none': return reminder.time;
+		case 'day': return `Every day at ${reminder.time}`;
+		case 'weekday': return `Every weekday at ${reminder.time}`;
+		case 'week': return `Every ${reminder.weekDays.map(day => days[day - 1]).join(', ')} at ${reminder.time}`;
+	}
 }
 
 function repeatLabel(repeat: ReminderRepeat, weekDays: readonly number[]): string {

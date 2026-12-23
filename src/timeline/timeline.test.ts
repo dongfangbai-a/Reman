@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import { EventHub } from '../common/events.ts';
 import { Database } from '../database/database.ts';
 import { Attachments } from '../messages/attachments.ts';
-import { promptText } from '../prompts/index.ts';
 import { Resources } from '../resources/resources.ts';
 import { temporaryDirectory } from '../testing.ts';
 import { Timeline, type ISummary } from './timeline.ts';
@@ -52,7 +51,7 @@ test('每种 kind 的最小合法 payload 都保持原 kind，不会被误降级
 
 	const items = timeline.all('M_A');
 	assert.deepEqual(items.map(item => item.kind), valid.map(entry => entry.kind));
-	const placeholder = promptText().unreadable;
+	const placeholder = '[unreadable history]';
 	for (const item of items) assert.equal(JSON.stringify(item).includes(placeholder), false, `${item.kind} 不应被降级`);
 });
 

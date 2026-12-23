@@ -58,23 +58,23 @@ test('预览用的图片占位：按模型能力写成不同占位，不读图�
 	const input = [resourceImage(id)];
 	const shown = (items: object[]) => items[0] as Record<string, any>;
 	// 视觉模型：写明类型和文件大小（按文件大小算，不按 base64 长度）。
-	assert.match(shown(resources.describe(input, true))['image_url'], /^\[图片 image\/png，0\.0 KB\]$/);
-	// 三种占位都以「[图片」开头：网页端按这个前缀认（ContextView 的 imageText），改了格式这里先报红。
+	assert.match(shown(resources.describe(input, true))['image_url'], /^\[Image \| image\/png \| 0\.0 KB\]$/);
+	// 三种占位都以「[Image」开头：网页端按这个前缀认（ContextView 的 imageText），改了格式这里先报红。
 	for (const vision of [true, undefined] as const) {
-		assert.match(String(shown(resources.describe(input, vision))['image_url']), /^\[图片/);
+		assert.match(String(shown(resources.describe(input, vision))['image_url']), /^\[Image/);
 	}
 	// 不能看图：和 materialize 同一句说明。
-	assert.deepEqual(resources.describe(input, false), [{ type: 'input_text', text: '[图片：当前模型不能看图，已省略]' }]);
+	assert.deepEqual(resources.describe(input, false), [{ type: 'input_text', text: '[Image omitted: the current model does not support images]' }]);
 	// 模型未知：只写资源 ID，不替成员猜模型能不能看图。
-	assert.equal(shown(resources.describe(input))['image_url'], `[图片：${id}]`);
+	assert.equal(shown(resources.describe(input))['image_url'], `[Image | ${id}]`);
 	// 文件没了：和 materialize 同一句说明。
 	rmSync(resources.path(id)!);
-	assert.deepEqual(resources.describe(input, true), [{ type: 'input_text', text: '[图片：文件读不了或不是支持的图片格式]' }]);
+	assert.deepEqual(resources.describe(input, true), [{ type: 'input_text', text: '[Image unavailable: the file could not be read or its format is unsupported]' }]);
 	// 已经带着图片内容的（不是资源引用）也不把内容带到页面上。
 	const inline = [{ type: 'input_image', image_url: `data:image/png;base64,${'A'.repeat(4096)}`, detail: 'auto' }];
 	const inlineShown = shown(resources.describe(inline, true))['image_url'] as string;
 	assert.doesNotMatch(inlineShown, /base64/);
-	assert.match(inlineShown, /^\[图片 image\/png，3\.0 KB\]$/);
+	assert.match(inlineShown, /^\[Image \| image\/png \| 3\.0 KB\]$/);
 	// 不是资源引用的 input_image：真实请求原样发出去（materialize 也只换资源引用），不能当成「不能看图」。
 	const external = [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'auto' }];
 	assert.deepEqual(resources.describe(external, false), external);

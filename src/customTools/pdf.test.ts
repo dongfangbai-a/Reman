@@ -36,7 +36,6 @@ test('custom:pdf：read_pdf 保留分页文字和图片；pdf_edit 合并、拆�
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
 	mkdirSync(join(data, 'builtin'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);
@@ -75,7 +74,6 @@ test('custom:pdf：stamp_image 按图片比例设置高度', async t => {
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
 	mkdirSync(join(data, 'builtin'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);
@@ -98,7 +96,6 @@ test('custom:pdf：stamp_image 按图片比例设置高度', async t => {
 test('custom:pdf：中文字体从系统字体目录查找', { skip: process.platform !== 'win32' || !existsSync(join(process.env['WINDIR'] ?? 'C:\\Windows', 'Fonts', 'simhei.ttf')) }, async t => {
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);
@@ -116,7 +113,6 @@ test('custom:pdf：中文字体从系统字体目录查找', { skip: process.pla
 test('custom:pdf：extract 合成一个 PDF，并拒绝含 JavaScript 的输入', async t => {
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);
@@ -139,7 +135,6 @@ test('custom:pdf：extract 合成一个 PDF，并拒绝含 JavaScript 的输入'
 test('custom:pdf：list_fields 返回字段名和可选项；fill_form 支持多选数组', async t => {
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);
@@ -205,7 +200,6 @@ test('custom:pdf：pdf_edit 拒绝相同输入输出，普通读取不审批、�
 	const data = temporaryDirectory(t);
 	mkdirSync(join(data, 'custom-tools'), { recursive: true });
 	mkdirSync(join(data, 'builtin'), { recursive: true });
-	writeFileSync(join(data, 'prompt.json'), '{"language":"zh"}\n');
 	const runtime = new Runtime(':memory:', { dataDirectory: data, ...runtimeDirectories(data), portableGitDirectory: null, builtinCustomToolsDirectory: join(process.cwd(), 'custom-tools'), customToolsDirectory: join(data, 'custom-tools') });
 	const member = addAi(runtime, '沈安', { tools: ['custom:pdf'] });
 	const workspace = new Workspaces(runtime.members).directory(member.memberId);

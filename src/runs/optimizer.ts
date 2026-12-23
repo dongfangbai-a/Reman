@@ -1,13 +1,13 @@
+import { compactionPrompt } from './compactionPrompt.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { errorMessage } from '../common/errors.ts';
 import { isRecord } from '../common/json.ts';
 import { clipEnd } from '../common/text.ts';
-import { promptText } from '../prompts/index.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember } from '../members/members.ts';
 import type { Messages } from '../messages/messages.ts';
 import type { IModelRef } from '../models/config.ts';
-import { MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, type MemoryOperation } from '../members/memory.ts';
+import { MEMORY_UPDATE_FAILED, LATEST_MEMORY, MEMORY_HARD_LIMIT, MEMORY_LIMIT, applyMemoryOperation, type Memories, type MemoryOperation } from '../members/memory.ts';
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
@@ -408,7 +408,7 @@ export class Optimizer {
 		const limit = compactionWindow * REQUEST_RATIO;
 		const { freedPercent, afterPercent } = this.lastCompleted(member.memberId)?.lowReduction ?? {};
 		const feedback = typeof freedPercent === 'number' && typeof afterPercent === 'number' && Number.isFinite(freedPercent) && Number.isFinite(afterPercent)
-			? promptText().compaction.previousReduction(clampPercent(freedPercent), clampPercent(afterPercent)) : undefined;
+			? compactionPrompt.previousReduction(clampPercent(freedPercent), clampPercent(afterPercent)) : undefined;
 		const memory = memoryTask(this.memories.read(member.memberId), this.memories.snapshot(member.memberId));
 		const fixed = this.fixedTokens(member, prefix);
 		const before = fixed + totalTokens(units);
@@ -486,7 +486,7 @@ export class Optimizer {
 
 	/** 先检查压缩，再试算长期记忆。即使服务仅保证 JSON，也不接受缺少任一数组的旧方案。 */
 	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
-		const pr = promptText().compaction.problems;
+		const pr = compactionPrompt.problems;
 		const reject = (message: string): ICheckedProposal => ({ context: [], memory: [], contextInvalid: true, problems: [message] });
 		const calls = output.filter(item => item.type === 'function_call');
 		if (calls.length > 0) {
@@ -579,7 +579,7 @@ export class Optimizer {
 
 	/** 记忆可以依赖前面的修改。任何一项无效都丢弃整组，不能只执行其中的有效项。 */
 	private checkMemory(memberId: string, edits: readonly unknown[], allowed: boolean): { operations: MemoryOperation[]; problems: string[] } {
-		const pr = promptText().compaction.problems;
+		const pr = compactionPrompt.problems;
 		if (!edits.length) return { operations: [], problems: [] };
 		if (!allowed) return { operations: [], problems: [pr.memoryForbidden] };
 		if (edits.length > MAX_MEMORY_EDITS) return { operations: [], problems: [pr.memoryLimit(edits.length, MAX_MEMORY_EDITS)] };
@@ -601,7 +601,7 @@ export class Optimizer {
 		request: IOptimizationRequest, output: readonly IModelOutputItem[],
 		proposal: Pick<ICheckedProposal, 'problems' | 'memoryOnly' | 'omitReplay' | 'problemLines' | 'memorySkipped'>, retryReason?: string, reportedInput?: number,
 	): { input: object[]; mode: NonNullable<IOptimizationRequestRecord['retryMode']> } | undefined {
-		const t = promptText().compaction;
+		const t = compactionPrompt;
 		// 普通重问仍允许记忆修改。先为每类问题和结尾留空间，必要时仅缩短编号列表。
 		const feedback = (omitted: boolean) => {
 			const tail = `\n\n${t.retryTail}`;
@@ -750,7 +750,7 @@ export class Optimizer {
 	private taskText(memory: string, feedback: string | undefined, range: {
 		partial: boolean; included?: number; eligible?: number; boundary?: number; share?: number;
 	}): string {
-		const t = promptText().compaction;
+		const t = compactionPrompt;
 		const { included, eligible, boundary, partial, share } = range;
 		const scope = [
 			...included !== undefined && eligible !== undefined ? [t.scope.counts(included, eligible)] : [],
@@ -800,7 +800,7 @@ function groupUnits<T extends IUnitShape>(units: readonly T[], seenThrough: numb
 
 /** 只改临时字符串。失败原因标明位置，不把记忆全文或操作中的文字带进问题记录。 */
 function simulateMemory(text: string, edits: readonly (MemoryOperation | undefined)[]) {
-	const pr = promptText().compaction.problems;
+	const pr = compactionPrompt.problems;
 	const problems: string[] = [];
 	for (const [index, edit] of edits.entries()) {
 		const label = pr.memoryPosition(index + 1);
@@ -813,8 +813,7 @@ function simulateMemory(text: string, edits: readonly (MemoryOperation | undefin
 			if (next.length > MEMORY_HARD_LIMIT) problems.push(pr.memoryTooLong(label, next.length, MEMORY_HARD_LIMIT));
 			else text = next;
 		} catch (error) {
-			const t = promptText().tools.manageMemory;
-			const reason = errorMessage(error).split('\n')[0]!.replace(t.failed, '').replace(t.latestMemory, '').trim();
+			const reason = errorMessage(error).split('\n')[0]!.replace(MEMORY_UPDATE_FAILED, '').replace(LATEST_MEMORY, '').trim();
 			problems.push(pr.operationFailed(label, reason));
 		}
 	}
@@ -844,7 +843,7 @@ class ContextProblems {
 	}
 
 	result(memoryProblems: string[], conclusion?: string) {
-		const pr = promptText().compaction.problems;
+		const pr = compactionPrompt.problems;
 		const general = conclusion ? [conclusion, ...this.general] : this.general;
 		const counted = [...this.counts].map(([kind, count]) => pr[kind](count));
 		const numbered = [...this.numbers].map(([kind, ids]) => {
@@ -961,7 +960,7 @@ function percent(share: number): string {
 
 /** 压缩请求里关于记忆的说明。记忆的当前内容和开头的快照一样时只写字数，免得重复。 */
 function memoryTask(current: string, snapshot: string): string {
-	const t = promptText().compaction.memory;
+	const t = compactionPrompt.memory;
 	const state = !current
 		? t.empty
 		: current === snapshot

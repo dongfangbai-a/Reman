@@ -104,7 +104,7 @@ export default function (event) {
 	]);
 	assert.deepEqual(event.deliveries, [
 		{ to: group.groupId, from: bot.memberId, mentions: [reviewer.memberId], routes: ['ci-to-group'], error: null },
-		{ to: group.groupId, from: ai.memberId, mentions: [], routes: ['ci-to-group'], error: `代发的 沈安(${ai.memberId}) 不是真人成员` },
+		{ to: group.groupId, from: ai.memberId, mentions: [], routes: ['ci-to-group'], error: `代发的 沈安 (${ai.memberId}) 不是真人成员` },
 		{ to: ai.memberId, wake: true, routes: ['quiet-copy', 'to-member'], error: null },
 	]);
 	assert.deepEqual(duplicate, { type: 'duplicate', time: duplicate!.time, source: 'feishu', event_id: 'e1' });
@@ -118,15 +118,15 @@ export default function (event) {
 	// 上下文里第一行写来源，接着每个 meta 一行，空一行后是正文；转发的说明行按各自的情况写点名。
 	await waitFor(() => model.received(ai.memberId).length > 0 && model.received(reviewer.memberId).length > 0, '唤醒成员');
 	const body = 'event_id: e1\nchat_id: oc_1\nsender_name: 张三\nmentioned_bot: true\ntitle: 第一行 第二行\n\n@机器人 CI 挂了';
-	const head = `群聊「CI通知」(${group.groupId}) | 发送者 飞书(${bot.memberId}) | 提及 林岚(${reviewer.memberId})`;
+	const head = `Group chat "CI通知" (${group.groupId}) | From 飞书 (${bot.memberId}) | Mentions 林岚 (${reviewer.memberId})`;
 	// 前面一条是被拉进群聊。
-	assert.deepEqual(model.received(ai.memberId).slice(1), [`${head} | 转发自外部来源「feishu」：\n${body}`, `外部来源「feishu」：\n${body}`]);
-	assert.deepEqual(model.received(reviewer.memberId).slice(1), [`${head} [你] | 转发自外部来源「feishu」：\n${body}`]);
-	assert.match(JSON.stringify(model.requests[0]!.input[0]), /# 外部来源的内容/);
+	assert.deepEqual(model.received(ai.memberId).slice(1), [`${head} | Forwarded from external source "feishu":\n${body}`, `External source "feishu":\n${body}`]);
+	assert.deepEqual(model.received(reviewer.memberId).slice(1), [`${head} [you] | Forwarded from external source "feishu":\n${body}`]);
+	assert.match(JSON.stringify(model.requests[0]!.input[0]), /# Content from external sources/);
 
 	// 查历史连 meta 一起搜。
 	leaveContext(runtime, ai.memberId);
-	assert.match((await call(ai.memberId, 'search_history', { keywords: ['oc_1'] })).output, /^找到 2 条/);
+	assert.match((await call(ai.memberId, 'search_history', { keywords: ['oc_1'] })).output, /^History search \| 2 matches/);
 });
 
 test('外部事件：每个来源每小时最多投递要唤醒成员的 300 次、不唤醒的 3000 次，分开算，满了记警告；投给已删除的成员投不成；路由改了立即生效', async t => {
@@ -172,7 +172,7 @@ export default (event) => event.meta.group
 		type: 'event', source: 'github', content: '新路由', meta: { repo: 'a/b' }, time: logEntries(runtime).at(-1)!.time,
 		routes: [{ route: 'all', error: null, logs: [] }],
 		deliveries: [
-			{ to: gone.memberId, wake: true, routes: ['all'], error: `林岚(${gone.memberId}) 已删除` },
+			{ to: gone.memberId, wake: true, routes: ['all'], error: `林岚 (${gone.memberId}) 已删除` },
 			{ to: 'M_NOTEXIST', wake: true, routes: ['all'], error: '成员 M_NOTEXIST 不存在' },
 			{ to: ai.memberId, text: '改写过的文字', wake: false, routes: ['all'], error: null },
 		],
@@ -224,7 +224,7 @@ export default function (event) {
 	assert.equal(saved.status, 200);
 	assert.deepEqual(saved.body.results, [
 		{ time: times[2], source: 'github', content: '新评论', deliveries: [], error: null, logs: ['Issue'] },
-		{ time: times[0], source: 'github', content: 'CI 失败', deliveries: [`投递给 沈安(${ai.memberId})，唤醒`], error: null, logs: ['CheckSuite'] },
+		{ time: times[0], source: 'github', content: 'CI 失败', deliveries: [`投递给 沈安 (${ai.memberId})，唤醒`], error: null, logs: ['CheckSuite'] },
 	]);
 	assert.equal(runtime.timeline.all(ai.memberId).some(item => item.kind === 'external_event'), false);
 
@@ -234,7 +234,7 @@ export default (event) => event.source === 'feishu' ? { to: '${group.groupId}', 
 	assert.equal(draftResult.status, 200);
 	assert.deepEqual(draftResult.body.results.map((result: any) => ({ time: result.time, source: result.source, deliveries: result.deliveries })), [
 		{ time: times[2], source: 'github', deliveries: [] },
-		{ time: times[1], source: 'feishu', deliveries: [`由 沈安(${ai.memberId}) 转发到群聊「CI通知」(${group.groupId})，点名所有人，文字：转发：群消息；无法投递：代发的 沈安(${ai.memberId}) 不是真人成员`] },
+		{ time: times[1], source: 'feishu', deliveries: [`由 沈安 (${ai.memberId}) 转发到群聊「CI通知」(${group.groupId})，点名所有人，文字：转发：群消息；无法投递：代发的 沈安 (${ai.memberId}) 不是真人成员`] },
 	]);
 	assert.deepEqual((await trial({ code: draft, source: 'gitlab' })).body.results, []);
 
@@ -263,7 +263,7 @@ test('MCP 服务器停用：不启动、不收事件，工具用不了；启用�
 	assert.equal(server().status, 'disabled');
 	assert.match(readFileSync(runtime.mcp.path!, 'utf8'), /"disabled": true/);
 	runtime.tools.setPolicy(ai.memberId, 'mcp:feishu', 'allow');
-	assert.match((await call(ai.memberId, 'feishu__emit', { events: [] })).output, /不存在工具 feishu__emit/);
+	assert.match((await call(ai.memberId, 'feishu__emit', { events: [] })).output, /No such tool: feishu__emit/);
 });
 
 test('来源断了自己重连，不用等调用；普通服务器断了等下次调用', async t => {

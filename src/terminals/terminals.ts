@@ -214,12 +214,12 @@ export class Terminals {
 			const mine = running.filter(session => session.info.createdBy === createdBy);
 			const limit = this.members.get(createdBy)?.maxTerminals ?? DEFAULT_MAX_TERMINALS;
 			if (mine.length >= limit) {
-				throw invalid(`已创建且未退出的终端已达上限（${limit} 个）：${mine.map(session => session.info.terminalId).join('、')}`);
+				throw invalid(`Your running terminal limit is ${limit}. Open terminals: ${mine.map(session => session.info.terminalId).join(', ')}`);
 			}
 			// AI 成员合计的上限：所有成员建的都算在一起。
 			const aiLimit = this.settings.limits.maxAiTerminals;
 			if (running.filter(session => session.info.createdBy !== null).length >= aiLimit) {
-				throw invalid(`AI 成员已创建且未退出的终端已达上限（${aiLimit} 个）`);
+				throw invalid(`AI members have reached the shared limit of ${aiLimit} running terminals.`);
 			}
 		}
 		const shell = this.shells.current();
@@ -311,7 +311,7 @@ export class Terminals {
 		} else {
 			if (session.info.controller === 'user') {
 				this.markWaiting(session, actor.memberId);
-				throw invalid(`用户正在操作终端 ${terminalId}，当前无法输入；用户交还时会通知你`);
+				throw invalid(`The user is operating terminal ${terminalId}. You cannot type until the user hands it back. You will be notified then.`);
 			}
 			data = data.replace(/\r?\n/g, '\r');
 		}
@@ -413,7 +413,7 @@ export class Terminals {
 
 	close(terminalId: string, actor: TerminalActor): void {
 		const session = this.require(terminalId);
-		if (actor !== 'user' && session.info.controller === 'user') throw invalid(`用户正在操作终端 ${terminalId}，不能关闭`);
+		if (actor !== 'user' && session.info.controller === 'user') throw invalid(`You cannot close terminal ${terminalId} while the user is operating it.`);
 		session.closedBy = actor;
 		if (session.info.status === 'running') this.kill(session);
 		this.remove(terminalId);
@@ -560,7 +560,7 @@ export class Terminals {
 		const text = trimTrailingBlanks(lines).join('\n');
 		session.readLines.set(memberId, session.trimmedLines + cursorLine);
 		session.readText.set(memberId, rowText(buffer, cursorLine));
-		return clip(position < session.trimmedLines ? `……（更早的输出已超出缓冲区）\n${text}` : text);
+		return clip(position < session.trimmedLines ? `[Earlier output exceeded the terminal buffer]\n${text}` : text);
 	}
 
 	/** 运行时退出时关闭全部终端，等里面的进程（包括之前关闭的终端里的）结束，最多等 SHUTDOWN_WAIT_MS。 */

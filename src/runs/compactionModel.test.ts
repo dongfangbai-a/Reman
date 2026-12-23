@@ -6,7 +6,7 @@ import type { IMemberDefinition } from '../members/definition.ts';
 import { ModelError, type IModelRequest, type IModelResponse } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, chinesePrompts, temporaryDirectory } from '../testing.ts';
+import { addAi, temporaryDirectory } from '../testing.ts';
 import { estimateTokens } from './tokens.ts';
 
 const conversation = { provider: 'main', model: 'large' };
@@ -18,7 +18,7 @@ const prune = (ids: number[]) => [say(JSON.stringify({ ops: [{ op: 'prune', ids 
 const estimate = (request: IModelRequest) => estimateTokens(request.input) + estimateTokens(request.tools);
 const ids = (request: IModelRequest) => request.input.flatMap(item => {
 	const text = (item as { content?: { text?: string }[] }).content?.[0]?.text ?? '';
-	const match = /^\[内容编号 (\d+)\]/.exec(text);
+	const match = /^\[content (\d+)\]/.exec(text);
 	return match ? [Number(match[1])] : [];
 });
 
@@ -27,7 +27,7 @@ function setup(t: TestContext, definition: IMemberDefinition, chatWindow = 200_0
 	// Node 按注册顺序清理，Windows 下要先关闭 SQLite 再清理目录。
 	let runtime: Runtime;
 	t.after(() => runtime?.close());
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	let now = Date.now();
 	const config = {
 		defaultModel: conversation,
@@ -218,7 +218,7 @@ test('跨供应商同名模型：去掉外来加密思考，保留摘要，图�
 	const compact = run.requests.at(-1)!;
 	assert.equal(compact.connection.apiKey, 'cheap-key');
 	assert.equal(run.records()[0]?.compactionRatio, 1);
-	assert.match(JSON.stringify(compact.input), /当前模型不能看图/);
+	assert.match(JSON.stringify(compact.input), /the current model does not support images/);
 	assert.match(JSON.stringify(compact.input), /保留思考摘要/);
 	assert.doesNotMatch(JSON.stringify(compact.input), /encrypted_content|private-replay|input_image/);
 	await run.send(1);
@@ -257,7 +257,7 @@ for (const withImage of [false, true]) {
 		assert.ok(record.requests[0]!.inputTokens! <= 200_000);
 		assert.equal(record.compactionRatio, 2);
 		if (withImage) {
-			assert.match(JSON.stringify(first.input), /当前模型不能看图/);
+			assert.match(JSON.stringify(first.input), /the current model does not support images/);
 			assert.doesNotMatch(JSON.stringify(first.input), /input_image/);
 		}
 	});

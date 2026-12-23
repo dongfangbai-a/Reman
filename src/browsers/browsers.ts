@@ -85,7 +85,7 @@ export class BrowserSession {
 
 	requirePage(): Page {
 		const page = this.currentPage();
-		if (!page) throw invalid('没有已打开的标签页，请先用 open 打开网页');
+		if (!page) throw invalid('No tabs are open. Use open to open a page first.');
 		return page;
 	}
 
@@ -117,7 +117,7 @@ export class BrowserSession {
 
 	/** 取出上次查看之后的页面日志，报错数清零。 */
 	takeLogs(): string[] {
-		const logs = this.droppedLogs > 0 ? [`（更早的 ${this.droppedLogs} 条未保留）`, ...this.logs] : this.logs;
+		const logs = this.droppedLogs > 0 ? [`[${this.droppedLogs} earlier entries omitted]`, ...this.logs] : this.logs;
 		this.logs = [];
 		this.droppedLogs = 0;
 		this.errors = 0;
@@ -150,7 +150,7 @@ export class BrowserSession {
 	/** 记下拦下的 WebSocket。 */
 	blockedWebSocket(url: string, reason: string): void {
 		this.errors++;
-		this.log(`[已拦截] WebSocket ${url}：${reason}`);
+		this.log(`[Blocked] WebSocket ${url}: ${reason}`);
 	}
 
 	/** 取出上次取之后页面跳转被拦下的标签页和原因。 */
@@ -163,7 +163,7 @@ export class BrowserSession {
 	private tab(tab: number): Page {
 		const pages = this.pages();
 		const page = pages[tab - 1];
-		if (!Number.isInteger(tab) || !page) throw invalid(`不存在标签页 ${tab}，当前共有 ${pages.length} 个`);
+		if (!Number.isInteger(tab) || !page) throw invalid(`No tab ${tab}. Open tabs: ${pages.length}`);
 		return page;
 	}
 
@@ -173,24 +173,24 @@ export class BrowserSession {
 			// 请求失败时浏览器自己会打一条「Failed to load resource」，下面按请求记了地址，不重复记。
 			if (type === 'debug' || message.text().startsWith('Failed to load resource')) return;
 			if (type === 'error') this.errors++;
-			this.log(`[控制台 ${type}] ${message.text()}`);
+			this.log(`[Console ${type}] ${message.text()}`);
 		});
 		page.on('pageerror', error => {
 			this.errors++;
-			this.log(`[页面报错] ${error.message}`);
+			this.log(`[Page error] ${error.message}`);
 		});
 		page.on('requestfailed', request => {
 			const blocked = this.blockedRequests.get(request);
 			if (blocked !== undefined) {
 				this.errors++;
-				this.log(`[已拦截] ${request.method()} ${request.url()}：${blocked}`);
+				this.log(`[Blocked] ${request.method()} ${request.url()}: ${blocked}`);
 				return;
 			}
 			const reason = request.failure()?.errorText ?? '';
 			// 换页时取消的请求不算出错。
 			if (reason === 'net::ERR_ABORTED' || isFavicon(request.url())) return;
 			this.errors++;
-			this.log(`[请求失败] ${request.method()} ${request.url()}：${reason}`);
+			this.log(`[Request failed] ${request.method()} ${request.url()}: ${reason}`);
 		});
 		page.on('response', response => {
 			// 浏览器自己请求的网站图标没有时不算出错。
@@ -199,12 +199,12 @@ export class BrowserSession {
 			this.log(`[HTTP ${response.status()}] ${response.request().method()} ${response.url()}`);
 		});
 		page.on('dialog', dialog => void this.answer(dialog));
-		page.on('popup', () => this.notes.push('页面打开了新标签页，已切换过去'));
+		page.on('popup', () => this.notes.push('Switched to the new tab opened by the page.'));
 	}
 
 	/** 页面弹出的提示框自动确定，记进日志。 */
 	private async answer(dialog: Dialog): Promise<void> {
-		this.log(`[提示框 ${dialog.type()}] ${dialog.message()}（已确认）`);
+		this.log(`[Dialog ${dialog.type()}] ${dialog.message()} (accepted)`);
 		try {
 			await dialog.accept(dialog.type() === 'prompt' ? dialog.defaultValue() : undefined);
 		} catch {
@@ -397,7 +397,7 @@ export class Browsers {
 				await route.continue(isLoopbackHost(url.hostname) ? { headers: { ...request.headers(), [MEMBER_BROWSER_HEADER]: '1' } } : undefined);
 			});
 			await context.routeWebSocket(url => !!this.blocklist.reason(url), async route => {
-				session.blockedWebSocket(route.url(), this.blocklist.reason(new URL(route.url())) ?? '禁止访问');
+				session.blockedWebSocket(route.url(), this.blocklist.reason(new URL(route.url())) ?? 'Access blocked');
 				await route.close({ code: 1008, reason: 'blocked' });
 			});
 			context.setDefaultTimeout(ACTION_TIMEOUT_MS);
@@ -411,7 +411,7 @@ export class Browsers {
 			}, () => undefined));
 			return session;
 		}
-		throw invalid(`无法启动浏览器，需要电脑上安装 Edge 或 Chrome。\n${problems.join('\n')}`);
+		throw invalid(`Could not start the browser. Install Edge or Chrome.\n${problems.join('\n')}`);
 	}
 
 	private dataDirectory(memberId: string): string {

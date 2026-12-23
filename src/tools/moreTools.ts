@@ -1,6 +1,7 @@
-import { promptText } from '../prompts/index.ts';
 import { invalid } from '../common/errors.ts';
 import { MORE_TOOLS_NAME, toolSummary, type ITool, type Tools } from './tools.ts';
+
+const moreToolsDescription = ['View and call progressive tools. Below are only tool names and what they are for; before using a tool whose parameters you have not seen, look them up with describe and do not guess.', 'After looking a tool up you can call it with call, or call it directly.'].join('\n');
 
 /**
  * 渐进式提供的工具：说明里只列名字和用途，describe 返回完整定义，call 执行目标工具。
@@ -12,13 +13,13 @@ export function createMoreTools(tools: () => Tools): ITool {
 	return {
 		name: MORE_TOOLS_NAME,
 		label: '使用更多工具',
-		description: promptText().tools.moreTools.description,
+		description: 'View and call progressive tools.',
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ['describe', 'call'], description: promptText().tools.moreTools.action },
-				tool_name: { type: 'string', description: promptText().tools.moreTools.toolName },
-				arguments: { type: 'object', description: promptText().tools.moreTools.arguments },
+				action: { type: 'string', enum: ['describe', 'call'], description: 'describe: show a tool full description and parameters; call: call the tool' },
+				tool_name: { type: 'string', description: 'Tool name' },
+				arguments: { type: 'object', description: 'For call: the arguments to pass, following the parameter definition that describe returned' },
 			},
 			required: ['action', 'tool_name'],
 			additionalProperties: false,
@@ -27,22 +28,23 @@ export function createMoreTools(tools: () => Tools): ITool {
 		returns: 'any',
 		describe(memberId) {
 			const progressive = tools().available(memberId).filter(tool => tool.progressive);
-			return [promptText().tools.moreTools.header, '', ...progressive.map(tool => promptText().tools.moreTools.item(tool.name, toolSummary(tool)))].join('\n');		},
+			return [moreToolsDescription, '', ...progressive.map(tool => `- ${tool.name}: ${toolSummary(tool)}`)].join('\n');
+		},
 		execute(context, args) {
 			const name = args['tool_name'];
-			if (typeof name !== 'string' || !name) throw invalid(promptText().tools.moreTools.errorName);
-			if (args['action'] !== 'describe') throw invalid(promptText().tools.moreTools.errorAction);
+			if (typeof name !== 'string' || !name) throw invalid('tool_name must not be empty');
+			if (args['action'] !== 'describe') throw invalid('action must be describe or call');
 			const tool = tools().available(context.memberId).find(item => item.name === name);
-			if (!tool || tool.name === MORE_TOOLS_NAME) throw invalid(promptText().tools.moreTools.errorMissing(name));
+			if (!tool || tool.name === MORE_TOOLS_NAME) throw invalid(`No such tool: ${name}`);
 			return [
-				`工具 ${tool.name}`,
+				`Tool | ${tool.name}`,
 				'',
 				tool.describe?.(context.memberId) ?? tool.description,
 				'',
-				'参数（JSON Schema）：',
+				'Parameters (JSON Schema):',
 				JSON.stringify(tool.parameters, null, 2),
 				'',
-				`在 run_tool_script 的脚本中调用时的返回类型：${tool.returns ?? 'string'}`,
+				`Return type in run_tool_script: ${tool.returns ?? 'string'}`,
 			].join('\n');
 		},
 	};
@@ -53,15 +55,15 @@ export function resolveMoreToolsCall(tools: Tools, tool: ITool, args: Record<str
 	if (tool.name !== MORE_TOOLS_NAME || args['action'] !== 'call') return undefined;
 	const name = args['tool_name'];
 	const target = typeof name === 'string' ? tools.get(name) : undefined;
-	if (!target || target.name === MORE_TOOLS_NAME) return { error: promptText().tools.moreTools.errorMissing(String(name)) };
+	if (!target || target.name === MORE_TOOLS_NAME) return { error: `No such tool: ${String(name)}` };
 	let targetArgs = args['arguments'] ?? {};
 	if (typeof targetArgs === 'string') {
 		try {
 			targetArgs = JSON.parse(targetArgs);
 		} catch {
-			return { error: promptText().tools.moreTools.errorArgsJson };
+			return { error: 'arguments is not valid JSON' };
 		}
 	}
-	if (typeof targetArgs !== 'object' || targetArgs === null || Array.isArray(targetArgs)) return { error: promptText().tools.moreTools.errorArgsObject };
+	if (typeof targetArgs !== 'object' || targetArgs === null || Array.isArray(targetArgs)) return { error: 'arguments must be an object' };
 	return { tool: target, args: targetArgs as Record<string, unknown> };
 }

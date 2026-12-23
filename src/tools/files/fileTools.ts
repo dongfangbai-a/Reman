@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { basename, dirname, relative } from 'node:path';
 import { parseDefinition } from '../../members/definition.ts';
 import { invalid } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import { contains, isInside, resolveToolPath } from '../paths.ts';
 import type { IMember } from '../../members/members.ts';
 import type { DataProtection } from '../protection.ts';
@@ -12,7 +11,7 @@ import { formatWarning } from './formatCheck.ts';
 /** 写文件和改文件在设置里是一项，成员文件的 tools 里写这个名字。 */
 export const FILES_GROUP = 'files';
 
-const pathHint = () => promptText().tools.files.pathHint;
+const PATH_HINT = 'The path may be relative to the working directory, or absolute.';
 
 /** 一处替换。 */
 interface IEdit {
@@ -55,18 +54,17 @@ export function createFileTools(protection: DataProtection, members: IMemberLook
 		},
 	} as const;
 
-		const t = promptText().tools.files;
-const writeFile: ITool<string> = {
+	const writeFile: ITool<string> = {
 		...shared,
 		name: 'write_file',
 		label: '写入文件',
-		description: t.writeDescription(t.pathHint),
+		description: `Create a text file, or replace the whole content of an existing file. The content is written as is; missing parent folders are created automatically, so do not create them first. When the file already exists it is replaced only if overwrite is true. ${PATH_HINT}`,
 		parameters: {
 			type: 'object',
 			properties: {
-				path: { type: 'string', description: t.path },
-				content: { type: 'string', description: t.content },
-				overwrite: { type: 'boolean', description: t.overwrite },
+				path: { type: 'string', description: 'File path' },
+				content: { type: 'string', description: 'The whole content of the file' },
+				overwrite: { type: 'boolean', description: 'When true, replace an existing file' },
 			},
 			required: ['path', 'content'],
 			additionalProperties: false,
@@ -74,19 +72,20 @@ const writeFile: ITool<string> = {
 		execute(context, args) {
 			const path = targetPath(context, args);
 			const content = args['content'];
-			if (typeof content !== 'string') throw invalid(t.errorContent);
-			if (args['overwrite'] !== undefined && typeof args['overwrite'] !== 'boolean') throw invalid(t.errorOverwrite);
+			if (typeof content !== 'string') throw invalid('content must be a string');
+			if (args['overwrite'] !== undefined && typeof args['overwrite'] !== 'boolean') throw invalid('overwrite must be true or false');
 			const shown = display(context.workingDirectory, path);
 			if (!existsSync(path)) {
 				mkdirSync(dirname(path), { recursive: true });
 				writeFileSync(path, content, { flag: 'wx' });
-				return t.created(shown, lineCount(content), formatWarning(path, content));
+				const lines = lineCount(content);
+				return `Created ${shown}, ${lines} line${lines === 1 ? '' : 's'}${formatWarning(path, content)}`;
 			}
-			if (args['overwrite'] !== true) throw invalid(t.alreadyExists(shown));
+			if (args['overwrite'] !== true) throw invalid(`The file already exists: ${shown}. To replace it entirely, set overwrite to true`);
 			const original = readText(path);
 			const written = bomOf(original) + (usesCrlf(original) ? content.replace(/\r?\n/g, '\r\n') : content);
 			writeFileSync(path, written);
-			return t.overwritten(shown, lineCount(original), lineCount(content), formatWarning(path, written));
+			return `Overwrote ${shown}. Line count changed from ${lineCount(original)} to ${lineCount(content)}${formatWarning(path, written)}`;
 		},
 	};
 
@@ -94,21 +93,30 @@ const writeFile: ITool<string> = {
 		...shared,
 		name: 'edit_file',
 		label: '修改文件',
-		description: t.editDescription(t.pathHint),
+		/*
+		修改文本文件，一次可以替换多处原文。每处原文都必须与文件内容完全一致且只出现一次。重复时请多带几行上下文，或用 replace_all 替换全部匹配。
+		按顺序应用替换，每次在上次替换后的内容中查找。任何一处失败都不修改文件。可以使用工作目录下的相对路径或绝对路径。
+		**/
+		description: [
+			'Edit a text file by replacing one or more passages in a single call.',
+			'Each original passage must match the file exactly and occur only once. Include more surrounding lines to make it unique, or set replace_all to replace every occurrence.',
+			'Edits apply in order. Each edit searches the result of the previous edit. If any edit fails, the file stays unchanged.',
+			PATH_HINT,
+		].join(' '),
 		parameters: {
 			type: 'object',
 			properties: {
-				path: { type: 'string', description: t.path },
+				path: { type: 'string', description: 'File path' },
 				edits: {
 					type: 'array',
 					minItems: 1,
-					description: t.edits,
+					description: 'The places to edit',
 					items: {
 						type: 'object',
 						properties: {
-							old_text: { type: 'string', description: t.oldText },
-							new_text: { type: 'string', description: t.newText },
-							replace_all: { type: 'boolean', description: t.replaceAll },
+							old_text: { type: 'string', description: 'The original text to replace' },
+							new_text: { type: 'string', description: 'The new text; empty to delete' },
+							replace_all: { type: 'boolean', description: 'When true, replace every match' },
 						},
 						required: ['old_text', 'new_text'],
 						additionalProperties: false,
@@ -122,21 +130,21 @@ const writeFile: ITool<string> = {
 			const path = targetPath(context, args);
 			const edits = parseEdits(args['edits']);
 			const shown = display(context.workingDirectory, path);
-			if (!existsSync(path)) throw invalid(t.missing(shown));
+			if (!existsSync(path)) throw invalid(`File does not exist: ${shown}. Use write_file to create a new file`);
 			const original = readText(path);
 			const bom = bomOf(original);
 			const { text, count } = applyEdits(original.slice(bom.length), edits, usesCrlf(original) ? '\r\n' : '\n');
 			writeFileSync(path, bom + text);
-			return t.edited(shown, count, formatWarning(path, text));
+			return `Edited ${shown}, ${count} ${count === 1 ? 'place' : 'places'}${formatWarning(path, text)}`;
 		},
 	};
 
-	return { name: FILES_GROUP, label: '修改文件', description: promptText().tools.files.groupDescription, tools: [writeFile, editFile] };
+	return { name: FILES_GROUP, label: '修改文件', description: 'Create, replace and edit text files', tools: [writeFile, editFile] };
 }
 
 function targetPath(context: IToolContext, args: Record<string, unknown>): string {
 	const path = args['path'];
-	if (typeof path !== 'string') throw invalid(promptText().tools.files.errorPath);
+	if (typeof path !== 'string') throw invalid('path must be a string');
 	return resolveToolPath(context.workingDirectory, path);
 }
 
@@ -172,14 +180,14 @@ function workingDirectoryReason(path: string, content: string, member: IMember |
 }
 
 function parseEdits(value: unknown): IEdit[] {
-	if (!Array.isArray(value) || value.length === 0) throw invalid(promptText().tools.files.errorEdits);
+	if (!Array.isArray(value) || value.length === 0) throw invalid('edits must be a non-empty array');
 	return value.map((item, index) => {
-		const where = value.length > 1 ? `第 ${index + 1} 处的 ` : '';
+		const where = value.length > 1 ? `Place ${index + 1}: ` : '';
 		const record = typeof item === 'object' && item !== null ? item as Record<string, unknown> : {};
 		const { old_text: oldText, new_text: newText, replace_all: replaceAll } = record;
-		if (typeof oldText !== 'string' || !oldText) throw invalid(promptText().tools.files.errorOldText(where));
-		if (typeof newText !== 'string') throw invalid(promptText().tools.files.errorNewText(where));
-		if (replaceAll !== undefined && typeof replaceAll !== 'boolean') throw invalid(promptText().tools.files.errorReplaceAll(where));
+		if (typeof oldText !== 'string' || !oldText) throw invalid(`${where}old_text must be a non-empty string`);
+		if (typeof newText !== 'string') throw invalid(`${where}new_text must be a string`);
+		if (replaceAll !== undefined && typeof replaceAll !== 'boolean') throw invalid(`${where}replace_all must be true or false`);
 		return { oldText: oldText.replace(/\r\n/g, '\n'), newText: newText.replace(/\r\n/g, '\n'), replaceAll: replaceAll === true };
 	});
 }
@@ -192,12 +200,12 @@ function applyEdits(text: string, edits: readonly IEdit[], eol: string): { text:
 	let current = text;
 	let count = 0;
 	edits.forEach((edit, index) => {
-		const where = edits.length > 1 ? promptText().tools.files.where(index + 1) : '';
+		const where = edits.length > 1 ? `Place ${index + 1}: ` : '';
 		let ranges = exactRanges(current, edit.oldText.replace(/\n/g, eol));
 		if (ranges.length === 0) ranges = looseRanges(current, edit.oldText);
-		if (ranges.length === 0) throw invalid(promptText().tools.files.errorNotFound(where));
+		if (ranges.length === 0) throw invalid(`${where}the original text was not found in the file`);
 		if (ranges.length > 1 && !edit.replaceAll) {
-			throw invalid(promptText().tools.files.errorNotUnique(where, ranges.length));
+			throw invalid(`${where}the original text appears ${ranges.length} times in the file. Include more surrounding lines to make it unique, or set replace_all to replace every occurrence`);
 		}
 		const newText = edit.newText.replace(/\n/g, eol);
 		for (const [start, end] of ranges.reverse()) current = current.slice(0, start) + newText + current.slice(end);
@@ -225,9 +233,9 @@ function escapeRegExp(text: string): string {
 }
 
 function readText(path: string): string {
-	if (!statSync(path).isFile()) throw invalid(promptText().tools.files.errorNotFile);
+	if (!statSync(path).isFile()) throw invalid('Not a file');
 	const content = readFileSync(path);
-	if (content.includes(0)) throw invalid(promptText().tools.files.errorBinary);
+	if (content.includes(0)) throw invalid('This file is binary; only text files can be written or edited');
 	return content.toString('utf8');
 }
 

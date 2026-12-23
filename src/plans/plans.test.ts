@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { setPromptLanguage } from '../prompts/index.ts';
 import { clockAt, fullTime } from '../timeline/clock.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
-import { addAi, pinChineseLanguage, testModels, testRuntime } from '../testing.ts';
+import { addAi, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { MAX_PLAN_ITEM_LENGTH, planNoteText, readPlanItems, type IPlanItem } from './plans.ts';
-
-pinChineseLanguage();
 
 /** 假的模型：第 n 次请求返回 script[n]，并记下每次请求。 */
 class FakeModel implements IModelClient {
@@ -30,14 +27,14 @@ const PLAN: readonly IPlanItem[] = [{ text: '订会议室', status: 'in_progress
 test('检查计划：写明是第几项、哪里不对；去掉首尾空白后算字数', () => {
 	assert.deepEqual(readPlanItems([{ text: ' 订会议室 ', status: 'pending' }]), [{ text: '订会议室', status: 'pending' }]);
 	assert.deepEqual(readPlanItems([]), []);
-	assert.throws(() => readPlanItems('订会议室'), /items 必须是数组/);
-	assert.throws(() => readPlanItems(Array.from({ length: 21 }, () => ({ text: '甲', status: 'pending' }))), /计划最多 20 项，本次有 21 项/);
-	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, '乙']), /第 2 项必须是包含 text 和 status 的对象/);
-	assert.throws(() => readPlanItems([{ text: 1, status: 'pending' }]), /第 1 项的 text 必须是字符串/);
-	assert.throws(() => readPlanItems([{ text: '  ', status: 'pending' }]), /第 1 项的 text 不能为空/);
+	assert.throws(() => readPlanItems('订会议室'), /items must be an array/);
+	assert.throws(() => readPlanItems(Array.from({ length: 21 }, () => ({ text: '甲', status: 'pending' }))), /A plan has at most 20 items; this one has 21/);
+	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, '乙']), /Item 2 must be an object with text and status/);
+	assert.throws(() => readPlanItems([{ text: 1, status: 'pending' }]), /Item 1: text must be a string/);
+	assert.throws(() => readPlanItems([{ text: '  ', status: 'pending' }]), /Item 1: text must not be empty/);
 	assert.doesNotThrow(() => readPlanItems([{ text: `${'甲'.repeat(MAX_PLAN_ITEM_LENGTH)} `, status: 'pending' }]));
-	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, { text: '乙'.repeat(MAX_PLAN_ITEM_LENGTH + 1), status: 'pending' }]), new RegExp(`第 2 项有 ${MAX_PLAN_ITEM_LENGTH + 1} 字，每项最多 ${MAX_PLAN_ITEM_LENGTH} 字`));
-	assert.throws(() => readPlanItems([{ text: '甲', status: 'done' }]), /第 1 项的 status 只能是 pending、in_progress、completed/);
+	assert.throws(() => readPlanItems([{ text: '甲', status: 'pending' }, { text: '乙'.repeat(MAX_PLAN_ITEM_LENGTH + 1), status: 'pending' }]), new RegExp(`Item 2 has ${MAX_PLAN_ITEM_LENGTH + 1} characters; each item may have at most ${MAX_PLAN_ITEM_LENGTH}`));
+	assert.throws(() => readPlanItems([{ text: '甲', status: 'done' }]), /Item 1: status must be one of pending, in_progress, completed/);
 });
 
 test('update_plan：整份替换，空列表清空，全部完成时也清空，出错时不改；每次更新推送 plan.changed；运行规则里总有「计划」一节', async t => {
@@ -64,13 +61,13 @@ test('update_plan：整份替换，空列表清空，全部完成时也清空，
 	await runtime.runs.idle();
 
 	const results = runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [`${item.result.isError ? '错误' : '结果'}:${item.result.output}`] : []);
-	assert.deepEqual(results, ['结果:计划已更新。', '错误:第 3 项的 text 不能为空', '结果:计划已更新。', '结果:全部事项已完成，计划已清空。', '结果:计划已更新。', '结果:计划已清空。']);
+	assert.deepEqual(results, ['结果:Plan updated.', '错误:Item 3: text must not be empty', '结果:Plan updated.', '结果:All items are done; the plan was cleared.', '结果:Plan updated.', '结果:Plan cleared.']);
 	assert.deepEqual(changes, ['in_progress,pending', 'completed,in_progress', '', 'in_progress,pending', '']);
 	const cleared = runtime.plans.get(ai.memberId);
 	assert.deepEqual(cleared.items, []);
 	assert.ok(cleared.updatedAt !== null);
 	const rules = JSON.stringify(model.requests[0]!.input[0]);
-	assert.ok(rules.includes('\\n# 计划\\n任务需要多个步骤，或同时有几项任务时，用 update_plan 列出要做的事项'));
+	assert.ok(rules.includes('\\n# Plans\\nWhen a task needs several steps, or when several tasks are in progress at once, list the items to do with update_plan'));
 	await runtime.close();
 });
 
@@ -93,13 +90,13 @@ test('用户清空计划：计划清空、推送 plan.changed，时间线末尾�
 	assert.deepEqual(plans.get(ai.memberId).items, []);
 	assert.deepEqual(changes, [ai.memberId, ai.memberId]);
 	const notices = timeline.all(ai.memberId).flatMap(item => item.kind === 'change_notice' ? [{ ...item.notice, wakes: item.wakes }] : []);
-	assert.deepEqual(notices, [{ text: '用户清空了你的计划。', brief: '用户清空了计划', wakes: false }]);
+	assert.deepEqual(notices, [{ text: 'The user cleared your plan.', brief: '用户清空了计划', wakes: false }]);
 	assert.equal(model.requests.length, 2);
 
 	timeline.appendUserInput(ai.memberId, { text: '会议改到明天了' });
 	await runtime.runs.idle();
 	assert.equal(model.requests.length, 3);
-	assert.ok(JSON.stringify(model.requests[2]!.input).includes('用户清空了你的计划。'));
+	assert.ok(JSON.stringify(model.requests[2]!.input).includes('The user cleared your plan.'));
 	await runtime.close();
 });
 
@@ -149,15 +146,15 @@ test('放回计划：计划没做完、最近一份计划原文不在上下文�
 	assert.deepEqual(plans.get(ai.memberId).items, PLAN);
 	plans.restore(ai.memberId);
 	assert.equal(notes().length, 2);
-	assert.equal(planNoteText(PLAN), '上下文已整理。以下是你用 update_plan 写下的当前计划：\n{"items":[{"text":"订会议室","status":"in_progress"},{"text":"发通知","status":"pending"}]}');
+	assert.equal(planNoteText(PLAN), 'Context has been compacted. This is your current plan, written with update_plan:\n{"items":[{"text":"订会议室","status":"in_progress"},{"text":"发通知","status":"pending"}]}');
 	await runtime.close();
 });
 
-test('计划说明保存实际修改和整理时刻、完整经过时长，关闭时间感知仍保留，换语言后不重写', async t => {
+test('计划说明保存实际修改和整理时刻、完整经过时长，关闭时间感知仍保留，重新放回时仍使用英文', async t => {
 	const start = Date.UTC(2026, 10, 1, 6, 59, 50);
 	t.mock.timers.enable({ apis: ['Date'], now: start });
 	const runtime = testRuntime(t, { models: testModels() });
-	t.after(async () => { setPromptLanguage('zh'); await runtime.close(); });
+	t.after(() => runtime.close());
 	const { memberId } = addAi(runtime, 'Rae', { timeAwareness: false });
 	const items = [{ text: 'Check', status: 'pending' }] as const;
 	runtime.plans.update(memberId, items, null);
@@ -168,10 +165,9 @@ test('计划说明保存实际修改和整理时刻、完整经过时长，关�
 	assert.equal(note.wakes, false);
 	assert.equal(note.time, undefined);
 	assert.equal(runtime.plans.get(memberId).updatedAt, start);
-	assert.equal(note.plan.text, `上下文已整理。以下是你用 update_plan 写下的当前计划：\n上次修改：${fullTime(clockAt(start))}\n这次整理：${fullTime(clockAt(Date.now()))}\n到这次整理时已 1 天 1 小时 2 分钟 未更新。\n${JSON.stringify({ items })}`);
-	setPromptLanguage('en');
+	assert.equal(note.plan.text, `Context has been compacted. This is your current plan, written with update_plan:\nLast updated: ${fullTime(clockAt(start))}\nCompacted: ${fullTime(clockAt(Date.now()))}\nAt compaction the plan had been unchanged for 1 day 1 hour 2 minutes.\n${JSON.stringify({ items })}`);
 	const { context } = runtime.runs as unknown as { context: import('../runs/context.ts').ContextBuilder };
-	assert.ok(JSON.stringify(context.units(memberId)).includes('上次修改'));
+	assert.ok(JSON.stringify(context.units(memberId)).includes('Last updated'));
 	runtime.timeline.setContextState(memberId, [note.itemId], 'pruned', null);
 	runtime.plans.restore(memberId);
 	const en = runtime.timeline.all(memberId).at(-1)!;

@@ -101,12 +101,6 @@ export REMAN_EVAL_CONTEXT_WINDOW="$REMAN_WINDOW"
 if [ -n "$MAX_OUTPUT_TOKENS" ]; then
 	export REMAN_EVAL_MAX_OUTPUT_TOKENS="$MAX_OUTPUT_TOKENS"
 fi
-# 提示词语言：不写时用运行时默认（英文）；写 zh 或 en 时适配器会把 prompt.json 放进容器的数据目录。
-export REMAN_EVAL_PROMPT_LANG="${REMAN_EVAL_PROMPT_LANG:-}"
-OUT_PROMPT=()
-if [ -n "$REMAN_EVAL_PROMPT_LANG" ]; then
-	OUT_PROMPT=(--ae "REMAN_EVAL_PROMPT_LANG=$REMAN_EVAL_PROMPT_LANG")
-fi
 export DSH_EVAL_TIMEOUT_SEC="$TIMEOUT_SEC"
 export DSH_EVAL_REASONING="$EFFORT"
 export DSH_EVAL_CONTEXT_WINDOW="$DSH_WINDOW"
@@ -124,7 +118,6 @@ fi
 echo "==> $AGENT：思考强度 $EFFORT，输出上限 ${MAX_OUTPUT_TOKENS:-不额外设置}，单场上限 ${TIMEOUT_SEC}s"
 if [ "$AGENT" = "cc" ]; then echo "    cc 端点：$CC_BASE_URL | 模型：$CC_MODEL | 窗口：$CC_WINDOW（压缩 ${CC_COMPACT_PCT}%）| 子 agent 并发上限：${CC_MAX_CONCURRENT_SUBAGENTS:-默认} | 禁用工具：${CC_DISALLOWED_TOOLS:-无}"; fi
 echo "    窗口：reman $REMAN_WINDOW / dsh $DSH_WINDOW / cc $CC_WINDOW（cc 压缩百分比 ${CC_COMPACT_PCT}%）"
-echo "    提示词语言：${REMAN_EVAL_PROMPT_LANG:-默认（英文）}"
 
 case "$AGENT" in
 	reman)
@@ -137,7 +130,6 @@ case "$AGENT" in
 			--ae "REMAN_EVAL_REASONING=$EFFORT" \
 			--ae "REMAN_EVAL_CONTEXT_WINDOW=$REMAN_WINDOW" \
 			"${OUT_REMAN[@]}" \
-			"${OUT_PROMPT[@]}" \
 			-o eval/evidence/terminal-bench --job-name "reman-$STAMP" -n 1 -k 1 --yes --no-delete \
 			"${MOUNTS[@]}" \
 			"${EXTRA[@]}"

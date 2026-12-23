@@ -1,3 +1,4 @@
+import { compactionPrompt } from './compactionPrompt.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid } from '../common/errors.ts';
@@ -5,7 +6,6 @@ import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
 import type { IMember, Members } from '../members/members.ts';
-import { promptText } from '../prompts/index.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
 import type { IResolvedModel, ModelConfig } from '../models/config.ts';
@@ -500,8 +500,6 @@ export class Runs {
 	private usageTotals(row: { requests: number; input_tokens: number; cached_tokens: number; output_tokens: number }): IUsageTotals {
 		return { requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens };
 	}
-
-
 
 	/** 缓存过期前整理现在的状态：设置、还有没有机会、从什么时候开始计时（最后一次运行结束的时间）、机会用掉时的结果。 */
 	idleCompaction(memberId: string): IIdleCompactionStatus {
@@ -1034,7 +1032,7 @@ export class Runs {
 			this.completeRequest(requestId, response);
 			const proposal = this.optimizer.check(memberId, built, response.output, requests[0]?.retryMode !== 'context_only');
 			const low = proposal.lowReduction;
-			const retryReason = attempt === 1 && low ? promptText().compaction.lowReduction(low.freedPercent, low.afterPercent) : undefined;
+			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			requests[index] = {
 				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries,
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,

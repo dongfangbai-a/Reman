@@ -1,7 +1,6 @@
 import { invalid } from '../common/errors.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
-import { promptText } from '../prompts/index.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
 import type { IPlanItem } from '../plans/plans.ts';
@@ -9,6 +8,10 @@ import type { IReminderFired } from '../reminders/reminders.ts';
 import type { MemoryOperation } from '../members/memory.ts';
 import { clockAt, nextTimeNote, timeRangeText, type IClock, type ITimeNote } from './clock.ts';
 import type { IContentCounts } from './counts.ts';
+
+export const TOOL_NO_RESULT = `[Result unavailable]
+It is unknown whether the tool was executed.`;
+const UNREADABLE = '[unreadable history]';
 
 /** 和成员自己有关的群聊变动，作为一条内容进入它的时间线（不唤醒它）。 */
 export interface IGroupEvent {
@@ -94,7 +97,7 @@ export interface IExternalEventItem {
 	readonly text: string;
 }
 
-/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时正文和附件前有「用户输入：」来源行。 */
+/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时正文和附件前有「User input:」来源行。 */
 export interface IUserInput {
 	readonly text: string;
 	readonly attachments: readonly IAttachment[];
@@ -431,7 +434,7 @@ export class Timeline {
 		for (const [callId, name] of calls) {
 			if ((results.get(callId) ?? 0) === 0) {
 				this.appendToolResult(memberId, requestId, {
-					callId, name, output: promptText().toolNoResult, isError: true, stopped: 'during',
+					callId, name, output: TOOL_NO_RESULT, isError: true, stopped: 'during',
 				});
 			}
 		}
@@ -788,7 +791,7 @@ export class Timeline {
 	private toItem(row: ITimelineRow): TimelineItem {
 		const item = toItem(row);
 		if (item.kind !== 'user_input') return item;
-		let text = promptText().unreadable;
+		let text = UNREADABLE;
 		let attachmentIds: (string | undefined)[] = [];
 		try {
 			const payload = JSON.parse(row.payload_json ?? '') as { text?: unknown; attachments?: unknown };
@@ -798,7 +801,7 @@ export class Timeline {
 			// 坏 payload 保留原值；这里只显示占位。
 		}
 		const missingAttachment = (attachmentId: string): IAttachment => ({
-			attachmentId, resourceId: '', name: promptText().unreadable, kind: 'file',
+			attachmentId, resourceId: '', name: UNREADABLE, kind: 'file',
 			mimeType: 'application/octet-stream', size: 0, path: '',
 		});
 		const attachments: IAttachment[] = [];
@@ -863,7 +866,7 @@ const EMPTY_COUNTS: IContentCounts = { summaries: 0, messages: 0, thinking: 0, o
 function summaryOf(payload: unknown, row: ITimelineRow): ISummary {
 	const value = payload && typeof payload === 'object' ? payload as Partial<ISummary> : undefined;
 	return {
-		text: typeof value?.text === 'string' ? value.text : promptText().unreadable,
+		text: typeof value?.text === 'string' ? value.text : UNREADABLE,
 		keywords: Array.isArray(value?.keywords) ? value.keywords : [],
 		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
 		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
@@ -897,7 +900,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 		payload = undefined;
 	}
 	const value = payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
-	const unreadableNotice = (): TimelineItem => ({ ...base, kind: 'change_notice', notice: { text: promptText().unreadable, brief: promptText().unreadable } });
+	const unreadableNotice = (): TimelineItem => ({ ...base, kind: 'change_notice', notice: { text: UNREADABLE, brief: UNREADABLE } });
 	const hasString = (key: string): boolean => typeof value?.[key] === 'string';
 	switch (row.kind) {
 		case 'message': return { ...base, kind: 'message', messageId: row.message_id! };
@@ -936,7 +939,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 			if (!hasString('trigger') || !hasString('status') || !value || !value['estimate'] || !Array.isArray(value['requests'])) {
 				return {
 					...base, kind: 'optimization', optimization: {
-						trigger: 'manual', status: 'failed', error: promptText().unreadable, startedAt: row.created_at, endedAt: row.created_at,
+						trigger: 'manual', status: 'failed', error: UNREADABLE, startedAt: row.created_at, endedAt: row.created_at,
 						estimate: { before: 0, after: null }, requests: [],
 					},
 				};

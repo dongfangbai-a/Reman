@@ -11,7 +11,7 @@ import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelResponse } from '../models/client.ts';
-import { addAi, chinesePrompts, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -570,13 +570,13 @@ test('关注是成员的设置：不需要请求者，可以改任何 AI 成员�
 	assert.equal(changed.members.find((member: { memberId: string }) => member.memberId === player.memberId).watching, true);
 	// 用户改的记进时间线，写明是用户改的、以后会怎样，不唤醒；没变时不记。
 	await put(player.memberId, true);
-	assert.deepEqual(watchEvents(), [{ text: `群聊事件 | 「大群」(${group.groupId}) | 开启关注\n用户为北辰(${player.memberId}) [你] 开启了群聊关注。\n此后该群的每条新消息都会唤醒你。`, wakes: false }]);
+	assert.deepEqual(watchEvents(), [{ text: `Group event | "大群" (${group.groupId}) | Follow enabled\nThe user enabled following for 北辰 (${player.memberId}) [you].\nEvery new message in this group will wake you.`, wakes: false }]);
 	await put(player.memberId, false);
-	assert.equal(watchEvents()[1]!.text, `群聊事件 | 「大群」(${group.groupId}) | 取消关注\n用户为北辰(${player.memberId}) [你] 取消了群聊关注。\n此后该群只有提及你的消息会唤醒你，其他消息会在你下次被唤醒时一并提供。`);
+	assert.equal(watchEvents()[1]!.text, `Group event | "大群" (${group.groupId}) | Follow disabled\nThe user disabled following for 北辰 (${player.memberId}) [you].\nOnly messages that mention you will wake you. Other messages will be available the next time you are woken.`);
 
 	// 成员自己用工具改的，工具结果里已经写了，不记。
 	const context = { memberId: player.memberId, workingDirectory: '.', signal: new AbortController().signal };
-	assert.match((await runtime.tools.call(context, 'manage_group', JSON.stringify({ action: 'watch', group_id: group.groupId }))).output, /已关注/);
+	assert.match((await runtime.tools.call(context, 'manage_group', JSON.stringify({ action: 'watch', group_id: group.groupId }))).output, /You now follow/);
 	assert.equal(runtime.groups.require(group.groupId).members.find(member => member.memberId === player.memberId)!.watching, true);
 	assert.equal(watchEvents().length, 2);
 
@@ -863,7 +863,7 @@ test('浏览器禁止访问的网址：运行时的网页端总是禁止，用�
 	assert.match((await call('PUT', { hosts: ['a.com', ''] })).error.message, /「」格式有误：不能为空/);
 	assert.deepEqual((await call('GET')).hosts, ['example.com', 'localhost:8888']);
 	assert.equal(changes, 1);
-	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), '用户禁止访问 example.com');
+	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), 'The user blocked access to example.com');
 });
 
 test('run_tool_script 只能开关、不用审批：没有审批方式可选，设置审批方式被拒绝', async t => {
@@ -1630,7 +1630,7 @@ function presence(event: SseEvent, desktop: number): boolean {
 }
 
 test('磁盘重启恢复冷却，成员状态保留 pending，运行重试报错，截止时只恢复一次', async t => {
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	let now = Date.now();
 	let replies = 0;
 	let proposals = 0;

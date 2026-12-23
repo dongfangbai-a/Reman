@@ -2,9 +2,11 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
 import { invalid } from '../common/errors.ts';
-import { promptText } from '../prompts/index.ts';
 import { MEMORY_FILE } from './definition.ts';
 import type { Members } from './members.ts';
+
+export const MEMORY_UPDATE_FAILED = 'The memory update failed. ';
+export const LATEST_MEMORY = ' Here is the latest full memory:';
 
 /** 记忆的上限（字符）。用工具修改时，改完超过它并且变长了就不改。 */
 export const MEMORY_LIMIT = 3000;
@@ -105,19 +107,18 @@ export class Memories {
 
 /** 对记忆执行一个修改，返回新内容。原文找不到或不止一处时报错，并在报错里附上当前全文。 */
 export function applyMemoryOperation(current: string, operation: MemoryOperation): string {
-	const t = promptText().tools.manageMemory;
 	// 工具结果第一句先说结论，再接原因；有记忆时接一行「这是最新记忆全文：」再换行写全文，模型照着全文就能直接重做。
-	const failure = (reason: string) => invalid(`${t.failed}${reason}${current ? `${t.latestMemory}\n${current}` : ''}`);
+	const failure = (reason: string) => invalid(`${MEMORY_UPDATE_FAILED}${reason}${current ? `${LATEST_MEMORY}\n${current}` : ''}`);
 	if (operation.op === 'add') {
 		const text = operation.text.trim();
-		if (!text) throw invalid(t.textEmpty());
+		if (!text) throw invalid('text must not be empty.');
 		return current ? `${current}\n${text}` : text;
 	}
 	const { oldText, newText } = operation;
-	if (!oldText.trim()) throw invalid(t.oldTextEmpty());
+	if (!oldText.trim()) throw invalid('old_text must not be empty.');
 	const index = current.indexOf(oldText);
-	if (index < 0) throw failure(current ? t.notFound() : t.emptyMemory());
-	if (current.indexOf(oldText, index + 1) >= 0) throw failure(t.ambiguous());
+	if (index < 0) throw failure(current ? 'old_text was not found in the memory; check it against the latest full memory, correct it and try again.' : 'The memory is currently empty; there is nothing to replace.');
+	if (current.indexOf(oldText, index + 1) >= 0) throw failure('old_text appears more than once in the memory; check it against the latest full memory, include more of the original text and try again.');
 	let end = index + oldText.length;
 	// 删掉整行时连同换行一起删，不留空行。
 	if (!newText && (index === 0 || current[index - 1] === '\n') && current[end] === '\n') end++;
@@ -127,18 +128,17 @@ export function applyMemoryOperation(current: string, operation: MemoryOperation
 /** 用工具修改时的上限检查：改完超过上限并且比原来长才拒绝，超限后缩短的修改仍然可以做。 */
 export function checkMemoryLimit(current: string, next: string): void {
 	if (next.length > MEMORY_LIMIT && next.length > current.length) {
-		const t = promptText().tools.manageMemory;
 		// 当前就已经超了（压缩后出现的）和改完才超，是两种情况，说法不同。
-		const reason = current.length > MEMORY_LIMIT ? t.overLimit(current.length, MEMORY_LIMIT) : t.wouldExceed(next.length, MEMORY_LIMIT, current.length);
-		throw invalid(`${t.failed}${reason}${current ? `${t.latestMemory}\n${current}` : ''}`);
+		const reason = current.length > MEMORY_LIMIT ? `The memory is currently ${current.length} characters, over the ${MEMORY_LIMIT}-character limit; tidy it up yourself and try again.` : `The memory would reach ${next.length} characters, over the ${MEMORY_LIMIT}-character limit (currently ${current.length}); tidy it up yourself and try again.`;
+		throw invalid(`${MEMORY_UPDATE_FAILED}${reason}${current ? `${LATEST_MEMORY}\n${current}` : ''}`);
 	}
 }
 
 /** 写给成员看的字数说明。 */
 export function memoryLength(text: string): string {
 	return text.length > MEMORY_LIMIT
-		? `记忆当前 ${text.length} 字，超过上限 ${MEMORY_LIMIT} 字。`
-		: `记忆当前 ${text.length} 字，上限 ${MEMORY_LIMIT} 字。`;
+		? `Memory contains ${text.length} characters, over the ${MEMORY_LIMIT}-character limit.`
+		: `Memory contains ${text.length} of ${MEMORY_LIMIT} characters.`;
 }
 
 function normalize(text: string): string {

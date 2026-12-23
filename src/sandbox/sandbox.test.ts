@@ -113,7 +113,7 @@ test('沙箱里执行的不用审批，只能写工作目录、读不到令牌�
 	sandbox.setNetwork({ deny: ['example.com'] });
 	assert.deepEqual(JSON.parse(readFileSync(join(data, 'sandbox.json'), 'utf8')), { enabled: true, network: { deny: ['example.com'] } });
 	const denied = await tool.execute(context, { command: 'curl -sS -m 10 https://www.example.com/' });
-	assert.match(denied.hint ?? '', /用户的设置不允许沙箱中的命令连接 www\.example\.com:443/);
+	assert.match(denied.hint ?? '', /The user's settings prevent sandboxed commands from connecting to www\.example\.com:443/);
 
 	const outside = { ...inside, outside_sandbox: true };
 	assert.deepEqual(await tool.alwaysReasons!(context, inside), []);

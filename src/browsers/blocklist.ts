@@ -57,14 +57,14 @@ export class BrowserBlocklist {
 		this.onChange();
 	}
 
-	/** 成员的浏览器不能访问这个网址时返回原因，如「用户禁止访问 example.com」。只管 http、https 和 WebSocket。 */
+	/** 成员的浏览器不能访问这个网址时返回原因，如「The user blocked access to example.com」。只管 http、https 和 WebSocket。 */
 	reason(url: URL): string | undefined {
 		if (!WEB_PROTOCOLS.has(url.protocol)) return undefined;
-		if (isRuntimeAddress(url, this.serverPort())) return '不能打开运行时的网页端';
+		if (isRuntimeAddress(url, this.serverPort())) return 'Cannot open the runtime web interface';
 		const host = url.hostname.toLowerCase().replace(/\.$/, '');
 		const port = Number(url.port || (url.protocol === 'https:' || url.protocol === 'wss:' ? 443 : 80));
 		const entry = this.entries.find(entry => (entry.port === undefined || entry.port === port) && hostMatches(entry.host, host));
-		return entry && `用户禁止访问 ${entry.text}`;
+		return entry && `The user blocked access to ${entry.text}`;
 	}
 
 	/** 读文件；没有文件时没有，写错的项跳过。 */

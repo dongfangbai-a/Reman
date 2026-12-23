@@ -198,9 +198,9 @@ export class Approvals {
 		if (status === 'approved') {
 			waiter.resolve({ approved: true, scope });
 		} else if (status === 'denied') {
-			waiter.resolve({ approved: false, message: reason ? `用户拒绝了本次调用，理由：${reason}` : '用户拒绝了本次调用。' });
+			waiter.resolve({ approved: false, message: reason ? `The user denied this tool call. Reason: ${reason}` : 'The user denied this tool call.' });
 		} else if (status === 'expired') {
-			waiter.resolve({ approved: false, message: '审批超时，已自动拒绝。' });
+			waiter.resolve({ approved: false, message: 'The approval request timed out. The tool call was denied.' });
 		}
 	}
 }

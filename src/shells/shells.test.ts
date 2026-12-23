@@ -1,4 +1,3 @@
-import { pinChineseLanguage } from '../testing.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,8 +6,6 @@ import { test } from 'node:test';
 import { LoginShells } from '../tools/command/loginShell.ts';
 import { formatCommand, runCommand } from '../tools/command/shell.ts';
 import { ShellLocator, type IShell } from './shells.ts';
-
-pinChineseLanguage();
 
 test('Windows 上优先系统的 Git Bash，跳过 WSL 的 bash.exe；没有时依次用 PortableGit、pwsh、Windows PowerShell', () => {
 	const detect = (files: readonly string[], path: string, portable?: string) => {
@@ -54,17 +51,17 @@ test('执行命令：输出和退出码；超时、运行停止都会结束命�
 	assert.deepEqual(done, { output: '你好\n出错', exitCode: 3, signal: null, timedOut: false });
 	assert.match(seen[0]!, /^你好\r?\n$/);
 	assert.ok(closed);
-	assert.equal(formatCommand(done).text, '你好\n出错\n\n[退出码 3]');
+	assert.equal(formatCommand(done).text, '你好\n出错\n\n[exit code 3]');
 	const started = Date.now();
 	const alreadyAborted = new AbortController();
 	alreadyAborted.abort();
 	const notStarted = await runCommand(shell, command.slow, process.cwd(), 10_000, alreadyAborted.signal);
 	assert.deepEqual(notStarted, { output: '', exitCode: null, signal: null, timedOut: false, cancelled: true, notStarted: true });
-	assert.deepEqual(formatCommand(notStarted), { text: '[未执行]', images: [], isError: true, stopped: 'before' });
+	assert.deepEqual(formatCommand(notStarted), { text: '[not run]', images: [], isError: true, stopped: 'before' });
 
 	const slow = await runCommand(shell, command.slow, process.cwd(), 1000, signal);
 	assert.deepEqual(slow, { output: '', exitCode: null, signal: null, timedOut: true });
-	assert.equal(formatCommand(slow).text, '（无输出）\n\n[超时，已终止]');
+	assert.equal(formatCommand(slow).text, '(no output)\n\n[Timed out; terminated]');
 	assert.ok(Date.now() - started < 10_000);
 
 	const controller = new AbortController();
@@ -72,7 +69,7 @@ test('执行命令：输出和退出码；超时、运行停止都会结束命�
 	const stopped = await runCommand(shell, command.slow, process.cwd(), 10_000, controller.signal);
 	assert.deepEqual(stopped, { output: '', exitCode: null, signal: null, timedOut: false, cancelled: true });
 	assert.deepEqual(formatCommand(stopped), {
-		text: '（无输出）\n\n[已中断]\n命令没有正常结束，输出可能不完整。',
+		text: '(no output)\n\n[interrupted]\nThe command did not finish normally. Output may be incomplete.',
 		images: [], isError: true, stopped: 'during',
 	});
 	assert.ok(Date.now() - started < 20_000);

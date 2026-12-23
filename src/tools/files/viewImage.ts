@@ -1,6 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
 import { invalid } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import { detectImage, type IInputImage, type IToolImage, type Resources } from '../../resources/resources.ts';
 import { resolveToolPath } from '../paths.ts';
 import type { ITool } from '../tools.ts';
@@ -21,11 +20,11 @@ export function createViewImageTool(resources: Resources): ITool<IViewedImage[]>
 		name: 'view_image',
 		label: '查看图片',
 		progressive: true,
-		description: promptText().tools.viewImage.description,
+		description: 'View local images (png, jpeg, gif, webp). Several images can be viewed in one call.',
 		parameters: {
 			type: 'object',
 			properties: {
-				paths: { type: 'array', items: { type: 'string' }, description: promptText().tools.viewImage.paths(MAX_IMAGES) },
+				paths: { type: 'array', items: { type: 'string' }, description: `Image paths; relative paths are resolved from the working directory; at most ${MAX_IMAGES} images` },
 			},
 			required: ['paths'],
 			additionalProperties: false,
@@ -37,15 +36,15 @@ export function createViewImageTool(resources: Resources): ITool<IViewedImage[]>
 				const read = readImage(absolute);
 				return typeof read === 'string' ? { path: absolute, error: read } : { path: absolute, image: resources.toolImage(read, absolute) };
 			});
-			if (results.every(result => !result.image)) throw invalid(results.map(result => `${result.path}：${result.error}`).join('\n'));
+			if (results.every(result => !result.image)) throw invalid(results.map(result => `${result.path}: ${result.error}`).join('\n'));
 			return results;
 		},
 		format(results) {
 			const images: IInputImage[] = [];
 			const lines = results.map(result => {
-				if (!result.image) return `${result.path}：${result.error}`;
+				if (!result.image) return `${result.path}: ${result.error}`;
 				images.push(result.image);
-				return promptText().tools.viewImage.label(result.path, images.length);
+				return `${result.path}: image ${images.length}`;
 			});
 			return { text: lines.join('\n'), images };
 		},
@@ -55,9 +54,9 @@ export function createViewImageTool(resources: Resources): ITool<IViewedImage[]>
 /** 图片的绝对路径，相对路径从工作目录算起；参数不对时报错。 */
 function imagePaths(workingDirectory: string, paths: unknown): string[] {
 	if (!Array.isArray(paths) || paths.length === 0 || !paths.every(path => typeof path === 'string' && path.trim())) {
-		throw invalid(promptText().tools.viewImage.errorPaths);
+		throw invalid('paths must be a non-empty array of paths');
 	}
-	if (paths.length > MAX_IMAGES) throw invalid(promptText().tools.viewImage.tooMany(MAX_IMAGES));
+	if (paths.length > MAX_IMAGES) throw invalid(`At most ${MAX_IMAGES} images can be viewed in one call`);
 	return paths.map(path => resolveToolPath(workingDirectory, path as string));
 }
 
@@ -66,13 +65,13 @@ function readImage(path: string): Buffer | string {
 	let size: number;
 	try {
 		const stat = statSync(path);
-		if (!stat.isFile()) return '不是文件';
+		if (!stat.isFile()) return 'Not a file';
 		size = stat.size;
 	} catch {
-		return '文件不存在';
+		return 'File does not exist';
 	}
-	if (size > MAX_IMAGE_BYTES) return promptText().tools.viewImage.errorTooLarge(MAX_IMAGE_BYTES / 1024 / 1024);
+	if (size > MAX_IMAGE_BYTES) return `Image too large; the maximum is ${MAX_IMAGE_BYTES / 1024 / 1024} MB`;
 	const bytes = readFileSync(path);
-	if (!detectImage(bytes)) return '不支持的图片格式（仅支持 png、jpeg、gif、webp）';
+	if (!detectImage(bytes)) return 'Unsupported image format (png, jpeg, gif and webp only)';
 	return bytes;
 }

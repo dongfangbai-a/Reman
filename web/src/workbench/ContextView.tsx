@@ -231,13 +231,13 @@ function textOf(record: Record<string, unknown>): string {
 }
 
 /**
- * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[图片 image/png，12.3 KB]」
+ * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[Image | image/png | 12.3 KB]」
  * 这样一段文字，直接用；外链（以及理论上才有的 data: 地址）只写「[图片]」，不把 base64 带到页面上。
- * 占位的格式由 resources.test.ts 钉住：以「[图片」开头。
+ * 占位的格式由 resources.test.ts 钉住：新占位以「[Image |」开头，旧占位以「[图片」开头。
  */
 function imageText(part: Record<string, unknown>): string {
 	const url = part['image_url'];
-	return typeof url === 'string' && url.startsWith('[图片') ? url : '[图片]';
+	return typeof url === 'string' && (url.startsWith('[Image |') || url.startsWith('[图片')) ? url : '[图片]';
 }
 
 function rawTextOf(record: Record<string, unknown>, max = 1200): string {

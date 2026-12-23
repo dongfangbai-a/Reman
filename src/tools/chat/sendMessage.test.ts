@@ -18,10 +18,10 @@ test('发到群聊的结果只写点名了谁：具体成员、所有人、没�
 		await send({ text: '天亮了', mentions: ['all'] }),
 		await send({ text: '北辰，请发言。' }),
 	], [
-		'已发送，点名了北辰',
-		'已发送，点名了北辰、张三',
-		'已发送，点名了所有人',
-		'已发送，未点名',
+		'Sent, mentioning 北辰',
+		'Sent, mentioning 北辰, 张三',
+		'Sent, mentioning everyone',
+		'Sent, no mention',
 	]);
 	await runtime.close();
 });

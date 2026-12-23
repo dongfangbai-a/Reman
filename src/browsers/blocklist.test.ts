@@ -30,22 +30,22 @@ test('禁止访问的网址怎么算：域名包括子域名，不写端口时�
 	const blocklist = new BrowserBlocklist(undefined, () => port);
 	blocklist.set(['example.com', 'localhost:8888', '192.168.1.1']);
 	const reason = (url: string) => blocklist.reason(new URL(url));
-	assert.equal(reason('https://example.com/'), '用户禁止访问 example.com');
-	assert.equal(reason('http://a.b.example.com:8080/x'), '用户禁止访问 example.com');
-	assert.equal(reason('wss://example.com/socket'), '用户禁止访问 example.com');
+	assert.equal(reason('https://example.com/'), 'The user blocked access to example.com');
+	assert.equal(reason('http://a.b.example.com:8080/x'), 'The user blocked access to example.com');
+	assert.equal(reason('wss://example.com/socket'), 'The user blocked access to example.com');
 	assert.equal(reason('https://notexample.com/'), undefined);
-	assert.equal(reason('http://127.0.0.1:8888/'), '用户禁止访问 localhost:8888');
-	assert.equal(reason('http://[::1]:8888/'), '用户禁止访问 localhost:8888');
+	assert.equal(reason('http://127.0.0.1:8888/'), 'The user blocked access to localhost:8888');
+	assert.equal(reason('http://[::1]:8888/'), 'The user blocked access to localhost:8888');
 	assert.equal(reason('http://localhost:8889/'), undefined);
-	assert.equal(reason('http://192.168.1.1/'), '用户禁止访问 192.168.1.1');
+	assert.equal(reason('http://192.168.1.1/'), 'The user blocked access to 192.168.1.1');
 	assert.equal(reason('http://192.168.1.10/'), undefined);
 	assert.equal(reason('file:///C:/example.com'), undefined);
 
 	assert.equal(reason('http://127.0.0.1:4800/'), undefined);
 	assert.deepEqual(blocklist.snapshot(), { runtime: null, hosts: ['example.com', 'localhost:8888', '192.168.1.1'] });
 	port = 4800;
-	assert.equal(reason('http://localhost:4800/v1/state'), '不能打开运行时的网页端');
-	assert.equal(reason('ws://127.0.0.1:4800/'), '不能打开运行时的网页端');
+	assert.equal(reason('http://localhost:4800/v1/state'), 'Cannot open the runtime web interface');
+	assert.equal(reason('ws://127.0.0.1:4800/'), 'Cannot open the runtime web interface');
 	assert.equal(blocklist.snapshot().runtime, '127.0.0.1:4800');
 });
 

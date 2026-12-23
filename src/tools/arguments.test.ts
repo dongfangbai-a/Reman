@@ -12,7 +12,7 @@ test('参数里有多余的字段：报错并列出可用参数，工具不执�
 	const parsed = runtime.tools.parse('terminal', JSON.stringify({ command: 'echo 不该被执行' }));
 	assert.equal(parsed.ok, false);
 	assert.match((parsed as { result: { output: string } }).result.output,
-		/^没有这个参数：command。terminal 的参数是 terminal_id、input、/);
+		/^Unknown argument: command. The arguments of terminal are terminal_id, input,/);
 
 	// 脚本里调用工具走这条：执行前拦下。
 	const tool = runtime.tools.get('terminal');
@@ -20,7 +20,7 @@ test('参数里有多余的字段：报错并列出可用参数，工具不执�
 	const context = { memberId: 'M_TEST', workingDirectory: temporaryDirectory(t) } as IToolContext;
 	const run = await runtime.tools.runWithValue(tool, context, { command: 'echo 不该被执行' });
 	assert.equal(run.result.isError, true);
-	assert.match(run.result.output, /没有这个参数：command/);
+	assert.match(run.result.output, /Unknown argument: command/);
 	assert.equal(run.value, undefined);
 });
 

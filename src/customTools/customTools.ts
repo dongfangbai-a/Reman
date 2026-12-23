@@ -10,7 +10,6 @@ import { isRecord } from '../common/json.ts';
 import { killProcessTree } from '../common/process.ts';
 import type { Secrets } from '../common/secrets.ts';
 import type { ModelConfig } from '../models/config.ts';
-import { promptLanguage } from '../prompts/index.ts';
 import type { Resources } from '../resources/resources.ts';
 import { NO_STRUCTURED_RETURNS, toolResultHandler } from '../tools/toolResult.ts';
 import type { ITool, IToolContext, IToolExecutionCheck, IToolGroup, ToolPolicy } from '../tools/tools.ts';
@@ -546,7 +545,7 @@ function runProcess(command: readonly string[], cwd: string, input: string, time
 			// 和 MCP 的 stdio 服务器一样用 cross-spawn 起进程：Windows 上 npx、pnpm 这类 .cmd 命令也能执行。三个标准流都是管道。
 			child = crossSpawn(command[0]!, command.slice(1), {
 				// Python 3.15 以前在 Windows 上按系统代码页读写标准输入输出，中文会乱码，改为 UTF-8。
-				cwd, env: { ...getDefaultEnvironment(), PYTHONUTF8: '1', REMAN_PROMPT_LANG: promptLanguage(), ...command[0] === process.execPath && { NODE_PATH: RUNTIME_PACKAGES }, ...temporaryDirectory && temporaryEnvironment(temporaryDirectory) },
+				cwd, env: { ...getDefaultEnvironment(), PYTHONUTF8: '1', ...command[0] === process.execPath && { NODE_PATH: RUNTIME_PACKAGES }, ...temporaryDirectory && temporaryEnvironment(temporaryDirectory) },
 				stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
 			}) as ChildProcessWithoutNullStreams;
 		} catch (error) {

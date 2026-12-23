@@ -62,8 +62,8 @@ export async function runScript(options: IScriptOptions): Promise<IScriptResult>
 	});
 	/** 代码出错时的说明；因为超过 CPU 时间被中断时换成更好懂的说法。 */
 	const describeFailure = (error: unknown) => cpuExceeded
-		? `错误：脚本执行超过 ${options.cpuLimitMs / 1000} 秒仍未结束（可能是死循环），已中断`
-		: `错误：${describeError(error, true)}`;
+		? `Error: the script exceeded the CPU time limit (${options.cpuLimitMs / 1000} s) and was interrupted. Check for an infinite loop.`
+		: `Error: ${describeError(error, true)}`;
 	/** 执行一段 JS，并计入 CPU 时间。 */
 	const runJs = <T>(work: () => T): T => {
 		segmentStart = Date.now();
@@ -101,7 +101,7 @@ export async function runScript(options: IScriptOptions): Promise<IScriptResult>
 				};
 				Promise.resolve()
 					.then(() => {
-						if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) throw new Error(`tools.${name} 的参数必须是对象`);
+						if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) throw new Error(`The arguments to tools.${name} must be an object`);
 						return implementation((args ?? {}) as Record<string, unknown>);
 					})
 					.then(
@@ -136,7 +136,7 @@ export async function runScript(options: IScriptOptions): Promise<IScriptResult>
 		const outcome = await Promise.race([settled, aborted]);
 		if (outcome === 'aborted') {
 			const reason: unknown = options.signal.reason;
-			output.error(`脚本被中止：${reason instanceof Error ? reason.message : String(reason ?? '')}`);
+			output.error(`Script interrupted: ${reason instanceof Error ? reason.message : String(reason ?? '')}`);
 			return output.result(false);
 		}
 		if (outcome.error) {
@@ -347,7 +347,7 @@ class Output {
 	}
 
 	result(ok: boolean): IScriptResult {
-		const text = this.parts.join('\n') + (this.dropped ? '\n……（输出过多，此后的 console 输出未收集）' : '');
-		return { ok, output: clipMiddle(text, HEAD_CHARS, TAIL_CHARS) || '（无输出）' };
+		const text = this.parts.join('\n') + (this.dropped ? '\n... [Console output limit reached. Later output was not collected.]' : '');
+		return { ok, output: clipMiddle(text, HEAD_CHARS, TAIL_CHARS) || '(no output)' };
 	}
 }

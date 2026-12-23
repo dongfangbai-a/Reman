@@ -98,7 +98,7 @@ interface ICaptured {
 
 const SECTION_NAMES: Record<Section, string> = { prefix: '开头', timeline: '时间线', task: '压缩任务' };
 /** 开头那条用户消息：成员设定、记忆、运行环境和通讯录，没有的部分不写。 */
-const OPENING = /^# (成员设定|你的记忆|运行环境)\n/;
+const OPENING = /^# (Member profile|Your memory|Runtime environment)\n/;
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' } } });
 const unknown = positionals.filter(name => !SAMPLES[name]);
@@ -297,7 +297,7 @@ async function runSample(name: string, sample: ISample): Promise<ISampleRecord> 
 		// 摘要第一次出现时算它代替了什么：上一次请求时上下文里，被这份摘要代替的那几条内容。之后的请求沿用。
 		const units = runtime.runs['context'].units(memberId);
 		const timeline = new Map(runtime.timeline.all(memberId).map(item => [item.itemId, item]));
-		const replacedOf = new Map<string, ISummaryInfo['replaced']>();
+		const summaryOf = new Map<string, ISummaryInfo & { text: string }>();
 		for (const unit of units) {
 			if (unit.kind !== 'summary') continue;
 			const summaryId = unit.items[0].itemId;
@@ -305,17 +305,19 @@ async function runSample(name: string, sample: ISample): Promise<ISampleRecord> 
 				const gone = contexts.get(memberId)?.filter(old => timeline.get(old.itemId)?.summaryItemId === summaryId);
 				summaries.set(summaryId, gone ? { count: gone.reduce((sum, old) => sum + old.count, 0), tokens: gone.reduce((sum, old) => sum + old.tokens, 0) } : null);
 			}
-			replacedOf.set(JSON.stringify(unit.input[0]), summaries.get(summaryId)!);
+			// 编号与正文分成两条消息。直接从时间线取摘要，避免解析提示词和把关键词计入正文。
+			const { rangeText, text } = unit.items[0].summary;
+			summaryOf.set(JSON.stringify(unit.input.at(-1)), { text, range: rangeText, length: [...text].length, replaced: summaries.get(summaryId)! });
 		}
 		contexts.set(memberId, units.map(unit => ({ itemId: unit.items[0]!.itemId, count: unit.input.length, tokens: unit.input.reduce((sum: number, item) => sum + estimateItemTokens(item), 0) })));
 		const items = input.map((item, index): IItemRecord => {
 			const record = item as Record<string, unknown>;
 			if (record['type'] === 'function_call') callNames.set(String(record['call_id']), String(record['name']));
-			const summary = summaryOf(item);
+			const summary = summaryOf.get(inputJson[index]!);
 			const base = { section: sectionList[index]!, tokens: estimateItemTokens(item), value: withoutImages(item) };
 			if (!summary) return { ...base, label: label(item, callNames) };
-			const replaced = replacedOf.get(inputJson[index]!) ?? null;
-			return { ...base, label: short(summary.text), summary: { range: summary.range, length: [...summary.text].length, replaced } };
+			const { text, ...info } = summary;
+			return { ...base, label: short(text), summary: info };
 		});
 		const toolsTokens = estimateTokens(tools);
 		const record: IRequestRecord = {
@@ -395,12 +397,6 @@ function sections(input: readonly object[], optimization: boolean): Section[] {
 	});
 }
 
-/** 压缩写下的摘要：代替了哪段时间和摘要正文；不是摘要时是 undefined。 */
-function summaryOf(item: object): { range: string; text: string } | undefined {
-	const match = /^\[内容编号 \d+\]\s*以下是你此前整理的较早内容的摘要，时间范围为 (.+?)：\n([\s\S]*)$/.exec(firstText(item as Record<string, unknown>));
-	return match ? { range: match[1]!, text: match[2]! } : undefined;
-}
-
 /** 一项的简短说明。 */
 function label(item: object, callNames: ReadonlyMap<string, string>): string {
 	const record = item as Record<string, any>;
@@ -420,10 +416,10 @@ function label(item: object, callNames: ReadonlyMap<string, string>): string {
 	if (record['role'] === 'assistant') return `输出：${short(texts(record['content']))}`;
 	const text = firstText(record);
 	if (record['role'] === 'developer') {
-		if (text.startsWith('你的身份')) return '身份和运行规则';
+		if (text.startsWith('Your identity:')) return '身份和运行规则';
 	}
 	if (record['role'] === 'user' && OPENING.test(text)) {
-		const parts = { '# 成员设定': '成员设定', '# 你的记忆': '记忆', '# 运行环境': '运行环境', '# 通讯录': '通讯录' };
+		const parts = { '# Member profile': '成员设定', '# Your memory': '记忆', '# Runtime environment': '运行环境', '# Contacts': '通讯录' };
 		return Object.entries(parts).filter(([heading]) => new RegExp(`^${heading}$`, 'm').test(text)).map(([, name]) => name).join('、');
 	}
 	const content = Array.isArray(record['content']) ? record['content'] as Record<string, unknown>[] : [];

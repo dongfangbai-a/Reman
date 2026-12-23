@@ -1,4 +1,5 @@
-import { promptLanguage, promptText } from '../prompts/index.ts';
+import { runtimeRules } from './rules.ts';
+import { USER_INPUT_SOURCE, type Describer } from './describe.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember, Members } from '../members/members.ts';
 import type { Memories } from '../members/memory.ts';
@@ -6,10 +7,11 @@ import type { IMessage, Messages } from '../messages/messages.ts';
 import type { IModelRef } from '../models/config.ts';
 import { planNoteText } from '../plans/plans.ts';
 import { resourceImage } from '../resources/resources.ts';
-import { placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
-import type { Describer } from './describe.ts';
+import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
+
+const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\nKeywords: ${keywords.join(', ')}` : '';
 
 export type IncomingItem = Extract<TimelineItem, { kind: 'message' | 'group_event' | 'task_result' | 'terminal_event' | 'external_event' | 'user_input' | 'reminder' | 'change_notice' | 'plan' }>;
 type RunItem = Extract<TimelineItem, { kind: 'model_output' | 'tool_result' }>;
@@ -120,13 +122,13 @@ export class ContextBuilder {
 		const snapshot = this.snapshots.current(member);
 		const sections: string[] = [];
 		if (member.prompt.trim()) {
-			sections.push([promptText().prefix.memberProfileHeading, promptText().prefix.memberProfileIntro, '', member.prompt.trim()].join('\n'));
+			sections.push(['# Member profile', 'These are the settings the user configured for you; they shape your personality, expertise and way of working. Where they conflict with the runtime rules, the runtime rules win.', '', member.prompt.trim()].join('\n'));
 		}
 		const memory = this.memorySection(member.memberId);
 		if (memory) sections.push(memory);
 		sections.push(snapshot.setting);
 		return [
-			developerMessage(`${promptText().identity(member.name, member.memberId)}\n\n${promptText().rules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
+			developerMessage(`Your identity:\nname: ${member.name}\nmember_id: ${member.memberId}\n\n${runtimeRules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
 			userMessage(sections.join('\n\n')),
 		];
 	}
@@ -134,7 +136,7 @@ export class ContextBuilder {
 	/** 开头的记忆一节，用快照；记忆为空时没有。 */
 	memorySection(memberId: string): string | undefined {
 		const memory = this.memories.snapshot(memberId);
-		return memory ? [promptText().prefix.memoryHeading, promptText().prefix.memoryIntro, '', memory].join('\n') : undefined;
+		return memory ? ['# Your memory', 'This is what you wrote down yourself.', '', memory].join('\n') : undefined;
 	}
 
 	/**
@@ -219,15 +221,15 @@ export class ContextBuilder {
 
 	/**
 	 * 单元估算的缓存，按「种类 + 请求或条目 ID + 这一组条目」记：一次请求的输出和工具结果到齐之前，单元的内容会变，键也跟着变。
-	 * 单元的输入只取决于它的内容、提示词的语言和成员现在用的模型（别的模型产生的请求，思考按另一种方式带回）：
-	 * 内容写进时间线后不再改，语言在启动时定下，模型变了就整体换掉。每个成员一份，换成员不会互相清空。
+	 * 单元的输入只取决于它的内容和成员现在用的模型（别的模型产生的请求，思考按另一种方式带回）：
+	 * 内容写进时间线后不再改，模型变了就整体换掉。每个成员一份，换成员不会互相清空。
 	 * 消息的来源行里带着对方和群聊的名字，是拼的时候现查的：成员名和群名现在建了就不能改，所以不影响缓存。
 	 * 哪天能改名了，要在这里加一个通讯录版本号之类的东西，否则缓存里的估算会停在旧名字上。
 	 */
 	private unitCache(memberId: string): IUnitCache {
 		const member = this.members.get(memberId);
 		const model = member?.type === 'ai' ? this.currentModel(member) : undefined;
-		const basis = `${promptLanguage()}/${model?.provider ?? ''}/${model?.model ?? ''}`;
+		const basis = `${model?.provider ?? ''}/${model?.model ?? ''}`;
 		const stored = this.unitCaches.get(memberId);
 		if (stored?.basis === basis) return stored;
 		// 估算跟着模型和语言变，整体重算；usable 只看 payload，和它们无关，留着不用再解析一遍。
@@ -350,7 +352,7 @@ export class ContextBuilder {
 	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object[] {
 		const number = numberMessage(item.contentNumber, item.time?.text);
 		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(this.incomingText(viewerMemberId, item))];
-		const source = item.kind === 'user_input' ? promptText().userInputSource : undefined;
+		const source = item.kind === 'user_input' ? USER_INPUT_SOURCE : undefined;
 		const parts = item.kind === 'message'
 			? this.describer.messageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
 			: this.describer.userInputParts(item.input);
@@ -413,10 +415,10 @@ function requestInput(group: readonly RunItem[], foreign: boolean): { input: obj
 		answered.add(item.result.callId);
 	}
 	for (const callId of calls) {
-		if (!answered.has(callId)) pushResult(callId, promptText().toolNoResult);
+		if (!answered.has(callId)) pushResult(callId, TOOL_NO_RESULT);
 	}
 	// 有的服务要求工具调用带着思考的明文，别的模型没留下能带回的思考时补一句说明。
-	if (foreign && calls.length > 0 && !output.some(item => (item as { type?: unknown }).type === 'reasoning')) output.unshift(plainReasoning(foreignReasoning()));
+	if (foreign && calls.length > 0 && !output.some(item => (item as { type?: unknown }).type === 'reasoning')) output.unshift(plainReasoning(FOREIGN_REASONING));
 	return { input: number === null ? output : [numberMessage(number), ...output], number };
 }
 
@@ -458,7 +460,7 @@ function numberMessage(contentNumber: number, time?: string): object {
 
 /** 内容编号这一行。写明「内容编号」，不和内容里的 issue 编号、标签之类混。收到的内容带着时间时写在编号后面。 */
 export function numberLine(contentNumber: number, time?: string): string {
-	return time === undefined ? promptText().number(contentNumber) : `${promptText().number(contentNumber)} ${time}`;
+	return `[content ${contentNumber}]${time === undefined ? '' : ` ${time}`}`;
 }
 
 export function isIncoming(item: TimelineItem): item is IncomingItem {
@@ -476,16 +478,16 @@ export function userMessage(text: string): object {
 
 /** 摘要在上下文里的样子：编号下面写明它代替的内容的时间范围（压缩时写下的，原样用），成员要找回细节时知道按哪段时间去查。 */
 export function summaryMessage(summary: Pick<ISummary, 'text' | 'rangeText' | 'keywords'>, contentNumber: number): object[] {
-	const keywords = promptText().keywordsLine(summary.keywords);
-	return [numberMessage(contentNumber), userMessage(`${promptText().summaryHead(summary.rangeText)}\n${summary.text}${keywords}`)];
+	const keywords = formatKeywordsLine(summary.keywords);
+	return [numberMessage(contentNumber), userMessage(`Here is a summary you made earlier of older content, covering ${summary.rangeText}:\n${summary.text}${keywords}`)];
 }
 
 /** 没放进上下文的内容的说明，时间范围是拿出上下文时写下的，原样用。会唤醒的可能夹在中间还留着，所以写「里有 N 条」。 */
 function omissionInput(omission: IOmission, contentNumber: number): object[] {
-	return [numberMessage(contentNumber), userMessage(promptText().omission(omission.rangeText, omission.count))];
+	return [numberMessage(contentNumber), userMessage(`Because there was too much content, ${omission.count} items received in ${omission.rangeText} were left out of context; the original text is still kept.`)];
 }
 
-const foreignReasoning = () => promptText().foreignReasoning;
+const FOREIGN_REASONING = 'This step was produced by another model, which left no reasoning to carry over.';
 
 /** 别的模型产生的输出：思考的加密部分只有产生它的模型能解开，只带明文；没有明文时把摘要当作明文，都没有就不带。 */
 function foreignOutput(output: IModelOutputItem): object | undefined {
