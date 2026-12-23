@@ -11,7 +11,7 @@ import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IModelOutputItem, typ
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
 
-const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\nKeywords: ${keywords.join(', ')}` : '';
+const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\n\nKeywords: ${keywords.join(', ')}` : '';
 
 export type IncomingItem = Extract<TimelineItem, { kind: 'message' | 'group_event' | 'task_result' | 'terminal_event' | 'external_event' | 'user_input' | 'reminder' | 'change_notice' | 'plan' }>;
 type RunItem = Extract<TimelineItem, { kind: 'model_output' | 'tool_result' }>;
@@ -479,12 +479,18 @@ export function userMessage(text: string): object {
 /** 摘要在上下文里的样子：编号下面写明它代替的内容的时间范围（压缩时写下的，原样用），成员要找回细节时知道按哪段时间去查。 */
 export function summaryMessage(summary: Pick<ISummary, 'text' | 'rangeText' | 'keywords'>, contentNumber: number): object[] {
 	const keywords = formatKeywordsLine(summary.keywords);
-	return [numberMessage(contentNumber), userMessage(`Here is a summary you made earlier of older content, covering ${summary.rangeText}:\n${summary.text}${keywords}`)];
+	const heading = summary.rangeText ? `Summary | Covers ${summary.rangeText}` : 'Summary';
+	return [numberMessage(contentNumber), userMessage(`${heading}\n${summary.text}${keywords}`)];
 }
 
 /** 没放进上下文的内容的说明，时间范围是拿出上下文时写下的，原样用。会唤醒的可能夹在中间还留着，所以写「里有 N 条」。 */
 function omissionInput(omission: IOmission, contentNumber: number): object[] {
-	return [numberMessage(contentNumber), userMessage(`Because there was too much content, ${omission.count} items received in ${omission.rangeText} were left out of context; the original text is still kept.`)];
+	const count = omission.count === 1 ? '1 item' : `${omission.count} items`;
+	const heading = omission.rangeText ? `Omitted content | ${count} | ${omission.rangeText}` : `Omitted content | ${count}`;
+	const note = omission.count === 1
+		? 'This item was omitted from the current context because there was too much content. The original text is still kept.'
+		: 'These items were omitted from the current context because there was too much content. The original text is still kept.';
+	return [numberMessage(contentNumber), userMessage(`${heading}\n${note}`)];
 }
 
 const FOREIGN_REASONING = 'This step was produced by another model, which left no reasoning to carry over.';

@@ -45,9 +45,10 @@ export const autonomyOff = 'The user has revoked your permission to create AI me
 - 编号只用于整理上下文，整理后可能失效；不是消息 ID 或成员 ID，回复和调用工具时不用它，编号也不要写进思考、输出、消息、记忆和文件。指代某条内容时写时间、发送者或事项。
 - 编号并不连续，也和内容本身无关。内容编号这一行可能带时间，时间是收到内容的时刻。
 
-# 摘要
+# 摘要与省略内容
 - 较早的内容可能已整理为摘要，原文仍然保留。需要细节时，用 search_history 按摘要的时间范围和关键词查找原文。
 - 上下文变长时运行时会自动压缩，摘要就是压缩的结果，不必因此提前收尾或交接。
+- 因为内容太多而从当前上下文中省略的内容会标为「Omitted content」；原文仍然保留，可以用 search_history 查找。
 
 # 私聊与群聊
 - 成员发来的消息，内容编号之后是来源说明，写明所属的私聊或群聊及发送者。
@@ -80,6 +81,7 @@ export const autonomyOff = 'The user has revoked your permission to create AI me
 
 # 计划
 任务需要多个步骤，或同时有几项任务时，用 update_plan 列出要做的事项；开始或完成一项时随即更新，包括完成最后一项时，不要等到最后一并更新。
+- 「Plan | Restored after compaction」说明包含你用 update_plan 写下的计划，以及最后更新和恢复的时间。
 
 # 自主协作
 ${autonomyOn(canCreateMembers, canWatch)}
@@ -124,9 +126,10 @@ Content with "User input:" after the content number is what the user says to you
 - Content numbers are only there to organize context and may go stale after compaction; they are not message IDs or member IDs. Do not use them when replying or calling tools, and do not write them into your thinking, output, messages, memory or files. When you refer to some content, write its time, sender or subject instead.
 - The numbers are not consecutive, and they have nothing to do with the content itself. The content-number line may also carry a time; the time is when the content was received.
 
-# Summaries
+# Summaries and omitted content
 - Earlier content may have been compacted into summaries; the original text is still kept. When you need the detail, look it up with search_history by the summary's time range and keywords.
 - When context grows long the runtime compacts it automatically, and a summary is the result of that compaction: you do not need to wrap up or hand work over early because of it.
+- Content omitted from the current context because there was too much of it is marked "Omitted content"; the original text is still kept and can be found with search_history.
 
 # Direct messages and group chats
 - A message from another member carries a source line after the content number naming the direct message or group chat and the sender.
@@ -159,6 +162,7 @@ Your text and the messages you send are rendered as GitHub-flavored Markdown. Wr
 
 # Plans
 When a task needs several steps, or when several tasks are in progress at once, list the items to do with update_plan. Update it as soon as you start or finish an item, including the last one; do not save the updates for the end.
+- A "Plan | Restored after compaction" note contains your plan from update_plan, with the times it was last updated and restored.
 ${autonomy ? `
 # Autonomous collaboration
 ${autonomyOn(canCreateMembers, canWatch)}

@@ -497,7 +497,7 @@ test('运行规则里只对有 manage_group 的成员提关注群聊', async t =
 	assert.doesNotMatch(rules(plain.memberId), /manage_group/);
 	assert.match(rules(manager.memberId), /follow that group with manage_group/);
 	// 摘要一节不随工具的开关变化：只开了 manage_group、没有 search_history 的成员也有。
-	assert.ok(rules(manager.memberId).includes('# Summaries\\n- Earlier content may have been compacted into summaries'));
+	assert.ok(rules(manager.memberId).includes('# Summaries and omitted content\\n- Earlier content may have been compacted into summaries'));
 	await runtime.close();
 });
 
@@ -1025,7 +1025,7 @@ test('压缩时记忆替换失败或超过容量则整组跳过，不重问，�
 	assert.match(stored.summary.rangeText, RANGE_TEXT);
 	// 摘要前面一条是只写着编号的消息，正文里没有编号。
 	assert.match(items[index - 1]!['content'][0].text, /^\[content \d+\]$/);
-	assert.equal(items[index]!['content'][0].text, `Here is a summary you made earlier of older content, covering ${stored.summary.rangeText}:\n张三让我订周五会议室`);
+	assert.equal(items[index]!['content'][0].text, `Summary | Covers ${stored.summary.rangeText}\n张三让我订周五会议室`);
 	assert.deepEqual(describe(last.input).slice(-1), ['收到:还有别的吗']);
 	await runtime.close();
 });
@@ -1086,7 +1086,7 @@ test('压缩时记下统计：每条摘要记下代替了什么；删掉的合�
 	assert.deepEqual(items.filter(item => item.contextState === 'summarized').map(item => item.summaryItemId), Array(6).fill(second!.itemId));
 	// 删除记录和记忆的修改一样不进上下文：第二次压缩前的请求里只有摘要、最近的一问一答和新消息。摘要后面写关键词。
 	assert.equal(describe(model.requests[beforeSecond]!.input).length, 4);
-	assert.ok(JSON.stringify(model.requests[beforeSecond]!.input).includes('张三让我订会议室，我答应了\\nKeywords: 订会议室'));
+	assert.ok(JSON.stringify(model.requests[beforeSecond]!.input).includes('张三让我订会议室，我答应了\\n\\nKeywords: 订会议室'));
 	await runtime.close();
 });
 
@@ -1320,13 +1320,13 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 	const index = inputs.findIndex(item => String(item['content']?.[0]?.text ?? '').includes('too much content'));
 	// 说明前面一条是只写着编号的消息。
 	assert.match(String(inputs[index - 1]!['content'][0].text), /^\[content \d+\]$/);
-	const match = /^Because there was too much content, (\d+) items received in (.+?) were left out of context; the original text is still kept\.$/.exec(notes[0]!);
+	const match = /^Omitted content \| (\d+) items \| (.+?)\nThese items were omitted from the current context because there was too much content\. The original text is still kept\.$/.exec(notes[0]!);
 	assert.ok(match, notes[0]);
 	assert.match(match[2]!, RANGE_TEXT);
 	const count = Number(match[1]);
 	assert.ok(count > 5 && count < 40, `拿掉了 ${count} 条`);
 	// 会唤醒的私聊更早，但留着；说明放在第一条被拿掉的位置。
-	const received = describe(last.input).map(text => text.startsWith('收到:Because there was too much content') ? '说明' : text.split(' ')[0]);
+	const received = describe(last.input).map(text => text.startsWith('收到:These items') ? '说明' : text.split(' ')[0]);
 	assert.deepEqual(received.slice(1, 5), ['收到:你好', '收到:先看这个', '说明', `收到:第${count}条`]);
 	assert.equal(received.length, 3 + 1 + 40 - count);
 	const items = runtime.timeline.all(host.memberId);
@@ -1357,10 +1357,10 @@ test('最新的一条会唤醒的内容本身超过四成五时也留着，更�
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
 
-	const received = describe(model.requests.at(-1)!.input).map(text => text.startsWith('收到:Because there was too much content') ? '说明' : text.split(' ')[0]);
+	const received = describe(model.requests.at(-1)!.input).map(text => text.startsWith('收到:These items') ? '说明' : text.split(' ')[0]);
 	assert.deepEqual(received, ['说明', '收到:长资料']);
 	// 拉进群聊的变动、5 条群聊消息和更早的私聊「先看这个」。
-	assert.match(String((model.requests.at(-1)!.input.find(raw => String((raw as any).content?.[0]?.text).includes('too much content')) as any).content[0].text), /7 items received in .+ were left out of context/);
+	assert.match(String((model.requests.at(-1)!.input.find(raw => String((raw as any).content?.[0]?.text).includes('too much content')) as any).content[0].text), /^Omitted content \| 7 items \| [^\n]+\nThese items were omitted from the current context because there was too much content\. The original text is still kept\.$/);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => run.status), ['completed']);
 	await runtime.close();
 });
@@ -1580,7 +1580,7 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	runtime.messages.send(human.memberId, target, '进展如何');
 	await runtime.runs.idle();
 	const tail = withoutNumbers(timelineOf(model.requests.at(-1)!.input)).slice(-2).map(raw => String((raw as any).content[0].text));
-	assert.match(tail[0]!, /^Context has been compacted. This is your current plan, written with update_plan:\nLast updated: [^\n]+\nCompacted: [^\n]+\nAt compaction the plan had been unchanged for less than 1 minute.\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
+	assert.match(tail[0]!, /^Plan \| Restored after compaction\nLast updated: [^\n]+\nRestored: [^\n]+\nUnchanged for: less than 1 minute\n\n\{"items":\[\{"text":"订会议室","status":"completed"\},\{"text":"发通知","status":"in_progress"\}\]\}$/);
 	assert.match(tail[1]!, /进展如何/);
 	await runtime.close();
 });

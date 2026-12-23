@@ -7,7 +7,7 @@ import type { Timeline } from '../timeline/timeline.ts';
 
 const formatRestored = (updated: string, restored: string, minutes: number) => {
 	const duration = formatDuration(minutes * 60_000);
-	return `Last updated: ${updated}\nCompacted: ${restored}\nAt compaction the plan had been unchanged for ${duration || 'less than 1 minute'}.`;
+	return `Last updated: ${updated}\nRestored: ${restored}\nUnchanged for: ${duration || 'less than 1 minute'}`;
 };
 
 /** 事项的状态：未开始、进行中、已完成。 */
@@ -30,11 +30,11 @@ export const MAX_PLAN_ITEMS = 20;
 export const MAX_PLAN_ITEM_LENGTH = 120;
 
 /** 计划说明的开头：压缩后放回上下文时，下面接着计划原样的 JSON，和成员调用 update_plan 时写的一样。 */
-const PLAN_NOTE_HEAD = 'Context has been compacted. This is your current plan, written with update_plan:';
+const PLAN_NOTE_HEAD = 'Plan | Restored after compaction';
 
 /** 计划说明在上下文里的文字，不含编号。 */
 export function planNoteText(items: readonly IPlanItem[]): string {
-	return `${PLAN_NOTE_HEAD}\n${JSON.stringify({ items })}`;
+	return `${PLAN_NOTE_HEAD}\n\n${JSON.stringify({ items })}`;
 }
 
 /** 检查 update_plan 的 items 参数，返回去掉首尾空白后的事项。不合要求时报错，写明是第几项。 */
@@ -125,7 +125,7 @@ export class Plans {
 		const minutes = Math.max(0, Math.floor((restoredAt - row.updated_at) / 60_000));
 		const time = (at: number) => fullTime(clockAt(at));
 		const times = formatRestored(time(row.updated_at), time(restoredAt), minutes);
-		const text = [PLAN_NOTE_HEAD, times, JSON.stringify({ items })].join('\n');
+		const text = `${PLAN_NOTE_HEAD}\n${times}\n\n${JSON.stringify({ items })}`;
 		const itemId = this.timeline.appendPlan(memberId, items, text);
 		this.db.run('UPDATE plans SET shown_item_id = ? WHERE member_id = ?', itemId, memberId);
 	}

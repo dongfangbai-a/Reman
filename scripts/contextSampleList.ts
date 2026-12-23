@@ -409,7 +409,7 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 
 			// 按摘要写的时间范围和关键词查：找到张三的消息和沈安自己发出的消息。时间范围按真实时间写，从请求里的摘要取。
 			const range = (request: IModelRequest) => {
-				const match = /covering (\S+ \S+) to (\S+ \S+) \(([^,)]+)/.exec(JSON.stringify(request.input));
+				const match = /Summary \| Covers (\S+ \S+) to (\S+ \S+) \(([^,)]+)/.exec(JSON.stringify(request.input));
 				if (!match) throw new Error('请求里没有摘要的时间范围');
 				return { start_time: match[1], end_time: match[2], timezone: match[3] };
 			};

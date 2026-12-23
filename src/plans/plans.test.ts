@@ -146,7 +146,7 @@ test('放回计划：计划没做完、最近一份计划原文不在上下文�
 	assert.deepEqual(plans.get(ai.memberId).items, PLAN);
 	plans.restore(ai.memberId);
 	assert.equal(notes().length, 2);
-	assert.equal(planNoteText(PLAN), 'Context has been compacted. This is your current plan, written with update_plan:\n{"items":[{"text":"订会议室","status":"in_progress"},{"text":"发通知","status":"pending"}]}');
+	assert.equal(planNoteText(PLAN), 'Plan | Restored after compaction\n\n{"items":[{"text":"订会议室","status":"in_progress"},{"text":"发通知","status":"pending"}]}');
 	await runtime.close();
 });
 
@@ -165,7 +165,7 @@ test('计划说明保存实际修改和整理时刻、完整经过时长，关�
 	assert.equal(note.wakes, false);
 	assert.equal(note.time, undefined);
 	assert.equal(runtime.plans.get(memberId).updatedAt, start);
-	assert.equal(note.plan.text, `Context has been compacted. This is your current plan, written with update_plan:\nLast updated: ${fullTime(clockAt(start))}\nCompacted: ${fullTime(clockAt(Date.now()))}\nAt compaction the plan had been unchanged for 1 day 1 hour 2 minutes.\n${JSON.stringify({ items })}`);
+	assert.equal(note.plan.text, `Plan | Restored after compaction\nLast updated: ${fullTime(clockAt(start))}\nRestored: ${fullTime(clockAt(Date.now()))}\nUnchanged for: 1 day 1 hour 2 minutes\n\n${JSON.stringify({ items })}`);
 	const { context } = runtime.runs as unknown as { context: import('../runs/context.ts').ContextBuilder };
 	assert.ok(JSON.stringify(context.units(memberId)).includes('Last updated'));
 	runtime.timeline.setContextState(memberId, [note.itemId], 'pruned', null);
@@ -177,7 +177,7 @@ test('计划说明保存实际修改和整理时刻、完整经过时长，关�
 	assert.equal(runtime.plans.get(memberId).updatedAt, start);
 });
 
-test('旧计划没有文本或文本类型损坏时，按事项拼旧格式', async t => {
+test('旧计划没有文本或文本类型损坏时，按事项拼出计划说明', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
 	const { memberId } = addAi(runtime, '沈安');

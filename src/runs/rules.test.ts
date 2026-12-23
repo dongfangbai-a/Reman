@@ -77,6 +77,14 @@ test('运行规则按主题组织：记忆独立成节，后台任务和通讯�
 	assert.doesNotMatch(direct, /You can have direct messages with other members/);
 });
 
+test('运行规则说明摘要、省略内容和恢复后的计划', () => {
+	const rules = runtimeRules(false, false, false, false);
+	assert.match(rules, /# Summaries and omitted content\n/);
+	assert.match(rules, /Content omitted from the current context because there was too much of it is marked "Omitted content"/);
+	assert.match(rules, /marked "Omitted content"; the original text is still kept and can be found with search_history/);
+	assert.match(rules, /Plan \| Restored after compaction/);
+});
+
 test('旧配置和环境变量不再切换模型语言，成员原文和界面标签保留', async t => {
 	const directory = temporaryDirectory(t);
 	writeFileSync(join(directory, 'prompt.json'), '{"language":"zh"}');
