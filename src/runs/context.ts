@@ -352,7 +352,7 @@ export class ContextBuilder {
 		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(this.incomingText(viewerMemberId, item))];
 		const source = item.kind === 'user_input' ? promptText().userInputSource : undefined;
 		const parts = item.kind === 'message'
-			? this.describer.receivedMessageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
+			? this.describer.messageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
 			: this.describer.userInputParts(item.input);
 		const content = parts.map(part => part.type === 'text' ? { type: 'input_text', text: part.text } : resourceImage(part.resourceId));
 		if (source && parts[0]?.type === 'text') content[0] = { type: 'input_text', text: `${source}\n${parts[0].text}` };
@@ -363,7 +363,7 @@ export class ContextBuilder {
 	/** 收到的一条内容在上下文里的文字，不含编号。 */
 	private incomingText(viewerMemberId: string, item: IncomingItem): string {
 		switch (item.kind) {
-			case 'message': return this.describer.receivedMessage(viewerMemberId, this.messages.get(item.messageId)!);
+			case 'message': return this.describer.message(viewerMemberId, this.messages.get(item.messageId)!);
 			case 'group_event': return this.describer.groupEvent(item.event);
 			case 'task_result': return this.describer.taskResult(item.task);
 			case 'terminal_event': return this.describer.terminalEvent(item.event);

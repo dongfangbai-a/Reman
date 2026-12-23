@@ -175,17 +175,15 @@ ${autonomyOn(canCreateMembers, canWatch)}
 		forwarded: (source: string) => `转发外部来源「${source}」`,
 		groupLabel: (name: string, groupId: string) => `群聊「${name}」(${groupId})`,
 		sentDirect: (peer: string) => `你私聊 ${peer}`,
-		sentGroup: (group: string, mentions: string) => `你在${group}中发送的消息${mentions ? `，点名了${mentions}` : ''}`,
 		receivedDirect: (sender: string, forwarded: string | undefined) => forwarded ? `${sender} 私聊你，${forwarded}` : `${sender} 私聊你`,
-		receivedGroup: (group: string, sender: string, forwarded: string | undefined, mentions: string) => {
-			const head = `${group} ${sender}${forwarded ? ` ${forwarded}` : ''}`;
-			return mentions ? `${head}${forwarded ? '，' : ' '}点名了${mentions}` : head;
-		},
+		groupMessage: (group: string, sender: string, mentions: readonly string[] | 'all', source?: string) => [
+			group, `发送者 ${sender}`,
+			mentions === 'all' ? '提及所有人' : mentions.length ? `提及 ${mentions.join('、')}` : '',
+			source ? `转发自外部来源「${source}」` : '',
+		].filter(Boolean).join(' | ') + '：',
 		memberLabel: (name: string, memberId: string) => `${name}(${memberId})`,
 		unknownMember: '未知成员',
-		mentionAll: '所有人',
-		mentionYou: '你',
-		mentionSeparator: '、',
+		viewerMarker: '[你]',
 		actorUser: '用户',
 		attachmentLine: (index: number, name: string, image: boolean, size: string, path: string) => `附件 ${index}：${name}（${image ? '图片，' : ''}${size}），路径 ${path}`,
 		attachmentMissing: (index: number, name: string) => `附件 ${index}：${name}（内容已丢失）`,

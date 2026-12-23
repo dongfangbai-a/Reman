@@ -184,10 +184,10 @@ test('条目描述也只分语言：消息、群聊事件、后台任务、定�
 	const enStrings = [
 		en.describe.externalSource('ci', 'body'), en.describe.forwarded('ci'),
 		en.describe.groupLabel('team', 'G_1'), en.describe.sentDirect('Bob (M_2)'),
-		en.describe.sentGroup('Group chat "team" (G_1)', 'you'),
+		en.describe.groupMessage('Group chat "team" (G_1)', 'Bob (M_2) [you]', 'all'),
 		en.describe.receivedDirect('Bob (M_2)', undefined), en.describe.receivedDirect('Bob (M_2)', 'forwarded'),
-		en.describe.receivedGroup('Group chat "team" (G_1)', 'Bob (M_2)', undefined, 'you'),
-		en.describe.memberLabel('Bob', 'M_2'), en.describe.unknownMember, en.describe.mentionAll, en.describe.mentionYou, en.describe.actorUser,
+		en.describe.groupMessage('Group chat "team" (G_1)', 'Bob (M_2)', ['Alice (M_1) [you]'], 'ci'),
+		en.describe.memberLabel('Bob', 'M_2'), en.describe.unknownMember, en.describe.viewerMarker, en.describe.actorUser,
 		en.describe.attachmentLine(1, 'a.png', true, '2 kB', '/tmp/a.png'),
 		en.describeEvents.groupAdded('Alice', 'group'), en.describeEvents.groupRestored('group'),
 		en.describeEvents.taskHead('B_1', 'shell'), en.describeEvents.taskRemaining(2, 'B_2 (shell)'),

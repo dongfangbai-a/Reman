@@ -155,14 +155,11 @@ export interface IPromptText {
 		forwarded(source: string): string;
 		groupLabel(name: string, groupId: string): string;
 		sentDirect(peer: string): string;
-		sentGroup(group: string, mentions: string): string;
 		receivedDirect(sender: string, forwarded: string | undefined): string;
-		receivedGroup(group: string, sender: string, forwarded: string | undefined, mentions: string): string;
+		groupMessage(group: string, sender: string, mentions: readonly string[] | 'all', source?: string): string;
 		memberLabel(name: string, memberId: string): string;
 		unknownMember: string;
-		mentionAll: string;
-		mentionYou: string;
-		mentionSeparator: string;
+		viewerMarker: string;
 		actorUser: string;
 		attachmentLine(index: number, name: string, image: boolean, size: string, path: string): string;
 		attachmentMissing(index: number, name: string): string;

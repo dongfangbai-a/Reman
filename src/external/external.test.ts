@@ -118,10 +118,10 @@ export default function (event) {
 	// 上下文里第一行写来源，接着每个 meta 一行，空一行后是正文；转发的说明行按各自的情况写点名。
 	await waitFor(() => model.received(ai.memberId).length > 0 && model.received(reviewer.memberId).length > 0, '唤醒成员');
 	const body = 'event_id: e1\nchat_id: oc_1\nsender_name: 张三\nmentioned_bot: true\ntitle: 第一行 第二行\n\n@机器人 CI 挂了';
-	const forwarded = `群聊「CI通知」(${group.groupId}) 飞书(${bot.memberId}) 转发外部来源「feishu」`;
+	const head = `群聊「CI通知」(${group.groupId}) | 发送者 飞书(${bot.memberId}) | 提及 林岚(${reviewer.memberId})`;
 	// 前面一条是被拉进群聊。
-	assert.deepEqual(model.received(ai.memberId).slice(1), [`${forwarded}，点名了林岚(${reviewer.memberId})：\n${body}`, `外部来源「feishu」：\n${body}`]);
-	assert.deepEqual(model.received(reviewer.memberId).slice(1), [`${forwarded}，点名了你：\n${body}`]);
+	assert.deepEqual(model.received(ai.memberId).slice(1), [`${head} | 转发自外部来源「feishu」：\n${body}`, `外部来源「feishu」：\n${body}`]);
+	assert.deepEqual(model.received(reviewer.memberId).slice(1), [`${head} [你] | 转发自外部来源「feishu」：\n${body}`]);
 	assert.match(JSON.stringify(model.requests[0]!.input[0]), /# 外部来源的内容/);
 
 	// 查历史连 meta 一起搜。

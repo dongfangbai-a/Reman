@@ -169,17 +169,15 @@ The time only tells you when something happened; it is not a deadline for the ta
 		forwarded: (source: string) => `forwarded from external source "${source}"`,
 		groupLabel: (name: string, groupId: string) => `Group chat "${name}" (${groupId})`,
 		sentDirect: (peer: string) => `You messaged ${peer} directly`,
-		sentGroup: (group: string, mentions: string) => `Your message in ${group}${mentions ? `, mentioning ${mentions}` : ''}`,
 		receivedDirect: (sender: string, forwarded: string | undefined) => forwarded ? `${sender} messaged you directly, ${forwarded}` : `${sender} messaged you directly`,
-		receivedGroup: (group: string, sender: string, forwarded: string | undefined, mentions: string) => {
-			const head = `${group} ${sender}${forwarded ? ` ${forwarded}` : ''}`;
-			return mentions ? `${head}${forwarded ? ',' : ''} mentioning ${mentions}` : head;
-		},
+		groupMessage: (group: string, sender: string, mentions: readonly string[] | 'all', source?: string) => [
+			group, `From ${sender}`,
+			mentions === 'all' ? 'Mentions everyone' : mentions.length ? `Mentions ${mentions.join(', ')}` : '',
+			source ? `Forwarded from external source "${source}"` : '',
+		].filter(Boolean).join(' | ') + ':',
 		memberLabel: (name: string, memberId: string) => `${name} (${memberId})`,
 		unknownMember: 'unknown member',
-		mentionAll: 'everyone',
-		mentionYou: 'you',
-		mentionSeparator: ', ',
+		viewerMarker: '[you]',
 		actorUser: 'the user',
 		attachmentLine: (index: number, name: string, image: boolean, size: string, path: string) => `Attachment ${index}: ${name} (${image ? 'image, ' : ''}${size}), path ${path}`,
 		attachmentMissing: (index: number, name: string) => `Attachment ${index}: ${name} (content lost)`,

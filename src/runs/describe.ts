@@ -1,4 +1,3 @@
-import { ALL_MEMBERS_NAME } from '../common/names.ts';
 import { promptText } from '../prompts/index.ts';
 import { describeLocal, formatDuration, parseDateTime } from '../common/time.ts';
 import type { Groups } from '../groups/groups.ts';
@@ -21,14 +20,14 @@ export class Describer {
 		this.groups = groups;
 	}
 
-	/** 收到的消息：开头一行说明来源，下面是正文（代发的外部事件先列出 meta），最后每个附件一行。 */
-	receivedMessage(viewerMemberId: string, message: IMessage): string {
-		return this.withAttachments(this.receivedHead(viewerMemberId, message), messageBody(message), message.attachments).text;
+	/** 上下文和查历史共用消息来源行。代发的外部事件先列出 meta，最后每个附件一行。 */
+	message(viewerMemberId: string, message: IMessage): string {
+		return this.withAttachments(this.messageHead(viewerMemberId, message), messageBody(message), message.attachments).text;
 	}
 
-	/** 收到的消息放进上下文的内容：和 receivedMessage 的文字一样，另外带上图片。 */
-	receivedMessageParts(viewerMemberId: string, message: IMessage): MessagePart[] {
-		return this.withAttachments(this.receivedHead(viewerMemberId, message), messageBody(message), message.attachments).parts;
+	/** 和 message 的文字一样，另外带上图片。 */
+	messageParts(viewerMemberId: string, message: IMessage): MessagePart[] {
+		return this.withAttachments(this.messageHead(viewerMemberId, message), messageBody(message), message.attachments).parts;
 	}
 
 	/** 路由投给成员的外部事件：第一行写来源，接着每个 meta 一行，空一行后是正文。 */
@@ -44,23 +43,6 @@ export class Describer {
 	/** 用户直接说的话放进上下文的内容：和 userInput 的文字一样，另外带上图片。 */
 	userInputParts(input: IUserInput): MessagePart[] {
 		return this.withAttachments(undefined, input.text, input.attachments).parts;
-	}
-
-	/** 自己发出的消息。 */
-	sentMessage(viewerMemberId: string, message: IMessage): string {
-		let head: string;
-		if (message.conversation.kind === 'direct') {
-			const peer = message.conversation.memberIds.find(memberId => memberId !== viewerMemberId)!;
-			head = promptText().describe.sentDirect(this.member(peer));
-		} else {
-			const mentions = this.mentions(viewerMemberId, message);
-			head = promptText().describe.sentGroup(this.group(message.conversation.groupId), mentions);
-		}
-		return this.withAttachments(head, message.text, message.attachments).text;
-	}
-
-	message(viewerMemberId: string, message: IMessage): string {
-		return message.senderMemberId === viewerMemberId ? this.sentMessage(viewerMemberId, message) : this.receivedMessage(viewerMemberId, message);
 	}
 
 	groupEvent(event: IGroupEvent): string {
@@ -133,16 +115,20 @@ export class Describer {
 		}
 	}
 
-	/**
-	 * 收到的消息的说明行：只写每条不一样、要用到的，即哪个私聊或群聊、谁发的、点名了谁，和回复要用的 ID。
-	 * 如「群聊「讨论组」(G_…) 张三(M_…) 点名了你」「张三(M_…) 私聊你」。
-	 */
-	private receivedHead(viewerMemberId: string, message: IMessage): string {
-		const sender = this.member(message.senderMemberId);
-		const forwarded = message.external ? promptText().describe.forwarded(message.external.source) : undefined;
-		if (message.conversation.kind === 'direct') return promptText().describe.receivedDirect(sender, forwarded);
-		const mentions = this.mentions(viewerMemberId, message);
-		return promptText().describe.receivedGroup(this.group(message.conversation.groupId), sender, forwarded, mentions);
+	/** 群聊收发共用格式，只在自己的姓名和 ID 后做标记，点名名单沿用消息中的顺序。 */
+	private messageHead(viewerMemberId: string, message: IMessage): string {
+		const t = promptText().describe;
+		const { conversation, senderMemberId, external } = message;
+		if (conversation.kind === 'direct') {
+			if (senderMemberId === viewerMemberId) {
+				const peer = conversation.memberIds.find(memberId => memberId !== viewerMemberId)!;
+				return `${t.sentDirect(this.member(peer))}：`;
+			}
+			return `${t.receivedDirect(this.member(senderMemberId), external ? t.forwarded(external.source) : undefined)}：`;
+		}
+		const label = (id: string) => this.member(id) + (id === viewerMemberId ? ` ${t.viewerMarker}` : '');
+		const group = t.groupLabel(this.groups.name(conversation.groupId) ?? conversation.groupId, conversation.groupId);
+		return t.groupMessage(group, label(senderMemberId), message.mentionAll ? 'all' : message.mentionedMemberIds.map(label), external?.source);
 	}
 
 	/**
@@ -150,7 +136,7 @@ export class Describer {
 	 * 没有说明行时（用户直接说的话）从正文开始，没有正文时直接是附件。
 	 */
 	private withAttachments(head: string | undefined, text: string, attachments: readonly IAttachment[]): { text: string; parts: MessagePart[] } {
-		const lines = head === undefined ? (text ? [text] : []) : [text ? `${head}：\n${text}` : `${head}：`];
+		const lines = [head, text].filter((line): line is string => !!line);
 		if (attachments.length > 0 && lines.length > 0) lines.push('');
 		const parts: MessagePart[] = [];
 		let pending = [...lines];
@@ -169,18 +155,6 @@ export class Describer {
 
 	member(memberId: string): string {
 		return promptText().describe.memberLabel(this.members.name(memberId) ?? promptText().describe.unknownMember, memberId);
-	}
-
-	private group(groupId: string): string {
-		return promptText().describe.groupLabel(this.groups.name(groupId) ?? groupId, groupId);
-	}
-
-	/** 点名了谁：自己写「你」，排在最前面；点名了所有人写「所有人」；没有点名时是空的。 */
-	private mentions(viewerMemberId: string, message: IMessage): string {
-		if (message.mentionAll) return promptText().describe.mentionAll;
-		const others = message.mentionedMemberIds.filter(memberId => memberId !== viewerMemberId).map(memberId => this.member(memberId));
-		const names = message.mentionedMemberIds.includes(viewerMemberId) ? [promptText().describe.mentionYou, ...others] : others;
-		return names.join(promptText().describe.mentionSeparator);
 	}
 }
 
