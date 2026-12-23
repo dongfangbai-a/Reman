@@ -117,6 +117,11 @@ function retryProblem(state: IMemberState | undefined) {
  * 顶部：左边是状态，右边是操作。在成员页中间时名字后面还有模型和目录标签。
  * 设置齿轮两处都有：视角页里对话顶部的齿轮打开的是私聊对方的设置，AI 视角和真人私聊时，这里是打开这个 AI 设置的唯一地方。
  */
+/** 圆环占的地方：圆环 24px，加它和左边那一项之间的间距 8px。状态文字后面的「·」不管圆环显示与否都占着位置，不算在圆环头上。 */
+const RING_SPACE = 32;
+/** 放圆环之前，空位至少还要再多出这么多：放进去后名字才不会被挤，也免得在边界上来回跳。 */
+const RING_SLACK = 4;
+
 function Header({ member, state, mode }: { member: IMember; state: IMemberState | undefined; mode: 'center' | 'column' }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
@@ -124,6 +129,29 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 	const usage = useContextUsage(member.memberId, !member.deleted);
 	const optimizeProblem = usage.data?.optimizeProblem ?? null;
 	const openSettings = () => openMemberDialog({ kind: 'settings', memberId: member.memberId });
+	const nameRef = useRef<HTMLSpanElement>(null);
+	const spacerRef = useRef<HTMLDivElement>(null);
+	const ringRef = useRef<HTMLSpanElement>(null);
+	const [ringFits, setRingFits] = useState(false);
+	const showRing = !member.deleted && (!!usage.data || usage.isPending);
+	// 圆环只在名字右边空着的地方放得下时才显示。量的是空位，不是顶部宽度：按固定宽度切的话，名字长短、手机还是桌面都对不上；
+	// 放不下就隐藏，不拿名字的位置去换。
+	useLayoutEffect(() => {
+		const name = nameRef.current;
+		const spacer = spacerRef.current;
+		if (!name || !spacer) return;
+		const measure = () => {
+			// 圆环渲染着时，空位已经让出了它的宽度；换算回「不放圆环时」的空位再判断。圆环放进去最多占 RING_SPACE，放进去后至少还剩 RING_SLACK；
+			// 挤到名字就收起来，收起来后空位不到门槛，所以两边不会来回跳。
+			const free = spacer.getBoundingClientRect().width + (ringRef.current ? RING_SPACE : 0);
+			setRingFits(current => current ? name.scrollWidth <= name.clientWidth : free >= RING_SPACE + RING_SLACK);
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(name);
+		observer.observe(spacer);
+		return () => observer.disconnect();
+	}, [showRing, member.name, mode]);
 	const act = async (path: string) => {
 		setError(undefined);
 		try {
@@ -141,22 +169,23 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					<Avatar member={member} size={24} />
 					{!member.deleted && <StatusDot status={status} className="absolute -bottom-0.5 -right-0.5 size-2 ring-2 ring-page" />}
 				</div>
-				<span className="min-w-0 truncate font-semibold">{member.name}</span>
+				<span ref={nameRef} className="min-w-0 truncate font-semibold">{member.name}</span>
 				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。 */}
 				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden">
 					<span className={status === 'failed' && !member.deleted ? 'text-danger' : 'text-fg-3'}>{member.deleted ? '已删除' : STATUS_LABELS[status]}</span>
-					{/* 切到还没取过用量的成员时先占住圆环的位置，不然取到后模型、目录标签会往右跳一下。 */}
-					{!member.deleted && (usage.data || usage.isPending) && (
-						<>
-							<span className="text-fg-3">·</span>
-							{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
-						</>
-					)}
+					{/* 用量取到后「·」始终占着位置，圆环不显示时只是看不见：这样圆环显示时多占的宽度固定是 RING_SPACE，不会因为状态文字在不在而变。 */}
+					{showRing && <span aria-hidden className={clsx('text-fg-3', !ringFits && 'invisible')}>·</span>}
 				</span>
+				{/* 用量圆环：名字右边空得下才显示（见上面的量法）。切到还没取过用量的成员时先占住圆环的位置，不然取到后模型、目录标签会往右跳一下。 */}
+				{showRing && ringFits && (
+					<span ref={ringRef} className="flex shrink-0 items-center">
+						{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
+					</span>
+				)}
 				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} /></span>}
 				{mode === 'center' && !member.deleted && <DirectoryPill member={member} onOpenSettings={openSettings} />}
 				{mode === 'center' && !member.deleted && <IdleCompactionPill member={member} />}
-				<div className="flex-1" />
+				<div ref={spacerRef} className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}
 				<div className="flex shrink-0 items-center gap-0.5">
 					{!member.deleted && (member.paused
