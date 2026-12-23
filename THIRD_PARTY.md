@@ -6,8 +6,11 @@
 |---|---|---|---|
 | curl | 8.23.0（8.23.0_8，win64 mingw，x64） | `vendor/curl/curl.exe` | curl 的许可，见 `vendor/curl/COPYING.txt` |
 | curl 编进去的库 | brotli、libpsl、LibreSSL、libssh2、nghttp2、ngtcp2、nghttp3、zlib、zstd | `vendor/curl/dep/` | 各自目录里的许可文件 |
+| ripgrep | 16.0.0（x86_64-pc-windows-msvc） | `vendor/ripgrep/rg.exe` | Unlicense 或 MIT，见 `vendor/ripgrep/` |
 
 curl 的来源地址、压缩包和 `curl.exe` 的 SHA-256、升级步骤，写在 [vendor/curl/README.md](vendor/curl/README.md)。
+
+ripgrep 的来源地址、压缩包和 `rg.exe` 的 SHA-256、升级步骤，写在 [vendor/ripgrep/README.md](vendor/ripgrep/README.md)。
 
 npm 依赖不随仓库分发，装依赖时由各包自己带来，许可在各自的 `node_modules` 里。
 

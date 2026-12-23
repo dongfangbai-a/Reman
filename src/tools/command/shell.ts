@@ -6,6 +6,7 @@ import { killProcessTree } from '../../common/process.ts';
 import { NETWORK_DENIED } from '../../sandbox/network.ts';
 import type { ISandboxCommand, Sandbox } from '../../sandbox/sandbox.ts';
 import { NO_PAGER, type IShell, type ShellLocator } from '../../shells/shells.ts';
+import { withBundledTools } from '../../shells/bundledTools.ts';
 import { NOT_EXECUTED, BACKGROUND_AFTER_MS, EARLY_BACKGROUND_AFTER_MS } from '../executor.ts';
 import type { DataProtection } from '../protection.ts';
 import type { ITool, IToolContext, IToolText } from '../tools.ts';
@@ -230,7 +231,7 @@ export async function runCommand(
 	shell: IShell, command: string, cwd: string, timeoutMs: number, signal: AbortSignal, liveOutput?: IToolContext['liveOutput'], logins?: LoginShells,
 ): Promise<ICommandResult> {
 	// MSYS2 的登录 shell 默认会切到家目录，设置 CHERE_INVOKING 才留在当前目录。
-	const env: NodeJS.ProcessEnv = { ...process.env, ...NONINTERACTIVE, CHERE_INVOKING: '1' };
+	const env: NodeJS.ProcessEnv = withBundledTools({ ...process.env, ...NONINTERACTIVE, CHERE_INVOKING: '1' });
 	const login = shell.kind === 'bash' && logins ? await logins.changes(shell.executable, env) : undefined;
 	if (login) env[LOGIN_VARIABLE] = login;
 	// 第一条命令要先登录记下环境；这时已经被取消的，命令还没启动。

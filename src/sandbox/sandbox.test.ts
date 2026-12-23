@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { test } from 'node:test';
+import { bundledToolsDir } from '../shells/bundledTools.ts';
 import { ShellLocator, type IShell } from '../shells/shells.ts';
 import { temporaryDirectory } from '../testing.ts';
 import { CommandParser } from '../tools/command/commandParser.ts';
@@ -21,6 +23,24 @@ test('沙箱的配置：只能写工作目录，读不到令牌、浏览器的�
 	assert.equal(dataOverlap(workingDirectory, directories), undefined);
 	assert.equal(dataOverlap(join(data, 'members', '林舟'), directories), '工作目录位于运行时的数据目录中');
 	assert.equal(dataOverlap(data, directories), '工作目录包含运行时的数据目录');
+});
+
+test('Windows 沙箱允许读内置工具目录，沙箱里才能执行内置的 rg', t => {
+	if (process.platform !== 'win32') return t.skip('只在 Windows 上有内置工具目录');
+	const root = temporaryDirectory(t);
+	const bin = join(root, 'bin');
+	mkdirSync(bin);
+	// 运行时根目录在模块加载时读 REMAN_RUNTIME_ROOT，在子进程里换根目录。
+	const moduleUrl = new URL('./sandbox.ts', import.meta.url).href;
+	const workingDirectory = temporaryDirectory(t);
+	const script = `import { sandboxConfig } from ${JSON.stringify(moduleUrl)};
+console.log(JSON.stringify(sandboxConfig(${JSON.stringify(workingDirectory)}, undefined, []).filesystem.allowRead));`;
+	const output = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script], {
+		env: { ...process.env, REMAN_RUNTIME_ROOT: root },
+		encoding: 'utf8',
+	});
+	const allowRead: string[] = JSON.parse(output.trim().split('\n').pop()!);
+	assert.ok(allowRead.includes(bin), `allowRead 里应有 ${bin}：${JSON.stringify(allowRead)}`);
 });
 
 test('工作目录里已有仓库的钩子和配置每条命令单独禁止写：只看几层，跳过 node_modules', t => {
@@ -98,6 +118,7 @@ test('沙箱里执行的不用审批，只能写工作目录、读不到令牌�
 	// Windows 上用项目里带的 curl；补了语言，中文按字数。
 	if (process.platform === 'win32') {
 		assert.match((await tool.execute(context, { command: 'which curl' })).output, /vendor\/curl\/curl/);
+		if (bundledToolsDir()) assert.match((await tool.execute(context, { command: 'rg --version' })).output, /^ripgrep /);
 		assert.match((await tool.execute(context, { command: 'echo "$LANG"; printf 中文 | wc -m' })).output, /^\w+\.UTF-8\n\s*2$/);
 	}
 

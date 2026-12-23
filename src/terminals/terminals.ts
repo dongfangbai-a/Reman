@@ -14,6 +14,7 @@ import { DEFAULT_MAX_TERMINALS, MAX_HUMAN_TERMINALS } from './limits.ts';
 import type { ITerminalLimits, TerminalSettings } from './settings.ts';
 import type { Members } from '../members/members.ts';
 import { NO_PAGER, type IShell, type ShellLocator } from '../shells/shells.ts';
+import { withBundledTools } from '../shells/bundledTools.ts';
 import type { Timeline } from '../timeline/timeline.ts';
 
 /** 运行时退出时最多等终端里的进程结束多久。 */
@@ -655,7 +656,7 @@ function terminalEnvironment(shell: IShell): Record<string, string> {
 	for (const [key, value] of Object.entries(process.env)) {
 		if (value !== undefined) env[key] = value;
 	}
-	return {
+	return withBundledTools({
 		...env,
 		// 每条命令结束、显示提示符之前报出当前目录，见 Terminals.currentDirectory。
 		...shell.kind === 'bash' && { PROMPT_COMMAND: [env['PROMPT_COMMAND'], DIRECTORY_HOOK].filter(Boolean).join(';') },
@@ -664,7 +665,7 @@ function terminalEnvironment(shell: IShell): Record<string, string> {
 		...NO_PAGER,
 		// MSYS2 的登录 shell 默认会切到家目录，设置这个才留在起始目录。
 		CHERE_INVOKING: '1',
-	};
+	});
 }
 
 /** 报当前目录用的 OSC 序列（iTerm2 的写法）：ESC ] 1337 ; CurrentDir=路径 BEL。 */

@@ -9,6 +9,7 @@ import {
 import { errorMessage, invalid } from '../common/errors.ts';
 import { readJsonFile } from '../common/json.ts';
 import type { IShell } from '../shells/shells.ts';
+import { bundledToolsDir } from '../shells/bundledTools.ts';
 import { contains } from '../tools/paths.ts';
 import { sensitivePaths } from '../tools/protection.ts';
 import { runtimePath } from '../runtimePaths.ts';
@@ -226,7 +227,7 @@ export class Sandbox {
 	run(workingDirectory: string, shell: string, command: string, onOutput: (text: string) => void): ISandboxCommand {
 		const host = this.hosts.get(directoryKey(workingDirectory));
 		if (!host?.isReady) throw new Error('该工作目录的沙箱进程尚未就绪');
-		const full = process.platform === 'win32' ? `export PATH="${bashPath(WINDOWS_CURL_DIRECTORY)}:$PATH"\n${WINDOWS_LANG}\n${command}` : command;
+		const full = process.platform === 'win32' ? `export PATH="${bashPath(WINDOWS_CURL_DIRECTORY)}:$PATH${bundledToolsSuffix()}"\n${WINDOWS_LANG}\n${command}` : command;
 		return host.run({ command: full, cwd: workingDirectory, shell, denyWrite: gitProtectedPaths(workingDirectory) }, onOutput);
 	}
 
@@ -338,12 +339,14 @@ export class Sandbox {
  */
 export function sandboxConfig(workingDirectory: string, data: ISandboxData | undefined, readDirectories: readonly string[]): SandboxRuntimeConfig {
 	const windows = process.platform === 'win32';
+	// Windows 沙箱账户只能读被授权的目录：srt 自己的程序、内置 curl 和内置命令行工具（rg 等）都在程序目录里，也要授权。
+	const bundledTools = windows ? bundledToolsDir() : undefined;
 	return {
 		network: { allowedDomains: [], deniedDomains: [], allowLocalBinding: true },
 		filesystem: {
 			allowWrite: [workingDirectory],
 			denyWrite: [],
-			allowRead: [...data ? [data.dataDirectory] : [], ...readDirectories, ...windows ? [dirname(VENDORED_SRT_WIN_EXE), WINDOWS_CURL_DIRECTORY] : []],
+			allowRead: [...data ? [data.dataDirectory] : [], ...readDirectories, ...windows ? [dirname(VENDORED_SRT_WIN_EXE), WINDOWS_CURL_DIRECTORY, ...bundledTools ? [bundledTools] : []] : []],
 			denyRead: data ? sensitivePaths(data.dataDirectory) : [],
 		},
 		...windows && { windows: { proxyPortRange: [...WINDOWS_PROXY_PORT_RANGE], srtWin: { path: VENDORED_SRT_WIN_EXE } } },
@@ -405,6 +408,12 @@ function stateReason(state: SandboxState): string {
 /** Windows 路径在 Git Bash 里的写法，放在双引号里用：E:\a\b → /e/a/b。 */
 function bashPath(path: string): string {
 	return path.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`).replace(/\\/g, '/').replace(/["$`]/g, '\\$&');
+}
+
+/** 运行时自带的工具目录接在沙箱 bash 的 PATH 末尾：沙箱不登录、不带用户登录环境，系统里已装的 rg 仍然优先。 */
+function bundledToolsSuffix(): string {
+	const dir = bundledToolsDir();
+	return dir ? `:${bashPath(dir)}` : '';
 }
 
 interface ISettings {
