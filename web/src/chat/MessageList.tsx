@@ -287,7 +287,7 @@ export function MessageList({ target, memberById, pending, onRetry, onRestore, o
 					{query.data?.hasOlder && (
 						<div className="flex justify-center py-2 text-fg-3">{loadingOlder ? <LoaderCircle size={16} className="animate-spin" /> : <span className="text-xs">向上滚动加载更早的消息</span>}</div>
 					)}
-					{query.data && !query.data.hasOlder && messages.length > 0 && <div className="py-3 text-center text-xs text-fg-3">以上为全部消息</div>}
+					{query.data && !query.data.hasOlder && messages.length > 0 && <div className="py-3 text-center text-xs text-fg-3">没有更早的消息</div>}
 					{query.data && messages.length === 0 && pending.length === 0 && <div className="py-8 text-center text-[13px] text-fg-3">暂无消息</div>}
 					{messages.map((message, index) => (
 						<ListedMessage
