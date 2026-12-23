@@ -40,11 +40,13 @@
 	--c-series-5: #e87ba4;
 	--c-series-6: #008300;
 	--c-series-7: #8a5cf5;
-	/* 用量看板的图表配色和图表里的辅助文字：缓存命中输入、未命中输入、输出、上下文整理。只表示数据类别，不表示状态。 */
-	--c-usage-cached: #527be0;
-	--c-usage-uncached: #d97719;
-	--c-usage-output: #0b9384;
+	/* 用量看板的图表配色和图表里的辅助文字：缓存命中输入、未命中输入、输出、上下文整理。只表示数据类别，不表示状态。
+	   成功请求和对话回复用 response，和未命中输入是同一个蓝。 */
+	--c-usage-cached: #2f9e44;
+	--c-usage-uncached: #527be0;
+	--c-usage-output: #d08418;
 	--c-usage-optimization: #8064d6;
+	--c-usage-response: #527be0;
 	--c-usage-aux: #637089;
 	--c-usage-grid: #e2e7ef;
 	--c-usage-fill: #f2f5fa;
@@ -87,10 +89,11 @@
 	--c-series-5: #d55181;
 	--c-series-6: #008300;
 	--c-series-7: #9d7bf0;
-	--c-usage-cached: #779df2;
-	--c-usage-uncached: #f5b863;
-	--c-usage-output: #43c7b5;
+	--c-usage-cached: #69db7c;
+	--c-usage-uncached: #779df2;
+	--c-usage-output: #f5c16c;
 	--c-usage-optimization: #b399f8;
+	--c-usage-response: #779df2;
 	--c-usage-aux: #abb5c7;
 	--c-usage-grid: #40434c;
 	--c-usage-fill: #1b1d23;
@@ -135,6 +138,7 @@
 	--color-usage-cached: var(--c-usage-cached);
 	--color-usage-uncached: var(--c-usage-uncached);
 	--color-usage-output: var(--c-usage-output);
+	--color-usage-response: var(--c-usage-response);
 	--color-usage-optimization: var(--c-usage-optimization);
 	--color-usage-aux: var(--c-usage-aux);
 	--color-usage-grid: var(--c-usage-grid);

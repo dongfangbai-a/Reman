@@ -19,7 +19,7 @@ interface ISegment {
 const CACHED: ISegment = { key: 'cached', label: '缓存命中输入', color: 'var(--c-usage-cached)' };
 const UNCACHED: ISegment = { key: 'uncached', label: '未命中输入', color: 'var(--c-usage-uncached)' };
 const OUTPUT: ISegment = { key: 'output', label: '输出', color: 'var(--c-usage-output)' };
-const REQUESTS: ISegment = { key: 'requests', label: '成功请求', color: 'var(--c-accent)' };
+const REQUESTS: ISegment = { key: 'requests', label: '成功请求', color: 'var(--c-usage-response)' };
 
 const METRICS: readonly { readonly key: Metric; readonly label: string; readonly unit: 'token' | 'count' }[] = [
 	{ key: 'total', label: '总 Token', unit: 'token' },
@@ -124,7 +124,7 @@ const Bar = memo(function Bar({ index, bar, active, pinned, tabStop, pending, re
 				active && "before:pointer-events-none before:absolute before:inset-y-0 before:-inset-x-[3px] before:rounded-[4px] before:bg-usage-tint before:content-['']",
 			)}
 		>
-			<span aria-hidden className="pointer-events-none relative mx-auto flex w-full max-w-[31px] flex-col-reverse overflow-hidden rounded-t-[3px]" style={{ height: `${bar.height}%` }}>
+			<span aria-hidden className="pointer-events-none relative mx-auto flex w-full max-w-[31px] flex-col-reverse overflow-hidden" style={{ height: `${bar.height}%` }}>
 				{bar.segments.map(segment => segment.value > 0 && (
 					<span
 						key={segment.key}

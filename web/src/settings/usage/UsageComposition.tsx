@@ -7,7 +7,7 @@ import { formatUsageTokens, totalTokens, uncachedInput } from './helpers.ts';
 const CACHED_COLOR = 'var(--c-usage-cached)';
 const UNCACHED_COLOR = 'var(--c-usage-uncached)';
 const OUTPUT_COLOR = 'var(--c-usage-output)';
-const RESPONSE_COLOR = 'var(--c-usage-cached)';
+const RESPONSE_COLOR = 'var(--c-usage-response)';
 const OPTIMIZATION_COLOR = 'var(--c-usage-optimization)';
 const RADIUS = 51;
 const STROKE = 12;
@@ -26,10 +26,7 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 
 	return (
 		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
-			<div className="flex items-baseline justify-between gap-2">
-				<h2 className="font-semibold">Token 构成</h2>
-				<span className="text-xs text-usage-aux">占总 Token</span>
-			</div>
+			<h2 className="font-semibold">Token 构成</h2>
 			<div className="mt-3 flex items-center gap-5 @max-[22rem]:gap-3 @max-[19.5rem]:flex-col">
 				<div className="relative size-[7.25rem] shrink-0 @max-[22rem]:size-26 @max-[19.5rem]:size-28">
 					<svg viewBox="0 0 120 120" className="size-full -rotate-90" role="img" aria-label={summary}>
@@ -53,7 +50,6 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 					</svg>
 					<div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
 						<span className="text-[19px] font-semibold leading-tight tabular-nums">{total > 0 ? formatUsageTokens(total) : '—'}</span>
-						<span className="mt-1 text-[11px] text-usage-aux">总 Token</span>
 					</div>
 				</div>
 				<div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 text-xs @max-[19.5rem]:w-full">
@@ -64,7 +60,7 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 								<span className="truncate">{segment.label}</span>
 							</span>
 							<span className="text-right text-[13px] font-semibold tabular-nums text-fg" title={`${segment.value.toLocaleString()} token`}>{formatUsageTokens(segment.value)}</span>
-							<span className="w-12 text-right tabular-nums text-usage-aux">{total > 0 ? formatPercent(segment.value / total) : '—'}</span>
+							<span className="w-12 text-right tabular-nums text-usage-aux"><span className="sr-only">占总 Token </span>{total > 0 ? formatPercent(segment.value / total) : '—'}</span>
 						</Fragment>
 					))}
 				</div>
