@@ -224,18 +224,19 @@ The time only tells you when something happened; it is not a deadline for the ta
 	},
 	compaction: {
 		taskHead: `[Context compaction task] Output only a compaction plan.
-Your primary task is to substantially shorten the working context. In ops, use eligible content numbers for at least one summarize or prune operation. Normally return an empty memory array. Plans with only memory edits are rejected in full.
+Substantially shorten the working context while preserving what you need to continue. In ops, use eligible content numbers for at least one summarize or prune operation. Normally return an empty memory array. Plans with only memory edits are rejected in full.
 
-Goals:
-- Compact finished matters locally when the original text is no longer needed. A summary replaces the selected content in your working context, separate from long-term memory. Retain the detail needed to answer, decide, call tools, edit, verify results and trace responsibility.
-- Keep the order of events, relationships, key decisions and their reasons, unfinished work and tool results still needed directly.`,
+For each matter, first identify what you will need to answer questions, make decisions, act, verify results or trace responsibility. Even after work is complete, its outcome and rationale may still matter.
+- Keep the original by leaving its number out of ops. Do this for ongoing work, unfinished items and any text or tool results you still need to use directly.
+- Use summarize when the information still matters but you no longer need the original. Keep relevant goals and constraints, decisions and their reasons, results, what was verified, causes of failure and open issues.
+- Use prune only if the content has no further value or all useful information in it is already covered by text or summaries that will remain after compaction. Never assume that later content you cannot see covers it.`,
 		operations: `Operations:
 - Use the content number at the start of the content to say which content to handle: the number is a message of its own, and the context content from it up to but not including the next number belongs to it, including but not limited to the thinking, text and tool calls in between; the task description at the end belongs to no number.
-- summarize: replace one or more items with a single summary. ids are the numbers from the content numbers, summary is the summary text, keywords are 1 to 10 keywords.
-- prune: delete low-value content outright, keeping no summary.
+- summarize replaces one or more items with a single summary in your working context, separate from long-term memory. Put the content numbers in ids, the text in summary and 1 to 10 keywords in keywords.
+- prune removes entire groups from the working context without a summary.
 - The same content number may appear in only one operation.
 - ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. An invalid number invalidates the entire operation containing it.
-- The summaries in a plan must be substantially shorter than the content they replace and delete; summarizing very short content on its own is pointless.
+- The summaries together must be substantially shorter than the content replaced and deleted. Keep short, important items verbatim or summarize them with related material on the same matter.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 		principles: `Principles:
 - A summary contains only information from the content it replaces; it takes that content's place, and when it replaces several items it goes where the earliest of them was.
@@ -243,8 +244,8 @@ Goals:
 - Content numbers only point at content within this plan and are void after compaction; never write them into a summary. When you need to refer to other content, write its time, the people involved, a file path or the name of the matter.
 - Keep attribution: requirements, constraints and feedback from others stay attributed to them; your answers, commitments and actions you took stay attributed to you; tool results stay attributed to the tool.
 - Where a human stated the original requirement, constraint or acceptance criteria, keep their wording as far as possible.
-- Split summaries by matter; do not merge different matters into one summary just to reduce the number of operations.
-- Decide by whether the original text is still needed directly: keep the original for work in progress, unfinished items and content you will still use directly; compact finished content with conclusions decisively, putting concrete information into the summary rather than generalities (key facts and numbers, file paths, commands and their key results, error messages, necessary verbatim fragments); delete noise, repetition and clearly outdated content outright.
+- Keep separate matters in separate summaries. Preserve chronology and relationships. Include useful facts, numbers, file paths, commands, key results, error messages and necessary verbatim excerpts.
+- If a long, repetitive log contains the only record of why something failed, summarize that finding and omit the routine steps. You can prune noise, duplicates and obsolete details that no longer matter.
 - A plan you wrote with update_plan does not need its original text kept for the plan's sake: after compaction, unfinished plans are put back into the context.
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
@@ -255,7 +256,8 @@ Only these operations belong in ops:
 Only if long-term memory needs updating, put these operations in memory:
 - {"op": "memory_add", "text": "content to add"}
 - {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}
-Check that ops is nonempty, each operation targets eligible numbers and the summaries substantially reduce the total. Never turn history, work progress, logs or one-off conclusions into a series of memory edits.`,
+Never turn history, work progress, logs or one-off conclusions into a series of memory edits.
+Check that ops is nonempty, each operation targets eligible numbers and the summaries substantially reduce the total. Review each group marked for prune, especially if ops contains only prune operations. Verify that each useful fact will remain in context after the whole plan takes effect. If any would be lost, use summarize or keep the original. Zero summaries are fine if nothing useful is lost.`,
 
 		toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
 		lowReduction: (freed, after) => `Your proposal would reduce the context by only about ${freed}%, leaving it at about ${after}% of the window. Much of the eligible content remains untouched. The proposal is on hold. Compact more old summaries of completed work, old tool output and content no longer needed verbatim.`,
