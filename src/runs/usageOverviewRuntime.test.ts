@@ -127,6 +127,54 @@ test('用量看板：状态口径、当前/上一周期、按类型/模型/成�
 	assert.equal(all.models.some(group => group.key === 'p9/old'), true);
 });
 
+test('用量看板：24 小时和今天按小时分桶，上一周期是前一窗口，合计与趋势一致', async t => {
+	const now = Date.UTC(2026, 11, 23, 12, 30, 0, 0); // 芝加哥 12-23 06:30 CST
+	const runtime = testRuntime(t, { now: () => now });
+	t.after(async () => runtime.close());
+	const ai = addAi(runtime, '沈安');
+
+	// 24h 当前窗口：12-22 07:00 CST（13:00Z）到 now；上一周期：12-21 07:00 CST（13:00Z）到 12-22 06:30 CST（12:30Z）。
+	// today 当前窗口：12-23 00:00 CST（06:00Z）到 now；上一周期：12-22 00:00 CST 到 06:30 CST。
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'completed', input: 100, cached: 20, output: 10, startedAt: now - 30 * 60 * 1000 });
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'completed', input: 200, cached: 50, output: 20, startedAt: Date.UTC(2026, 11, 22, 13, 30, 0, 0) });
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'failed', startedAt: Date.UTC(2026, 11, 22, 13, 10, 0, 0) });
+	// 24h 窗口之前一条（不算进 24h），上一周期里两条：E 只在 24h 上一周期，F 两个范围的上一周期都在。
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'completed', input: 999, cached: 0, output: 99, startedAt: Date.UTC(2026, 11, 22, 12, 59, 0, 0) });
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'completed', input: 50, cached: 0, output: 5, startedAt: Date.UTC(2026, 11, 21, 13, 30, 0, 0) });
+	insertRequest(runtime, { memberId: ai.memberId, provider: 'p1', model: 'm1', status: 'completed', input: 40, cached: 10, output: 4, startedAt: Date.UTC(2026, 11, 22, 7, 0, 0, 0) });
+
+	const day = runtime.runs.usageOverview({ range: '24h', timeZone: CHICAGO });
+	assert.equal(day.granularity, 'hour');
+	assert.equal(day.series.length, 24);
+	assert.deepEqual([day.since, day.until, day.previousSince, day.previousUntil], [
+		Date.UTC(2026, 11, 22, 13, 0, 0, 0), now, Date.UTC(2026, 11, 21, 13, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
+	]);
+	assert.deepEqual(day.totals, { requests: 2, failedRequests: 1, inputTokens: 300, cachedTokens: 70, outputTokens: 30 });
+	assert.deepEqual(day.previous, { requests: 2, failedRequests: 0, inputTokens: 90, cachedTokens: 10, outputTokens: 9 });
+	assert.equal(day.series[0]!.start, Date.UTC(2026, 11, 22, 13, 0, 0, 0));
+	assert.deepEqual(day.series[0], {
+		start: Date.UTC(2026, 11, 22, 13, 0, 0, 0), end: Date.UTC(2026, 11, 22, 14, 0, 0, 0),
+		requests: 1, failedRequests: 1, inputTokens: 200, cachedTokens: 50, outputTokens: 20,
+	});
+	assert.equal(day.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
+	assert.equal(day.series.at(-1)!.end, Date.UTC(2026, 11, 23, 13, 0, 0, 0));
+	assert.equal(day.series.at(-1)!.requests, 1);
+	assert.deepEqual(sumSeries(day.series), day.totals);
+
+	const today = runtime.runs.usageOverview({ range: 'today', timeZone: CHICAGO });
+	assert.equal(today.granularity, 'hour');
+	assert.equal(today.series.length, 7); // 00:00 到 06:00
+	assert.deepEqual([today.since, today.previousSince, today.previousUntil], [
+		Date.UTC(2026, 11, 23, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
+	]);
+	assert.deepEqual(today.totals, { requests: 1, failedRequests: 0, inputTokens: 100, cachedTokens: 20, outputTokens: 10 });
+	assert.deepEqual(today.previous, { requests: 1, failedRequests: 0, inputTokens: 40, cachedTokens: 10, outputTokens: 4 });
+	assert.equal(today.series[0]!.start, Date.UTC(2026, 11, 23, 6, 0, 0, 0));
+	assert.equal(today.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
+	assert.deepEqual(sumSeries(today.series), today.totals);
+	assert.deepEqual(today.models.map(group => group.key), ['p1/m1']);
+});
+
 test('用量看板：每个桶的范围聚合和全部历史的边界查询都走索引，不用临时 B-tree', async t => {
 	const runtime = testRuntime(t);
 	t.after(async () => runtime.close());

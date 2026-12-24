@@ -5,7 +5,7 @@ import {
 import clsx from 'clsx';
 import type { IUsageSeriesPoint, UsageGranularity } from '../../api/types.ts';
 import { formatPercent } from '../../lib/format.ts';
-import { bucketLabel, bucketRangeLabel, formatUsageTokens, hitRate, uncachedInput, weekdayNameOf } from './helpers.ts';
+import { bucketClock, bucketLabel, bucketRangeLabel, formatUsageTokens, hitRate, uncachedInput, weekdayNameOf } from './helpers.ts';
 
 type Metric = 'total' | 'input' | 'output' | 'requests';
 type SegmentKey = 'cached' | 'uncached' | 'output' | 'requests';
@@ -36,11 +36,13 @@ const SEGMENTS: Record<Metric, readonly ISegment[]> = {
 	requests: [REQUESTS],
 };
 
-const GRANULARITY_LABEL: Record<UsageGranularity, string> = { day: '日', week: '周', month: '月', year: '年' };
+const GRANULARITY_LABEL: Record<UsageGranularity, string> = { hour: '小时', day: '日', week: '周', month: '月', year: '年' };
 /** 最后一个还没结束的桶，横轴上叫什么。 */
-const PENDING_LABEL: Record<UsageGranularity, string> = { day: '今日', week: '本周', month: '本月', year: '本年' };
+const PENDING_LABEL: Record<UsageGranularity, string> = { hour: '本小时', day: '今日', week: '本周', month: '本月', year: '本年' };
 const TICKS = [1, 0.75, 0.5, 0.25, 0] as const;
 const TOOLTIP_WIDTH = 208;
+/** 小时粒度的范围文字带年月日和钟点，提示框加宽，免得被截断。 */
+const HOUR_TOOLTIP_WIDTH = 288;
 
 function segmentValue(point: IUsageSeriesPoint, key: SegmentKey): number {
 	if (key === 'cached') return Math.min(point.cachedTokens, point.inputTokens);
@@ -172,7 +174,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 			height: max > 0 ? value / max * 100 : 0,
 			segments: segments.map(segment => ({ ...segment, height: value > 0 ? segment.value / value * 100 : 0 })),
 			range,
-			weekday: granularity === 'day' ? weekdayNameOf(point.start, timeZone) : null,
+			weekday: granularity === 'day' || granularity === 'hour' ? weekdayNameOf(point.start, timeZone) : null,
 			rate,
 			inputTokens: point.inputTokens, requests: point.requests, failedRequests: point.failedRequests,
 			label: `${range}：成功请求 ${point.requests} 次，失败 ${point.failedRequests} 次，输入 ${formatUsageTokens(point.inputTokens)}，缓存命中 ${formatUsageTokens(point.cachedTokens)}，输出 ${formatUsageTokens(point.outputTokens)}，缓存命中率 ${rate === null ? '—' : formatPercent(rate)}`,
@@ -259,17 +261,24 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 	const stop = Math.min(tabStop, Math.max(0, count - 1));
 	const xLabels = useMemo(() => {
 		if (count === 0) return [];
-		const labelCount = chartWidth > 0 && chartWidth < 420 ? 4 : 7;
+		const hour = granularity === 'hour';
+		// 小时标签带日期时更长：窄图只写钟点，标签个数按可用宽度算，免得相邻标签叠在一起。
+		const clockOnly = hour && chartWidth > 0 && chartWidth < 420;
+		const labelWidth = hour ? (clockOnly ? 32 : 66) : 34;
+		const labelCount = hour
+			? Math.max(2, Math.min(7, Math.floor((chartWidth || 480) / (labelWidth + 12))))
+			: chartWidth > 0 && chartWidth < 420 ? 4 : 7;
 		const indices = count <= labelCount ? bars.map((_, index) => index) : Array.from({ length: labelCount }, (_, i) => Math.round(i * (count - 1) / (labelCount - 1)));
-		return indices.map(index => ({ index, text: bucketLabel(bars[index]!.start, granularity, timeZone) }));
+		return indices.map(index => ({ index, text: clockOnly ? bucketClock(bars[index]!.start, timeZone) : bucketLabel(bars[index]!.start, granularity, timeZone) }));
 	}, [bars, count, chartWidth, granularity, timeZone]);
+	const tooltipWidth = granularity === 'hour' ? HOUR_TOOLTIP_WIDTH : TOOLTIP_WIDTH;
 	const tooltipLeft = (() => {
 		if (active === null || chartWidth === 0) return 0;
 		const center = (active + 0.5) / count * chartWidth;
 		const column = chartWidth / count;
 		// 提示框放在柱子有更多地方的一侧，再收进绘图区里，不盖住页面外沿。
-		const beside = center < chartWidth / 2 ? center + column / 2 + 10 : center - column / 2 - 10 - TOOLTIP_WIDTH;
-		return Math.max(0, Math.min(chartWidth - TOOLTIP_WIDTH, beside));
+		const beside = center < chartWidth / 2 ? center + column / 2 + 10 : center - column / 2 - 10 - tooltipWidth;
+		return Math.max(0, Math.min(chartWidth - tooltipWidth, beside));
 	})();
 	const subtitle = count === 0 ? '' : `按${GRANULARITY_LABEL[granularity]} · ${bucketLabel(bars[0]!.start, granularity, timeZone)}${count > 1 ? ` – ${bucketLabel(bars[count - 1]!.start, granularity, timeZone)}` : ''}`;
 
@@ -356,10 +365,10 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 									))}
 								</div>
 								{activeBar && active !== null && (
-									<div role="tooltip" className="pointer-events-none absolute top-2 z-10 w-52 max-w-full rounded-[11px] border border-line bg-raised p-3 text-xs shadow-lg" style={{ left: tooltipLeft }}>
+									<div role="tooltip" className={clsx('pointer-events-none absolute top-2 z-10 max-w-full rounded-[11px] border border-line bg-raised p-3 text-xs shadow-lg', granularity === 'hour' ? 'w-72' : 'w-52')} style={{ left: tooltipLeft }}>
 										<div className="flex items-center justify-between gap-2">
 											<span className="flex min-w-0 items-center gap-1.5">
-												<span className="truncate font-semibold text-fg">{activeBar.range}</span>
+												<span className="min-w-0 break-words font-semibold text-fg">{activeBar.range}</span>
 												{activeBar.end > pendingFrom && <span className="shrink-0 rounded bg-accent-soft px-1 py-0.5 text-[10px] leading-none text-accent">进行中</span>}
 											</span>
 											{activeBar.weekday && <span className="shrink-0 text-[11px] text-usage-aux">{activeBar.weekday}</span>}

@@ -543,12 +543,14 @@ export class RuntimeServer {
 		// 用量看板：按本地日历切当前/上一周期，返回合计、分桶趋势、请求类型、模型和成员排行。
 		this.route('GET', '/v1/usage/overview', (_, __, url) => {
 			const range = url.searchParams.get('range');
-			if (range !== '7d' && range !== '30d' && range !== 'all') throw invalid('查询参数 range 只能是 7d、30d 或 all');
+			if (range !== 'today' && range !== '24h' && range !== '7d' && range !== '30d' && range !== 'all') {
+				throw invalid('查询参数 range 只能是 today、24h、7d、30d 或 all');
+			}
 			const timeZone = url.searchParams.get('timeZone');
 			if (!timeZone || !isTimeZone(timeZone)) throw invalid('查询参数 timeZone 必须是有效的 IANA 时区名');
 			const granularity = url.searchParams.get('granularity') ?? 'auto';
-			if (granularity !== 'auto' && granularity !== 'day' && granularity !== 'week' && granularity !== 'month' && granularity !== 'year') {
-				throw invalid('查询参数 granularity 只能是 auto、day、week、month 或 year');
+			if (granularity !== 'auto' && granularity !== 'hour' && granularity !== 'day' && granularity !== 'week' && granularity !== 'month' && granularity !== 'year') {
+				throw invalid('查询参数 granularity 只能是 auto、hour、day、week、month 或 year');
 			}
 			return { usage: runs.usageOverview({ range, timeZone, granularity }) };
 		});

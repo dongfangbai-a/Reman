@@ -33,7 +33,7 @@ function rangeLabel(range: UsageRange): string {
  * 上下文里那根「用了多少」的环是估算（为了决定要不要压缩），这里是按它算钱的数字，两者不是一回事。
  */
 export function UsageSettings() {
-	const [range, setRange] = useState<UsageRange>('30d');
+	const [range, setRange] = useState<UsageRange>('24h');
 	// 时区固定为进入页面时的浏览器时区，避免页面上显示的时间范围和请求参数对不上。
 	const timeZone = useMemo(browserTimeZone, []);
 	const overview = useUsageOverview(range, timeZone, 'auto');

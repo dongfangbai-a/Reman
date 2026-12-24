@@ -107,7 +107,18 @@ test('用量看板接口：范围/时区/粒度校验，空库 all 返回空趋�
 	assert.equal((await call('?range=90d&timeZone=America%2FChicago')).status, 400);
 	assert.equal((await call('?range=7d')).status, 400);
 	assert.equal((await call('?range=7d&timeZone=Mars%2FBase')).status, 400);
-	assert.equal((await call('?range=7d&timeZone=America%2FChicago&granularity=hour')).status, 400);
+	assert.equal((await call('?range=7d&timeZone=America%2FChicago&granularity=minute')).status, 400);
+
+	// 今天和 24 小时默认按小时分桶。
+	const hours = await call('?range=24h&timeZone=America%2FChicago');
+	assert.equal(hours.status, 200);
+	const hoursBody = await hours.json() as { usage: { range: string; granularity: string; series: unknown[] } };
+	assert.equal(hoursBody.usage.range, '24h');
+	assert.equal(hoursBody.usage.granularity, 'hour');
+	assert.equal(hoursBody.usage.series.length, 24);
+	const today = await call('?range=today&timeZone=America%2FChicago');
+	assert.equal(today.status, 200);
+	assert.equal((await today.json() as { usage: { range: string; granularity: string } }).usage.range, 'today');
 });
 
 test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访问接口，Cookie 认证的修改请求要同源', async t => {

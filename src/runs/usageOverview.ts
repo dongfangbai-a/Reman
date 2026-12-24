@@ -2,11 +2,13 @@ import { addDays, localTime, toInstant, weekday, type ILocalTime } from '../comm
 import type { IReadOnlyDatabase } from '../database/database.ts';
 import type { IUsageGroup, IUsageTotals, UsageGroupBy } from './runs.ts';
 
-/** 用量看板的时间范围：近 7 天、近 30 天、全部。 */
-export type UsageRange = '7d' | '30d' | 'all';
-/** 趋势图的分桶粒度；year 是很长历史时的兜底。 */
-export type UsageGranularity = 'day' | 'week' | 'month' | 'year';
+/** 用量看板的时间范围：今天、24 小时、7 天、30 天、全部。 */
+export type UsageRange = 'today' | '24h' | '7d' | '30d' | 'all';
+/** 趋势图的分桶粒度；hour 用于今天和 24 小时，year 是很长历史时的兜底。 */
+export type UsageGranularity = 'hour' | 'day' | 'week' | 'month' | 'year';
 export type UsageGranularityInput = UsageGranularity | 'auto';
+/** 按本地日历分的粒度，也是小时桶太多时降级到的粒度。 */
+type DateGranularity = Exclude<UsageGranularity, 'hour'>;
 
 /** 当前窗口和上一周期；`all` 时全部为 null。 */
 export interface IUsageWindow {
@@ -52,6 +54,7 @@ export interface IUsageOverview {
 
 export const USAGE_MAX_BUCKETS = 240;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 const AUTO_DAY_MAX_DAYS = 45;
 const AUTO_WEEK_MAX_DAYS = 180;
 
@@ -78,6 +81,18 @@ function startOfLocalDay(date: CalendarDate, timeZone: string): number {
 	return toInstant({ ...date, hour: 0, minute: 0, second: 0 }, timeZone);
 }
 
+/** 某个时刻在本地所在的小时已经过去多久；夏令时回拨那天出现两次的小时，第二次也按实际经过的时间算。 */
+function msIntoLocalHour(instant: number, timeZone: string): number {
+	const local = localTime(instant, timeZone);
+	const milliseconds = ((instant % 1000) + 1000) % 1000;
+	return local.minute * 60_000 + local.second * 1000 + milliseconds;
+}
+
+/** 某个时刻在本地所在小时的起点。 */
+function startOfLocalHour(instant: number, timeZone: string): number {
+	return instant - msIntoLocalHour(instant, timeZone);
+}
+
 function localDateOf(instant: number, timeZone: string): CalendarDate {
 	return dateOnly(localTime(instant, timeZone));
 }
@@ -92,15 +107,26 @@ function calendarSpanDays(start: CalendarDate, end: CalendarDate): number {
 
 /**
  * 当前窗口和上一周期：
+ * - today：本地今天 00:00 到 now；上一周期是本地昨天 00:00 到昨天同一本地钟点。
+ * - 24h：当前本地小时开始往前 23 小时到 now（整 24 个小时桶）；上一周期是再往前 24 小时。
  * - 7d：当前本地今天-6 日 00:00 到现在；上一周期今天-13 日 00:00 到本地今天-7 日同一钟点。
  * - 30d：当前本地今天-29 日 00:00 到现在；上一周期今天-59 日 00:00 到本地今天-30 日同一钟点。
  * - all：四个边界都是 null。
  */
 export function usageWindow(range: UsageRange, timeZone: string, now: number): IUsageWindow {
 	if (range === 'all') return { since: null, until: null, previousSince: null, previousUntil: null };
-	const days = range === '7d' ? 7 : 30;
 	const local = localTime(now, timeZone);
 	const milliseconds = ((now % 1000) + 1000) % 1000;
+	if (range === '24h') {
+		const since = startOfLocalHour(now, timeZone) - 23 * HOUR_MS;
+		return { since, until: now, previousSince: since - DAY_MS, previousUntil: now - DAY_MS };
+	}
+	if (range === 'today') {
+		const previousDate = addDateDays(local, -1);
+		const previousUntil = toInstant({ ...previousDate, hour: local.hour, minute: local.minute, second: local.second }, timeZone) + milliseconds;
+		return { since: startOfLocalDay(local, timeZone), until: now, previousSince: startOfLocalDay(previousDate, timeZone), previousUntil };
+	}
+	const days = range === '7d' ? 7 : 30;
 	const previousDate = addDateDays(local, -days);
 	const previousUntil = toInstant({ ...previousDate, hour: local.hour, minute: local.minute, second: local.second }, timeZone) + milliseconds;
 	return {
@@ -111,14 +137,14 @@ export function usageWindow(range: UsageRange, timeZone: string, now: number): I
 	};
 }
 
-function nextGranularity(granularity: UsageGranularity): UsageGranularity {
+function nextGranularity(granularity: DateGranularity): DateGranularity {
 	if (granularity === 'day') return 'week';
 	if (granularity === 'week') return 'month';
 	return 'year';
 }
 
 /** 每个桶的起始日期，从 start 所在桶到 end 所在桶。下一个桶的起点就是前一个桶的终点。 */
-function bucketDates(start: CalendarDate, end: CalendarDate, granularity: UsageGranularity): CalendarDate[] {
+function bucketDates(start: CalendarDate, end: CalendarDate, granularity: DateGranularity): CalendarDate[] {
 	const dates: CalendarDate[] = [];
 	if (granularity === 'day') {
 		for (let date = start; compareDate(date, end) <= 0; date = addDateDays(date, 1)) dates.push(date);
@@ -143,14 +169,14 @@ function bucketDates(start: CalendarDate, end: CalendarDate, granularity: UsageG
 }
 
 /** 某个桶起始日期之后的下一个桶边界。 */
-function nextBucketDate(date: CalendarDate, granularity: UsageGranularity): CalendarDate {
+function nextBucketDate(date: CalendarDate, granularity: DateGranularity): CalendarDate {
 	if (granularity === 'day') return addDateDays(date, 1);
 	if (granularity === 'week') return addDateDays(date, 7);
 	if (granularity === 'month') return { year: date.month === 12 ? date.year + 1 : date.year, month: date.month === 12 ? 1 : date.month + 1, day: 1 };
 	return { year: date.year + 1, month: 1, day: 1 };
 }
 
-function bucketsFor(start: CalendarDate, end: CalendarDate, granularity: UsageGranularity, timeZone: string): IUsageBucket[] {
+function bucketsFor(start: CalendarDate, end: CalendarDate, granularity: DateGranularity, timeZone: string): IUsageBucket[] {
 	const dates = bucketDates(start, end, granularity);
 	if (dates.length === 0) return [];
 	// 时区换算最费时：相邻两桶共用一条边界，每条边界只算一次。
@@ -159,7 +185,7 @@ function bucketsFor(start: CalendarDate, end: CalendarDate, granularity: UsageGr
 	return dates.map((_, index) => ({ start: boundaries[index]!, end: boundaries[index + 1]! }));
 }
 
-function bucketCount(start: CalendarDate, end: CalendarDate, granularity: UsageGranularity): number {
+function bucketCount(start: CalendarDate, end: CalendarDate, granularity: DateGranularity): number {
 	if (granularity === 'day') return calendarSpanDays(start, end);
 	if (granularity === 'week') {
 		const weekStart = addDateDays(start, 1 - weekday(start));
@@ -170,8 +196,8 @@ function bucketCount(start: CalendarDate, end: CalendarDate, granularity: UsageG
 	return end.year - start.year + 1;
 }
 
-function chooseGranularity(requested: UsageGranularityInput, start: CalendarDate, end: CalendarDate): UsageGranularity {
-	let granularity: UsageGranularity;
+function chooseGranularity(requested: DateGranularity | 'auto', start: CalendarDate, end: CalendarDate): DateGranularity {
+	let granularity: DateGranularity;
 	if (requested === 'auto') {
 		const spanDays = calendarSpanDays(start, end);
 		if (spanDays <= AUTO_DAY_MAX_DAYS) granularity = 'day';
@@ -186,9 +212,16 @@ function chooseGranularity(requested: UsageGranularityInput, start: CalendarDate
 	return granularity;
 }
 
+/** 按本地小时分桶：从 start 起每小时一桶，直到 now 所在的小时（含）。 */
+function hourlyBuckets(start: number, now: number): IUsageBucket[] {
+	const count = Math.floor((now - start) / HOUR_MS) + 1;
+	return Array.from({ length: count }, (_, index) => ({ start: start + index * HOUR_MS, end: start + (index + 1) * HOUR_MS }));
+}
+
 /**
  * 当前窗口的连续分桶（含当前未结束的桶）。`earliest` 只在 `all` 时用到：从最早一条已结束的请求所在桶到 `now` 所在桶；
  * 没有已结束的请求时返回空数组和 `day`。`now` 一般是当前时刻，`all` 时也可能是不早于最晚一条请求的时刻。
+ * today 和 24h 默认按小时分桶；其他范围显式要小时桶时，超过 240 个就退回按日期选粒度。
  */
 export function usageBuckets(
 	range: UsageRange,
@@ -201,7 +234,17 @@ export function usageBuckets(
 	if (range === 'all' && earliest === null) return { granularity: 'day', buckets: [] };
 	const start = range === 'all' ? localDateOf(earliest!, timeZone) : localDateOf(window.since!, timeZone);
 	const end = localDateOf(now, timeZone);
-	const granularity = chooseGranularity(requested, start, end);
+	const hourly = range === '24h' || range === 'today';
+	if (hourly && (requested === 'auto' || requested === 'hour')) {
+		return { granularity: 'hour', buckets: hourlyBuckets(window.since!, now) };
+	}
+	if (requested === 'hour') {
+		const hourStart = startOfLocalHour(range === 'all' ? earliest! : window.since!, timeZone);
+		if (Math.floor((now - hourStart) / HOUR_MS) + 1 <= USAGE_MAX_BUCKETS) {
+			return { granularity: 'hour', buckets: hourlyBuckets(hourStart, now) };
+		}
+	}
+	const granularity = chooseGranularity(requested === 'hour' ? 'auto' : requested, start, end);
 	return { granularity, buckets: bucketsFor(start, end, granularity, timeZone) };
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-	averageTokens, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, outputShare, percentDelta, pointsDelta,
+	averageTokens, bucketClock, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, outputShare, percentDelta, pointsDelta,
 	successRate, tokenShare, totalTokens, uncachedInput, weekdayNameOf,
 } from './helpers.ts';
 
@@ -42,6 +42,28 @@ test('分桶标签和范围：按传入时区格式化日/周/月/年', () => {
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 11, 14, 6), Date.UTC(2026, 11, 21, 6), 'week', 'America/Chicago'), '12 月 14 日 – 12 月 20 日');
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 0, 1, 6), Date.UTC(2026, 1, 1, 6), 'month', 'America/Chicago'), '2026 年 1 月');
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 0, 1, 6), Date.UTC(2027, 0, 1, 6), 'year', 'America/Chicago'), '2026 年');
+});
+
+test('分桶标签和范围：按小时显示月/日和钟点，跨零点时带上后一天', () => {
+	assert.equal(bucketLabel(Date.UTC(2026, 11, 23, 12), 'hour', 'America/Chicago'), '12/23 06:00');
+	assert.equal(bucketLabel(Date.UTC(2026, 11, 23, 5), 'hour', 'America/Chicago'), '12/22 23:00');
+	assert.equal(bucketClock(Date.UTC(2026, 11, 23, 12), 'America/Chicago'), '06:00');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 11, 23, 12), Date.UTC(2026, 11, 23, 13), 'hour', 'America/Chicago'), '2026 年 12 月 23 日 06:00 – 07:00');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 11, 23, 5), Date.UTC(2026, 11, 23, 6), 'hour', 'America/Chicago'), '2026 年 12 月 22 日 23:00 – 12 月 23 日 00:00');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 11, 23, 18), Date.UTC(2026, 11, 23, 19), 'hour', 'Asia/Kolkata'), '2026 年 12 月 23 日 23:30 – 12 月 24 日 00:30');
+	// 跨年带上年份。
+	assert.equal(bucketRangeLabel(Date.UTC(2027, 0, 1, 5), Date.UTC(2027, 0, 1, 6), 'hour', 'America/Chicago'), '2026 年 12 月 31 日 23:00 – 2027 年 1 月 1 日 00:00');
+});
+
+test('小时标签：夏令时回拨那天重复的 01:00 带时区缩写区分', () => {
+	// 芝加哥 2026-11-01 回拨：01:00 CDT 和 01:00 CST 各一桶。
+	assert.equal(bucketLabel(Date.UTC(2026, 10, 1, 6), 'hour', 'America/Chicago'), '11/1 01:00 CDT');
+	assert.equal(bucketLabel(Date.UTC(2026, 10, 1, 7), 'hour', 'America/Chicago'), '11/1 01:00 CST');
+	assert.equal(bucketLabel(Date.UTC(2026, 10, 1, 8), 'hour', 'America/Chicago'), '11/1 02:00');
+	assert.equal(bucketClock(Date.UTC(2026, 10, 1, 6), 'America/Chicago'), '01:00 CDT');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 6), Date.UTC(2026, 10, 1, 7), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 01:00 CDT – 01:00 CST');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 7), Date.UTC(2026, 10, 1, 8), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 01:00 CST – 02:00');
+	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 8), Date.UTC(2026, 10, 1, 9), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 02:00 – 03:00');
 });
 
 test('用量数字：十亿以上写成 B，以下沿用 k、M，不会出现 1000M', () => {

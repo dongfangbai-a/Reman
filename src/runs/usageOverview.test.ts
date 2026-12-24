@@ -24,6 +24,60 @@ test('用量窗口：7d/30d 按本地日历计算当前和上一周期，all 没
 	assert.deepEqual(usageWindow('all', CHICAGO, now), { since: null, until: null, previousSince: null, previousUntil: null });
 });
 
+test('用量窗口：today 从本地零点开始，24h 从当前整点往前 23 小时；上一周期对应前一窗口', () => {
+	const now = Date.UTC(2026, 11, 23, 12, 34, 56, 789); // 芝加哥 12-23 06:34:56.789
+	assert.deepEqual(usageWindow('today', CHICAGO, now), {
+		since: Date.UTC(2026, 11, 23, 6, 0, 0, 0),
+		until: now,
+		previousSince: Date.UTC(2026, 11, 22, 6, 0, 0, 0),
+		previousUntil: Date.UTC(2026, 11, 22, 12, 34, 56, 789),
+	});
+	assert.deepEqual(usageWindow('24h', CHICAGO, now), {
+		since: Date.UTC(2026, 11, 22, 13, 0, 0, 0),
+		until: now,
+		previousSince: Date.UTC(2026, 11, 21, 13, 0, 0, 0),
+		previousUntil: Date.UTC(2026, 11, 22, 12, 34, 56, 789),
+	});
+});
+
+test('用量分桶：today 和 24h 按小时分桶，夏令时回拨那天 today 有 25 个小时桶', () => {
+	const now = Date.UTC(2026, 11, 23, 12, 34, 56, 789);
+	const today = usageBuckets('today', CHICAGO, now, usageWindow('today', CHICAGO, now), null, 'auto');
+	assert.equal(today.granularity, 'hour');
+	assert.equal(today.buckets.length, 7); // 00:00 到 06:00
+	assert.equal(today.buckets[0]!.start, Date.UTC(2026, 11, 23, 6, 0, 0, 0));
+	assert.equal(today.buckets.at(-1)!.end, Date.UTC(2026, 11, 23, 13, 0, 0, 0));
+	assert.ok(today.buckets.every(bucket => bucket.end - bucket.start === 60 * 60 * 1000));
+
+	const day = usageBuckets('24h', CHICAGO, now, usageWindow('24h', CHICAGO, now), null, 'auto');
+	assert.equal(day.granularity, 'hour');
+	assert.equal(day.buckets.length, 24);
+	assert.equal(day.buckets[0]!.start, Date.UTC(2026, 11, 22, 13, 0, 0, 0));
+	assert.equal(day.buckets.at(-1)!.end, Date.UTC(2026, 11, 23, 13, 0, 0, 0));
+
+	// 夏令时回拨那天（2026-11-01 芝加哥）：01:00 出现两次，today 到 23:30 有 25 个小时桶。
+	const fallNow = Date.UTC(2026, 10, 2, 5, 30, 0, 0); // 芝加哥 11-01 23:30 CST
+	const fallToday = usageBuckets('today', CHICAGO, fallNow, usageWindow('today', CHICAGO, fallNow), null, 'auto');
+	assert.equal(fallToday.granularity, 'hour');
+	assert.equal(fallToday.buckets.length, 25);
+	assert.equal(fallToday.buckets[1]!.start, Date.UTC(2026, 10, 1, 6, 0, 0, 0)); // 01:00 CDT
+	assert.equal(fallToday.buckets[2]!.start, Date.UTC(2026, 10, 1, 7, 0, 0, 0)); // 01:00 CST
+	assert.equal(fallToday.buckets.at(-1)!.start, Date.UTC(2026, 10, 2, 5, 0, 0, 0)); // 23:00 CST
+	// 24h 回拨当晚也是 24 个桶：从当前整点往前数 23 个小时。
+	const fallDay = usageBuckets('24h', CHICAGO, fallNow, usageWindow('24h', CHICAGO, fallNow), null, 'auto');
+	assert.equal(fallDay.buckets.length, 24);
+	assert.equal(fallDay.buckets[0]!.start, Date.UTC(2026, 10, 1, 6, 0, 0, 0)); // 01:00 CDT
+	assert.equal(fallDay.buckets.at(-1)!.start, Date.UTC(2026, 10, 2, 5, 0, 0, 0)); // 23:00 CST
+
+	// 其他范围显式要小时桶：7d 可以，all 太久时退回按日期选粒度。
+	const week = usageBuckets('7d', CHICAGO, now, usageWindow('7d', CHICAGO, now), null, 'hour');
+	assert.equal(week.granularity, 'hour');
+	assert.equal(week.buckets.length, 151);
+	const all = usageWindow('all', 'UTC', now);
+	const downgraded = usageBuckets('all', 'UTC', now, all, Date.UTC(2026, 0, 15, 12), 'hour');
+	assert.equal(downgraded.granularity, 'month');
+});
+
 test('用量窗口：上一周期同一本地钟点落在夏令时跳过的空档时按切换前偏移顺延', () => {
 	// 芝加哥 2026-03-15 02:30:15.250 CDT；上一周期同钟点 3 月 8 日 02:30 不存在（夏令时开始跳过），按切换前的 CST 顺延为 03:30 CDT。
 	const now = Date.UTC(2026, 2, 15, 7, 30, 15, 250);
