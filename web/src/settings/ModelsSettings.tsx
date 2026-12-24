@@ -8,6 +8,7 @@ import { queryKeys } from '../api/keys.ts';
 import { useMembers } from '../api/queries.ts';
 import type { IModelEntry, IModelList, IModelRef, IMember, IUpstreamModel } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
+import { ModelSelects } from '../members/ModelSelects.tsx';
 import { BackLink } from '../ui/BackLink.tsx';
 import { Button, IconButton } from '../ui/Button.tsx';
 import { CheckMark } from '../ui/Checkbox.tsx';
@@ -24,6 +25,7 @@ type IProviderView = IModelList['providers'][number];
 type IProviderInput = Omit<IProviderView, 'apiKey'> & { readonly apiKey?: string };
 /** 写回 models.json 的内容。供应商不带 apiKey 时运行时沿用原来的 key。 */
 interface IModelsInput {
+	readonly compactionModel?: IModelList['compactionModel'];
 	readonly defaultModel: IModelRef | undefined;
 	readonly providers: readonly IProviderInput[];
 }
@@ -48,8 +50,27 @@ export function ModelsSettings() {
 
 	const list = models.data;
 	const close = () => setDialog(undefined);
-	const users = (providerId: string, model?: string) => (members.data ?? []).filter(member =>
-		member.type === 'ai' && !member.deleted && member.model?.provider === providerId && (model === undefined || member.model.model === model));
+	const active = (members.data ?? []).filter(member => member.type === 'ai' && !member.deleted);
+	const users = (providerId: string, model?: string) => active.filter(member =>
+		member.model?.provider === providerId && (model === undefined || member.model.model === model));
+	const followers = active.filter(member => member.compactionModel?.mode === 'global');
+	const selectedForCompaction = (provider: string, model?: string) => {
+		const matches = (ref: IModelRef | undefined) => ref?.provider === provider && (model === undefined || ref.model === model);
+		const dedicated = active.filter(member => member.compactionModel?.mode === 'custom' && matches(member.compactionModel));
+		return { dedicated, global: matches(list?.compactionModel) ? list?.compactionModel : undefined };
+	};
+	const usingModel = (providerId: string, model: string) => {
+		const { dedicated, global } = selectedForCompaction(providerId, model);
+		return [...new Set([...users(providerId, model), ...dedicated, ...global?.enabled ? followers : []])];
+	};
+	const confirmDelete = (providerId: string, model?: string) => {
+		if (isDefault(providerId, model)) return setDialog({ kind: 'notice', text: model === undefined
+			? '默认模型属于该供应商，请先更换默认模型再删除。' : '该模型为默认模型，请先更换默认模型再删除。' });
+		if (selectedForCompaction(providerId, model).global?.enabled) {
+			return setDialog({ kind: 'notice', text: '全局压缩模型正在使用此项，请先更换压缩模型或关闭「上下文整理使用专用模型」。' });
+		}
+		setDialog(model === undefined ? { kind: 'deleteProvider', providerId } : { kind: 'deleteModel', providerId, model });
+	};
 	/** 配置里选了这个供应商的自定义工具。 */
 	const customToolsUsing = (providerId: string) => {
 		const names = (customTools.data?.tools ?? []).filter(tool => Object.values(tool.values).some(value => value.type === 'service' && value.provider === providerId)).map(tool => tool.name);
@@ -87,16 +108,13 @@ export function ModelsSettings() {
 							key={item.id}
 							provider={item}
 							defaultModel={list.defaultModel}
-							users={model => users(item.id, model)}
+							users={model => usingModel(item.id, model)}
 							onDialog={setDialog}
-							onDeleteProvider={() => setDialog(isDefault(item.id)
-								? { kind: 'notice', text: '默认模型属于该供应商，请先更换默认模型再删除。' }
-								: { kind: 'deleteProvider', providerId: item.id })}
-							onDeleteModel={model => setDialog(isDefault(item.id, model)
-								? { kind: 'notice', text: '该模型为默认模型，请先更换默认模型再删除。' }
-								: { kind: 'deleteModel', providerId: item.id, model })}
+							onDeleteProvider={() => confirmDelete(item.id)}
+							onDeleteModel={model => confirmDelete(item.id, model)}
 						/>
 					))}
+					<GlobalCompactionModel list={list} followers={followers} />
 				</div>
 			)}
 			{dialog?.kind === 'newProvider' && <ProviderDialog onClose={close} />}
@@ -107,6 +125,7 @@ export function ModelsSettings() {
 				<DeleteDialog
 					title={`删除供应商「${dialogProvider?.name ?? dialog.providerId}」？`}
 					users={users(dialog.providerId)}
+					compaction={selectedForCompaction(dialog.providerId)}
 					usedText="该供应商的模型将一并删除，正在使用这些模型的成员将运行失败。"
 					unusedText="该供应商的模型将一并删除。"
 					note={customToolsUsing(dialog.providerId)}
@@ -118,6 +137,7 @@ export function ModelsSettings() {
 				<DeleteDialog
 					title={`删除模型「${dialog.model}」？`}
 					users={users(dialog.providerId, dialog.model)}
+					compaction={selectedForCompaction(dialog.providerId, dialog.model)}
 					usedText="删除后，正在使用该模型的成员将运行失败。"
 					unusedText="删除后成员将无法再选用该模型。"
 					change={input => updateProvider(input, dialog.providerId, item => ({ ...item, models: item.models.filter(model => model.model !== dialog.model) }))}
@@ -131,6 +151,75 @@ export function ModelsSettings() {
 				</Dialog>
 			)}
 		</SettingsPage>
+	);
+}
+
+/** 第一次打开时先等待用户选择，不替用户选模型或供应商。 */
+function GlobalCompactionModel({ list, followers }: { list: IModelList; followers: readonly IMember[] }) {
+	const save = useSaveModels();
+	const [choosing, setChoosing] = useState(false);
+	const [draftEffort, setDraftEffort] = useState('');
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string>();
+	const current = list.compactionModel;
+	const enabled = current?.enabled || choosing;
+	const available = list.providers.some(provider => provider.models.length > 0);
+	const provider = list.providers.find(item => item.id === current?.provider);
+	const entry = provider?.models.find(item => item.model === current?.model);
+	const effort = current?.reasoning ?? draftEffort;
+	const change = async (modelValue: string, reasoning: string, enabled: boolean) => {
+		setError(undefined);
+		if (!modelValue) {
+			setChoosing(enabled);
+			setDraftEffort(enabled ? reasoning : '');
+			return;
+		}
+		const [provider, model] = modelValue.split('\n') as [string, string];
+		setBusy(true);
+		try {
+			await save(input => ({ ...input, compactionModel: { enabled, provider, model, ...(reasoning ? { reasoning } : {}) } }));
+			setChoosing(false);
+			setDraftEffort('');
+		} catch (caught) {
+			setError(errorMessage(caught));
+		} finally {
+			setBusy(false);
+		}
+	};
+	const selected = current ? modelKey(current) : '';
+	// 手改文件后上次保留的模型可能已经被删除，仍允许展开重新选择。
+	const toggle = (on: boolean) => {
+		if (on && current && !entry) setChoosing(true);
+		else void change(selected, effort, on);
+	};
+	return (
+		<section className="rounded-xl border border-line bg-raised px-4 py-3">
+			<div className="flex items-center justify-between gap-3">
+				<h2 className="text-[13px] font-semibold">上下文整理使用专用模型</h2>
+				<Switch label="上下文整理使用专用模型" checked={enabled} disabled={busy || !enabled && !available}
+					onChange={toggle} />
+			</div>
+			<div className="mt-1 flex flex-wrap items-baseline gap-x-2 text-xs leading-5 text-fg-3">
+				<span>仅影响选择「跟随全局设置」的成员。关闭后，这些成员将使用各自的对话模型。</span>
+				{followers.length === 0 ? <span>尚无成员跟随全局设置。</span> : (
+					<details className="min-w-0">
+						<summary className="cursor-pointer text-accent">{followers.length} 位成员跟随全局设置</summary>
+						<div className="break-words text-fg-2">{followers.map(member => member.name).join('、')}</div>
+					</details>
+				)}
+			</div>
+			{!available && <p className="mt-1 text-xs text-fg-3">请先添加模型。</p>}
+			{enabled && <div className="mt-3 space-y-2">
+				<div className="max-w-lg">
+					<ModelSelects compaction model={selected} reasoning={effort} disabled={busy}
+						onModel={value => void change(value, effort, true)} onReasoning={value => void change(selected, value, true)} />
+				</div>
+				{!current?.enabled && <div className="text-xs text-warning">选择压缩模型后才会保存并启用。</div>}
+				{current && (!entry || provider?.apiKey.undecryptable) && <div className="text-xs text-danger">压缩模型不可用，请重新选择或检查供应商配置。</div>}
+				<p className="text-xs leading-5 text-fg-3">整理涉及的历史、成员设定、长期记忆和工具结果会发给所选供应商。更换模型可能无法复用对话缓存，较小的窗口可能增加分段请求次数。</p>
+			</div>}
+			{error && <div role="alert" className="mt-1 text-xs text-danger">保存失败：{error}</div>}
+		</section>
 	);
 }
 
@@ -185,7 +274,7 @@ function DefaultModel({ list }: { list: IModelList }) {
 function ProviderCard({ provider, defaultModel, users, onDialog, onDeleteProvider, onDeleteModel }: {
 	provider: IProviderView;
 	defaultModel: IModelRef | undefined;
-	users: (model?: string) => IMember[];
+	users: (model: string) => IMember[];
 	onDialog: (dialog: DialogState) => void;
 	onDeleteProvider: () => void;
 	onDeleteModel: (model: string) => void;
@@ -590,7 +679,8 @@ function ModelDialog({ provider, entry, onClose }: { provider: IProviderView; en
 }
 
 /** note：删除供应商时，选了它的自定义工具配置的说明。 */
-function DeleteDialog({ title, users, usedText, unusedText, note, change, onClose }: {
+function DeleteDialog({ title, users, compaction, usedText, unusedText, note, change, onClose }: {
+	compaction: { dedicated: readonly IMember[]; global: IModelList['compactionModel'] };
 	title: string;
 	users: readonly IMember[];
 	usedText: string;
@@ -606,6 +696,13 @@ function DeleteDialog({ title, users, usedText, unusedText, note, change, onClos
 			<p>{users.length > 0 ? usedText : unusedText}</p>
 			{note && <p className="mt-2">{note}</p>}
 			<UsedBy members={users} />
+			{compaction.global && <p className="mt-2">将同时清除全局压缩模型关闭前保留的选择。</p>}
+			{compaction.dedicated.length > 0 && (
+				<div className="mt-2 break-words text-warning">
+					以下成员的压缩模型将不可用，需要重新设置。不会自动切回对话模型。
+					<div className="mt-1">{compaction.dedicated.map(member => member.name).join('、')}</div>
+				</div>
+			)}
 		</>
 	);
 	return (
@@ -628,7 +725,7 @@ function useSaveModels(): (change: (input: IModelsInput) => IModelsInput) => Pro
 	return async change => {
 		const current = queryClient.getQueryData<IModelList>(queryKeys.models);
 		if (!current || current.error) throw new Error('模型配置尚未读取');
-		const input: IModelsInput = { defaultModel: current.defaultModel, providers: current.providers.map(({ apiKey: _, ...provider }) => provider) };
+		const input: IModelsInput = { defaultModel: current.defaultModel, compactionModel: current.compactionModel, providers: current.providers.map(({ apiKey: _, ...provider }) => provider) };
 		queryClient.setQueryData(queryKeys.models, await api<IModelList>('PUT', '/v1/models', change(input)));
 	};
 }

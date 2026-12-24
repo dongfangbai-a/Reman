@@ -11,13 +11,21 @@ import { Timeline } from '../timeline/timeline.ts';
 import { Database } from './database.ts';
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts';
 
+/** 从当前 schema 里去掉 v39 新增的索引，得到 v38 的结构。 */
+function schemaBefore39(): string {
+	const schema = SCHEMA_SQL.replace('\nCREATE INDEX model_requests_started_idx ON model_requests (started_at);', '');
+	assert.doesNotMatch(schema, /model_requests_started_idx/);
+	return schema;
+}
+
 /** 造一个 v37 的完整旧库；时间线条目由各测试自己插。 */
 function oldDatabase(path: string): DatabaseSync {
 	const old = new DatabaseSync(path);
-	const oldSchema = SCHEMA_SQL
+	const oldSchema = schemaBefore39()
 		.replace('\n\t-- 成员内的内容编号：从 1 开始，按 item_id 顺序递增；给模型看的编号和压缩方案都用它。\n\tcontent_number INTEGER NOT NULL,', '')
 		.replace('\nCREATE UNIQUE INDEX timeline_items_content_number_idx ON timeline_items (member_id, content_number);', '');
 	assert.doesNotMatch(oldSchema, /content_number/);
+	assert.doesNotMatch(oldSchema, /model_requests_started_idx/);
 	old.exec(oldSchema);
 	old.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
 	old.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_B', 'B', 'ai', 0)");
@@ -28,6 +36,14 @@ function oldDatabase(path: string): DatabaseSync {
 function insertItem(database: DatabaseSync, itemId: number, memberId: string, kind: string, payload: unknown): void {
 	database.prepare('INSERT INTO timeline_items (item_id, member_id, kind, payload_json, wakes, context_state, created_at) VALUES (?, ?, ?, ?, 0, \'visible\', 0)')
 		.run(itemId, memberId, kind, payload === undefined ? null : JSON.stringify(payload));
+}
+
+/** 造一个 v38 的库：比 v37 多 content_number，还没有 v39 的 started_at 索引。 */
+function databaseV38(path: string): DatabaseSync {
+	const old = new DatabaseSync(path);
+	old.exec(schemaBefore39());
+	old.exec('PRAGMA user_version = 38');
+	return old;
 }
 
 function schemaEntries(database: Database | DatabaseSync) {
@@ -77,6 +93,7 @@ test('表结构升级：按成员回填内容编号，并把旧摘要/说明锚�
 	assert.equal('anchorItemId' in summaryA, false);
 	assert.equal('anchorItemId' in omissionA, false);
 	assert.ok(db.get("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'timeline_items_content_number_idx'"));
+	assert.ok(db.get("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'model_requests_started_idx'"));
 	assert.equal(db.get<{ user_version: number }>('PRAGMA user_version')!.user_version, SCHEMA_VERSION);
 	assert.ok(existsSync(`${path}.bak`));
 
@@ -85,6 +102,7 @@ test('表结构升级：按成员回填内容编号，并把旧摘要/说明锚�
 	assert.equal(backup.prepare('PRAGMA user_version').get()!['user_version'], 37);
 	assert.equal(backup.prepare('SELECT COUNT(*) AS count FROM timeline_items').get()!['count'], 6);
 	assert.equal(backup.prepare('PRAGMA table_info(timeline_items)').all().some(row => row['name'] === 'content_number'), false);
+	assert.equal(backup.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'model_requests_started_idx'").get(), undefined);
 	assert.equal(JSON.parse(backup.prepare('SELECT payload_json FROM timeline_items WHERE item_id = 20').get()!['payload_json'] as string)['anchorItemId'], 10);
 	backup.close();
 
@@ -98,6 +116,42 @@ test('表结构升级：按成员回填内容编号，并把旧摘要/说明锚�
 	const timeline = new Timeline(db, new EventHub(), new Attachments(db, new Resources(join(directory, 'resources'))));
 	assert.equal(timeline.appendUserInput('M_A', { text: '迁移后写入' }).contentNumber, 4);
 	assert.equal(timeline.appendUserInput('M_B', { text: '迁移后写入' }).contentNumber, 4);
+});
+
+test('表结构升级 38→39：只补 model_requests.started_at 索引，数据保留且与新建库一致', t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
+	const path = join(directory, 'reman.db');
+	const old = databaseV38(path);
+	old.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
+	old.exec("INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES ('M_A', 'response', 'completed', 1, 2)");
+	old.exec("INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, cached_tokens, output_tokens, started_at, ended_at) VALUES (1, 'response', 'test', 'fake', 0, 'completed', 120, 80, 7, 1, 2)");
+	old.close();
+
+	const db = Database.open(path, new EventHub());
+	t.after(() => {
+		db.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	assert.equal(db.get<{ user_version: number }>('PRAGMA user_version')!.user_version, SCHEMA_VERSION);
+	assert.ok(db.get("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'model_requests_started_idx'"));
+	assert.deepEqual({ ...db.get<Record<string, unknown>>('SELECT provider, model, input_tokens, cached_tokens, output_tokens FROM model_requests WHERE request_id = 1') }, {
+		provider: 'test', model: 'fake', input_tokens: 120, cached_tokens: 80, output_tokens: 7,
+	});
+	assert.ok(existsSync(`${path}.bak`));
+	const backup = new DatabaseSync(`${path}.bak`);
+	assert.equal(backup.prepare('PRAGMA user_version').get()!['user_version'], 38);
+	assert.equal(backup.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'model_requests_started_idx'").get(), undefined);
+	backup.close();
+
+	const fresh = new DatabaseSync(':memory:');
+	fresh.exec(SCHEMA_SQL);
+	const schema = (source: Database | DatabaseSync) => (source instanceof DatabaseSync
+		? source.prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all()
+		: source.all<{ type: string; name: string; sql: string | null }>("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"))
+		.map(row => ({ ...(row as { type: string; name: string; sql: string | null }), sql: (row as { sql: string | null }).sql ?? '' }));
+	assert.deepEqual(schema(db), schema(fresh));
+	fresh.close();
 });
 
 test('空时间线也能迁移', t => {
@@ -220,7 +274,7 @@ test('不支持的版本先报错，不覆盖已有备份', t => {
 	backupBefore.close();
 
 	const raw = new DatabaseSync(path);
-	raw.exec('PRAGMA user_version = 39');
+	raw.exec('PRAGMA user_version = 40');
 	raw.close();
 	assert.throws(() => Database.open(path, new EventHub()), /更新版本的 Reman/);
 	const backup = new DatabaseSync(backupPath);
@@ -230,7 +284,7 @@ test('不支持的版本先报错，不覆盖已有备份', t => {
 });
 
 test('不支持的版本不会新建备份', t => {
-	for (const version of [36, 39]) {
+	for (const version of [36, 40]) {
 		const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
 		const path = join(directory, 'reman.db');
 		const old = oldDatabase(path);

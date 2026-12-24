@@ -79,6 +79,8 @@ interface IPreferences {
 	membersPath: string | undefined;
 	/** 每个视角上次打开的对话，按视角成员 ID 记「direct/成员ID」或「group/群聊ID」；回到这个视角的首页时去掉。 */
 	perspectiveConversations: Readonly<Record<string, string>>;
+	/** 视角页每个对话上次选中的时间线成员，key 是「视角成员 ID|conversationKey」。 */
+	timelineMembers: Readonly<Record<string, string>>;
 	memberFilter: MemberFilter;
 	memberSort: MemberSort;
 	/** 视角页对话列表的排序：按最新消息（默认）或按名字。 */
@@ -124,6 +126,7 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	perspectiveId: undefined,
 	membersPath: undefined,
 	perspectiveConversations: {},
+	timelineMembers: {},
 	memberFilter: 'all',
 	// 用户明确要求成员页默认按最新创建排序。
 	memberSort: 'newest',

@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildRuntimeBundle } from './bundle-runtime.mjs';
@@ -27,7 +27,9 @@ const copy = (from, to = from, filter) => {
 copy('src', 'src', source => !/\.test\.(ts|tsx)$/.test(source));
 copy('skills');
 copy('custom-tools');
-copy('vendor');
+copy('vendor', 'vendor', source => !source.endsWith(`${sep}vendor${sep}ripgrep${sep}rg.exe`));
+// 内置的 rg 放到运行时资源的 bin，运行时把它接在 PATH 末尾（见 src/shells/bundledTools.ts）。
+copy('vendor/ripgrep/rg.exe', 'bin/rg.exe');
 copy('web/dist', 'web/dist');
 for (const name of ['package.json', 'package-lock.json', 'README.md', 'CONFIG.md', 'API.md', 'LICENSE', 'THIRD_PARTY.md', 'SECURITY.md']) {
 	const path = join(repo, name);

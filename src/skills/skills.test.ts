@@ -29,15 +29,15 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	const host = addAi(runtime, '沈安', { skills: ['notes', 'manage-members', 'missing'] });
 	assert.equal(runtime.memberFolders.snapshot().folders[0]!.issues.join(), '技能「missing」不存在，无法读取');
 	const description = runtime.tools.definitions(host.memberId).find(tool => tool.name === 'read_skill')!.description;
-	assert.match(description, /- notes：记笔记的方法， 分两行写\n- manage-members：新建/);
+	assert.match(description, /- notes: 记笔记的方法， 分两行写\n- manage-members: 新建/);
 	const plain = addAi(runtime, '林舟');
-	assert.match(runtime.tools.definitions(plain.memberId).find(tool => tool.name === 'read_skill')!.description, /\n为你配置的技能：暂无$/);
+	assert.match(runtime.tools.definitions(plain.memberId).find(tool => tool.name === 'read_skill')!.description, /\nSkills configured for you: none yet$/);
 
 	const context = { memberId: host.memberId, workingDirectory: runtime.skills.directory, signal: new AbortController().signal };
 	const read = async (name: string) => (await runtime.tools.call(context, 'read_skill', JSON.stringify({ name }))).output;
-	assert.equal(await read('notes'), `技能目录：${join(runtime.skills.directory, 'notes')}\n\n---\ndescription: >\n  记笔记的方法，\n  分两行写\n---\n\n成员目录：${runtime.memberFolders.directory}\n路由目录：${runtime.external.routes.directory}\n`);
-	assert.equal(await read('write-skill'), '未为你配置技能 write-skill；为你配置的技能：notes、manage-members、missing');
-	assert.equal(await read('missing'), '技能 missing 不存在，可能已被删除');
+	assert.equal(await read('notes'), `Skill directory: ${join(runtime.skills.directory, 'notes')}\n\n---\ndescription: >\n  记笔记的方法，\n  分两行写\n---\n\n成员目录：${runtime.memberFolders.directory}\n路由目录：${runtime.external.routes.directory}\n`);
+	assert.equal(await read('write-skill'), 'No skill named write-skill is configured for you. Skills configured for you: notes, manage-members, missing');
+	assert.equal(await read('missing'), 'Skill missing does not exist; it may have been deleted');
 	await runtime.close();
 });
 
@@ -46,7 +46,7 @@ test('技能正文里的脚本、事件路由和 MCP 配置路径换成实际路
 	const host = addAi(runtime, '沈安', { skills: ['write-event-routes'] });
 	const context = { memberId: host.memberId, workingDirectory: runtime.skills.directory, signal: new AbortController().signal };
 	const text = (await runtime.tools.call(context, 'read_skill', JSON.stringify({ name: 'write-event-routes' }))).output;
-	assert.match(text, /技能目录：.*write-event-routes/);
+	assert.match(text, /Skill directory: .*write-event-routes/);
 	assert.ok(text.includes('scripts/test-event-route.mjs'));
 	assert.ok(text.includes(`--event-routes-dir "${runtime.external.routes.directory}"`));
 	assert.match(text, /MCP 配置文件：`.*mcp\.json`/);

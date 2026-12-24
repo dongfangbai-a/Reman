@@ -15,12 +15,12 @@ const IMAGE_TYPES = [
 const RESOURCE_URL_PREFIX = 'resource:';
 
 /** 模型不能看图时，上下文里的图片换成这句说明。预览也用这一句，两边不能各写一种说法。 */
-const IMAGE_OMITTED = '[图片：当前模型不能看图，已省略]';
+const IMAGE_OMITTED = '[Image omitted: the current model does not support images]';
 /**
  * 资源读不出图片时的说明。dataUrl 返回 undefined 有三种来源：路径不合法、读文件失败、认不出图片格式，
  * 「文件已不存在」只覆盖了第二种，文件在但格式不认识时模型会被误导。
  */
-const IMAGE_MISSING = '[图片：文件读不了或不是支持的图片格式]';
+const IMAGE_MISSING = '[Image unavailable: the file could not be read or its format is unsupported]';
 
 /**
  * 资源文件名的长度。比 ID 长：ID 生成时能查重、撞了就重新抽，资源的名字由内容定，撞了只能加长。
@@ -152,7 +152,7 @@ export class Resources {
 				if (url.startsWith(RESOURCE_URL_PREFIX)) {
 					if (vision === false) return { type: 'input_text', text: IMAGE_OMITTED };
 					const id = url.slice(RESOURCE_URL_PREFIX.length);
-					const placeholder = vision === true ? this.imagePlaceholder(id) : `[图片：${id}]`;
+					const placeholder = vision === true ? this.imagePlaceholder(id) : `[Image | ${id}]`;
 					return placeholder ? { ...record, image_url: placeholder } : { type: 'input_text', text: IMAGE_MISSING };
 				}
 				// 不是资源引用：外部链接原样留着，图片内容本身（data: URL）换成占位，不把 base64 带到页面上。
@@ -178,7 +178,7 @@ export class Resources {
 				closeSync(fd);
 			}
 			const type = detectImage(head.subarray(0, length));
-			return type && `[图片 ${type.mimeType}，${kiloBytes(size)}]`;
+			return type && `[Image | ${type.mimeType} | ${kiloBytes(size)}]`;
 		} catch {
 			return undefined;
 		}
@@ -190,8 +190,8 @@ function dataPlaceholder(url: string): string {
 	const comma = url.indexOf(',');
 	const bytes = comma < 0 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
 	const end = url.indexOf(';');
-	const type = url.startsWith('data:') && end > 5 ? ` ${url.slice(5, end)}` : '';
-	return `[图片${type}，${kiloBytes(bytes)}]`;
+	const type = url.startsWith('data:') && end > 5 ? ` | ${url.slice(5, end)}` : '';
+	return `[Image${type} | ${kiloBytes(bytes)}]`;
 }
 
 /** 文件大小写成 12.3 KB 这样。 */

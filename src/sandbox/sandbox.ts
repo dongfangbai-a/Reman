@@ -9,6 +9,7 @@ import {
 import { errorMessage, invalid } from '../common/errors.ts';
 import { readJsonFile } from '../common/json.ts';
 import type { IShell } from '../shells/shells.ts';
+import { bundledToolsDir } from '../shells/bundledTools.ts';
 import { contains } from '../tools/paths.ts';
 import { sensitivePaths } from '../tools/protection.ts';
 import { runtimePath } from '../runtimePaths.ts';
@@ -182,8 +183,12 @@ export class Sandbox {
 		void this.doUninstall();
 	}
 
-	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
-	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+	/**
+	 * 审批前判断命令计划放在哪里：只看配置和已知失败，不等沙箱进程就绪。
+	 * 首次启动沙箱进程要给工作目录设 ACL（目录很大时要几十秒），若在这里等，审批卡片和通知都会迟迟不出现。
+	 * start 为 true 时顺手启动沙箱进程，让它在等待审批期间初始化；本来就到沙箱外执行时传 false，不必等也不需要启动。
+	 */
+	async plannedPlacement(workingDirectory: string, shell: IShell, start = true): Promise<SandboxPlacement> {
 		const state = this.current.kind === 'checking' ? await this.check() : this.current;
 		if (state.kind !== 'ready') return { sandboxed: false, reason: stateReason(state) };
 		// 命令前面要用 export 设环境变量。
@@ -191,6 +196,23 @@ export class Sandbox {
 		const key = directoryKey(workingDirectory);
 		const failure = this.failures.get(key) ?? dataOverlap(workingDirectory, this.options.data);
 		if (failure) return { sandboxed: false, reason: failure };
+		if (start) this.host(workingDirectory);
+		return { sandboxed: true };
+	}
+
+	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
+	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+		const planned = await this.plannedPlacement(workingDirectory, shell, false);
+		if (!planned.sandboxed) return planned;
+		const error = await this.host(workingDirectory).ready;
+		if (error === undefined) return { sandboxed: true };
+		this.failures.set(directoryKey(workingDirectory), `启动沙箱失败：${error}`);
+		this.options.onChange?.();
+		return { sandboxed: false, reason: `启动沙箱失败：${error}` };
+	}
+
+	private host(workingDirectory: string): Host {
+		const key = directoryKey(workingDirectory);
 		let host = this.hosts.get(key);
 		if (!host) {
 			host = new Host(this.config(workingDirectory), this.network, () => {
@@ -198,18 +220,14 @@ export class Sandbox {
 			}, () => this.prune());
 			this.hosts.set(key, host);
 		}
-		const error = await host.ready;
-		if (error === undefined) return { sandboxed: true };
-		this.failures.set(key, `启动沙箱失败：${error}`);
-		this.options.onChange?.();
-		return { sandboxed: false, reason: `启动沙箱失败：${error}` };
+		return host;
 	}
 
 	/** 在工作目录的沙箱进程里执行 bash 命令；先用 placement 确认放得进沙箱。 */
 	run(workingDirectory: string, shell: string, command: string, onOutput: (text: string) => void): ISandboxCommand {
 		const host = this.hosts.get(directoryKey(workingDirectory));
 		if (!host?.isReady) throw new Error('该工作目录的沙箱进程尚未就绪');
-		const full = process.platform === 'win32' ? `export PATH="${bashPath(WINDOWS_CURL_DIRECTORY)}:$PATH"\n${WINDOWS_LANG}\n${command}` : command;
+		const full = process.platform === 'win32' ? `export PATH="${bashPath(WINDOWS_CURL_DIRECTORY)}:$PATH${bundledToolsSuffix()}"\n${WINDOWS_LANG}\n${command}` : command;
 		return host.run({ command: full, cwd: workingDirectory, shell, denyWrite: gitProtectedPaths(workingDirectory) }, onOutput);
 	}
 
@@ -321,12 +339,14 @@ export class Sandbox {
  */
 export function sandboxConfig(workingDirectory: string, data: ISandboxData | undefined, readDirectories: readonly string[]): SandboxRuntimeConfig {
 	const windows = process.platform === 'win32';
+	// Windows 沙箱账户只能读被授权的目录：srt 自己的程序、内置 curl 和内置命令行工具（rg 等）都在程序目录里，也要授权。
+	const bundledTools = windows ? bundledToolsDir() : undefined;
 	return {
 		network: { allowedDomains: [], deniedDomains: [], allowLocalBinding: true },
 		filesystem: {
 			allowWrite: [workingDirectory],
 			denyWrite: [],
-			allowRead: [...data ? [data.dataDirectory] : [], ...readDirectories, ...windows ? [dirname(VENDORED_SRT_WIN_EXE), WINDOWS_CURL_DIRECTORY] : []],
+			allowRead: [...data ? [data.dataDirectory] : [], ...readDirectories, ...windows ? [dirname(VENDORED_SRT_WIN_EXE), WINDOWS_CURL_DIRECTORY, ...bundledTools ? [bundledTools] : []] : []],
 			denyRead: data ? sensitivePaths(data.dataDirectory) : [],
 		},
 		...windows && { windows: { proxyPortRange: [...WINDOWS_PROXY_PORT_RANGE], srtWin: { path: VENDORED_SRT_WIN_EXE } } },
@@ -388,6 +408,12 @@ function stateReason(state: SandboxState): string {
 /** Windows 路径在 Git Bash 里的写法，放在双引号里用：E:\a\b → /e/a/b。 */
 function bashPath(path: string): string {
 	return path.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`).replace(/\\/g, '/').replace(/["$`]/g, '\\$&');
+}
+
+/** 运行时自带的工具目录接在沙箱 bash 的 PATH 末尾：沙箱不登录、不带用户登录环境，系统里已装的 rg 仍然优先。 */
+function bundledToolsSuffix(): string {
+	const dir = bundledToolsDir();
+	return dir ? `:${bashPath(dir)}` : '';
 }
 
 interface ISettings {

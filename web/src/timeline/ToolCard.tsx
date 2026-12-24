@@ -179,7 +179,7 @@ function TerminalId({ id }: { id: string }) {
 /** 终端工具操作的终端：参数里给了就用参数的，新建的从结果里找。 */
 function terminalIdOf(args: unknown, result: CallResult | undefined): string | undefined {
 	if (isRecord(args) && typeof args['terminal_id'] === 'string') return args['terminal_id'];
-	return result && /\[终端 (T_\w+)，/.exec(result.output)?.[1];
+	return result && /^\[(?:terminal|终端) (T_\w+)[,，]/.exec(result.output)?.[1];
 }
 
 /** 卡片第一行：查看工具说明，或这次调用的概括。 */

@@ -5,7 +5,7 @@ import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, chinesePrompts, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 
 test('一个成员只在一个分组里：移动就是从原来的分组里去掉，放进新的分组', t => {
 	const runtime = testRuntime(t);
@@ -156,7 +156,7 @@ test('启动时清理：一个成员在多个分组里时只留最后写入的�
 		}
 	});
 	const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
-		dataDirectory: directory, ...runtimeDirectories(chinesePrompts(directory)), portableGitDirectory: null, models: testModels(),
+		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, models: testModels(),
 	});
 	const first = open();
 	const ai = addAi(first, '沈安');

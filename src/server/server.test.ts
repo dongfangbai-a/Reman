@@ -5,6 +5,9 @@ import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { runtimeDirectories } from '../dataDirectory.ts';
+import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelResponse } from '../models/client.ts';
@@ -74,6 +77,50 @@ test('用量接口：没有请求时是零，按成员过滤，成员不存在�
 	assert.deepEqual([window.usage.since, window.usage.until], [1000, 2000]);
 });
 
+test('用量看板接口：范围/时区/粒度校验，空库 all 返回空趋势和 day', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const call = (query: string) => fetch(`${base}/v1/usage/overview${query}`, { headers: { Authorization: 'Bearer secret' } });
+
+	const all = await call('?range=all&timeZone=America%2FChicago');
+	assert.equal(all.status, 200);
+	const body = await all.json() as { usage: Record<string, any> };
+	assert.equal(body.usage['range'], 'all');
+	assert.equal(body.usage['granularity'], 'day');
+	assert.deepEqual(body.usage['series'], []);
+	assert.equal(body.usage['previous'], null);
+	assert.deepEqual(body.usage['byKind'].map((item: { key: string }) => item.key), ['response', 'optimization']);
+	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 });
+
+	const week = await call('?range=7d&timeZone=America%2FChicago&granularity=year');
+	assert.equal(week.status, 200);
+	const weekBody = await week.json() as { usage: { granularity: string; series: unknown[]; previous: unknown } };
+	assert.equal(weekBody.usage.granularity, 'year');
+	assert.equal(weekBody.usage.series.length, 1);
+	assert.notEqual(weekBody.usage.previous, null);
+
+	assert.equal((await call('?range=90d&timeZone=America%2FChicago')).status, 400);
+	assert.equal((await call('?range=7d')).status, 400);
+	assert.equal((await call('?range=7d&timeZone=Mars%2FBase')).status, 400);
+	assert.equal((await call('?range=7d&timeZone=America%2FChicago&granularity=minute')).status, 400);
+
+	// 今天和 24 小时默认按小时分桶。
+	const hours = await call('?range=24h&timeZone=America%2FChicago');
+	assert.equal(hours.status, 200);
+	const hoursBody = await hours.json() as { usage: { range: string; granularity: string; series: unknown[] } };
+	assert.equal(hoursBody.usage.range, '24h');
+	assert.equal(hoursBody.usage.granularity, 'hour');
+	assert.equal(hoursBody.usage.series.length, 24);
+	const today = await call('?range=today&timeZone=America%2FChicago');
+	assert.equal(today.status, 200);
+	assert.equal((await today.json() as { usage: { range: string; granularity: string } }).usage.range, 'today');
+});
+
 test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访问接口，Cookie 认证的修改请求要同源', async t => {
 	const web = join(temporaryDirectory(t), 'dist');
 	mkdirSync(join(web, 'assets'), { recursive: true });
@@ -115,6 +162,41 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 	assert.equal(await get({ 'X-Reman-Member-Browser': '1' }), 403);
 	assert.equal(await get({ Host: `127.0.0.1.nip.io:${new URL(base).port}` }), 403);
 	assert.equal((await fetch(`${base}/`, { headers: { 'X-Reman-Member-Browser': '1' } })).status, 403);
+});
+
+test('网页端：会话 Cookie 名带端口，同一主机不同端口的运行时互不覆盖', async t => {
+	const runtimeA = testRuntime(t);
+	const runtimeB = testRuntime(t);
+	const serverA = new RuntimeServer(runtimeA, 'secret-a');
+	const serverB = new RuntimeServer(runtimeB, 'secret-b');
+	const portA = await serverA.listen();
+	const portB = await serverB.listen();
+	t.after(async () => {
+		await serverA.close();
+		await serverB.close();
+		await runtimeA.close();
+		await runtimeB.close();
+	});
+	const baseA = `http://127.0.0.1:${portA}`;
+	const baseB = `http://127.0.0.1:${portB}`;
+	const login = async (base: string, secret: string) => {
+		const response = await fetch(`${base}/v1/session`, { method: 'POST', headers: { Authorization: `Bearer ${secret}` } });
+		return response.headers.get('set-cookie')!.split(';')[0]!;
+	};
+	const cookieA = await login(baseA, 'secret-a');
+	const cookieB = await login(baseB, 'secret-b');
+	assert.equal(cookieA.split('=')[0], `reman_token_${portA}`);
+	assert.equal(cookieB.split('=')[0], `reman_token_${portB}`);
+
+	// 浏览器按主机名带 Cookie，不按端口：两个端口都会收到两个 Cookie，各自只认带自己端口名的那个。
+	const both = `${cookieA}; ${cookieB}`;
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: both } })).status, 200);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: both } })).status, 200);
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: cookieB } })).status, 401);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: cookieA } })).status, 401);
+	// 升级前留下的无端口 Cookie：值对得上当前运行时仍认，对不上就不行。
+	assert.equal((await fetch(`${baseA}/v1/members`, { headers: { Cookie: 'reman_token=secret-a' } })).status, 200);
+	assert.equal((await fetch(`${baseB}/v1/members`, { headers: { Cookie: 'reman_token=secret-a' } })).status, 401);
 });
 
 test('时间线接口往前翻页，消息条目带内容；成员状态一次查全部', async t => {
@@ -526,19 +608,19 @@ test('关注是成员的设置：不需要请求者，可以改任何 AI 成员�
 	})).json();
 	const describer = new Describer(runtime.members, runtime.groups);
 	const watchEvents = () => runtime.timeline.all(player.memberId).flatMap(item =>
-		item.kind === 'group_event' && (item.event.type === 'watched' || item.event.type === 'unwatched') ? [{ text: describer.groupEvent(item.event), wakes: item.wakes }] : []);
+		item.kind === 'group_event' && (item.event.type === 'watched' || item.event.type === 'unwatched') ? [{ text: describer.groupEvent(player.memberId, item.event), wakes: item.wakes }] : []);
 
 	const { group: changed } = await put(player.memberId, true);
 	assert.equal(changed.members.find((member: { memberId: string }) => member.memberId === player.memberId).watching, true);
 	// 用户改的记进时间线，写明是用户改的、以后会怎样，不唤醒；没变时不记。
 	await put(player.memberId, true);
-	assert.deepEqual(watchEvents(), [{ text: `用户为你关注了群聊「大群」(${group.groupId})，此后该群的每条新消息都会提醒你处理`, wakes: false }]);
+	assert.deepEqual(watchEvents(), [{ text: `Group event | "大群" (${group.groupId}) | Follow enabled\nThe user enabled following for 北辰 (${player.memberId}) [you].\nEvery new message in this group will wake you.`, wakes: false }]);
 	await put(player.memberId, false);
-	assert.equal(watchEvents()[1]!.text, `用户取消了你对群聊「大群」(${group.groupId})的关注，此后该群只有点名你的消息会提醒你`);
+	assert.equal(watchEvents()[1]!.text, `Group event | "大群" (${group.groupId}) | Follow disabled\nThe user disabled following for 北辰 (${player.memberId}) [you].\nOnly messages that mention you will wake you. Other messages will be available the next time you are woken.`);
 
 	// 成员自己用工具改的，工具结果里已经写了，不记。
 	const context = { memberId: player.memberId, workingDirectory: '.', signal: new AbortController().signal };
-	assert.match((await runtime.tools.call(context, 'manage_group', JSON.stringify({ action: 'watch', group_id: group.groupId }))).output, /已关注/);
+	assert.match((await runtime.tools.call(context, 'manage_group', JSON.stringify({ action: 'watch', group_id: group.groupId }))).output, /You now follow/);
 	assert.equal(runtime.groups.require(group.groupId).members.find(member => member.memberId === player.memberId)!.watching, true);
 	assert.equal(watchEvents().length, 2);
 
@@ -825,7 +907,7 @@ test('浏览器禁止访问的网址：运行时的网页端总是禁止，用�
 	assert.match((await call('PUT', { hosts: ['a.com', ''] })).error.message, /「」格式有误：不能为空/);
 	assert.deepEqual((await call('GET')).hosts, ['example.com', 'localhost:8888']);
 	assert.equal(changes, 1);
-	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), '用户禁止访问 example.com');
+	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), 'The user blocked access to example.com');
 });
 
 test('run_tool_script 只能开关、不用审批：没有审批方式可选，设置审批方式被拒绝', async t => {
@@ -1387,4 +1469,272 @@ test('终端上限的设置接口：读默认值、改完立刻生效、越界�
 	runtime.terminals.setMaxAiTerminals(16);
 	assert.equal((await put(99)).status, 400);
 	assert.equal((await limits()).limits.maxAiTerminals, 16);
+});
+
+test('通知设置接口和通知流：读写设置、推送成品通知，未初始化时默认值', async t => {
+	const runtime = testRuntime(t);
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安');
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const initial = await fetch(`${base}/v1/notification-settings`, { headers });
+	assert.equal(initial.status, 200);
+	assert.deepEqual(await initial.json(), {
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null }, initialized: false,
+	});
+	const updated = await fetch(`${base}/v1/notification-settings`, {
+		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
+	});
+	assert.deepEqual(await updated.json(), {
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId] }, initialized: true,
+	});
+	assert.equal((await fetch(`${base}/v1/notification-settings`, { method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'loud' }) })).status, 400);
+
+	const controller = new AbortController();
+	const stream = await fetch(`${base}/v1/notifications/stream`, { headers: { Authorization: 'Bearer secret' }, signal: controller.signal });
+	assert.equal(stream.status, 200);
+	assert.match(stream.headers.get('content-type') ?? '', /text\/event-stream/);
+	const timer = setTimeout(() => controller.abort(), 3000);
+	const reader = stream.body!.getReader();
+	const decoder = new TextDecoder();
+	setTimeout(() => runtime.messages.send(ai.memberId, { kind: 'direct', memberId: human.memberId }, '你好'), 10);
+	let text = '';
+	try {
+		while (!text.includes('event: notification')) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			text += decoder.decode(value, { stream: true });
+		}
+	} finally {
+		clearTimeout(timer);
+		controller.abort();
+	}
+	const line = text.split('\n\n').find(block => block.includes('event: notification'))?.split('\n').find(item => item.startsWith('data: '));
+	assert.ok(line, `没有收到通知数据：${text}`);
+	const notification = JSON.parse(line.slice('data: '.length)) as { kind: string; title: string; body: string; path: string };
+	assert.equal(notification.kind, 'message');
+	assert.equal(notification.title, '沈安');
+	assert.equal(notification.body, '你好');
+	assert.match(notification.path, new RegExp(`^/as/${human.memberId}/direct/${ai.memberId}\\?message=\\d+$`));
+});
+
+test('通知流协议：epoch:id 补发、after=latest、Last-Event-ID 优先、epoch 不一致、旧数字和 presence', async t => {
+	const runtime = testRuntime(t);
+	const human = runtime.members.createHuman('张三');
+	const ai = addAi(runtime, '沈安');
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const opened: { close(): void }[] = [];
+	t.after(async () => {
+		for (const connection of opened) connection.close();
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const settings = await fetch(`${base}/v1/notification-settings`, {
+		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
+	});
+	assert.equal(settings.status, 200);
+	const send = (text: string) => runtime.messages.send(ai.memberId, { kind: 'direct', memberId: human.memberId }, text);
+	const open = async (path: string, extra: Record<string, string> = {}) => {
+		const controller = new AbortController();
+		const response = await fetch(`${base}${path}`, { headers: { ...headers, ...extra }, signal: controller.signal });
+		assert.equal(response.status, 200);
+		const connection = { stream: new TestSse(response), close: () => controller.abort() };
+		opened.push(connection);
+		return connection;
+	};
+	const epoch = runtime.events.epoch;
+
+	send('one');
+	await delay(30);
+	const latest = await open('/v1/notifications/stream?client=browser&after=latest');
+	await latest.stream.waitFor(event => presence(event, 0));
+	await delay(50);
+	assert.equal(latest.stream.events.some(isNotification), false, 'after=latest 不应补发旧通知');
+	send('two');
+	const second = await latest.stream.waitFor(isNotification);
+	assert.equal(second.id, `${epoch}:2`);
+	assert.equal(notificationBody(second).body, 'two');
+
+	const replay = await open(`/v1/notifications/stream?client=browser&after=${encodeURIComponent(`${epoch}:1`)}`);
+	const replayed = await replay.stream.waitFor(isNotification);
+	assert.equal(replayed.id, `${epoch}:2`);
+
+	const header = await open('/v1/notifications/stream?client=browser&after=latest', { 'Last-Event-ID': `${epoch}:1` });
+	const fromHeader = await header.stream.waitFor(isNotification);
+	assert.equal(fromHeader.id, `${epoch}:2`);
+
+	const legacy = await open('/v1/notifications/stream?client=browser&after=1');
+	const legacyEvent = await legacy.stream.waitFor(isNotification);
+	assert.equal(legacyEvent.id, `${epoch}:2`);
+
+	const mismatch = await open('/v1/notifications/stream?client=browser&after=old:1');
+	await mismatch.stream.waitFor(event => presence(event, 0));
+	await delay(50);
+	assert.equal(mismatch.stream.events.some(isNotification), false, 'epoch 不一致不应补发');
+	send('three');
+	const third = await mismatch.stream.waitFor(isNotification);
+	assert.equal(third.id, `${epoch}:3`);
+	assert.equal(notificationBody(third).body, 'three');
+
+	const beforeDesktop = latest.stream.events.length;
+	const desktop = await open('/v1/notifications/stream?client=desktop');
+	const initialPresence = await desktop.stream.waitFor(event => presence(event, 1));
+	assert.equal(initialPresence.id, undefined, 'presence 事件不能带 id');
+	await latest.stream.waitForAfter(beforeDesktop, event => presence(event, 1));
+	const beforeClose = latest.stream.events.length;
+	desktop.close();
+	await latest.stream.waitForAfter(beforeClose, event => presence(event, 0));
+});
+
+interface SseEvent {
+	readonly id?: string;
+	readonly event: string;
+	readonly data: string;
+}
+
+class TestSse {
+	readonly events: SseEvent[] = [];
+	private buffer = '';
+	private done = false;
+
+	constructor(response: Response) {
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		void (async () => {
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					this.buffer += decoder.decode(value, { stream: true });
+					let end = this.buffer.indexOf('\n\n');
+					while (end >= 0) {
+						const block = this.buffer.slice(0, end);
+						this.buffer = this.buffer.slice(end + 2);
+						const event = parseSseBlock(block);
+						if (event) this.events.push(event);
+						end = this.buffer.indexOf('\n\n');
+					}
+				}
+			} catch {
+				// 请求被 abort。
+			} finally {
+				this.done = true;
+			}
+		})();
+	}
+
+	waitFor(predicate: (event: SseEvent) => boolean, timeoutMs = 3000): Promise<SseEvent> {
+		return this.waitForAfter(0, predicate, timeoutMs);
+	}
+
+	async waitForAfter(start: number, predicate: (event: SseEvent) => boolean, timeoutMs = 3000): Promise<SseEvent> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const found = this.events.slice(start).find(predicate);
+			if (found) return found;
+			if (this.done) throw new Error(`SSE 流已结束，事件：${JSON.stringify(this.events)}`);
+			if (Date.now() > deadline) throw new Error(`等 SSE 事件超时：${JSON.stringify(this.events)}`);
+			await delay(10);
+		}
+	}
+}
+
+function parseSseBlock(block: string): SseEvent | undefined {
+	let id: string | undefined;
+	let event = '';
+	const data: string[] = [];
+	for (const line of block.split('\n')) {
+		if (!line || line.startsWith(':')) continue;
+		if (line.startsWith('id: ')) id = line.slice(4);
+		else if (line.startsWith('event: ')) event = line.slice(7);
+		else if (line.startsWith('data: ')) data.push(line.slice(6));
+	}
+	if (!event) return undefined;
+	return { ...(id !== undefined ? { id } : {}), event, data: data.join('\n') };
+}
+
+function isNotification(event: SseEvent): boolean {
+	return event.event === 'notification';
+}
+
+function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string } {
+	return JSON.parse(event.data);
+}
+
+function presence(event: SseEvent, desktop: number): boolean {
+	if (event.event !== 'presence') return false;
+	return (JSON.parse(event.data) as { desktop: number }).desktop === desktop;
+}
+
+test('磁盘重启恢复冷却，成员状态保留 pending，运行重试报错，截止时只恢复一次', async t => {
+	const directory = temporaryDirectory(t);
+	let now = Date.now();
+	let replies = 0;
+	let proposals = 0;
+	const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
+		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => now,
+		models: testModels([{ model: 'fake', contextWindow: 100_000 }]),
+		modelClient: { async respond(request) {
+			if (request.textFormat) proposals++;
+			else replies++;
+			return { output: [], usage: undefined };
+		} },
+	});
+	const first = open();
+	const human = first.members.createHuman('张三');
+	const { memberId } = addAi(first, '沈安');
+	try {
+		first.runs.start();
+		for (let n = 0; n < 2; n++) {
+			first.runs.pause(memberId);
+			for (let i = 0; i < 22; i++) first.messages.send(human.memberId, { kind: 'direct', memberId }, '讨论'.repeat(1000));
+			first.runs.resume(memberId);
+			await first.runs.idle();
+		}
+		for (let n = 0; n < 2; n++) {
+			first.runs.retry(memberId);
+			await first.runs.idle();
+		}
+		assert.deepEqual([replies, proposals], [1, 6]);
+	} finally {
+		await first.close();
+	}
+	const second = open();
+	second.runs.start();
+	const server = new RuntimeServer(second, 'local-test');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const headers = { Authorization: 'Bearer local-test' };
+	try {
+		const states = await (await fetch(`${base}/v1/member-states`, { headers })).json() as { states: { state: string; status: string; compactionCooldown: unknown }[] };
+		const state = states.states[0]!;
+		assert.equal(state.state, 'pending');
+		assert.equal(state.status, 'failed');
+		assert.deepEqual(state.compactionCooldown, { until: now + 420_000, blocksReplies: true });
+		const response = await fetch(`${base}/v1/members/${memberId}/retry`, { method: 'POST', headers });
+		assert.equal(response.status, 400);
+		assert.match(await response.text(), /冷却/);
+		assert.deepEqual([replies, proposals], [1, 6]);
+	} finally {
+		await server.close();
+		await second.close();
+	}
+	now += 420_000;
+	for (let n = 0; n < 2; n++) {
+		const runtime = open();
+		try {
+			runtime.runs.start();
+			await runtime.runs.idle();
+			assert.equal(runtime.runs.cooldown(memberId), undefined);
+			assert.deepEqual([replies, proposals], [1, 8]);
+		} finally {
+			await runtime.close();
+		}
+	}
 });

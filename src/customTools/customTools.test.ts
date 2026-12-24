@@ -70,7 +70,7 @@ test('自定义工具：未配置、停用时成员照常有这些工具，调�
 
 	const result = await call('你好');
 	assert.equal(result.isError, false);
-	assert.match(result.output, /^你好 m1 http:\/\/127\.0\.0\.1:1 test\n\[图片 1，文件位于 .+\.png\]$/);
+	assert.match(result.output, /^你好 m1 http:\/\/127\.0\.0\.1:1 test\n\[Image 1 \| Path: .+\.png\]$/);
 	assert.equal(result.images?.length, 1);
 	const tool = runtime.tools.get('echo_args')!;
 	const value = await tool.execute(context, { text: '脚本' }) as { text: string; config: { token: string } };
@@ -126,9 +126,9 @@ test('自定义工具：持久化目录按需创建；直接调用时文字超�
 	assert.equal(result.images?.length, 10);
 	const directory = join(outputs, 'custom', 'big_result');
 	assert.ok(result.output.startsWith(`目录：${directory}，不存在\n${'头'.repeat(100)}`));
-	assert.match(result.output, /\[图片 11，文件位于 .+\.png，未附上\]/);
-	assert.match(result.output, /\[最多附上 10 张图片，另有 2 张未附上，需要时可用 view_image 查看\]$/);
-	const path = /……（中间省略 \d+ 字，完整内容已保存到 (.+)）……/.exec(result.output)?.[1] ?? '';
+	assert.match(result.output, /\[Image 11 \| Path: .+\.png \| Not attached\]/);
+	assert.match(result.output, /\[Attached the first 10 images. Omitted 2 more. Use view_image to view them.\]$/);
+	const path = /\.\.\. \[[\d,]+ characters omitted\. Full output saved to (.+)\] \.\.\./.exec(result.output)?.[1] ?? '';
 	assert.ok(path.startsWith(directory));
 	assert.ok(readFileSync(path, 'utf8').includes('中'.repeat(10000)));
 	assert.ok(result.output.length < 21_000);

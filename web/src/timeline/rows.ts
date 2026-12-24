@@ -42,6 +42,29 @@ export function liveOptimizationBlocks(
 	return blocks;
 }
 
+/** 仅供显示。新记录分开写 ops 和 memory，旧记录的 ops 里也有记忆操作。 */
+export function proposalOps(output: string): readonly { op?: unknown }[] | undefined {
+	try {
+		const plan = JSON.parse(output) as { ops?: unknown; memory?: unknown } | null;
+		if (!Array.isArray(plan?.ops) || (plan.memory !== undefined && !Array.isArray(plan.memory))) return undefined;
+		return plan.memory ? [...plan.ops, ...plan.memory] : plan.ops;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 输出数量与实际生效卡片分开，纯记忆方案明确标出零项压缩。 */
+export function opsText(ops: readonly { op?: unknown }[]): string {
+	const count = (match: (op: unknown) => boolean) => ops.filter(item => match(item?.op)).length;
+	const summaries = count(op => op === 'summarize');
+	const prunes = count(op => op === 'prune');
+	const memory = count(op => op === 'memory_add' || op === 'memory_replace');
+	const other = ops.length - summaries - prunes - memory;
+	const parts = [`摘要 ${summaries} 条`, `删除 ${prunes} 处`, `记忆 ${memory} 处`];
+	if (other) parts.push(`其他 ${other} 项`);
+	return parts.join(' · ');
+}
+
 /** 发出的消息：send_message 的调用和结果。 */
 export type SentRow = { readonly kind: 'sent'; readonly key: string; readonly call: ModelOutputEntry; readonly result: ToolResultEntry | undefined };
 

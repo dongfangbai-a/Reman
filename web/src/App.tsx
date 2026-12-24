@@ -1,12 +1,15 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
-import { Navigate, Route, Routes } from 'react-router';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { subscribeEvents } from './api/events.ts';
 import { useMembers } from './api/queries.ts';
 import { connect, type ConnectResult } from './api/session.ts';
 import { ConversationPage } from './chat/ConversationPage.tsx';
+import { RuntimesPage } from './desktop/RuntimesPage.tsx';
 import { Shell } from './layout/Shell.tsx';
+import { recallLastPath, rememberLastPath } from './lib/lastPath.ts';
 import { useIsPhone } from './lib/media.ts';
+import { notificationTargetPath, parseNotificationDirective } from './lib/notificationDirective.ts';
 import { CreateFirstHuman } from './members/CreateFirstHuman.tsx';
 import { MembersHome } from './members/MembersHome.tsx';
 import { MemberTimelinePage } from './members/MemberTimelinePage.tsx';
@@ -19,7 +22,6 @@ import { GeneralSettings } from './settings/GeneralSettings.tsx';
 import { CustomToolsSettings } from './settings/CustomToolsSettings.tsx';
 import { McpSettings } from './settings/McpSettings.tsx';
 import { ModelsSettings } from './settings/ModelsSettings.tsx';
-import { UsageSettings } from './settings/UsageSettings.tsx';
 import { ShellSettings } from './settings/ShellSettings.tsx';
 import { SkillEditor } from './settings/SkillEditor.tsx';
 import { SkillImport } from './settings/SkillImport.tsx';
@@ -28,16 +30,47 @@ import { SkillsSettings } from './settings/SkillsSettings.tsx';
 import { ToolDefaultsSettings } from './settings/ToolDefaultsSettings.tsx';
 import { usePreferences } from './stores.ts';
 import { CenteredMessage } from './ui/CenteredMessage.tsx';
+import { loadCode } from './ui/ErrorBoundary.tsx';
+import { openTerminal } from './workbench/tabs.ts';
 
 export function App() {
 	useThemeClass();
+	const location = useLocation();
+	const navigate = useNavigate();
 	const [state, setState] = useState<ConnectResult | 'checking'>('checking');
+	const restored = useRef(false);
 	const retry = () => {
 		setState('checking');
 		void connect().then(setState);
 	};
 	useEffect(retry, []);
+	// 每个运行时（来源含端口）各自记住上次停留的页面：切换运行时是整页跳到根路径，回来时恢复到原页面。
+	useEffect(() => {
+		if (state !== 'ready') return;
+		const directive = parseNotificationDirective(location.search);
+		if (directive) {
+			restored.current = true;
+			if (directive.overview) usePreferences.getState().set({ overviewOpen: true });
+			if (directive.terminalId) openTerminal(directive.terminalId);
+			const saved = recallLastPath();
+			navigate(notificationTargetPath(directive, saved && saved !== '/' ? saved : '/') ?? '/', { replace: true });
+			return;
+		}
+		if (!restored.current) {
+			restored.current = true;
+			if (location.pathname === '/' && location.search === '') {
+				const saved = recallLastPath();
+				if (saved && saved !== '/') {
+					navigate(saved, { replace: true });
+					return;
+				}
+			}
+		}
+		if (location.pathname !== '/runtimes') rememberLastPath(location.pathname + location.search);
+	}, [state, location.pathname, location.search, navigate]);
 
+	// 实例管理页只靠桌面壳 IPC：运行时没连上（包括当前实例挂了）也要能打开。
+	if (location.pathname === '/runtimes') return <RuntimesPage />;
 	if (state === 'checking') return <CenteredMessage title="正在连接运行时…" />;
 	if (state === 'unauthorized') {
 		return <CenteredMessage title="请使用带令牌的链接打开" detail="请使用运行时启动时输出的链接打开此页面。打开一次后，当前浏览器会记住登录状态。" />;
@@ -45,6 +78,9 @@ export function App() {
 	if (state === 'offline') return <CenteredMessage title="无法连接运行时" detail="确认运行时正在运行后重试。" action={{ label: '重试', onClick: retry }} />;
 	return <Connected />;
 }
+
+// 用量看板只在打开这个页面时才加载，不给其他页面增加首屏体积。
+const UsageSettings = lazy(() => loadCode(() => import('./settings/UsageSettings.tsx')).then(module => ({ default: module.UsageSettings })));
 
 function Connected() {
 	const queryClient = useQueryClient();
@@ -66,7 +102,7 @@ function Connected() {
 				<Route path="as/:perspectiveId/:kind/:targetId" element={<ConversationPage />} />
 				<Route path="settings" element={<SettingsHome />} />
 				<Route path="settings/models" element={<ModelsSettings />} />
-				<Route path="settings/usage" element={<UsageSettings />} />
+				<Route path="settings/usage" element={<Suspense fallback={<CenteredMessage title="正在加载…" />}><UsageSettings /></Suspense>} />
 				<Route path="settings/tools" element={<ToolDefaultsSettings />} />
 				<Route path="settings/skills" element={<SkillsSettings />} />
 				<Route path="settings/skills/import" element={<SkillImport />} />

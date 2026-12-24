@@ -503,7 +503,7 @@ class Connection {
 		return {
 			name,
 			group: `${MCP_PREFIX}${this.name}`,
-			description: `${(tool.description ?? tool.title ?? '').trim() || tool.name}\n\n（MCP 服务器 ${this.name} 的工具 ${tool.name}${readOnly ? '，只读' : ''}）`,
+			description: `${(tool.description ?? tool.title ?? '').trim() || tool.name}\n\nMCP server: ${this.name} | Tool: ${tool.name}${readOnly ? ' | Read-only' : ''}`,
 			parameters: tool.inputSchema as Record<string, unknown>,
 			defaultPolicy: 'ask',
 			autoPolicy: AUTO_POLICY,

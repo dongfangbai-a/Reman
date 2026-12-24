@@ -2,42 +2,40 @@
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { promptLanguage, promptText } from '../../src/prompts/index.ts';
 import { resolveToolPath } from '../../src/tools/paths.ts';
 import { fail, readInput } from './lib/common.ts';
 
-const t = promptText().tools.readPdf;
 const input = await readInput();
 
 try {
 	const args = input.arguments as Record<string, unknown>;
-	const path = resolveToolPath(input.workingDirectory, requiredString(args['path'], t.errorPathEmpty));
+	const path = resolveToolPath(input.workingDirectory, requiredString(args['path'], 'path must not be empty'));
 	const firstPage = args['first_page'] ?? 1;
-	if (typeof firstPage !== 'number' || !Number.isInteger(firstPage) || firstPage < 1) throw new Error(t.errorFirstPage);
+	if (typeof firstPage !== 'number' || !Number.isInteger(firstPage) || firstPage < 1) throw new Error('first_page must be a positive integer');
 	const lastPage = args['last_page'] ?? firstPage + 4;
 	const includeImages = args['include_images'] ?? false;
-	if (typeof lastPage !== 'number' || !Number.isInteger(lastPage) || lastPage < firstPage) throw new Error(t.errorLastPage);
-	if (typeof includeImages !== 'boolean') throw new Error(t.errorIncludeImages);
-	if (lastPage - firstPage + 1 > 5) throw new Error(t.errorTooMany(5));
+	if (typeof lastPage !== 'number' || !Number.isInteger(lastPage) || lastPage < firstPage) throw new Error('last_page must be an integer not smaller than first_page');
+	if (typeof includeImages !== 'boolean') throw new Error('include_images must be true or false');
+	if (lastPage - firstPage + 1 > 5) throw new Error('At most 5 pages can be read per call');
 	let stat;
 	try {
 		stat = statSync(path);
 	} catch {
-		throw new Error(t.errorMissing(path));
+		throw new Error(`File does not exist: ${path}`);
 	}
-	if (!stat.isFile()) throw new Error(t.errorNotFile(path));
-	if (stat.size > 50 * 1024 * 1024) throw new Error(t.errorTooLarge(50));
+	if (!stat.isFile()) throw new Error(`${path} is not a file`);
+	if (stat.size > 50 * 1024 * 1024) throw new Error('PDF too large. The maximum is 50 MB');
 	const withImages = await readPages(path, firstPage, lastPage, includeImages, new AbortController().signal);
 	const content: { type: 'text'; text: string }[] = [];
 	const pages: { page: number; text: string; image?: { imageIndex: number; source: string } }[] = [];
 	for (const page of withImages.pages) {
 		const image = page.image;
-		if (image) pages.push({ page: page.page, text: page.text, image: { imageIndex: pages.filter(item => item.image).length + 1, source: t.label(path, page.page) } });
+		if (image) pages.push({ page: page.page, text: page.text, image: { imageIndex: pages.filter(item => item.image).length + 1, source: `${path} page ${page.page}` } });
 		else pages.push({ page: page.page, text: page.text });
-		content.push({ type: 'text', text: `${t.pageHeader(page.page, image ? pages.filter(item => item.image).length : undefined)}\n${page.text || t.noText}` });
+		content.push({ type: 'text', text: `--- page ${page.page}${image ? ` (rendered as image ${pages.filter(item => item.image).length})` : ''} ---\n${page.text || '(no text extracted from this page; it may be a scan or an image, pass include_images: true to see the rendered image)'}` });
 	}
-	const text = [t.header(path, withImages.pageCount, withImages.first, withImages.last), ...content.map(block => block.text)].join('\n\n')
-		+ (withImages.nextPage === null ? '' : t.nextPage(withImages.nextPage));
+	const text = [`${path}: ${withImages.pageCount} pages; reading pages ${withImages.first}–${withImages.last}.`, ...content.map(block => block.text)].join('\n\n')
+		+ (withImages.nextPage === null ? '' : `\n\nThere is more content; to continue, pass first_page: ${withImages.nextPage}.`);
 
 	process.stdout.write(JSON.stringify({
 		content: [{ type: 'text', text }, ...withImages.images.map(data => ({ type: 'image', data: data.toString('base64'), mimeType: 'image/png' }))],
@@ -51,9 +49,9 @@ interface IPage { readonly page: number; readonly text: string; readonly image?:
 interface IReadResult { readonly pageCount: number; readonly first: number; readonly last: number; readonly nextPage: number | null; readonly images: readonly Buffer[]; readonly pages: readonly IPage[] }
 
 async function readPages(path: string, firstPage: number, lastPage: number, includeImages: boolean, signal: AbortSignal): Promise<IReadResult> {
-	if (signal.aborted) throw new Error(t.cancelled);
+	if (signal.aborted) throw new Error('cancelled');
 	const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./readChild.ts', import.meta.url)), JSON.stringify({ path, firstPage, lastPage, includeImages })], {
-		stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced', env: { ...process.env, REMAN_PROMPT_LANG: promptLanguage() }, windowsHide: true,
+		stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced', windowsHide: true,
 	});
 	const pages: IPage[] = [];
 	const images: Buffer[] = [];
@@ -62,9 +60,9 @@ async function readPages(path: string, firstPage: number, lastPage: number, incl
 	let stderr = '';
 	let failure: string | undefined;
 	let done = false;
-	const timer = setTimeout(() => stop(t.errorTimeout(120)), 120_000);
+	const timer = setTimeout(() => stop('Reading took longer than 120 seconds and was stopped'), 120_000);
 	const stop = (reason: string) => { failure ??= reason; child.kill(); };
-	const onAbort = () => stop(t.cancelled);
+	const onAbort = () => stop('cancelled');
 	signal.addEventListener('abort', onAbort, { once: true });
 	child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-2000); });
 	await new Promise<void>((resolvePromise, reject) => {
@@ -78,12 +76,12 @@ async function readPages(path: string, firstPage: number, lastPage: number, incl
 				last = message.lastPage;
 			} else failure ??= message.message;
 		});
-		child.on('error', error => stop(t.errorProcess(error.message)));
+		child.on('error', error => stop(`The PDF reader exited abnormally: ${error.message}`));
 		child.on('close', () => {
 			clearTimeout(timer);
 			signal.removeEventListener('abort', onAbort);
 			if (failure) reject(new Error(failure));
-			else if (!done) reject(new Error(t.errorProcess(stderr.trim())));
+			else if (!done) reject(new Error(`The PDF reader exited abnormally: ${stderr.trim()}`));
 			else resolvePromise();
 		});
 	});

@@ -23,6 +23,7 @@ export type RuntimeEvent =
 	| { readonly type: 'run.changed'; readonly memberId: string; readonly runId: number }
 	/** 缓存过期前整理的机会用掉了：整理了一次，或者到时间时没有整理。 */
 	| { readonly type: 'idleCompaction.changed'; readonly memberId: string }
+	| { readonly type: 'compactionCooldown.changed'; readonly memberId: string }
 	| { readonly type: 'tools.changed'; readonly memberId: string }
 	| { readonly type: 'toolDefaults.changed' }
 	| { readonly type: 'browserBlocklist.changed' }

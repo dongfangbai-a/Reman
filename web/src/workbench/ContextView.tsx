@@ -87,7 +87,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 const CALIBRATION_LABELS: Record<IContextPreview['calibrationBasis'], string> = {
 	anchor: '按上次请求校准',
 	record: '按上次请求',
-	scaled: '按压缩前校准',
+	scaled: '按整理记录校准',
 	estimate: '估算',
 };
 
@@ -95,7 +95,7 @@ function calibrationNote(data: IContextPreview): string {
 	const total = `各项估算合计约 ${formatTokens(data.totalTokens)} token`;
 	if (data.calibrationBasis === 'anchor') return `按上次请求模型报告的实际输入校准（之后的增减按估算折算），约 ${formatTokens(data.calibratedTokens)} token，和成员页的上下文环同一个数；${total}`;
 	if (data.calibrationBasis === 'record') return `没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）：按库里上次请求报告的实际输入，加上之后新增内容的估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
-	if (data.calibrationBasis === 'scaled') return `压缩之后还没有新的请求：按压缩时那次请求报告的实际输入和压缩前后的估算折算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
+	if (data.calibrationBasis === 'scaled') return `根据最近一次整理记录中适用于当前对话模型的校准比值，折算当前上下文约 ${formatTokens(data.calibratedTokens)} token。使用专用模型整理时沿用整理前的对话比值。${total}`;
 	return `没有可参照的实际输入，全部按估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
 }
 
@@ -231,13 +231,13 @@ function textOf(record: Record<string, unknown>): string {
 }
 
 /**
- * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[图片 image/png，12.3 KB]」
+ * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[Image | image/png | 12.3 KB]」
  * 这样一段文字，直接用；外链（以及理论上才有的 data: 地址）只写「[图片]」，不把 base64 带到页面上。
- * 占位的格式由 resources.test.ts 钉住：以「[图片」开头。
+ * 占位的格式由 resources.test.ts 钉住：新占位以「[Image |」开头，旧占位以「[图片」开头。
  */
 function imageText(part: Record<string, unknown>): string {
 	const url = part['image_url'];
-	return typeof url === 'string' && url.startsWith('[图片') ? url : '[图片]';
+	return typeof url === 'string' && (url.startsWith('[Image |') || url.startsWith('[图片')) ? url : '[图片]';
 }
 
 function rawTextOf(record: Record<string, unknown>, max = 1200): string {

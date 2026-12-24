@@ -114,6 +114,28 @@ export class MemberFolders {
 		return { directory: this.directory, workspacesDirectory: this.members.workspacesDirectory, loadedAt: this.loadedAt, folders: this.states };
 	}
 
+	/** 删除或恢复模型后立即更新引用警告，不触碰成员文件，也不触发成员同步。 */
+	refreshCompactionWarnings(): void {
+		let changed = false;
+		this.states = this.states.map(state => {
+			if (state.status === 'error' || !state.memberId) return state;
+			const choice = this.members.get(state.memberId)?.compactionModel;
+			if (choice?.mode !== 'custom') return state;
+			const problem = this.checks.modelProblem(choice);
+			const warning = problem ? `压缩模型不可用：${problem}` : undefined;
+			const previous = state.issues.find(issue => issue.startsWith('压缩模型不可用：'));
+			if (previous === warning) return state;
+			const issues = state.issues.filter(issue => issue !== previous);
+			if (warning) issues.push(warning);
+			changed = true;
+			return { ...state, issues, status: issues.length ? 'warning' : 'ok' };
+		});
+		if (changed) {
+			this.events.emit({ type: 'memberFolders.changed' });
+			this.writeIndex();
+		}
+	}
+
 	/** 读取全部成员文件夹，同步进数据库，再更新 INDEX.md。 */
 	sync(): void {
 		const scans = this.scan().map(scan => this.cleanTools(scan));
@@ -404,6 +426,11 @@ export class MemberFolders {
 			const model = scan.definition.model;
 			const modelProblem = model && this.checks.modelProblem({ provider: model.provider, model: model.name });
 			if (modelProblem) notes.push(`模型不可用：${modelProblem}`);
+			const compaction = scan.definition.compactionModel;
+			if (compaction?.mode === 'custom') {
+				const problem = this.checks.modelProblem(compaction);
+				if (problem) notes.push(`压缩模型不可用：${problem}`);
+			}
 			warnings.set(scan.name, notes);
 			// 名单用到时按名字找（见 Members），这里只提醒找不到的。
 			for (const [label, rule] of [['群聊', scan.definition.groupInvite], ['私聊', scan.definition.directMessage]] as const) {

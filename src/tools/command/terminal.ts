@@ -1,5 +1,4 @@
 import { invalid, RuntimeError } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import type { ShellLocator } from '../../shells/shells.ts';
 import type { ITerminalReading, Terminals } from '../../terminals/terminals.ts';
 import type { DataProtection } from '../protection.ts';
@@ -7,6 +6,29 @@ import type { ITool, TaskDelivery } from '../tools.ts';
 import { checkCommand, commandLanguage } from './commandApproval.ts';
 import type { CommandParser } from './commandParser.ts';
 import { refusedCommandReason } from './refusal.ts';
+
+/*
+操作交互式终端：新建终端、输入内容、读取输出，用户也能看到这些终端。用于需要交互或持续运行的程序（如开发服务器、REPL、ssh、会提问的安装脚本），或用户要求使用终端时。
+- 新建终端的起始目录为工作目录。终端可与其他成员共用，知道终端 ID 即可操作。
+- 每次调用在以下任一情况下返回：出现新输出后连续 idle_ms 无新输出；一直没有新输出时同样等满 idle_ms；程序退出。返回不影响程序，程序会继续运行。
+- 调用超过 ${afterText}未返回时会转到后台继续执行，结束时结果会自动推送给你，在此之前可以结束本轮回复或处理其他事情。
+- 要等的程序可能长时间没有任何输出时，把 background 设为 true。
+- 程序需要运行较长时间时（如另一个命令行智能体、耗时的构建），不要反复读取：调用一次，并将 idle_ms 设为略大于程序中途停顿的时间。
+- 使用完毕后，用 close 关闭终端。
+- 遇到需要输入密码、验证码，或需要用户本人确认的提示时，不要猜测，也不要让用户把密码发给你：用 ask_user 请用户接管该终端自行输入，并写明需要用户做什么。用户操作期间你只能读取输出，调用会立即返回；用户交还终端后你会收到通知。
+**/
+const terminalDescription = (afterText: string) => `Operate interactive terminals: create one, type into it, read its output; the user can see these terminals too. Use it for programs that need interaction or keep running (a dev server, a REPL, ssh, an installer that asks questions), or when the user asks you to use a terminal.
+- A new terminal starts in the working directory. Terminals can be shared with other members; anyone who knows the terminal ID can operate it.
+- Each call returns when one of these happens: after new output, idle_ms passes with no further output; with no new output at all, the same idle_ms elapses; or the program exits. Returning does not affect the program, which keeps running.
+- If a call does not return within ${afterText}, it continues in the background and the result is pushed to you when it finishes; until then you may end this reply or do other work.
+- When the program you are waiting for may produce no output for a long time, set background to true.
+- When a program needs to run for a long time (another command-line agent, a long build), do not poll it: call once, with idle_ms slightly larger than the program's pauses.
+- When you are done with a terminal, close it with close.
+- When a prompt needs a password, a verification code, or confirmation from the user in person, do not guess, and never ask the user to send you the password: use ask_user to ask the user to take over that terminal and type it themselves, saying what they need to do. While the user operates it you can only read the output, and calls return immediately; you are notified when the user hands the terminal back.`;
+
+const formatWaitText = (terminalId: string, duration: string | undefined) => duration === undefined
+	? `Terminal ${terminalId} pushes its next output or exit to you automatically. There is no need to call terminal on it again; do other work, or end this reply and wait. Ending this reply does not affect the background task. No need to run sleep or poll the task status repeatedly.`
+	: `Terminal ${terminalId} pushes its next output or exit to you automatically, which ends this call: ${duration} of quiet after new output, or the program exiting (errors included). There is no need to call terminal on it again; do other work, or end this reply and wait. Ending this reply does not affect the background task. No need to run sleep or poll the task status repeatedly.`;
 
 /**
  * 时间只管这一次调用什么时候返回，到时程序照常运行（终端要主动关闭才结束），和 shell 的 timeout_ms 不是一回事。
@@ -98,7 +120,7 @@ export function createTerminalTool(
 	const noticesByResult = new WeakMap<ITerminalResult, readonly string[]>();
 	const waitKey = (memberId: string, terminalId: string) => `${memberId}\n${terminalId}`;
 	const afterText = durationText(backgroundAfterMs);
-	const description = promptText().tools.terminal.description(afterText);
+	const description = terminalDescription(afterText);
 	/**
 	 * 在后台执行的那次调用会怎样，接在开头那一句后面，写任务的实际数值。给模型的话里不说「等待转为后台任务」「唤醒」：
 	 * 那是运行时里的说法，模型只认得工具调用、工具结果和收到的内容，所以说「调用转到后台继续执行」「结果推送给你」。
@@ -107,11 +129,10 @@ export function createTerminalTool(
 	 * 不写「请结束本轮回复」：成员可能还有别的事要做。不写最晚什么时候结束、收到结果后该做什么、怎样取消，
 	 * 见设计文档「终端」的「长时间的等待」里的「系统提示」。
 	 */
-	const waitText = (wait: IWait) => promptText().tools.terminal.waitText(wait.terminalId, durationText(wait.idleMs));
+	const waitText = (wait: IWait) => formatWaitText(wait.terminalId, durationText(wait.idleMs));
 	// 连着读了几次都很快返回，是 idle_ms 比程序中途的停顿短。这时要告诉它怎样得到一次真正的等待。
-	const readsText = (terminalId: string) => promptText().tools.terminal.readsHint(terminalId, READS_BEFORE_HINT);
+	const readsText = (terminalId: string) => `System notice: you have read terminal ${terminalId} ${READS_BEFORE_HINT} times in a row and the program is still running.\nIf you are waiting for it to finish, do not keep reading: call once more with background set to true, and that call moves to a background task after idle_ms; its result is pushed to you when new output appears or the program exits.`;
 
-	const t = promptText().tools.terminal;
 	return {
 		name: 'terminal',
 		label: '使用终端',
@@ -119,13 +140,13 @@ export function createTerminalTool(
 		parameters: {
 			type: 'object',
 			properties: {
-				terminal_id: { type: 'string', description: t.terminalId },
-				input: { type: 'string', description: t.input },
-				idle_ms: { type: 'integer', minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS, description: t.idleMs(DEFAULT_IDLE_MS, MAX_IDLE_MS) },
-				background: { type: 'boolean', description: t.background(durationText(maxWaitMs)) },
-				output: { type: 'string', enum: ['new', 'screen'], description: t.output },
-				close: { type: 'boolean', description: t.close },
-				ask_user: { type: 'string', description: t.askUser(MAX_REQUEST_LENGTH) },
+				terminal_id: { type: 'string', description: 'ID of the terminal to operate; when omitted, a new terminal is created' },
+				input: { type: 'string', description: 'Text to type; a newline means Enter. Control keys are written as JSON escapes, e.g. Ctrl+C is \\u0003 and Ctrl+D is \\u0004; when omitted, new output is read' },
+				idle_ms: { type: 'integer', minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS, description: `How long output must pause, in milliseconds: after new output, that long with no further output counts as a pause and the call returns; with no new output at all, the same time elapsing also returns. It should be slightly longer than the program's own pauses: too short returns during a pause, too long waits that long after the program ends. Default ${DEFAULT_IDLE_MS}, maximum ${MAX_IDLE_MS}` },
+				background: { type: 'boolean', description: `When true, if the terminal has no new output after idle_ms, this call becomes a background task: new output later, or the program exiting, is pushed to you, and until then you may end this reply or do other work. With no new output at all the background task waits at most ${durationText(maxWaitMs)}, then completes on its own and its result is pushed to you. If the program already exited, the result is returned directly` },
+				output: { type: 'string', enum: ['new', 'screen'], description: 'new: output since the last read (default); screen: the whole screen as it is now, for full-screen programs such as top or vim' },
+				close: { type: 'boolean', description: 'When true, close that terminal' },
+				ask_user: { type: 'string', description: `When asking the user to take over the terminal, say what they need to do, e.g. "type the sudo password"; the web page shows it to the user. At most ${MAX_REQUEST_LENGTH} characters. You are notified when the user hands the terminal back` },
 			},
 			additionalProperties: false,
 		},
@@ -185,20 +206,20 @@ export function createTerminalTool(
 			const input = optionalString(args, 'input');
 			const idleMs = idleOf(args);
 			const wantedBackground = args['background'] === true;
-			if (args['output'] !== undefined && args['output'] !== 'new' && args['output'] !== 'screen') throw invalid(t.errorOutput);
+			if (args['output'] !== undefined && args['output'] !== 'new' && args['output'] !== 'screen') throw invalid('output must be new or screen');
 			const mode: 'new' | 'screen' = args['output'] === 'screen' ? 'screen' : 'new';
-			if (args['close'] !== undefined && typeof args['close'] !== 'boolean') throw invalid(t.errorClose);
-			if (args['background'] !== undefined && typeof args['background'] !== 'boolean') throw invalid(t.errorBackground);
+			if (args['close'] !== undefined && typeof args['close'] !== 'boolean') throw invalid('close must be true or false');
+			if (args['background'] !== undefined && typeof args['background'] !== 'boolean') throw invalid('background must be true or false');
 			const askUser = optionalString(args, 'ask_user')?.trim();
-			if (askUser !== undefined && (!askUser || askUser.length > MAX_REQUEST_LENGTH)) throw invalid(t.errorAskUser(MAX_REQUEST_LENGTH));
+			if (askUser !== undefined && (!askUser || askUser.length > MAX_REQUEST_LENGTH)) throw invalid(`ask_user must say what the user needs to do, at most ${MAX_REQUEST_LENGTH} characters`);
 			const { memberId } = context;
 
 			if (args['close'] === true) {
-				if (!terminalId) throw invalid(t.errorTerminalId);
+				if (!terminalId) throw invalid('terminal_id is required when closing a terminal');
 				// 它自己在等这个终端的后台任务随之结束，不另发结果、不唤醒（见下面的 delivery），在这里说一声。
 				const waiting = waits.get(waitKey(memberId, terminalId));
 				terminals.close(terminalId, { memberId });
-				return waiting?.taskId ? `已关闭终端 ${terminalId}，等待该终端的后台任务 ${waiting.taskId} 随之结束` : `已关闭终端 ${terminalId}`;
+				return waiting?.taskId ? `Closed terminal ${terminalId}. Background task ${waiting.taskId} ended with it.` : `Closed terminal ${terminalId}`;
 			}
 			// 从这里到开始等待之间不让出：登记等待要赶在同时发出的另一个调用之前，见 ITool.staysForeground。
 			const id = terminalId ?? terminals.create(memberId, context.workingDirectory).terminalId;
@@ -263,15 +284,15 @@ export function createTerminalTool(
 			const notices: string[] = [];
 			if (reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
 				// 已经有后台任务在等这个终端的：只说结果会在它结束时推送，不再叫它去设 background（那会搭上现有的等待）。
-				notices.push(waitingTask ? t.readsHintWaiting(id, READS_BEFORE_HINT, waitingTask) : readsText(id));
+				notices.push(waitingTask ? `System notice: you have read terminal ${id} ${READS_BEFORE_HINT} times in a row and the program is still running.\nBackground task ${waitingTask} on this terminal pushes its result when it finishes; there is no need to keep reading.` : readsText(id));
 			}
 			const result: ITerminalResult = {
 				terminalId: id, running, exitCode: info.exitCode, userControlling: info.controller === 'user',
 				askedUser: !!askUser && running,
 				closedBy, interrupted: reading.interrupted, output: reading.output,
-				...backgrounded && reading.ended === 'idle' && { ended: `输出已停止 ${durationText(idleMs)}` },
-				...reading.ended === 'silent' && { ended: t.idleNoOutput(durationText(idleMs)) },
-				...backgrounded && reading.ended === 'deadline' && { ended: t.waitedFor(durationText(Date.now() - startedAt)), expired: true },
+				...backgrounded && reading.ended === 'idle' && { ended: `output paused for ${durationText(idleMs)}` },
+				...reading.ended === 'silent' && { ended: `no new output for ${durationText(idleMs)}` },
+				...backgrounded && reading.ended === 'deadline' && { ended: `waited ${durationText(Date.now() - startedAt)}`, expired: true },
 				...waitingTask && { waitingTask },
 				...noEnter && running && { noEnter },
 			};
@@ -287,12 +308,12 @@ export function createTerminalTool(
 			const terminalId = wait?.terminalId ?? callTerminals.get(args);
 			if (terminalId === undefined) return undefined;
 			if (wait) wait.taskId = taskId;
-			let status = t.running;
+			let status = 'running';
 			let output = '';
 			if (wait) {
 				try {
 					const reading = await terminals.readNow(terminalId, context.memberId, wait.mode);
-					status = reading.info.status === 'running' ? t.running : t.exited(Number(reading.info.exitCode));
+					status = reading.info.status === 'running' ? 'running' : `exited with code ${Number(reading.info.exitCode)}`;
 					// 转后台之前读到的（输入后那一段）和之后又出来的，都算这次调用的输出。
 					output = (wait.pendingOutput ?? '') + reading.output;
 				} catch (error) {
@@ -304,7 +325,7 @@ export function createTerminalTool(
 				// 别人的等待还没交付的输出不能在这里读掉。
 				try {
 					const info = terminals.get(terminalId);
-					status = info.status === 'running' ? t.running : t.exited(Number(info.exitCode));
+					status = info.status === 'running' ? 'running' : `exited with code ${Number(info.exitCode)}`;
 				} catch (error) {
 					if (!(error instanceof RuntimeError)) throw error;
 				}
@@ -313,31 +334,31 @@ export function createTerminalTool(
 			const others = [...waits.values()]
 				.filter(other => other !== wait && other.memberId === context.memberId && other.terminalId === terminalId && other.taskId !== undefined)
 				.map(other => other.taskId!);
-			const first = t.movedToBackground(taskId, terminalId);
-			notify(context.memberId, [first, ...others.map(other => t.otherTaskOnTerminal(other)), wait ? waitText(wait) : t.waitText(terminalId, undefined)].join('\n'), first);
-			return `${t.backgroundBracket(terminalId, status, wait?.noEnter ? `${t.separator}${noEnterText()}` : '')}\n${output || t.noOutput}`;
+			const first = `Background task | ${taskId} | Tool terminal | Started\nTerminal: ${terminalId}`;
+			notify(context.memberId, [first, ...others.map(other => `You also have background task ${other} waiting on this terminal.`), wait ? waitText(wait) : formatWaitText(terminalId, undefined)].join('\n'), `终端 ${terminalId} 的调用已转为后台任务 ${taskId}`);
+			return `[terminal ${terminalId}, ${status}${wait?.noEnter ? `, ${NO_ENTER_TEXT}` : ''}, this call moved to the background]\n${output || '(no output)'}`;
 		},
 		taskDelivery: args => waitsByArgs.get(args)?.delivery ?? 'wake',
 		taskStatus: taskId => {
 			for (const wait of waits.values()) {
-				if (wait.taskId === taskId) return { summary: t.taskSummary(wait.terminalId, durationText(wait.idleMs)), returnsAt: wait.deadline };
+				if (wait.taskId === taskId) return { summary: `Waiting on terminal ${wait.terminalId}: ends after new output and ${durationText(wait.idleMs)} of quiet, or when the program exits`, returnsAt: wait.deadline };
 			}
 			return undefined;
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
 			const status = result.closedBy !== null
-				? [result.closedBy === 'user' ? t.closedByUser : t.closedByMember(result.closedBy)]
+				? [result.closedBy === 'user' ? 'closed by the user' : `closed by member ${result.closedBy}`]
 				: [
-					result.running ? t.running : t.exited(Number(result.exitCode)),
-					...result.noEnter ? [noEnterText()] : [],
+					result.running ? 'running' : `exited with code ${Number(result.exitCode)}`,
+					...result.noEnter ? [NO_ENTER_TEXT] : [],
 					...result.ended ? [result.ended] : [],
-					...result.expired ? [t.expiredNotice(result.terminalId)] : [],
-					...result.waitingTask ? [t.waitingTask(result.waitingTask)] : [],
-					...result.userControlling ? [t.userOperating] : result.askedUser ? [t.askedUser] : [],
-					...result.interrupted && result.running ? [t.waitAborted] : [],
+					...result.expired ? [`The wait ended at its limit; new output from terminal ${result.terminalId} is no longer pushed to you automatically.`] : [],
+					...result.waitingTask ? [`the result is pushed automatically when background task ${result.waitingTask} finishes`] : [],
+					...result.userControlling ? ['the user is operating it; you are notified when it is handed back'] : result.askedUser ? ['the user has been asked to take over; you are notified when it is handed back'] : [],
+					...result.interrupted && result.running ? ['the wait was aborted; the command may still be running'] : [],
 				];
-			const text = `${t.bracket(result.terminalId, status.join(t.separator))}\n${result.output || t.noOutput}`;
+			const text = `[terminal ${result.terminalId}, ${status.join(', ')}]\n${result.output || '(no output)'}`;
 			const notices = noticesByResult.get(result);
 			return notices?.length ? { text, images: [], notices } : text;
 		},
@@ -348,34 +369,33 @@ export function createTerminalTool(
  * 输入的内容没有以回车结尾时，结果第一行的状态里写的话。只说事实，不说「命令没有执行」：有的程序按单个键操作，不用回车。
  * 模型往终端里输入命令时会漏掉末尾的换行，命令只是打在提示符后面；不告诉它，它以为程序已经在运行，接着去等输出。
  */
-const noEnterText = () => promptText().tools.terminal.noEnterText;
+const NO_ENTER_TEXT = 'the input did not end with Enter';
 
 /** 输入的内容没有以回车结尾。含控制字符的不算：那是在按键（Ctrl+C、方向键），本来就不带回车。 */
 function endsWithoutEnter(input: string): boolean {
 	return !/[\r\n]$/.test(input) && !/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(input);
 }
 
-/** 时长写成「500 毫秒」「45 秒」「30 分钟」「29 分 30 秒」。 */
+/** 终端等待时长，如 500 ms、45 s、29 min 30 s。 */
 function durationText(ms: number): string {
-	const t = promptText().tools.terminal;
-	if (ms < 1000) return t.durationMs(ms);
+	if (ms < 1000) return `${ms} ms`;
 	const seconds = Math.round(ms / 1000);
-	if (seconds < 60) return t.durationSeconds(seconds);
+	if (seconds < 60) return `${seconds} s`;
 	const minutes = Math.floor(seconds / 60);
-	return seconds % 60 === 0 ? t.durationMinutes(minutes) : t.durationMinutesSeconds(minutes, seconds % 60);
+	return seconds % 60 === 0 ? `${minutes} min` : `${minutes} min ${seconds % 60} s`;
 }
 
 function optionalString(args: Record<string, unknown>, name: string): string | undefined {
 	const value = args[name];
 	if (value === undefined) return undefined;
-	if (typeof value !== 'string') throw invalid(promptText().tools.terminal.errorString(name));
+	if (typeof value !== 'string') throw invalid(`${name} must be a string`);
 	return value;
 }
 
 function idleOf(args: Record<string, unknown>): number {
 	const value = args['idle_ms'] ?? DEFAULT_IDLE_MS;
 	if (typeof value === 'number' && Number.isInteger(value) && value >= MIN_IDLE_MS && value <= MAX_IDLE_MS) return value;
-	throw invalid(promptText().tools.terminal.errorIdleRange(MIN_IDLE_MS, MAX_IDLE_MS));
+	throw invalid(`idle_ms must be an integer between ${MIN_IDLE_MS} and ${MAX_IDLE_MS}; to wait longer, use background`);
 }
 
 /** 输入里的命令：回车都换成换行，去掉其他控制字符。 */

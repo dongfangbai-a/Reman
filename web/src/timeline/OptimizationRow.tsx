@@ -4,11 +4,12 @@ import { useMemo, useState, type ReactNode } from 'react';
 import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
+import { REASONING_LABELS } from '../members/aiForm.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
-import { liveOptimizationBlocks, type CompactionCard, type Row } from './rows.ts';
+import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
@@ -20,6 +21,14 @@ export interface IRecordRetry {
 	readonly problem: string | null;
 	readonly run: () => Promise<unknown>;
 }
+
+const RETRY_MODE: Record<NonNullable<IOptimizationRequestRecord['retryMode']>, string> = {
+	full: '重问时带回了原方案和纠正提示。',
+	feedback_only: '重问时只追加纠正提示，未带回原方案。',
+	context_only: '重问时只要求摘要或删除，未带回原方案，禁止修改长期记忆。',
+};
+
+const MODEL_SOURCE = { conversation: '跟随对话模型', global: '跟随全局设置', custom: '单独指定' };
 
 const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
 	before_request: '运行中发送请求前，输入已达上下文的七成',
@@ -41,8 +50,8 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { status, error, startedAt, endedAt, estimate, requests, trigger } = row.entry.optimization;
-	const label = status === 'completed' ? '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
+	const { compactionModel, status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId } = row.entry.optimization;
+	const label = status === 'completed' ? stopReason ? '已整理，仍需压缩' : '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
 	const details = [
 		shortTime(endedAt),
 		estimate.after !== null && `约 ${formatTokens(estimate.before)} → ${formatTokens(estimate.after)}`,
@@ -51,17 +60,29 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 	const title = (
 		<span title={status === 'failed' && error ? `${fullTime(endedAt)}\n${error}` : fullTime(endedAt)} className="min-w-0 truncate">
 			<span className={status === 'failed' ? 'text-danger' : status === 'completed' ? 'text-fg-2' : 'text-fg-3'}>{label}</span>
+			{status === 'completed' && (appliedRequestId === undefined ? requests.at(-1) : requests.find(r => r.requestId === appliedRequestId))?.memorySkipped && (
+				<span className="text-warning">，记忆修改已跳过</span>
+			)}
 			<span className="ml-2">{details}</span>
 		</span>
 	);
 	return (
 		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
 			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], usageText(requests)].join(' · ')}</div>
+			{compactionModel && (
+				<div className="break-words py-0.5 text-xs text-fg-3">
+					压缩模型 · {compactionModel.provider} / {compactionModel.model} · 思考：{compactionModel.reasoning ? REASONING_LABELS[compactionModel.reasoning] ?? compactionModel.reasoning : '不指定'} · {MODEL_SOURCE[compactionModel.source]}
+				</div>
+			)}
+			{stopReason && <div className="py-0.5 text-xs text-warning">{stopReason}</div>}
+			{schedule?.until && <div className="py-0.5 text-xs text-warning">已进入 7 分钟冷却期，至 {fullTime(schedule.until)} 暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
+			{lowReduction && <div className="py-0.5 text-xs text-warning">采用的方案预计减少约 {lowReduction.freedPercent}%，整理后约占窗口的 {lowReduction.afterPercent}%。</div>}
+			{fallbackReason && <div className="py-0.5 text-xs text-warning">{fallbackReason}</div>}
 			{requests.length === 1
 				? <RequestSteps request={requests[0]!} problems={problemsKind(row.entry.optimization, 0)} openedThinking={openedThinking} />
 				: requests.map((request, index) => (
 					<div key={request.requestId}>
-						<div className="py-0.5 text-xs text-fg-3">第 {index + 1} 次请求</div>
+						<div className="py-0.5 text-xs text-fg-3">第 {index + 1} 次请求{request.requestId === appliedRequestId && ' · 已采用'}</div>
 						<div className="pl-4"><RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} /></div>
 					</div>
 				))}
@@ -171,16 +192,17 @@ function Frame({ open, onToggle, title, trailing, children }: { open: boolean; o
 type ProblemsKind = 'rejected' | 'skipped' | 'failed' | 'pending';
 
 function problemsKind(optimization: IOptimization, index: number): ProblemsKind {
-	if (index < optimization.requests.length - 1) return 'rejected';
+	const applied = optimization.appliedRequestId ?? optimization.requests.at(-1)?.requestId;
+	if (optimization.requests[index]?.requestId !== applied) return 'rejected';
 	return optimization.status === 'completed' ? 'skipped' : 'failed';
 }
 
 /** 一次请求的经过：思考、输出、不合规的地方，自动重试过的写一行原因。没有可显示的思考时不写思考。 */
 function RequestSteps({ request, problems, openedThinking }: { request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number> }) {
-	const count = request.problems.length;
+	const count = request.problemCount ?? request.problems.length;
 	const problemLabel = {
 		rejected: <span className="text-danger">{count} 处不合规，整份方案均未执行</span>,
-		skipped: <span className="text-warning">跳过 {count} 处不合规的操作</span>,
+		skipped: <span className="text-warning">{count} 处不合规，{request.memorySkipped ? '已执行可用压缩操作，记忆修改整组跳过' : '仅执行可用操作'}</span>,
 		failed: <span className="text-danger">{count} 处不合规，未执行</span>,
 		pending: <span className="text-warning">{count} 处不合规</span>,
 	}[problems];
@@ -188,11 +210,17 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 		<>
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
+			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}
+			{request.error && <div className="break-words py-0.5 pl-[18px] text-xs text-danger">{request.error}</div>}
 			{count > 0 && (
-				<Expandable label={problemLabel}>
-					<ul className="space-y-0.5 text-fg-2">{request.problems.map((problem, index) => <li key={index} className="whitespace-pre-wrap break-words">{problem}</li>)}</ul>
-				</Expandable>
+				<>
+					<div className="break-words py-0.5 pl-[18px] text-xs text-fg-2">{request.problems[0]}</div>
+					<Expandable label={problemLabel}>
+						{request.problems.length > 1 ? <ul className="space-y-0.5 break-words text-fg-2">{request.problems.slice(1).map((problem, index) => <li key={index} className="whitespace-pre-wrap break-words">{problem}</li>)}</ul> : undefined}
+					</Expandable>
+				</>
 			)}
+			{request.retryMode && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{RETRY_MODE[request.retryMode]}</div>}
 			{request.retries.length > 0 && <div className="py-0.5 pl-[18px] text-xs text-fg-3">已重试 {request.retries.length} 次：{request.retries.join('；')}</div>}
 		</>
 	);
@@ -271,27 +299,6 @@ function usageText(requests: readonly IOptimizationRequestRecord[]): string {
 	if (cachedReports.length > 0 && input > 0) parts.push(`缓存 ${(cached / input * 100).toFixed(1)}%`);
 	parts.push(`输出 ${formatTokens(output)}`);
 	return parts.join(' · ');
-}
-
-/** 输出是要求的方案格式（{ "ops": [...] }）时返回这些操作，否则是 undefined。 */
-function proposalOps(output: string): readonly { op?: unknown }[] | undefined {
-	try {
-		const ops = (JSON.parse(output) as { ops?: unknown } | null)?.ops;
-		return Array.isArray(ops) ? ops as { op?: unknown }[] : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** 方案里的操作按种类数：摘要、删除、记忆，其他的写在最后；是 0 的不写。 */
-function opsText(ops: readonly { op?: unknown }[]): string {
-	const count = (match: (op: unknown) => boolean) => ops.filter(item => match(item?.op)).length;
-	const summaries = count(op => op === 'summarize');
-	const prunes = count(op => op === 'prune');
-	const memory = count(op => op === 'memory_add' || op === 'memory_replace');
-	const other = ops.length - summaries - prunes - memory;
-	const parts = [summaries && `摘要 ${summaries} 条`, prunes && `删除 ${prunes} 处`, memory && `记忆 ${memory} 处`, other && `其他 ${other} 项`].filter(Boolean);
-	return parts.length > 0 ? parts.join(' · ') : '无操作';
 }
 
 /** 格式化的 JSON：缩进两格，只有数字、文字的数组（比如编号）写在一行。 */

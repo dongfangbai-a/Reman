@@ -12,8 +12,8 @@ import { errorMessage } from '../lib/errors.ts';
 import { modelKey, REASONING_LABELS } from '../members/aiForm.ts';
 import { modelDisplay, ModelSelects } from '../members/ModelSelects.tsx';
 
-/** 私聊顶部的模型标签：写 AI 成员实际用的模型和思考强度，点开直接改，选了立刻保存。 */
-export function ModelPill({ member }: { member: IMember }) {
+/** 私聊顶部的模型标签：写 AI 成员实际用的模型和思考强度，点开直接改，选了立刻保存。tall：放在输入框底部一行里，高一点；side：弹层往哪边开。 */
+export function ModelPill({ member, tall = false, side = 'bottom' }: { member: IMember; tall?: boolean; side?: 'top' | 'bottom' }) {
 	const models = useModels();
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
@@ -50,7 +50,8 @@ export function ModelPill({ member }: { member: IMember }) {
 					type="button"
 					title={display.unavailable ? '模型不可用，点击更换' : '模型和思考强度'}
 					className={clsx(
-						'inline-flex h-6 min-w-16 max-w-52 items-center gap-0.5 rounded-full border pl-2.5 pr-1.5 text-xs transition-colors',
+						'inline-flex min-w-16 max-w-52 items-center gap-0.5 rounded-full border pl-2.5 pr-1.5 text-xs transition-colors',
+						tall ? 'h-7' : 'h-6',
 						display.unavailable ? 'border-danger/40 text-danger hover:bg-danger-soft' : 'border-line-strong text-fg-2 hover:bg-hover hover:text-fg',
 					)}
 				>
@@ -59,7 +60,7 @@ export function ModelPill({ member }: { member: IMember }) {
 				</button>
 			</Popover.Trigger>
 			<Popover.Portal>
-				<Popover.Content align="start" sideOffset={6} className="z-50 w-80 rounded-lg border border-line bg-raised p-3 shadow-lg">
+				<Popover.Content align="start" side={side} sideOffset={6} collisionPadding={8} className="z-50 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-line bg-raised p-3 shadow-lg">
 					<ModelSelects
 						model={model}
 						reasoning={reasoning}

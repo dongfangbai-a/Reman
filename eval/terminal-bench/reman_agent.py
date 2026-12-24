@@ -212,13 +212,6 @@ class RemanRuntimeAgent(BaseAgent):
                     encoding="utf-8",
                 )
                 await environment.upload_file(custom_tools, f"{DATA_DIR}/custom-tools.json")
-            # 提示词语言：写进数据目录的 prompt.json，运行时启动时读它（不写时运行时用默认的英文）。
-            prompt_language = os.environ.get("REMAN_EVAL_PROMPT_LANG", "").strip()
-            if prompt_language:
-                prompt_file = Path(temp_dir) / "prompt.json"
-                prompt_file.write_text(json.dumps({"language": prompt_language}, indent="\t") + "\n", encoding="utf-8")
-                await environment.upload_file(prompt_file, f"{DATA_DIR}/prompt.json")
-                self._log(f"提示词语言：{prompt_language}")
             mcp_json = self._mcp_json()
             if mcp_json:
                 mcp_file = Path(temp_dir) / "mcp.json"

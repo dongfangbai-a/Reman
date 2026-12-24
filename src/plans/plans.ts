@@ -1,8 +1,14 @@
+import { formatDuration } from '../common/time.ts';
 import { invalid } from '../common/errors.ts';
-import { promptText } from '../prompts/index.ts';
+import { clockAt, fullTime } from '../timeline/clock.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import type { Timeline } from '../timeline/timeline.ts';
+
+const formatRestored = (updated: string, restored: string, minutes: number) => {
+	const duration = formatDuration(minutes * 60_000);
+	return `Last updated: ${updated}\nRestored: ${restored}\nUnchanged for: ${duration || 'less than 1 minute'}`;
+};
 
 /** 事项的状态：未开始、进行中、已完成。 */
 export const PLAN_STATUSES = ['pending', 'in_progress', 'completed'] as const;
@@ -24,27 +30,26 @@ export const MAX_PLAN_ITEMS = 20;
 export const MAX_PLAN_ITEM_LENGTH = 120;
 
 /** 计划说明的开头：压缩后放回上下文时，下面接着计划原样的 JSON，和成员调用 update_plan 时写的一样。 */
-export const planNoteHead = () => promptText().tools.plans.noteHead;
+const PLAN_NOTE_HEAD = 'Plan | Restored after compaction';
 
 /** 计划说明在上下文里的文字，不含编号。 */
 export function planNoteText(items: readonly IPlanItem[]): string {
-	return `${planNoteHead()}\n${JSON.stringify({ items })}`;
+	return `${PLAN_NOTE_HEAD}\n\n${JSON.stringify({ items })}`;
 }
 
 /** 检查 update_plan 的 items 参数，返回去掉首尾空白后的事项。不合要求时报错，写明是第几项。 */
 export function readPlanItems(value: unknown): IPlanItem[] {
-	const t = promptText().tools.plans;
-	if (!Array.isArray(value)) throw invalid(t.itemsNotArray);
-	if (value.length > MAX_PLAN_ITEMS) throw invalid(t.tooMany(MAX_PLAN_ITEMS, value.length));
+	if (!Array.isArray(value)) throw invalid('items must be an array');
+	if (value.length > MAX_PLAN_ITEMS) throw invalid(`A plan has at most ${MAX_PLAN_ITEMS} items; this one has ${value.length}`);
 	return value.map((item: unknown, index) => {
-		const position = t.position(index + 1);
-		if (typeof item !== 'object' || item === null || Array.isArray(item)) throw invalid(t.itemObject(position));
+		const position = `Item ${index + 1}`;
+		if (typeof item !== 'object' || item === null || Array.isArray(item)) throw invalid(`${position} must be an object with text and status`);
 		const { text, status } = item as Record<string, unknown>;
-		if (typeof text !== 'string') throw invalid(t.textNotString(position));
+		if (typeof text !== 'string') throw invalid(`${position}: text must be a string`);
 		const trimmed = text.trim();
-		if (!trimmed) throw invalid(t.textEmpty(position));
-		if (trimmed.length > MAX_PLAN_ITEM_LENGTH) throw invalid(t.textTooLong(position, trimmed.length, MAX_PLAN_ITEM_LENGTH));
-		if (!PLAN_STATUSES.includes(status as PlanStatus)) throw invalid(t.badStatus(position, PLAN_STATUSES.join(t.statusSeparator)));
+		if (!trimmed) throw invalid(`${position}: text must not be empty`);
+		if (trimmed.length > MAX_PLAN_ITEM_LENGTH) throw invalid(`${position} has ${trimmed.length} characters; each item may have at most ${MAX_PLAN_ITEM_LENGTH}`);
+		if (!PLAN_STATUSES.includes(status as PlanStatus)) throw invalid(`${position}: status must be one of ${PLAN_STATUSES.join(', ')}`);
 		return { text: trimmed, status: status as PlanStatus };
 	});
 }
@@ -99,7 +104,7 @@ export class Plans {
 			const row = this.row(memberId);
 			if (!row || row.items_json === '[]') return;
 			this.db.run('UPDATE plans SET items_json = ?, shown_item_id = NULL, updated_at = ? WHERE member_id = ?', '[]', Date.now(), memberId);
-			this.timeline.appendChangeNotice(memberId, { text: promptText().tools.plans.clearedByUser, brief: '用户清空了计划' });
+			this.timeline.appendChangeNotice(memberId, { text: 'The user cleared your plan.', brief: '用户清空了计划' });
 			this.events.emit({ type: 'plan.changed', memberId });
 		});
 	}
@@ -115,7 +120,13 @@ export class Plans {
 		// 清空了（全部完成时也清空）。
 		if (items.length === 0) return;
 		if (row.shown_item_id !== null && this.timeline.get(memberId, row.shown_item_id)?.contextState === 'visible') return;
-		const itemId = this.timeline.appendPlan(memberId, items);
+		// 固定写下放回时的事实。后续请求即使切换时区，或关闭时间感知也复用原文。
+		const restoredAt = Date.now();
+		const minutes = Math.max(0, Math.floor((restoredAt - row.updated_at) / 60_000));
+		const time = (at: number) => fullTime(clockAt(at));
+		const times = formatRestored(time(row.updated_at), time(restoredAt), minutes);
+		const text = `${PLAN_NOTE_HEAD}\n${times}\n\n${JSON.stringify({ items })}`;
+		const itemId = this.timeline.appendPlan(memberId, items, text);
 		this.db.run('UPDATE plans SET shown_item_id = ? WHERE member_id = ?', itemId, memberId);
 	}
 

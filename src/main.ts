@@ -53,6 +53,7 @@ async function main(): Promise<void> {
 			sandboxSettingsPath: join(dataDirectory, 'sandbox.json'),
 			terminalSettingsPath: join(dataDirectory, 'terminals.json'),
 			remoteSettingsPath: join(dataDirectory, 'remote.json'),
+			notificationSettingsPath: join(dataDirectory, 'notifications.json'),
 			cloudflaredDirectory: join(dataDirectory, 'cloudflared'),
 			accessToken: token,
 		});

@@ -1,7 +1,10 @@
 import clsx from 'clsx';
 import { Monitor, Moon, Sun } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
+import { DEFAULT_NOTIFICATION_SETTINGS, useNotificationSettings, useUpdateNotificationSettings, type INotificationSettings } from '../api/notifications.ts';
 import { useMembers } from '../api/queries.ts';
+import { isDesktop } from '../desktop/platform.ts';
+import { errorMessage } from '../lib/errors.ts';
 import { requestNotificationPermission } from '../notifications.ts';
 import { useNotifyHumans } from '../perspective/notifyHumans.ts';
 import { usePreferences, type MessageNotifications, type Theme } from '../stores.ts';
@@ -58,23 +61,40 @@ const MESSAGE_MODES: { value: MessageNotifications; label: string }[] = [
 ];
 
 /**
- * 系统通知，都只在页面不在前台时发。待处理、成员出错默认打开。打开任何一种时先拿到浏览器的权限，拿不到就不打开，在底部写原因；
- * 浏览器里权限还没允许而开关已经开着时，提示并提供「允许通知」按钮。
+ * 系统通知设置存在运行时侧（notifications.json），网页端和桌面壳共用。
+ * 浏览器里：都只在页面不在前台时发，打开任何一种时先拿到浏览器的权限，拿不到就不打开，在底部写原因；
+ * 桌面壳里：由桌面壳订阅各运行时的通知流弹原生通知，不需要浏览器的 Notification 权限。
  * 真人消息放第一行，下面多一行真人勾选。真人勾选也管视角页以外的未读和角标，所以真人消息关了也照常显示。
  */
 function Notifications() {
-	const preferences = usePreferences();
-	const set = preferences.set;
-	const supported = 'Notification' in window;
+	const query = useNotificationSettings();
+	const update = useUpdateNotificationSettings();
+	const settings = query.data?.settings ?? DEFAULT_NOTIFICATION_SETTINGS;
+	const ready = query.data !== undefined;
+	const desktop = isDesktop();
+	const supported = desktop || 'Notification' in window;
 	const [notice, setNotice] = useState<string>();
-	const [granted, setGranted] = useState(supported && Notification.permission === 'granted');
+	const [granted, setGranted] = useState(desktop || (supported && Notification.permission === 'granted'));
 	// 默认打开的有待处理、成员出错；浏览器里权限还没允许时开关是开着的却不会弹，提示一下并给个允许的按钮。
-	const anyOn = preferences.inboxNotifications || preferences.failureNotifications || preferences.messageNotifications !== 'off';
-	const enable = async (apply: () => void) => {
+	const anyOn = settings.inboxNotifications || settings.failureNotifications || settings.messageNotifications !== 'off';
+	const busy = update.isPending || !ready;
+	const save = async (change: Partial<INotificationSettings>) => {
+		setNotice(undefined);
+		try {
+			await update.mutateAsync({ ...settings, ...change });
+		} catch (error) {
+			setNotice(errorMessage(error));
+		}
+	};
+	const enable = async (change: Partial<INotificationSettings>) => {
+		if (desktop) {
+			await save(change);
+			return;
+		}
 		setNotice(undefined);
 		if (await requestNotificationPermission()) {
 			setGranted(true);
-			apply();
+			await save(change);
 		} else setNotice('浏览器未允许通知，请先在浏览器的网站设置中允许');
 	};
 	const allow = async () => {
@@ -83,11 +103,11 @@ function Notifications() {
 		setGranted(allowed);
 		if (!allowed) setNotice('浏览器未允许通知，请先在浏览器的网站设置中允许');
 	};
-	const problem = !supported ? '当前浏览器不支持系统通知' : notice;
+	const problem = !supported ? '当前浏览器不支持系统通知' : query.isError ? errorMessage(query.error) : notice;
 	return (
 		<section className="mt-4 rounded-xl border border-line bg-raised p-5">
 			<h2 className="mb-1 font-semibold">系统通知</h2>
-			<div className="mb-4 text-[13px] text-fg-2">网页不在前台时弹出。</div>
+			<div className="mb-4 text-[13px] text-fg-2">{desktop ? '当前实例在窗口不在前台时弹出；后台实例始终弹出。' : '网页不在前台时弹出。'}</div>
 			<div className="divide-y divide-line">
 				<div className="pb-3">
 					<Row title="真人消息">
@@ -97,12 +117,12 @@ function Notifications() {
 									key={value}
 									type="button"
 									role="radio"
-									aria-checked={preferences.messageNotifications === value}
-									disabled={!supported}
-									onClick={() => value === 'off' ? set({ messageNotifications: 'off' }) : void enable(() => set({ messageNotifications: value }))}
+									aria-checked={settings.messageNotifications === value}
+									disabled={!supported || busy}
+									onClick={() => value === 'off' ? void save({ messageNotifications: 'off' }) : void enable({ messageNotifications: value })}
 									className={clsx(
 										'rounded px-2.5 py-1 text-[13px] disabled:opacity-50',
-										preferences.messageNotifications === value ? 'bg-accent-soft text-accent' : 'text-fg-2 hover:bg-hover',
+										settings.messageNotifications === value ? 'bg-accent-soft text-accent' : 'text-fg-2 hover:bg-hover',
 									)}
 								>
 									{label}
@@ -110,22 +130,22 @@ function Notifications() {
 							))}
 						</div>
 					</Row>
-					<NotifyHumans />
+					<NotifyHumans settings={settings} ready={ready} pending={update.isPending} onSave={save} />
 				</div>
 				<Row title="待处理">
 					<Switch
 						label="待处理通知"
-						checked={preferences.inboxNotifications}
-						disabled={!supported}
-						onChange={checked => checked ? void enable(() => set({ inboxNotifications: true })) : set({ inboxNotifications: false })}
+						checked={settings.inboxNotifications}
+						disabled={!supported || busy}
+						onChange={checked => checked ? void enable({ inboxNotifications: true }) : void save({ inboxNotifications: false })}
 					/>
 				</Row>
 				<Row title="成员出错">
 					<Switch
 						label="成员出错通知"
-						checked={preferences.failureNotifications}
-						disabled={!supported}
-						onChange={checked => checked ? void enable(() => set({ failureNotifications: true })) : set({ failureNotifications: false })}
+						checked={settings.failureNotifications}
+						disabled={!supported || busy}
+						onChange={checked => checked ? void enable({ failureNotifications: true }) : void save({ failureNotifications: false })}
 					/>
 				</Row>
 			</div>
@@ -143,16 +163,20 @@ function Notifications() {
 }
 
 /** 要提醒哪些真人：横着排，放不下换行。默认只勾第一个真人，以后新建的真人默认不勾。 */
-function NotifyHumans() {
+function NotifyHumans({ settings, ready, pending, onSave }: {
+	settings: INotificationSettings;
+	ready: boolean;
+	pending: boolean;
+	onSave: (change: Partial<INotificationSettings>) => void | Promise<void>;
+}) {
 	const members = useMembers();
 	const selected = useNotifyHumans();
-	const set = usePreferences(state => state.set);
 	const humans = (members.data ?? []).filter(member => member.type === 'human').sort((left, right) => left.createdAt - right.createdAt);
 	const toggle = (memberId: string) => {
 		const next = new Set(selected);
 		if (next.has(memberId)) next.delete(memberId);
 		else next.add(memberId);
-		set({ notifyHumans: humans.map(member => member.memberId).filter(id => next.has(id)) });
+		void onSave({ notifyHumans: humans.map(member => member.memberId).filter(id => next.has(id)) });
 	};
 	return (
 		<div className="-ml-2 mt-2 flex flex-wrap gap-x-1 gap-y-0.5">
@@ -162,8 +186,9 @@ function NotifyHumans() {
 					type="button"
 					role="checkbox"
 					aria-checked={selected.has(member.memberId)}
+					disabled={!ready || pending}
 					onClick={() => toggle(member.memberId)}
-					className="flex min-w-0 max-w-full items-center gap-2 rounded-md px-2 py-1 text-[13px] hover:bg-hover"
+					className="flex min-w-0 max-w-full items-center gap-2 rounded-md px-2 py-1 text-[13px] hover:bg-hover disabled:opacity-50"
 				>
 					<CheckMark checked={selected.has(member.memberId)} />
 					<Avatar member={member} size={20} />

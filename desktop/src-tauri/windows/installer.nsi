@@ -443,6 +443,12 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
 
+  ; Register Reman notification protocol for Action Center clicks
+  WriteRegStr SHCTX "Software\Classes\reman" "URL Protocol" ""
+  WriteRegStr SHCTX "Software\Classes\reman" "" "URL: Reman notification protocol"
+  WriteRegStr SHCTX "Software\Classes\reman\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
+  WriteRegStr SHCTX "Software\Classes\reman\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -588,6 +594,9 @@ Section Uninstall
       !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
     {{/each}}
   {{/each}}
+
+  ; Delete Reman notification protocol
+  DeleteRegKey SHCTX "Software\Classes\reman"
 
   ; Delete deep links
   {{#each deep_link_protocols as |protocol| ~}}

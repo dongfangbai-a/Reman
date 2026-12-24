@@ -1,4 +1,4 @@
-import { promptText } from '../prompts/index.ts';
+import { autonomyOn, autonomyOff } from './rules.ts';
 import type { Groups } from '../groups/groups.ts';
 import type { IMember, Members } from '../members/members.ts';
 import type { Memories } from '../members/memory.ts';
@@ -7,10 +7,19 @@ import type { IModelRef } from '../models/config.ts';
 import type { Sandbox } from '../sandbox/sandbox.ts';
 import type { Skills } from '../skills/skills.ts';
 import type { IChangeNotice } from '../timeline/timeline.ts';
-import { sandboxRules } from '../tools/command/shell.ts';
+import { SANDBOX_RULES } from '../tools/command/shell.ts';
 import { toolSummary, type Tools } from '../tools/tools.ts';
 import { listedDescription } from '../tools/work/readSkill.ts';
 import type { Environment, IShellInfo } from './environment.ts';
+
+const formatMemberLabel = (name: string, memberId: string, notes: readonly string[]) => `${name} (${memberId}, ${notes.join(', ')})`;
+
+const formatGroupSummaryLine = (label: string, owner: string, watching: boolean) => `${label} | Creator: ${owner} | Following: ${watching ? 'Yes' : 'No'}`;
+
+const formatGroupJoined = (label: string, owner: string, watching: boolean, members: string) => `New group chat ${label}
+- Creator: ${owner}
+- Following: ${watching ? 'Yes' : 'No'}
+- Members: ${members}`;
 
 /** 变动说明给用户看的概括里，名字多时只写前几个。 */
 const BRIEF_NAMES = 3;
@@ -19,8 +28,8 @@ interface IGroupState {
 	readonly name: string;
 	/** 「群名」(ID)。 */
 	readonly label: string;
-	/** 创建者在通讯录里的写法。创建者不会变：不能退群，被删除时群跟着解散。 */
-	readonly owner: string;
+	/** 创建者的成员 ID。创建者不会变：不能退群，被删除时群跟着解散。 */
+	readonly ownerId: string;
 	readonly watching: boolean;
 	/** 群成员 ID 到通讯录里的写法，按群里的顺序。 */
 	readonly members: ReadonlyMap<string, string>;
@@ -179,13 +188,12 @@ export class ContextSnapshots {
 			if (group.dissolved || !own) return [];
 			const entries = group.members.map(membership => {
 				const profile = everyone.get(membership.memberId)!;
-				const notes = [profile.type === 'human' ? promptText().directory.kindHuman : promptText().directory.kindAi];
-				if (membership.memberId === member.memberId) notes.push(promptText().directory.selfNote);
-				return [membership.memberId, promptText().directory.memberLabel(profile.name, membership.memberId, notes)] as const;
+				const label = formatMemberLabel(profile.name, membership.memberId, [profile.type === 'human' ? 'human' : 'AI']);
+				return [membership.memberId, membership.memberId === member.memberId ? `${label} [you]` : label] as const;
 			});
 			const labels = new Map(entries);
-			const label = promptText().directory.groupLabel(promptText().directory.quote(group.name), group.groupId);
-			const state: IGroupState = { name: group.name, label, owner: labels.get(group.ownerMemberId)!, watching: own.watching, members: labels };
+			const label = `"${group.name}" (${group.groupId})`;
+			const state: IGroupState = { name: group.name, label, ownerId: group.ownerMemberId, watching: own.watching, members: labels };
 			return [[group.groupId, state] as const];
 		});
 		const contacts = [...everyone.values()]
@@ -206,27 +214,20 @@ export class ContextSnapshots {
 
 /** 开头快照里的通讯录，和比较用的状态出自同一份数据。 */
 function addressBook(state: IState): string {
-	const text = promptText().directory;
 	const lines = [
-		text.heading,
-		text.intro,
+		'# Contacts',
 		'',
-		text.groupsHeading,
+		'## Group chats',
 	];
 	for (const group of state.groups.values()) {
-		lines.push(`- ${groupSummary(group)}`, text.membersLine([...group.members.values()].join(text.listSeparator)));
+		const summary = formatGroupSummaryLine(group.label, group.members.get(group.ownerId)!, group.watching);
+		lines.push(`- ${summary}`, `  Members: ${[...group.members.values()].join(', ')}`);
 	}
-	if (state.groups.size === 0) lines.push(text.none);
-	lines.push('', text.directHeading);
+	if (state.groups.size === 0) lines.push('None');
+	lines.push('', '## Direct contacts');
 	for (const label of state.contacts.values()) lines.push(`- ${label}`);
-	if (state.contacts.size === 0) lines.push(text.none);
-	lines.push('', text.footer);
+	if (state.contacts.size === 0) lines.push('None');
 	return lines.join('\n');
-}
-
-/** 群名和 ID、创建者、关注没有：通讯录和变动说明里新进的群都这样写。创建者写在群名后面，不埋在成员列表里。 */
-function groupSummary(group: IGroupState): string {
-	return promptText().directory.groupSummaryLine(group.label, group.owner, group.watching);
 }
 
 function modelKey(model: IModelRef | undefined): string | undefined {
@@ -238,95 +239,110 @@ function settling(kind: string): boolean {
 }
 
 function contactLabel(member: IMember): string {
-	const text = promptText().directory;
-	return text.memberLabel(member.name, member.memberId, [member.type === 'human' ? text.kindHuman : text.kindAi]);
+	return formatMemberLabel(member.name, member.memberId, [member.type === 'human' ? 'human' : 'AI']);
 }
 
 /** 两次请求之间的变动：给模型的说明只陈述事实，给用户的概括一句话。没有变动时是 undefined。 */
 function describeChanges(previous: IState, now: IState): IChangeNotice | undefined {
-	const lines: string[] = [];
+	const sections: { title: string; text: string }[] = [];
 	const brief: string[] = [];
-
-	const changes = promptText().changes;
+	const tools: string[] = [];
 	const addedTools = [...now.tools].filter(([name]) => !previous.tools.has(name));
 	const removedTools = [...previous.tools.keys()].filter(name => !now.tools.has(name));
 	if (addedTools.length > 0) {
-		lines.push(changes.addedTools, ...addedTools.map(([name, summary]) => changes.toolItem(name, summary)));
+		tools.push(['New progressive tools:', ...addedTools.map(([name, summary]) => `- ${name}: ${summary}`)].join('\n'));
 		brief.push(`新增工具 ${names(addedTools.map(([name]) => name))}`);
 	}
 	if (removedTools.length > 0) {
-		lines.push(changes.removedTools(removedTools.join(promptText().directory.listSeparator)));
+		tools.push(['Tools no longer available:', ...removedTools.map(name => `- ${name}`)].join('\n'));
 		brief.push(`工具 ${names(removedTools)} 不再可用`);
 	}
 
 	const addedSkills = [...now.skills].filter(([name]) => !previous.skills.has(name));
 	const removedSkills = [...previous.skills.keys()].filter(name => !now.skills.has(name));
 	if (addedSkills.length > 0) {
-		lines.push(changes.addedSkills, ...addedSkills.map(([name, description]) => changes.skillItem(name, description)));
+		tools.push(['New skills:', ...addedSkills.map(([name, description]) => `- ${name}: ${description}`)].join('\n'));
 		brief.push(`新增技能 ${names(addedSkills.map(([name]) => name))}`);
 	}
 	if (removedSkills.length > 0) {
-		lines.push(changes.removedSkills(removedSkills.join(promptText().directory.listSeparator)));
+		tools.push(['Skills no longer available:', ...removedSkills.map(name => `- ${name}`)].join('\n'));
 		brief.push(`技能 ${names(removedSkills)} 不再可用`);
 	}
+	if (tools.length) sections.push({ title: 'Tools and skills', text: tools.join('\n\n') });
 
+	const environment: string[] = [];
 	// 沙箱只关系到 shell。新增 shell 时它的说明（more_tools 的 describe）是现在的，已经写了沙箱。
 	if (now.sandbox !== previous.sandbox && now.tools.has('shell') && previous.tools.has('shell')) {
-		lines.push(now.sandbox ? changes.sandboxOn(sandboxRules()) : changes.sandboxOff);
+		environment.push(now.sandbox ? `- Sandbox enabled. ${SANDBOX_RULES}` : '- Commands no longer run in the sandbox.');
 		brief.push(now.sandbox ? '命令改为在沙箱中执行' : '命令不再在沙箱中执行');
 	}
 	const shell = now.shell;
 	if (shell.label !== previous.shell.label || shell.syntax !== previous.shell.syntax || shell.hint !== previous.shell.hint) {
-		lines.push(changes.shellChanged(shell.label, shell.syntax, shell.hint ?? ''));
+		environment.push(`- The shell tool and terminals now use ${shell.label}.
+- Use ${shell.syntax} syntax.${shell.hint ? ` ${shell.hint}` : ''}`);
 		brief.push(`shell 改用 ${shell.label}`);
 	}
 	if (now.workingDirectory !== previous.workingDirectory) {
-		lines.push(changes.workingDirectory(now.workingDirectory));
+		environment.push(`- Working directory changed to ${now.workingDirectory}.`);
 		brief.push(`工作目录改为 ${now.workingDirectory}`);
 	}
+	if (environment.length) sections.push({ title: 'Environment', text: environment.join('\n') });
 	if (now.timeAware !== previous.timeAware) {
-		lines.push(now.timeAware ? changes.timeOn : changes.timeOff);
+		sections.push({ title: 'Time awareness', text: now.timeAware ? 'Time awareness enabled. The runtime will periodically include the receipt time after the content number.' : 'Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.' });
 		brief.push(now.timeAware ? '开启时间感知' : '关闭时间感知');
 	}
 	if (now.autonomy !== previous.autonomy) {
-		lines.push(now.autonomy ? promptText().autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : promptText().autonomyOff);
+		const text = now.autonomy ? autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : autonomyOff;
+		sections.push({ title: 'Autonomous collaboration', text });
 		brief.push(now.autonomy ? '开启自主协作' : '关闭自主协作');
 	}
 
+	const contacts: string[] = [];
 	const joined: string[] = [];
 	const changed: string[] = [];
 	for (const [groupId, group] of now.groups) {
 		const before = previous.groups.get(groupId);
 		if (!before) {
-			lines.push(changes.groupJoined(groupSummary(group), [...group.members.values()].join(promptText().directory.listSeparator)));
+			const members = [...group.members.values()].join(', ');
+			contacts.push(formatGroupJoined(group.label, group.members.get(group.ownerId)!, group.watching, members));
 			joined.push(`「${group.name}」`);
 			continue;
 		}
 		const added = [...group.members].filter(([memberId]) => !before.members.has(memberId)).map(([, label]) => label);
 		const left = [...before.members].filter(([memberId]) => !group.members.has(memberId)).map(([, label]) => label);
 		if (added.length === 0 && left.length === 0) continue;
-		const parts = [...added.length > 0 ? [changes.groupMemberAdded(added.join(promptText().directory.listSeparator))] : [], ...left.length > 0 ? [changes.groupMemberLeft(left.join(promptText().directory.listSeparator))] : []];
-		lines.push(changes.groupChanged(group.label, parts.join(changes.partSeparator)));
+		const parts: string[] = [];
+		if (added.length) parts.push(`- Members added: ${added.join(', ')}`);
+		if (left.length) parts.push(`- Members no longer in the group: ${left.join(', ')}`);
+		contacts.push(`Group chat ${group.label}
+${parts.join('\n')}`);
 		changed.push(`「${group.name}」`);
 	}
 	const gone = [...previous.groups].filter(([groupId]) => !now.groups.has(groupId)).map(([, group]) => group);
-	for (const group of gone) lines.push(changes.groupGone(group.label));
+	for (const group of gone) contacts.push(`You are no longer in group chat ${group.label}.`);
 	if (joined.length > 0) brief.push(`加入群聊${names(joined)}`);
 	if (changed.length > 0) brief.push(`群聊${names(changed)}成员变动`);
 	if (gone.length > 0) brief.push(`已不在群聊${names(gone.map(group => `「${group.name}」`))}中`);
 
 	const addedContacts = [...now.contacts].filter(([memberId]) => !previous.contacts.has(memberId)).map(([, label]) => label);
 	const removedContacts = [...previous.contacts].filter(([memberId]) => !now.contacts.has(memberId)).map(([, label]) => label);
+	const direct: string[] = [];
 	if (addedContacts.length > 0) {
-		lines.push(changes.contactsAdded(addedContacts.join(promptText().directory.listSeparator)));
+		direct.push(`- Can now message directly: ${addedContacts.join(', ')}`);
 		brief.push(`新增可私聊成员 ${names(addedContacts.map(contactName))}`);
 	}
 	if (removedContacts.length > 0) {
-		lines.push(changes.contactsRemoved(removedContacts.join(promptText().directory.listSeparator)));
+		direct.push(`- Can no longer message directly: ${removedContacts.join(', ')}`);
 		brief.push(`不再可私聊 ${names(removedContacts.map(contactName))}`);
 	}
+	if (direct.length) contacts.push(direct.join('\n'));
+	if (contacts.length) sections.push({ title: 'Contacts', text: contacts.join('\n\n') });
 
-	return lines.length > 0 ? { text: lines.join('\n'), brief: brief.join('；') } : undefined;
+	if (!sections.length) return undefined;
+	const text = sections.length === 1
+		? `Runtime update | ${sections[0]!.title}\n${sections[0]!.text}`
+		: ['Runtime update', ...sections.map(section => `## ${section.title}\n${section.text}`)].join('\n\n');
+	return { text, brief: brief.join('；') };
 }
 
 /** 名字多时只写前几个和总数。 */
@@ -336,5 +352,5 @@ function names(list: readonly string[]): string {
 
 /** 通讯录写法「名字(ID，…)」里的名字。 */
 function contactName(label: string): string {
-	return label.slice(0, label.lastIndexOf('('));
+	return label.slice(0, label.lastIndexOf(' ('));
 }

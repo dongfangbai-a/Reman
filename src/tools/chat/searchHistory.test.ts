@@ -23,9 +23,9 @@ test('查历史：关键词、限定对话和发送者、条数和顺序，包�
 	leaveContext(runtime, host.memberId);
 
 	const search = async (args: object) => (await runtime.tools.call({ memberId: host.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal }, 'search_history', JSON.stringify(args))).output
-		.replace(/\(((M|G)_[A-Z0-9]{4})\)/g, '').replace(/\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] /g, '')
+		.replace(/ \(((M|G)_[A-Z0-9]{4})\)/g, '').replace(/\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] /g, '')
 		// 开头写一次时区和偏移，这里只看格式。
-		.replace(/，时区为 [\w/]+（UTC[+-]\d\d:\d\d）：/, '：');
+		.replace(/\nTime zone: [\w/]+ \(UTC[+-]\d\d:\d\d\)/, '');
 
 	assert.deepEqual([
 		await search({ keywords: ['狼人'] }),
@@ -34,17 +34,45 @@ test('查历史：关键词、限定对话和发送者、条数和顺序，包�
 		await search({ keywords: ['不存在'] }),
 	], [
 		[
-			'找到 4 条：',
-			'工具 shell 的结果：\n狼人.txt',
-			'张三 私聊你：\n狼人杀规则发你了',
-			'群聊「大厅」 陈屿 点名了你：\n我觉得顾宁是狼人',
-			'群聊「大厅」 张三：\n今晚谁是狼人？',
+			'History search | 4 matches',
+			'Tool result | shell\n狼人.txt',
+			'Direct message | From 张三 | To 沈安 [you]:\n狼人杀规则发你了',
+			'Group chat "大厅" | From 陈屿 | Mentions 沈安 [you]:\n我觉得顾宁是狼人',
+			'Group chat "大厅" | From 张三:\n今晚谁是狼人？',
 		].join('\n\n'),
-		'找到 1 条：\n\n群聊「大厅」 陈屿 点名了你：\n我觉得顾宁是狼人',
-		'共找到 2 条，显示前 1 条：\n\n你在群聊「大厅」中发送的消息：\n天亮了',
-		'未找到匹配的历史记录。本工具只查找你已看不到原文的早期内容（已被摘要代替或删除的内容），你现在仍能看到原文的内容不会被查找。',
+		'History search | 1 match\n\nGroup chat "大厅" | From 陈屿 | Mentions 沈安 [you]:\n我觉得顾宁是狼人',
+		'History search | 2 matches | Showing 1\n\nGroup chat "大厅" | From 沈安 [you]:\n天亮了',
+		'History search | No matches\n\nOnly earlier content no longer visible in your current context is searched.\nContent still visible in your context is excluded.',
 	]);
 	await runtime.close();
+});
+
+test('查历史：工具名用于匹配，参数独立截断，自己的输出、工具错误和后台结果分别标识', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const runId = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'completed', 0)`, memberId).lastId;
+	const requestId = runtime.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'completed', 0)`, runId).lastId;
+	const args = JSON.stringify({ path: '文稿.txt' });
+	runtime.timeline.appendModelOutputs(memberId, requestId, [
+		{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '核对文件' }] },
+		{ type: 'function_call', name: 'write_file', call_id: 'c1', arguments: args },
+	]);
+	runtime.timeline.appendToolResult(memberId, requestId, { name: 'write_file', callId: 'c1', isError: true, output: '缺少正文' });
+	runtime.timeline.appendTaskResult(memberId, { taskId: 'B_X', toolName: 'shell', status: 'completed', output: '[exit code 2]' }, false);
+	leaveContext(runtime, memberId);
+	const context = { memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
+	const search = async (filter: object) => {
+		const result = await runtime.tools.get('search_history')!.execute(context, { order: 'oldest', ...filter }) as ISearchResult;
+		return result.entries.map(item => item.text);
+	};
+	assert.deepEqual(await search({}), [
+		'Your direct output:\n核对文件', `Tool call | write_file\n${args}`, 'Tool result | write_file | Error\n缺少正文',
+		'Background task | B_X | Tool shell | Finished\nOutput:\n[exit code 2]',
+	]);
+	assert.deepEqual(await search({ keywords: ['write_file', '文稿'], max_chars_per_entry: 7 }), [
+		`Tool call | write_file\n${args.slice(0, 7)}... [Truncated. Original length: ${args.length} characters]`,
+	]);
 });
 
 test('查历史分批扫：每批只扫一条消息、一条时间线时，结果和一次扫完一样', async t => {
@@ -84,16 +112,16 @@ test('查历史：每条默认返回全文，合计最多 2.5 万字，放不下
 	const whole = await search({ keywords: ['长文'] });
 	assert.deepEqual([whole.total, whole.entries.length, whole.omitted], [3, 2, 1]);
 	assert.ok(whole.entries.every(entry => entry.text.endsWith('字'.repeat(12_000))));
-	assert.match(tool.format!(whole) as string, /\n\n（另有 1 条因合计超过 2\.5 万字未返回；.+max_chars_per_entry.+）$/);
+	assert.match(tool.format!(whole) as string, /\n\n\[1 more entry omitted due to the 25,000-character limit\]\nNarrow the search, reduce limit, or set max_chars_per_entry\.$/);
 
 	const heads = await search({ keywords: ['长文'], max_chars_per_entry: 10 });
 	assert.equal(heads.omitted, 0);
-	assert.deepEqual(heads.entries.map(entry => entry.text.split('\n')[1]),[3, 2, 1].map(index => `长文${index} ${'字'.repeat(6)}……（已截断，共 12004 字）`));
+	assert.deepEqual(heads.entries.map(entry => entry.text.split('\n')[1]),[3, 2, 1].map(index => `长文${index} ${'字'.repeat(6)}... [Truncated. Original length: 12,004 characters]`));
 
 	const huge = await search({ keywords: ['超长'] });
 	assert.deepEqual([huge.entries.length, huge.omitted], [1, 0]);
-	assert.ok(huge.entries[0]!.text.endsWith('……（已截断，共 29003 字）') && huge.entries[0]!.text.length < 25_100);
-	await assert.rejects(search({ max_chars_per_entry: 0 }), /max_chars_per_entry 必须是正整数/);
+	assert.ok(huge.entries[0]!.text.endsWith('... [Truncated. Original length: 29,003 characters]') && huge.entries[0]!.text.length < 25_100);
+	await assert.rejects(search({ max_chars_per_entry: 0 }), /max_chars_per_entry must be a positive integer/);
 	await runtime.close();
 });
 
@@ -136,21 +164,21 @@ test('查历史按给的时区：结果的时间按它写，开头写一次时�
 	send('上午十点', at('2026-11-01T16:00:00Z'));
 	leaveContext(runtime, host.memberId);
 	const context = { memberId: host.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
-	const search = async (args: object) => (await runtime.tools.call(context, 'search_history', JSON.stringify(args))).output.replace(/\(M_[A-Z0-9]{4}\)/g, '');
+	const search = async (args: object) => (await runtime.tools.call(context, 'search_history', JSON.stringify(args))).output.replace(/ \(M_[A-Z0-9]{4}\)/g, '');
 
 	// 01:30 当结束时间也包含第二次的 01:30。
 	assert.equal(await search({ start_time: '2026-11-01 01:30', end_time: '2026-11-01 01:30', timezone: CHICAGO, order: 'oldest' }), [
-		'找到 2 条，时区为 America/Chicago：',
-		'[2026-11-01 01:30:00 UTC-05:00] 张三 私聊你：\n第一次一点半',
-		'[2026-11-01 01:30:00 UTC-06:00] 张三 私聊你：\n第二次一点半',
+		'History search | 2 matches\nTime zone: America/Chicago',
+		'[2026-11-01 01:30:00 UTC-05:00] Direct message | From 张三 | To 沈安 [you]:\n第一次一点半',
+		'[2026-11-01 01:30:00 UTC-06:00] Direct message | From 张三 | To 沈安 [you]:\n第二次一点半',
 	].join('\n\n'));
 	assert.equal(await search({ start_time: '2026-11-01 10:00', end_time: '2026-11-01 10:00', timezone: CHICAGO }),
-		'找到 1 条，时区为 America/Chicago（UTC-06:00）：\n\n[2026-11-01 10:00:00] 张三 私聊你：\n上午十点');
+		'History search | 1 match\nTime zone: America/Chicago (UTC-06:00)\n\n[2026-11-01 10:00:00] Direct message | From 张三 | To 沈安 [you]:\n上午十点');
 	// 同一时刻按别的时区写。
 	assert.equal(await search({ start_time: '2026-11-02', end_time: '2026-11-02', timezone: 'Asia/Shanghai' }),
-		'找到 1 条，时区为 Asia/Shanghai（UTC+08:00）：\n\n[2026-11-02 00:00:00] 张三 私聊你：\n上午十点');
+		'History search | 1 match\nTime zone: Asia/Shanghai (UTC+08:00)\n\n[2026-11-02 00:00:00] Direct message | From 张三 | To 沈安 [you]:\n上午十点');
 	const result = await runtime.tools.call(context, 'search_history', JSON.stringify({ timezone: 'Mars/Base' }));
 	assert.equal(result.isError, true);
-	assert.match(result.output, /无法识别的时区「Mars\/Base」，须为 IANA 时区名/);
+	assert.match(result.output, /Unrecognized time zone "Mars\/Base"; it must be an IANA name/);
 	await runtime.close();
 });

@@ -1,7 +1,6 @@
 import { invalid } from '../common/errors.ts';
 import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
-import { promptText } from '../prompts/index.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
 import type { IPlanItem } from '../plans/plans.ts';
@@ -9,6 +8,10 @@ import type { IReminderFired } from '../reminders/reminders.ts';
 import type { MemoryOperation } from '../members/memory.ts';
 import { clockAt, nextTimeNote, timeRangeText, type IClock, type ITimeNote } from './clock.ts';
 import type { IContentCounts } from './counts.ts';
+
+export const TOOL_NO_RESULT = `[Result unavailable]
+It is unknown whether the tool was executed.`;
+const UNREADABLE = '[unreadable history]';
 
 /** 和成员自己有关的群聊变动，作为一条内容进入它的时间线（不唤醒它）。 */
 export interface IGroupEvent {
@@ -94,7 +97,7 @@ export interface IExternalEventItem {
 	readonly text: string;
 }
 
-/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时正文和附件前有「用户输入：」来源行。 */
+/** 用户在时间线里直接输入的话。不属于任何对话，进上下文时正文和附件前有「User input:」来源行。 */
 export interface IUserInput {
 	readonly text: string;
 	readonly attachments: readonly IAttachment[];
@@ -141,6 +144,15 @@ interface IPruning {
 
 /** 压缩记录里的一次请求：思考的文字（摘要，没有时用原文）、输出的原文（没收到时是 null）、不合规的地方、自动重试过的错误、用量。 */
 export interface IOptimizationRequestRecord {
+	/** 合规但减少得太少，单列重问原因。error 记录请求本身失败的原因，回退成功时也保留。 */
+	readonly retryReason?: string;
+	/** 首次方案的重问方式：完整回放、仅反馈问题、仅纠正压缩且禁写记忆。 */
+	readonly retryMode?: 'full' | 'feedback_only' | 'context_only';
+	/** 记忆校验失败，整组记忆修改不执行。压缩部分仍可采用。 */
+	readonly memorySkipped?: boolean;
+	/** 校验问题总数（编号按分类去重），不含整体诊断。 */
+	readonly problemCount?: number;
+	readonly error?: string;
 	readonly requestId: number;
 	readonly reasoning: string;
 	readonly output: string | null;
@@ -151,11 +163,52 @@ export interface IOptimizationRequestRecord {
 	readonly outputTokens: number | null;
 }
 
+export interface ILowReduction {
+	readonly freedPercent: number;
+	readonly afterPercent: number;
+}
+
+/** 最近一轮有效整理的调度依据。blockedThrough 是被拦的那批输入到哪一条为止。 */
+export interface ICompactionState {
+	readonly failures?: number;
+	readonly shortfalls?: number;
+	readonly until?: number;
+	readonly blocksReplies?: boolean;
+	readonly blockedThrough?: number;
+	readonly recovered?: boolean;
+}
+
 /**
  * 压缩记录：一次压缩（一轮）的经过，给用户看，不进上下文。时机是运行中请求前、运行结束时、手动、缓存过期前整理；
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
+	/** 整轮固定使用的模型和强度，旧记录省略。 */
+	readonly compactionModel?: {
+		readonly source: 'conversation' | 'global' | 'custom';
+		readonly provider: string;
+		readonly model: string;
+		readonly reasoning: string | null;
+	};
+	/** 单独估算压缩请求时保留的对话侧用量依据。没有可靠校准时省略 ratio。 */
+	readonly conversationCalibration?: {
+		readonly provider: string;
+		readonly model: string;
+		readonly throughItemId: number;
+		readonly ratio?: number;
+		readonly tokens: number;
+	};
+	/** 实际采用的压缩请求的报告值与对应估算之比，只用于该压缩模型的预算。 */
+	readonly compactionRatio?: number;
+	/** 上游明确拒绝过长输入时，记下压缩窗口和本轮首请求估算，供下轮缩段。 */
+	readonly compactionOverflow?: { readonly window: number; readonly firstEstimate: number };
+	readonly schedule?: ICompactionState;
+	/** 方案已生效，但连压停止时仍需整理。 */
+	readonly stopReason?: string;
+	/** 只有多份可选方案时需要指明实际采用哪一份。 */
+	readonly appliedRequestId?: number;
+	readonly lowReduction?: ILowReduction;
+	readonly fallbackReason?: string;
 	readonly trigger: 'before_request' | 'after_run' | 'manual' | 'idle';
 	readonly status: 'completed' | 'failed' | 'stopped';
 	readonly error: string | null;
@@ -190,6 +243,8 @@ export function systemNotice(text: string, brief?: string): IChangeNotice {
 
 /** 压缩后放回上下文的计划：放回时的事项，原样写成调用参数的 JSON（运行时设计第 5 部分「计划」）。 */
 export interface IPlanNote {
+	/** 恢复时生成的完整说明，旧数据只有事项。 */
+	readonly text?: string;
 	readonly items: readonly IPlanItem[];
 }
 
@@ -379,7 +434,7 @@ export class Timeline {
 		for (const [callId, name] of calls) {
 			if ((results.get(callId) ?? 0) === 0) {
 				this.appendToolResult(memberId, requestId, {
-					callId, name, output: promptText().toolNoResult, isError: true, stopped: 'during',
+					callId, name, output: TOOL_NO_RESULT, isError: true, stopped: 'during',
 				});
 			}
 		}
@@ -528,8 +583,8 @@ export class Timeline {
 	}
 
 	/** 计划说明：压缩后放回的计划，不唤醒。返回 itemId。 */
-	appendPlan(memberId: string, items: readonly IPlanItem[]): number {
-		const plan: IPlanNote = { items };
+	appendPlan(memberId: string, items: readonly IPlanItem[], text?: string): number {
+		const plan: IPlanNote = { items, text };
 		return this.append(memberId, [{ kind: 'plan', payload: plan }])[0]!;
 	}
 
@@ -715,20 +770,28 @@ export class Timeline {
 	}
 
 	/** 模型还没看过的内容里，有没有会唤醒成员的。 */
-	hasPendingWake(memberId: string): boolean {
+	hasPendingWake(memberId: string, after = 0): boolean {
 		return this.db.get(`
 			SELECT 1 FROM timeline_items item
 			JOIN member_states state ON state.member_id = item.member_id
-			WHERE item.member_id = ? AND item.wakes = 1 AND item.item_id > state.seen_through_item_id
+			WHERE item.member_id = ? AND item.wakes = 1 AND item.item_id > MAX(state.seen_through_item_id, ?)
 			LIMIT 1
-		`, memberId) !== undefined;
+		`, memberId, after) !== undefined;
+	}
+
+	/** 冷却期间积压的唤醒。排除过期后才新到的内容和整理本身的记录。 */
+	hasWakeBefore(memberId: string, until: number): boolean {
+		return this.db.get(`
+			SELECT 1 FROM timeline_items item JOIN member_states state ON state.member_id = item.member_id
+			WHERE item.member_id = ? AND item.item_id > state.seen_through_item_id AND item.created_at <= ? AND item.wakes = 1
+			LIMIT 1`, memberId, until) !== undefined;
 	}
 
 	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。坏 payload 用占位，不让整个时间线打不开。 */
 	private toItem(row: ITimelineRow): TimelineItem {
 		const item = toItem(row);
 		if (item.kind !== 'user_input') return item;
-		let text = promptText().unreadable;
+		let text = UNREADABLE;
 		let attachmentIds: (string | undefined)[] = [];
 		try {
 			const payload = JSON.parse(row.payload_json ?? '') as { text?: unknown; attachments?: unknown };
@@ -738,7 +801,7 @@ export class Timeline {
 			// 坏 payload 保留原值；这里只显示占位。
 		}
 		const missingAttachment = (attachmentId: string): IAttachment => ({
-			attachmentId, resourceId: '', name: promptText().unreadable, kind: 'file',
+			attachmentId, resourceId: '', name: UNREADABLE, kind: 'file',
 			mimeType: 'application/octet-stream', size: 0, path: '',
 		});
 		const attachments: IAttachment[] = [];
@@ -803,7 +866,7 @@ const EMPTY_COUNTS: IContentCounts = { summaries: 0, messages: 0, thinking: 0, o
 function summaryOf(payload: unknown, row: ITimelineRow): ISummary {
 	const value = payload && typeof payload === 'object' ? payload as Partial<ISummary> : undefined;
 	return {
-		text: typeof value?.text === 'string' ? value.text : promptText().unreadable,
+		text: typeof value?.text === 'string' ? value.text : UNREADABLE,
 		keywords: Array.isArray(value?.keywords) ? value.keywords : [],
 		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
 		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
@@ -837,7 +900,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 		payload = undefined;
 	}
 	const value = payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
-	const unreadableNotice = (): TimelineItem => ({ ...base, kind: 'change_notice', notice: { text: promptText().unreadable, brief: promptText().unreadable } });
+	const unreadableNotice = (): TimelineItem => ({ ...base, kind: 'change_notice', notice: { text: UNREADABLE, brief: UNREADABLE } });
 	const hasString = (key: string): boolean => typeof value?.[key] === 'string';
 	switch (row.kind) {
 		case 'message': return { ...base, kind: 'message', messageId: row.message_id! };
@@ -876,7 +939,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 			if (!hasString('trigger') || !hasString('status') || !value || !value['estimate'] || !Array.isArray(value['requests'])) {
 				return {
 					...base, kind: 'optimization', optimization: {
-						trigger: 'manual', status: 'failed', error: promptText().unreadable, startedAt: row.created_at, endedAt: row.created_at,
+						trigger: 'manual', status: 'failed', error: UNREADABLE, startedAt: row.created_at, endedAt: row.created_at,
 						estimate: { before: 0, after: null }, requests: [],
 					},
 				};
@@ -887,6 +950,6 @@ function toItem(row: ITimelineRow): TimelineItem {
 			return { ...base, kind: 'change_notice', notice: payload as IChangeNotice };
 		case 'plan':
 			if (!value || !Array.isArray(value['items'])) return unreadableNotice();
-			return { ...base, kind: 'plan', plan: payload as IPlanNote };
+			return { ...base, kind: 'plan', plan: { items: value['items'], ...(hasString('text') ? { text: value['text'] as string } : {}) } };
 	}
 }

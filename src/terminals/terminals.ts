@@ -14,6 +14,7 @@ import { DEFAULT_MAX_TERMINALS, MAX_HUMAN_TERMINALS } from './limits.ts';
 import type { ITerminalLimits, TerminalSettings } from './settings.ts';
 import type { Members } from '../members/members.ts';
 import { NO_PAGER, type IShell, type ShellLocator } from '../shells/shells.ts';
+import { withBundledTools } from '../shells/bundledTools.ts';
 import type { Timeline } from '../timeline/timeline.ts';
 
 /** 运行时退出时最多等终端里的进程结束多久。 */
@@ -214,12 +215,12 @@ export class Terminals {
 			const mine = running.filter(session => session.info.createdBy === createdBy);
 			const limit = this.members.get(createdBy)?.maxTerminals ?? DEFAULT_MAX_TERMINALS;
 			if (mine.length >= limit) {
-				throw invalid(`已创建且未退出的终端已达上限（${limit} 个）：${mine.map(session => session.info.terminalId).join('、')}`);
+				throw invalid(`Your running terminal limit is ${limit}. Open terminals: ${mine.map(session => session.info.terminalId).join(', ')}`);
 			}
 			// AI 成员合计的上限：所有成员建的都算在一起。
 			const aiLimit = this.settings.limits.maxAiTerminals;
 			if (running.filter(session => session.info.createdBy !== null).length >= aiLimit) {
-				throw invalid(`AI 成员已创建且未退出的终端已达上限（${aiLimit} 个）`);
+				throw invalid(`AI members have reached the shared limit of ${aiLimit} running terminals.`);
 			}
 		}
 		const shell = this.shells.current();
@@ -311,7 +312,7 @@ export class Terminals {
 		} else {
 			if (session.info.controller === 'user') {
 				this.markWaiting(session, actor.memberId);
-				throw invalid(`用户正在操作终端 ${terminalId}，当前无法输入；用户交还时会通知你`);
+				throw invalid(`The user is operating terminal ${terminalId}. You cannot type until the user hands it back. You will be notified then.`);
 			}
 			data = data.replace(/\r?\n/g, '\r');
 		}
@@ -413,7 +414,7 @@ export class Terminals {
 
 	close(terminalId: string, actor: TerminalActor): void {
 		const session = this.require(terminalId);
-		if (actor !== 'user' && session.info.controller === 'user') throw invalid(`用户正在操作终端 ${terminalId}，不能关闭`);
+		if (actor !== 'user' && session.info.controller === 'user') throw invalid(`You cannot close terminal ${terminalId} while the user is operating it.`);
 		session.closedBy = actor;
 		if (session.info.status === 'running') this.kill(session);
 		this.remove(terminalId);
@@ -560,7 +561,7 @@ export class Terminals {
 		const text = trimTrailingBlanks(lines).join('\n');
 		session.readLines.set(memberId, session.trimmedLines + cursorLine);
 		session.readText.set(memberId, rowText(buffer, cursorLine));
-		return clip(position < session.trimmedLines ? `……（更早的输出已超出缓冲区）\n${text}` : text);
+		return clip(position < session.trimmedLines ? `[Earlier output exceeded the terminal buffer]\n${text}` : text);
 	}
 
 	/** 运行时退出时关闭全部终端，等里面的进程（包括之前关闭的终端里的）结束，最多等 SHUTDOWN_WAIT_MS。 */
@@ -655,7 +656,7 @@ function terminalEnvironment(shell: IShell): Record<string, string> {
 	for (const [key, value] of Object.entries(process.env)) {
 		if (value !== undefined) env[key] = value;
 	}
-	return {
+	return withBundledTools({
 		...env,
 		// 每条命令结束、显示提示符之前报出当前目录，见 Terminals.currentDirectory。
 		...shell.kind === 'bash' && { PROMPT_COMMAND: [env['PROMPT_COMMAND'], DIRECTORY_HOOK].filter(Boolean).join(';') },
@@ -664,7 +665,7 @@ function terminalEnvironment(shell: IShell): Record<string, string> {
 		...NO_PAGER,
 		// MSYS2 的登录 shell 默认会切到家目录，设置这个才留在起始目录。
 		CHERE_INVOKING: '1',
-	};
+	});
 }
 
 /** 报当前目录用的 OSC 序列（iTerm2 的写法）：ESC ] 1337 ; CurrentDir=路径 BEL。 */
@@ -751,19 +752,25 @@ function clip(text: string): string {
  * 不用 node-pty 的 kill()：它取列表和关伪控制台同时进行，常常取不到列表（报 AttachConsole failed），取列表的进程也没有隐藏窗口。
  * 取不到内部对象时退回 kill()。
  */
-async function killPty(pty: IPty): Promise<void> {
+export async function killPty(pty: IPty): Promise<void> {
 	const agent = windowsAgent(pty);
 	if (!agent) {
 		pty.kill();
+		releaseWindowsHandles(pty);
 		return;
 	}
-	const processes = (await consoleProcesses(pty.pid)).filter(pid => pid !== pty.pid);
-	processes.forEach(killProcess);
-	agent._ptyNative.kill(agent._pty, agent._useConptyDll);
-	killProcess(pty.pid);
-	// 结束进程要一点时间，等它们结束。之后系统还要一会儿才放开它们打开的文件和工作目录。
-	const all = [pty.pid, ...processes];
-	for (let waited = 0; waited < KILL_WAIT_MS && all.some(isAlive); waited += 50) await delay(50);
+	try {
+		const processes = (await consoleProcesses(pty.pid)).filter(pid => pid !== pty.pid);
+		processes.forEach(killProcess);
+		agent._ptyNative.kill(agent._pty, agent._useConptyDll);
+		killProcess(pty.pid);
+		// 结束进程要一点时间，等它们结束。之后系统还要一会儿才放开它们打开的文件和工作目录。
+		const all = [pty.pid, ...processes];
+		for (let waited = 0; waited < KILL_WAIT_MS && all.some(isAlive); waited += 50) await delay(50);
+	} finally {
+		// 终端还没就绪（还没收到第一份数据）就关闭时 node-pty 可能不会发 exit，句柄要在这里释放，否则进程退不出。
+		releaseWindowsHandles(pty);
+	}
 }
 
 function killProcess(pid: number): void {
@@ -802,10 +809,14 @@ function consoleProcesses(shellPid: number): Promise<number[]> {
  * 进程退出后 node-pty 在 Windows 上留着输入管道和读输出的线程，不释放的话进程退不出、也会泄漏。
  */
 function releaseWindowsHandles(pty: IPty): void {
+	if (releasedWindowsPtys.has(pty)) return;
+	releasedWindowsPtys.add(pty);
 	const agent = windowsAgent(pty);
 	agent?._conoutSocketWorker?.dispose();
 	agent?._inSocket?.destroy();
 }
+
+const releasedWindowsPtys = new WeakSet<IPty>();
 
 interface IWindowsAgent {
 	readonly _ptyNative: { kill(pty: number, useConptyDll: boolean): void };

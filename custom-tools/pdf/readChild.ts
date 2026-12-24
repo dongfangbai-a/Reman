@@ -3,17 +3,14 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promptText, readPromptLanguage, setPromptLanguage } from '../../src/prompts/index.ts';
 
-setPromptLanguage(readPromptLanguage(undefined).language);
-const t = promptText().tools.readPdf;
 interface IRequest { readonly path: string; readonly firstPage: number; readonly lastPage: number; readonly includeImages: boolean }
 type Message = { type: 'page'; pageNumber: number; text: string; image: Uint8Array | null } | { type: 'done'; pageCount: number; lastPage: number } | { type: 'error'; message: string };
 
 async function main(): Promise<void> {
 	const request = JSON.parse(process.argv[2] ?? '{}') as IRequest;
 	const bytes = readFileSync(request.path);
-	if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new Error(t.errorNotPdf);
+	if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new Error('Not a PDF file');
 	const require = createRequire(import.meta.url);
 	const modulePath = require.resolve('pdfjs-dist/legacy/build/pdf.mjs');
 	const root = join(dirname(modulePath), '..', '..');
@@ -31,10 +28,10 @@ async function main(): Promise<void> {
 	try {
 		document = await loading.promise;
 	} catch (error) {
-		throw new Error((error as { name?: string }).name === 'PasswordException' ? t.errorEncrypted : t.errorCorrupt);
+		throw new Error((error as { name?: string }).name === 'PasswordException' ? 'The PDF is encrypted and cannot be read' : 'The PDF file is damaged or malformed');
 	}
 	try {
-		if (request.firstPage > document.numPages) throw new Error(t.errorPageRange(document.numPages));
+		if (request.firstPage > document.numPages) throw new Error(`Page out of range: this PDF has ${document.numPages} pages`);
 		const lastPage = Math.min(request.lastPage, document.numPages);
 		const canvas = request.includeImages ? await import('@napi-rs/canvas') : undefined;
 		for (let pageNumber = request.firstPage; pageNumber <= lastPage; pageNumber++) {
@@ -99,5 +96,5 @@ function send(message: Message): Promise<void> {
 }
 
 main().catch(async error => {
-	await send({ type: 'error', message: t.errorRead(error instanceof Error ? error.message : String(error)) }).catch(() => undefined);
+	await send({ type: 'error', message: `Failed to read the PDF: ${error instanceof Error ? error.message : String(error)}` }).catch(() => undefined);
 }).finally(() => { try { process.disconnect(); } catch { /* 父进程已经退出 */ } });

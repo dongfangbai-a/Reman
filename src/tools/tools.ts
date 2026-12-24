@@ -1,4 +1,3 @@
-import { promptText } from '../prompts/index.ts';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
@@ -422,20 +421,19 @@ export class Tools {
 	checkPolicy(toolName: string, policy: ToolPolicy): void {
 		const group = this.groups().find(item => item.name === toolName);
 		if (group) {
-			const r = promptText().tools.registry;
-			if (!group.policies.includes(policy)) throw invalid(r.errorPolicyValues(toolName, group.policies.join(r.listSeparator)));
+			if (!group.policies.includes(policy)) throw invalid(`${toolName} 的审批方式只能是 ${group.policies.join('、')}`);
 			return;
 		}
 		const tool = this.entries.get(toolName)?.tool;
 		if (!tool) {
 			const owner = this.tools.get(toolName)?.group;
-			if (owner) throw invalid(promptText().tools.registry.errorPolicyOwner(toolName, owner));
-			throw notFound(promptText().tools.registry.errorNoTool(toolName));
+			if (owner) throw invalid(`${toolName} 的审批方式由 ${owner} 统一设置`);
+			throw notFound(`不存在工具 ${toolName}`);
 		}
-		if (tool.defaultPolicy === undefined) throw invalid(promptText().tools.registry.errorUnsupported(toolName));
+		if (tool.defaultPolicy === undefined) throw invalid(`${toolName} 不支持该设置`);
 		const policies = policiesOf(tool);
-		if (policies.length === 0) throw invalid(promptText().tools.registry.errorNoPolicies(toolName));
-		if (!policies.includes(policy)) throw invalid(promptText().tools.registry.errorPolicyValues(toolName, policies.join(promptText().tools.registry.listSeparator)));
+		if (policies.length === 0) throw invalid(`${toolName} 无需审批，不能设置审批方式`);
+		if (!policies.includes(policy)) throw invalid(`${toolName} 的审批方式只能是 ${policies.join('、')}`);
 	}
 
 	setPolicy(memberId: string, toolName: string, policy: ToolPolicy): void {
@@ -539,10 +537,10 @@ export class Tools {
 	setDefault(toolName: string, change: { readonly enabled?: unknown; readonly policy?: unknown }, beforeChange: () => void): void {
 		const tool = this.entries.get(toolName)?.tool;
 		const group = tool ? undefined : this.groups().find(item => item.name === toolName);
-		if (group?.mcpServer) throw invalid(promptText().tools.registry.errorMcpNotDefault(group.mcpServer));
-		if (!tool && !group) throw notFound(promptText().tools.registry.errorNoTool(toolName));
-		if (tool?.defaultPolicy === undefined && !group) throw invalid(promptText().tools.registry.errorUnsupported(toolName));
-		if (change.enabled !== undefined && typeof change.enabled !== 'boolean') throw invalid(promptText().tools.registry.errorEnabled);
+		if (group?.mcpServer) throw invalid(`MCP 服务器 ${group.mcpServer} 不在新成员的默认设置中`);
+		if (!tool && !group) throw notFound(`不存在工具 ${toolName}`);
+		if (tool?.defaultPolicy === undefined && !group) throw invalid(`${toolName} 不支持该设置`);
+		if (change.enabled !== undefined && typeof change.enabled !== 'boolean') throw invalid('enabled 必须是 true 或 false');
 		if (change.policy !== undefined) this.checkPolicy(toolName, change.policy as ToolPolicy);
 		// 内置默认：内置工具按工具定义，自定义工具不启用、审批方式按 tool.json。
 		const builtin = tool ? { enabled: builtinEnabled(tool), policy: tool.defaultPolicy! } : { enabled: false, policy: group!.defaultPolicy };
@@ -597,14 +595,14 @@ export class Tools {
 
 	parse(name: string, rawArguments: string): ParsedCall {
 		const tool = this.tools.get(name);
-		if (!tool) return { ok: false, result: { output: promptText().tools.registry.errorNoTool(name), isError: true } };
+		if (!tool) return { ok: false, result: { output: `No such tool: ${name}`, isError: true } };
 		let args: unknown;
 		try {
 			args = rawArguments.trim() ? JSON.parse(rawArguments) : {};
 		} catch {
-			return { ok: false, result: { output: promptText().tools.registry.errorJsonArgs, isError: true } };
+			return { ok: false, result: { output: 'arguments is not valid JSON', isError: true } };
 		}
-		if (typeof args !== 'object' || args === null || Array.isArray(args)) return { ok: false, result: { output: promptText().tools.registry.errorObjectArgs, isError: true } };
+		if (typeof args !== 'object' || args === null || Array.isArray(args)) return { ok: false, result: { output: 'arguments must be a JSON object', isError: true } };
 		const unknown = unknownArgument(tool, args as Record<string, unknown>);
 		if (unknown) return { ok: false, result: { output: unknown, isError: true } };
 		return { ok: true, tool, args: args as Record<string, unknown> };
@@ -672,8 +670,7 @@ function unknownArgument(tool: ITool, args: Record<string, unknown>): string | u
 	if (known.length === 0) return undefined;
 	const unknown = Object.keys(args).filter(key => !known.includes(key));
 	if (unknown.length === 0) return undefined;
-	const r = promptText().tools.registry;
-	return r.unknownArgument(unknown.join(r.listSeparator), tool.name, known.join(r.listSeparator));
+	return `Unknown argument: ${unknown.join(', ')}. The arguments of ${tool.name} are ${known.join(', ')}.`;
 }
 
 /** 可以选的审批方式：不能设置或不用审批的工具没有。 */

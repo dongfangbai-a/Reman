@@ -1,4 +1,3 @@
-import { promptText } from '../prompts/index.ts';
 import type { Terminals } from '../terminals/terminals.ts';
 import type { ShellLocator } from '../shells/shells.ts';
 import type { Workspaces } from '../members/workspaces.ts';
@@ -34,26 +33,25 @@ export class Environment {
 		return {
 			label: shell.label,
 			syntax: shell.kind === 'pwsh' || shell.kind === 'powershell' ? 'PowerShell' : shell.kind,
-			hint: process.platform === 'win32' && shell.kind === 'bash' ? promptText().environment.bashPathHint : undefined,
+			hint: process.platform === 'win32' && shell.kind === 'bash' ? 'In bash, a Windows path such as E:\\a\\b is written /e/a/b.' : undefined,
 		};
 	}
 
 	/** 开头快照里的运行环境。不写时间（见类的说明）。终端只列 ID 和标题：状态变得快，写进快照会过时，用终端时结果里都有。 */
 	describe(memberId: string): string {
 		const shell = this.shell();
-		const text = promptText().environment;
 		const lines = [
-			text.heading,
-			text.osLine(OS_NAMES[process.platform] ?? process.platform),
-			text.shellLine(shell.label, shell.syntax),
+			'# Runtime environment',
+			`- Operating system: ${OS_NAMES[process.platform] ?? process.platform}`,
+			`- Shell: ${shell.label}; commands use ${shell.syntax} syntax.`,
 		];
-		if (shell.hint) lines.push(text.hintLine(shell.hint));
-		lines.push(text.workingDirectoryLine(this.workingDirectory(memberId)));
+		if (shell.hint) lines.push(`- ${shell.hint}`);
+		lines.push(`- Working directory: ${this.workingDirectory(memberId)}.`);
 		// 列出自己建的终端，压缩之后也不会忘了终端 ID。
 		const terminals = this.terminals.list().filter(terminal => terminal.createdBy === memberId);
 		if (terminals.length > 0) {
-			lines.push(text.terminalsHeading);
-			for (const terminal of terminals) lines.push(text.terminalLine(terminal.terminalId, terminal.title));
+			lines.push('- Terminals you created:');
+			for (const terminal of terminals) lines.push(`  - ${terminal.terminalId} (${terminal.title})`);
 		}
 		return lines.join('\n');
 	}

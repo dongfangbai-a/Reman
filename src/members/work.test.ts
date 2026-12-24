@@ -7,7 +7,7 @@ import { ModelError, type IModelClient, type IModelRequest, type IModelResponse 
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
-import { chinesePrompts, addAi, temporaryDirectory, testModels } from '../testing.ts';
+import { addAi, temporaryDirectory, testModels } from '../testing.ts';
 import { DEFAULT_QUIET_MS, type IWorkSnapshot } from './work.ts';
 
 /** 假的模型：按脚本返回输出，第一次请求可以拦住不放（用来观察「正在跑」）。 */
@@ -43,7 +43,7 @@ function call(callId: string, name: string, args: unknown = {}): IModelOutputIte
 
 /** 测试用的运行时：真实时钟，内存数据库，目录放临时目录里。 */
 function setup(t: TestContext, model: FakeModel, options: Partial<IRuntimeOptions> = {}) {
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	const directories = runtimeDirectories(directory);
 	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...directories, models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, ...options });
 	const human = runtime.members.createHuman('张三');
@@ -193,7 +193,7 @@ test('整理上下文时 state 是 optimizing，也是 busy', async t => {
 			});
 		},
 	};
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	const runtime = new Runtime(':memory:', {
 		dataDirectory: directory, ...runtimeDirectories(directory), models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: client, portableGitDirectory: null,
 	});

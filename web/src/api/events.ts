@@ -185,6 +185,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	},
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
+	'compactionCooldown.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
 	'idleCompaction.changed': (queryClient, event) => invalidate(queryClient, queryKeys.idleCompaction(event.memberId)),
 	'plan.changed': (queryClient, event) => invalidate(queryClient, queryKeys.plan(event.memberId)),
 	'reminder.changed': (queryClient, event) => invalidate(queryClient, queryKeys.reminders(event.memberId)),

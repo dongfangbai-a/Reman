@@ -11,7 +11,7 @@ test('受保护的范围：数据目录里除了 workspaces 都算，读也要�
 	const protection = new DataProtection({
 		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
 		eventRoutesDirectory: join(data, 'event-routes'),
-		customToolsDirectory: join(data, 'custom-tools'),
+		customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs'),
 	});
 	const touch = async (path: string) => {
 		const result = await protection.touch(path);
@@ -27,6 +27,13 @@ test('受保护的范围：数据目录里除了 workspaces 都算，读也要�
 	assert.equal(await touch(join(data, 'runtime.sqlite.bak')), 'sensitive/涉及全部对话数据：runtime.sqlite.bak');
 	assert.equal(await touch(join(data, 'secret-key')), 'sensitive/涉及运行时的令牌和密钥：secret-key');
 	assert.equal(await touch(join(data, 'models.json')), 'protected/修改运行时的数据：models.json');
+	// 资源文件和工具结果文件：受保护，但标了 readable（看不出读写的命令参数碰到它们不算）。
+	assert.equal(await touch(join(data, 'resources', 'attachments', 'A1', 'image.png')), 'protected/修改运行时的数据：resources/attachments/A1/image.png');
+	assert.equal(await touch(join(data, 'tool-outputs', 'builtin', 'shell', 'out.txt')), 'protected/修改运行时的数据：tool-outputs/builtin/shell/out.txt');
+	assert.equal((await protection.touch(join(data, 'resources', 'attachments', 'A1', 'image.png')))?.readable, true);
+	assert.equal((await protection.touch(join(data, 'tool-outputs', 'builtin', 'shell', 'out.txt')))?.readable, true);
+	assert.equal((await protection.touch(join(data, 'models.json')))?.readable, undefined);
+	assert.equal((await protection.touch(join(data, 'secret-key')))?.readable, undefined);
 	assert.equal(await touch(join(data, 'access-token')), 'sensitive/涉及运行时的令牌和密钥：access-token');
 	assert.equal(await touch(data), `sensitive/涉及整个数据目录：${data}`);
 	assert.equal(await touch(dirname(data)), `sensitive/涉及整个数据目录：${dirname(data)}`);
@@ -48,6 +55,16 @@ test('受保护的范围：数据目录里除了 workspaces 都算，读也要�
 	mkdirSync(join(data, 'workspaces', 'M_1'), { recursive: true });
 	symlinkSync(join(data, 'members'), join(data, 'workspaces', 'M_1', 'link'), 'junction');
 	assert.equal(await touch(join(data, 'workspaces', 'M_1', 'link', '林舟', 'prompt.md')), 'protected/修改成员配置：林舟');
+
+	// resources 下的链接指到仓库：readable 不能盖住 git 钩子和配置的保护。
+	mkdirSync(join(data, 'workspaces', 'M_1', 'repo', '.git'), { recursive: true });
+	mkdirSync(join(data, 'resources'), { recursive: true });
+	symlinkSync(join(data, 'workspaces', 'M_1', 'repo'), join(data, 'resources', 'repo-link'), 'junction');
+	const linkedGit = await protection.touch(join(data, 'resources', 'repo-link', '.git', 'config'));
+	assert.equal(linkedGit?.kind, 'protected');
+	assert.equal(linkedGit?.reason, '修改 git 的钩子和配置：repo-link/.git/config');
+	assert.equal(linkedGit?.readable, undefined);
+	assert.equal((await protection.touch(join(data, 'resources', 'repo-link', 'README.md')))?.readable, true);
 });
 
 test('成员文件夹里的 member.json：成员目录内算、别的项目里的同名文件不算；通过链接指进去的也算；文件名大小写只在不区分大小写的系统上忽略', async t => {
@@ -55,7 +72,7 @@ test('成员文件夹里的 member.json：成员目录内算、别的项目里�
 	const directories = {
 		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
 		eventRoutesDirectory: join(data, 'event-routes'),
-		customToolsDirectory: join(data, 'custom-tools'),
+		customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs'),
 	};
 	const protection = new DataProtection(directories);
 	mkdirSync(join(data, 'members', '林舟'), { recursive: true });

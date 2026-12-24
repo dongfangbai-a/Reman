@@ -4,12 +4,13 @@ import { Select } from '../ui/Select.tsx';
 import { modelKey, REASONING_LABELS } from './aiForm.ts';
 
 /** 模型和思考强度两个下拉框。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示不指定。成员页和对话页的模型标签共用。 */
-export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled }: {
+export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled, compaction = false }: {
 	model: string;
 	reasoning: string;
 	onModel: (model: string) => void;
 	onReasoning: (reasoning: string) => void;
 	disabled?: boolean;
+	compaction?: boolean;
 }) {
 	const models = useModels();
 	const options = (models.data?.providers ?? []).flatMap(provider => provider.models.map(entry => ({
@@ -22,19 +23,20 @@ export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled 
 		<>
 			<div className="flex flex-wrap gap-2">
 				<Select
-					label="模型"
+					label={compaction ? '专用压缩模型' : '模型'}
+					placeholder={compaction ? '请选择压缩模型' : undefined}
 					value={model}
 					onChange={onModel}
 					disabled={disabled}
-					className="min-w-48 flex-1"
+					className="min-w-[min(12rem,100%)] flex-1"
 					options={[
-						{ value: '', label: `默认模型（${defaultLabel}）` },
+						...compaction ? [] : [{ value: '', label: `默认模型（${defaultLabel}）` }],
 						...options.map(option => ({ value: option.key, label: option.label })),
 						...model && !selected ? [{ value: model, label: `${model.replace('\n', ' / ')}（已不可用）` }] : [],
 					]}
 				/>
 				<Select
-					label="思考强度"
+					label={compaction ? '压缩思考强度' : '思考强度'}
 					title="思考强度"
 					value={reasoning}
 					onChange={onReasoning}

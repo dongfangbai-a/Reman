@@ -24,7 +24,7 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 		张三: 'error:名字已被真人「张三」使用',
 		沈安: 'warning:私聊名单中的「不存在」不是现有的 AI 成员，已忽略',
 		陈屿: 'ok:',
-		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction、autonomy',
+		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、compactionModel、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction、autonomy',
 	});
 	const host = runtime.members.findByName('沈安')!;
 	const alice = runtime.members.findByName('陈屿')!;
@@ -355,4 +355,41 @@ test('指定的工作目录不存在、不是文件夹时成员数据写明原�
 	writeFileSync(directory, '');
 	assert.equal(runtime.members.require(ai.memberId).workingDirectoryProblem, '不是文件夹');
 	await runtime.close();
+});
+
+test('成员压缩模型：快捷切换、修改空闲整理和重读保留选择，失效的引用只警告', async t => {
+	const rt = testRuntime(t);
+	t.after(() => rt.close());
+	const compactionModel = { mode: 'custom', provider: 'p', model: 'cheap', reasoning: 'medium' } as const;
+	const { memberId } = addAi(rt, '李林', { compactionModel });
+	const folders = rt.memberFolders;
+	assert.ok(folders.snapshot().folders.some(f => f.issues.some(problem => problem.includes('压缩模型不可用'))));
+	assert.deepEqual(folders.setModel(memberId, null, 'high').compactionModel, compactionModel);
+	assert.deepEqual(folders.setIdleCompaction(memberId, { enabled: true }).compactionModel, compactionModel);
+	folders.sync();
+	assert.deepEqual(rt.members.requireAi(memberId).compactionModel, compactionModel);
+	for (const value of [{ mode: 'other' }, { mode: 'custom' }, { ...compactionModel, mode: 'global' }, { ...compactionModel, reasoning: 'bad' }]) {
+		assert.throws(() => folders.update(memberId, { definition: { compactionModel: value as typeof compactionModel } }), /compactionModel/);
+	}
+	assert.deepEqual(folders.update(memberId, { definition: { compactionModel: { mode: 'global' } } }).compactionModel, { mode: 'global' });
+	assert.equal(folders.update(memberId, { definition: {} }).compactionModel, undefined);
+});
+
+test('更新模型引用警告时保留其他警告和成员文件，模型恢复后自动清除', async t => {
+	const rt = testRuntime(t);
+	t.after(() => rt.close());
+	const compactionModel = { mode: 'custom', provider: 'p', model: 'b' } as const;
+	const { memberId } = addAi(rt, '售前', { compactionModel, skills: ['missing'] });
+	const folders = rt.memberFolders;
+	const path = join(folders.directory, '售前', 'member.json');
+	const before = readFileSync(path, 'utf8');
+	const issues = () => folders.snapshot().folders.find(item => item.memberId === memberId)!.issues;
+	const problem = t.mock.method(rt.models, 'problem', () => undefined);
+	folders.refreshCompactionWarnings();
+	assert.deepEqual(issues(), ['技能「missing」不存在，无法读取']);
+	problem.mock.mockImplementation(() => '供应商不存在');
+	folders.refreshCompactionWarnings();
+	assert.deepEqual(issues(), ['技能「missing」不存在，无法读取', '压缩模型不可用：供应商不存在']);
+	assert.deepEqual(rt.members.requireAi(memberId).compactionModel, compactionModel);
+	assert.equal(readFileSync(path, 'utf8'), before);
 });

@@ -10,15 +10,34 @@ test('放得下时用拖出来的宽度，超出范围的按最窄、最宽算�
 	assert.deepEqual(fitPanes(1600, { list: 300, wide: 0, overview: 0 }), { list: 300, wide: 0, overview: 0, docked: true });
 });
 
-test('窗口变窄时依次挤概况栏、宽的那一栏、列表栏，还放不下时功能区盖在中间上', () => {
+test('窗口变窄时依次挤概况栏、宽的那一栏、列表栏，还放不下时宽的那一栏顶替中间', () => {
 	// 1600 - 56 - 440 - 300 - 560 = 244：概况栏 320 挤到最窄 280 还多 36，宽的那一栏挤到 524。
 	assert.deepEqual(fitPanes(1600, { list: 300, wide: 560, overview: 320 }), { list: 300, wide: 524, overview: 280, docked: true });
 	// 1400 - 56 - 440 = 904：概况栏 280、宽的那一栏 360，列表栏挤到 264。
 	assert.deepEqual(fitPanes(1400, { list: 300, wide: 560, overview: 320 }), { list: 264, wide: 360, overview: 280, docked: true });
-	// 1300：都挤到最窄也放不下，功能区盖在中间上，用拖的宽度；列表栏按没有功能区算。
-	assert.deepEqual(fitPanes(1300, { list: 300, wide: 560, overview: 320 }), { list: 300, wide: 560, overview: 320, docked: false });
-	// 700：列表栏挤到最窄，中间只能比最窄宽度更窄；功能区最多占 630，先挤概况栏，再挤宽的那一栏。
-	assert.deepEqual(fitPanes(700, { list: 300, wide: 560, overview: 320 }), { list: 220, wide: 360, overview: 270, docked: false });
+	// 1300：都挤到最窄也放不下，宽的那一栏顶替中间；宽度就是剩下的，不按拖出来的宽度算，概况栏保持 320。
+	assert.deepEqual(fitPanes(1300, { list: 300, wide: 560, overview: 320 }), { list: 300, wide: 624, overview: 320, docked: false });
+	// 700：连顶替中间也留不出宽的那一栏的最窄宽度，概况栏、列表栏压到最窄，剩下的 144 给它。
+	assert.deepEqual(fitPanes(700, { list: 300, wide: 560, overview: 320 }), { list: 220, wide: 144, overview: 280, docked: false });
+});
+
+test('默认桌面窗口放不下中间和工作台并排时，工作台顶替中间，列表栏和概况栏保留', () => {
+	// 1272 - 56 = 1216：工作台 608，列表栏 288、概况栏 320 都不动，中间隐藏。
+	assert.deepEqual(fitPanes(1272, { list: 288, wide: 788, overview: 320 }), { list: 288, wide: 608, overview: 320, docked: false });
+	// 顶替中间时不看拖出来的宽栏宽度。
+	assert.deepEqual(fitPanes(1272, { list: 288, wide: 300, overview: 320 }), { list: 288, wide: 608, overview: 320, docked: false });
+	// 概况栏拖宽到 400，工作台让到 528；拖到最宽 480，工作台 448。
+	assert.deepEqual(fitPanes(1272, { list: 288, wide: 788, overview: 400 }), { list: 288, wide: 528, overview: 400, docked: false });
+	assert.deepEqual(fitPanes(1272, { list: 288, wide: 788, overview: 480 }), { list: 288, wide: 448, overview: 480, docked: false });
+	// 没有概况栏时 1272 够占栏：中间 440，工作台 488。
+	assert.deepEqual(fitPanes(1272, { list: 288, wide: 788, overview: 0 }), { list: 288, wide: 488, overview: 0, docked: true });
+	// 900：概况栏挤到 280、列表栏挤到 220，工作台 344。
+	assert.deepEqual(fitPanes(900, { list: 288, wide: 788, overview: 320 }), { list: 220, wide: 344, overview: 280, docked: false });
+});
+
+test('只有概况栏、放不下中间时概况栏浮在中间上', () => {
+	// 900 - 56 = 844：中间要 440 放不下，列表栏 288 不动，概况栏 320 浮在右边。
+	assert.deepEqual(fitPanes(900, { list: 288, wide: 0, overview: 320 }), { list: 288, wide: 0, overview: 320, docked: false });
 });
 
 test('终端最大化时中间隐藏，只给终端留最窄宽度', () => {

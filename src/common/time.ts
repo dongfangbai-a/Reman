@@ -133,13 +133,15 @@ export function weekdayName(day: number): string {
 	return WEEKDAY_NAMES[day] ?? '';
 }
 
-/** 2 小时 5 分钟；withSeconds 时带上秒，如 2 分钟 20 秒。不够最小的单位时是空字符串。 */
+/** 给模型看的时长。withSeconds 时带上秒。不够最小的单位时是空字符串。 */
 export function formatDuration(ms: number, withSeconds = false): string {
 	const seconds = Math.floor(ms / 1000);
 	const minutes = Math.floor(seconds / 60);
 	const days = Math.floor(minutes / (24 * 60));
 	const hours = Math.floor(minutes / 60) % 24;
-	const parts = [days && `${days} 天`, hours && `${hours} 小时`, minutes % 60 && `${minutes % 60} 分钟`, withSeconds && seconds % 60 && `${seconds % 60} 秒`];
+	const part = (n: number, unit: string) => n ? `${n} ${unit}${n === 1 ? '' : 's'}` : '';
+	const parts = [part(days, 'day'), part(hours, 'hour'), part(minutes % 60, 'minute')];
+	if (withSeconds) parts.push(part(seconds % 60, 'second'));
 	return parts.filter(Boolean).join(' ');
 }
 

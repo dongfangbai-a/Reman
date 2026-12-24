@@ -1,0 +1,120 @@
+import { Fragment, memo } from 'react';
+import clsx from 'clsx';
+import type { IUsageKindGroup, IUsageSummary } from '../../api/types.ts';
+import { formatPercent } from '../../lib/format.ts';
+import { formatUsageTokens, totalTokens, uncachedInput } from './helpers.ts';
+
+const CACHED_COLOR = 'var(--c-usage-cached)';
+const UNCACHED_COLOR = 'var(--c-usage-uncached)';
+const OUTPUT_COLOR = 'var(--c-usage-output)';
+const RESPONSE_COLOR = 'var(--c-usage-response)';
+const OPTIMIZATION_COLOR = 'var(--c-usage-optimization)';
+const RADIUS = 51;
+const STROKE = 12;
+const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
+
+/** Token 构成环形图：缓存命中输入、未命中输入、输出。 */
+export const TokenComposition = memo(function TokenComposition({ totals }: { readonly totals: IUsageSummary }) {
+	const total = totalTokens(totals);
+	const segments = [
+		{ key: 'cached', label: '缓存命中输入', value: Math.min(totals.cachedTokens, totals.inputTokens), color: CACHED_COLOR },
+		{ key: 'uncached', label: '未命中输入', value: uncachedInput(totals), color: UNCACHED_COLOR },
+		{ key: 'output', label: '输出', value: totals.outputTokens, color: OUTPUT_COLOR },
+	];
+	let offset = 0;
+	const summary = `总 Token ${formatUsageTokens(total)}，缓存命中输入 ${formatUsageTokens(segments[0]!.value)}，未命中输入 ${formatUsageTokens(segments[1]!.value)}，输出 ${formatUsageTokens(segments[2]!.value)}`;
+
+	return (
+		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
+			<h2 className="font-semibold">Token 构成</h2>
+			<div className="mt-3 flex items-center gap-5 @max-[22rem]:gap-3 @max-[19.5rem]:flex-col">
+				<div className="relative size-[7.25rem] shrink-0 @max-[22rem]:size-26 @max-[19.5rem]:size-28">
+					<svg viewBox="0 0 120 120" className="size-full -rotate-90" role="img" aria-label={summary}>
+						<circle cx="60" cy="60" r={RADIUS} fill="none" strokeWidth={STROKE} style={{ stroke: 'var(--c-line)' }} />
+						{total > 0 && segments.map(segment => {
+							if (segment.value <= 0) return null;
+							const fraction = segment.value / total;
+							const length = fraction * CIRCUMFERENCE;
+							const dashOffset = -offset * CIRCUMFERENCE;
+							offset += fraction;
+							return (
+								<circle
+									key={segment.key}
+									cx="60" cy="60" r={RADIUS} fill="none" strokeWidth={STROKE}
+									strokeDasharray={`${length} ${CIRCUMFERENCE - length}`}
+									strokeDashoffset={dashOffset}
+									style={{ stroke: segment.color }}
+								/>
+							);
+						})}
+					</svg>
+					<div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+						<span className="text-[19px] font-semibold leading-tight tabular-nums">{total > 0 ? formatUsageTokens(total) : '—'}</span>
+					</div>
+				</div>
+				<div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 text-xs @max-[19.5rem]:w-full">
+					{segments.map(segment => (
+						<Fragment key={segment.key}>
+							<span className="flex min-w-0 items-center gap-2 text-fg">
+								<span aria-hidden className="size-[9px] shrink-0 rounded-[3px]" style={{ backgroundColor: segment.color }} />
+								<span className="truncate">{segment.label}</span>
+							</span>
+							<span className="text-right text-[13px] font-semibold tabular-nums text-fg" title={`${segment.value.toLocaleString()} token`}>{formatUsageTokens(segment.value)}</span>
+							<span className="w-12 text-right tabular-nums text-usage-aux"><span className="sr-only">占总 Token </span>{total > 0 ? formatPercent(segment.value / total) : '—'}</span>
+						</Fragment>
+					))}
+				</div>
+			</div>
+		</section>
+	);
+});
+
+/** 请求构成：对话回复和上下文整理的完成请求数、Token 占比（一根堆叠条），以及失败请求数。 */
+export const RequestComposition = memo(function RequestComposition({ totals, byKind }: {
+	readonly totals: IUsageSummary;
+	readonly byKind: readonly IUsageKindGroup[];
+}) {
+	const response = byKind.find(item => item.key === 'response');
+	const optimization = byKind.find(item => item.key === 'optimization');
+	const completed = totals.requests;
+	const rows = [
+		{ key: 'response', label: '对话回复', requests: response?.requests ?? 0, tokens: response ? totalTokens(response) : 0, color: RESPONSE_COLOR },
+		{ key: 'optimization', label: '上下文整理', requests: optimization?.requests ?? 0, tokens: optimization ? totalTokens(optimization) : 0, color: OPTIMIZATION_COLOR },
+	];
+	const responseShare = completed > 0 ? rows[0]!.requests / completed : 0;
+
+	return (
+		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
+			<div className="flex items-baseline justify-between gap-2">
+				<h2 className="font-semibold">请求构成</h2>
+				<span className="text-xs text-usage-aux">成功 {completed.toLocaleString()} 次</span>
+			</div>
+			<div className="mt-3.5 flex h-2.5 overflow-hidden rounded-[3px] bg-selected" aria-hidden>
+				{/* 没有成功请求时两段都不画：只留轨道，不然「成功 0 次」下面会是一条满格的「上下文整理」。 */}
+				{completed > 0 && (
+					<>
+						<div className="h-full" style={{ width: `${responseShare * 100}%`, backgroundColor: RESPONSE_COLOR }} />
+						<div className="h-full shadow-[inset_1px_0_0_var(--c-raised)]" style={{ width: `${(1 - responseShare) * 100}%`, backgroundColor: OPTIMIZATION_COLOR }} />
+					</>
+				)}
+			</div>
+			<div className="mt-2.5 grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-2.5 gap-y-1.5 text-xs @max-[19.5rem]:grid-cols-[minmax(0,1fr)_auto_3.4rem_3.1rem] @max-[19.5rem]:gap-x-1.5">
+				{rows.map(row => (
+					<Fragment key={row.key}>
+						<span className="flex min-w-0 items-center gap-2 text-fg">
+							<span aria-hidden className="size-[9px] shrink-0 rounded-[3px]" style={{ backgroundColor: row.color }} />
+							<span className="truncate">{row.label}</span>
+						</span>
+						<span className="text-right text-[13px] font-semibold tabular-nums text-fg">{row.requests.toLocaleString()} 次</span>
+						<span className="w-[3.9rem] text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto" title={`${row.tokens.toLocaleString()} token`}>{formatUsageTokens(row.tokens)}</span>
+						<span className="w-12 text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto">{completed > 0 ? formatPercent(row.requests / completed) : '—'}</span>
+					</Fragment>
+				))}
+			</div>
+			<div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-xs text-usage-aux">
+				<span>失败请求</span>
+				<span className={clsx('tabular-nums', totals.failedRequests > 0 ? 'font-semibold text-attention' : undefined)}>{totals.failedRequests.toLocaleString()} 次</span>
+			</div>
+		</section>
+	);
+});

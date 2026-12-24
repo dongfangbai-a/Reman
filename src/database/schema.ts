@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 38;
+export const SCHEMA_VERSION = 39;
 
 export const SCHEMA_SQL = `
 CREATE TABLE members (
@@ -141,6 +141,7 @@ CREATE TABLE model_requests (
 );
 
 CREATE INDEX model_requests_run_idx ON model_requests (run_id, request_id);
+CREATE INDEX model_requests_started_idx ON model_requests (started_at);
 
 CREATE TABLE timeline_items (
 	item_id INTEGER PRIMARY KEY,

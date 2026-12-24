@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { create } from 'zustand';
 import { conversationPath } from '../api/keys.ts';
+import { useNotificationSettings } from '../api/notifications.ts';
 import { useConversations, useMemberOverview, useMembers } from '../api/queries.ts';
 import type { IConversationSummary, IMember } from '../api/types.ts';
 import { useIsPhone } from '../lib/media.ts';
@@ -20,7 +21,7 @@ export function notifyHumanIds(members: readonly IMember[], chosen: readonly str
 
 export function useNotifyHumans(): ReadonlySet<string> {
 	const members = useMembers();
-	const chosen = usePreferences(state => state.notifyHumans);
+	const chosen = useNotificationSettings().data?.settings.notifyHumans ?? undefined;
 	return useMemo(() => notifyHumanIds(members.data ?? [], chosen), [members.data, chosen]);
 }
 

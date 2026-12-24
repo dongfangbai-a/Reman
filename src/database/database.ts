@@ -8,14 +8,21 @@ import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts';
  */
 const STATEMENT_CACHE_SIZE = 500;
 
+/** 只读访问：一致性读取快照里拿到的接口，只有查询，没有写入。 */
+export interface IReadOnlyDatabase {
+	get<T>(sql: string, ...params: SQLInputValue[]): T | undefined;
+	all<T>(sql: string, ...params: SQLInputValue[]): T[];
+}
+
 /** v37 时间线表的列，迁移重建时按这个顺序复制。 */
 const TIMELINE_COLUMNS_V37 = [
 	'item_id', 'member_id', 'kind', 'message_id', 'request_id', 'payload_json', 'wakes', 'context_state',
 	'summary_item_id', 'seen_request_id', 'time_text', 'time_at', 'time_zone', 'time_full', 'created_at',
 ] as const;
 
-/** 这一步迁移的落点；不要写成 SCHEMA_VERSION，否则以后 39 的步骤会被跳过。 */
+/** 这一步迁移的落点；不要写成 SCHEMA_VERSION，否则以后 40 的步骤会被跳过。 */
 const MIGRATION_TARGET_V38 = 38;
+const MIGRATION_TARGET_V39 = 39;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -65,7 +72,7 @@ const TIMELINE_INDEXES_V38 = [
 
 function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from !== 37) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from !== 37 && from !== 38) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
 /** 迁移前把数据库复制成 .bak；WAL 先 checkpoint 到主文件，再关闭后复制。 */
@@ -147,6 +154,19 @@ function migrate37To38(db: DatabaseSync): void {
 	}
 }
 
+/** 把 38 的库升级到 39：只补 model_requests.started_at 索引。 */
+function migrate38To39(db: DatabaseSync): void {
+	db.exec('BEGIN');
+	try {
+		db.exec('CREATE INDEX model_requests_started_idx ON model_requests (started_at)');
+		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V39}`);
+		db.exec('COMMIT');
+	} catch (error) {
+		db.exec('ROLLBACK');
+		throw error;
+	}
+}
+
 /**
  * SQLite 是唯一的持久事实。node:sqlite 是同步接口，运行时单进程，直接同步读写。
  * 写操作都放在 transaction 里，事件在提交后才发布。
@@ -155,8 +175,14 @@ export class Database {
 	private readonly db: DatabaseSync;
 	private readonly events: EventHub;
 	private depth = 0;
+	private reading = false;
 	/** 按 SQL 记下准备好的语句，同一条不用每次重新编译（每次 3–20 微秒，成员页概览这样的一次要调几百条）。最近用过的排在最后。 */
 	private readonly statements = new Map<string, StatementSync>();
+	/** 交给 readTransaction 回调的只读接口；回调里拿不到写入方法。 */
+	private readonly readOnly: IReadOnlyDatabase = {
+		get: (sql, ...params) => this.get(sql, ...params),
+		all: (sql, ...params) => this.all(sql, ...params),
+	};
 
 	private constructor(db: DatabaseSync, events: EventHub) {
 		this.db = db;
@@ -178,7 +204,8 @@ export class Database {
 			// 只在不支持的版本检查通过后备份；降级打开不能覆盖上一份可回退的快照。
 			db = backupBeforeMigration(db, path);
 			try {
-				migrate37To38(db);
+				if (version === 37) migrate37To38(db);
+				migrate38To39(db);
 				const migratedVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
 				if (migratedVersion !== SCHEMA_VERSION) throw new Error(`迁移后表结构版本是 ${migratedVersion}，不是 ${SCHEMA_VERSION}`);
 			} catch (error) {
@@ -211,6 +238,7 @@ export class Database {
 	}
 
 	run(sql: string, ...params: SQLInputValue[]): { changes: number; lastId: number } {
+		if (this.reading) throw new Error('只读快照里不能写入');
 		const result = this.statement(sql).run(...params);
 		return { changes: Number(result.changes), lastId: Number(result.lastInsertRowid) };
 	}
@@ -227,8 +255,33 @@ export class Database {
 		return statement;
 	}
 
+	/**
+	 * 一致性读取快照：BEGIN DEFERRED 读事务，不取写锁、不触发事件批次；已在写事务里时复用外层事务。
+	 * 回调拿到的是只读接口，回调期间任何写入（transaction、run）都会报错，在写事务里复用时也一样。
+	 */
+	readTransaction<T>(fn: (reader: IReadOnlyDatabase) => T): T {
+		if (this.reading) return fn(this.readOnly);
+		this.reading = true;
+		try {
+			if (this.depth > 0) return fn(this.readOnly);
+			this.db.exec('BEGIN DEFERRED');
+			let committed = false;
+			try {
+				const result = fn(this.readOnly);
+				this.db.exec('COMMIT');
+				committed = true;
+				return result;
+			} finally {
+				if (!committed) this.db.exec('ROLLBACK');
+			}
+		} finally {
+			this.reading = false;
+		}
+	}
+
 	/** 在事务里执行 fn。可以嵌套，只有最外层真正提交；fn 抛错时整体回滚、事件丢弃。 */
 	transaction<T>(fn: () => T): T {
+		if (this.reading) throw new Error('只读快照里不能开启写事务');
 		if (this.depth > 0) {
 			this.depth++;
 			try {

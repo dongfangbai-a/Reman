@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { IShell } from '../../shells/shells.ts';
@@ -54,9 +54,9 @@ const CASES: readonly (readonly [string, string])[] = [
 	['ls > >(tee ../.bashrc)', '无法确定写入位置：>(tee ../.bashrc) | 写入工作目录以外：../.bashrc'],
 	// 容易漏的：选项的值是要写的文件、长选项的缩写、会执行代码的子命令
 	['sort --output=/etc/x a.txt', '写入工作目录以外：/etc/x'],
-	['find . -fprint0 /tmp/x', '不在免审批范围内：find -fprint0'],
-	['git diff --output=/tmp/x', '不在免审批范围内：git diff --output'],
-	['git log --out=/tmp/x', '不在免审批范围内：git log --out'],
+	['find . -fprint0 /tmp/x', '不在免审批范围内：find -fprint0 | 写入工作目录以外：/tmp/x'],
+	['git diff --output=/tmp/x', '不在免审批范围内：git diff --output | 写入工作目录以外：/tmp/x'],
+	['git log --out=/tmp/x', '不在免审批范围内：git log --out | 写入工作目录以外：/tmp/x'],
 	['npm ci', '不在免审批范围内：npm ci'],
 	['sed -i \'s/a/b/\' /etc/hosts', '写入工作目录以外：/etc/hosts'],
 	// 会执行别的代码、不在清单里、看不清的
@@ -88,6 +88,20 @@ const CASES: readonly (readonly [string, string])[] = [
 	['git diff --no-index a.txt ../../secret-key', '受保护：涉及运行时的令牌和密钥：secret-key'],
 	['echo x > ../../members/林舟/prompt.md', '写入工作目录以外：../../members/林舟/prompt.md | 受保护：修改成员配置：林舟'],
 	['node -e "x" ../../secret-key', '不在免审批范围内：node | 受保护：涉及运行时的令牌和密钥：secret-key'],
+	// 附件和工具结果文件是给成员读、处理的内容：要审批的命令的参数碰到它们不算受保护的调用；写它们仍受保护。
+	['node script.mjs ../../resources/attachments/A1/image.png 15 45', '不在免审批范围内：node'],
+	['node script.mjs ../../tool-outputs/builtin/shell/out.txt', '不在免审批范围内：node'],
+	['node -e "x" ../../resources/K7M2QX9P.png', '不在免审批范围内：node'],
+	['echo x > ../../resources/attachments/A1/image.png', '写入工作目录以外：../../resources/attachments/A1/image.png | 受保护：修改运行时的数据：resources/attachments/A1/image.png'],
+	['echo x > ../../tool-outputs/builtin/shell/out.txt', '写入工作目录以外：../../tool-outputs/builtin/shell/out.txt | 受保护：修改运行时的数据：tool-outputs/builtin/shell/out.txt'],
+	['node script.mjs ../../models.json', '不在免审批范围内：node | 受保护：修改运行时的数据：models.json'],
+	['node script.mjs ../../resources/repo-link/.git/config', '不在免审批范围内：node | 受保护：修改 git 的钩子和配置：repo-link/.git/config'],
+	// 能看出来的写选项（find -fprint、git --output）写 resources/tool-outputs 仍算受保护。
+	['find . -fprint ../../resources/attachments/A1/out.txt', '不在免审批范围内：find -fprint | 写入工作目录以外：../../resources/attachments/A1/out.txt | 受保护：修改运行时的数据：resources/attachments/A1/out.txt'],
+	['find . -fprintf ../../tool-outputs/out.txt %p\\n', '不在免审批范围内：find -fprintf | 写入工作目录以外：../../tool-outputs/out.txt | 受保护：修改运行时的数据：tool-outputs/out.txt'],
+	['find . -fprint out.txt', '不在免审批范围内：find -fprint'],
+	['git diff --output=../../resources/attachments/A1/out.txt', '不在免审批范围内：git diff --output | 写入工作目录以外：../../resources/attachments/A1/out.txt | 受保护：修改运行时的数据：resources/attachments/A1/out.txt'],
+	['git show --outp ../../tool-outputs/out.txt', '不在免审批范围内：git show --outp | 写入工作目录以外：../../tool-outputs/out.txt | 受保护：修改运行时的数据：tool-outputs/out.txt'],
 	// 方括号是 OfficeCLI 的元素路径，不是文件通配符，不能当成访问整个磁盘根目录。
 	['O=tool && $O set file.docx /section[1] --prop pageWidth=21cm', '设置环境变量：O | 无法解析的命令：$O'],
 	['echo x > .git/config', '受保护：修改 git 的钩子和配置：M_1/.git/config'],
@@ -98,10 +112,14 @@ test('命令的自动判断：一行一条命令和预期结果', async t => {
 	const data = temporaryDirectory(t);
 	const workingDirectory = join(data, 'workspaces', 'M_1');
 	mkdirSync(join(workingDirectory, 'sub'), { recursive: true });
+	// resources 下的链接指到工作目录里的仓库：git 钩子和配置的保护不能被 readable 盖住。
+	mkdirSync(join(workingDirectory, 'repo', '.git'), { recursive: true });
+	mkdirSync(join(data, 'resources'), { recursive: true });
+	symlinkSync(join(workingDirectory, 'repo'), join(data, 'resources', 'repo-link'), 'junction');
 	const protection = new DataProtection({
 		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
 		eventRoutesDirectory: join(data, 'event-routes'),
-		customToolsDirectory: join(data, 'custom-tools'),
+		customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs'),
 	});
 	const results = await Promise.all(CASES.map(async ([command]) => {
 		const result = await checkCommand(parser, bash, command, { directory: workingDirectory, workingDirectory, protection });
@@ -116,7 +134,7 @@ test('shell 写 member.json 时提醒工作目录和免审批范围；别的项�
 	mkdirSync(workingDirectory, { recursive: true });
 	const protection = new DataProtection({
 		dataDirectory: data, workspacesDirectory: join(data, 'workspaces'), membersDirectory: join(data, 'members'), skillsDirectory: join(data, 'skills'),
-		eventRoutesDirectory: join(data, 'event-routes'), customToolsDirectory: join(data, 'custom-tools'),
+		eventRoutesDirectory: join(data, 'event-routes'), customToolsDirectory: join(data, 'custom-tools'), resourcesDirectory: join(data, 'resources'), toolOutputsDirectory: join(data, 'tool-outputs'),
 	});
 	const member = await checkCommand(parser, bash, 'echo x > ../../members/林舟/member.json', { directory: workingDirectory, workingDirectory, protection });
 	assert.ok(member.protectedReasons.some(reason => reason.includes('member.json') && reason.includes('免审批')), member.protectedReasons.join('；'));

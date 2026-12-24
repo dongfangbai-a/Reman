@@ -6,9 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, chinesePrompts, isolateHome, realPath } from '../testing.ts';
+import { addAi, isolateHome, realPath } from '../testing.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { DEFAULT_MAX_TERMINALS } from './limits.ts';
+import { killPty } from './terminals.ts';
 
 const isBash = new ShellLocator(() => undefined).current().kind === 'bash';
 
@@ -17,7 +18,7 @@ function setup(t: TestContext, limits?: { maxAiTerminals: number }) {
 	const directory = mkdtempSync(join(tmpdir(), 'reman-runtime-terminal-'));
 	const terminalSettingsPath = join(directory, 'terminals.json');
 	if (limits) writeFileSync(terminalSettingsPath, `${JSON.stringify(limits)}\n`);
-	const runtime = new Runtime(':memory:', { dataDirectory: chinesePrompts(directory), ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath });
+	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath });
 	t.after(async () => {
 		await runtime.close();
 		await removeDirectory(directory);
@@ -76,7 +77,7 @@ async function exited(pid: number): Promise<boolean> {
 test('新建终端、输入命令、读新输出；两个成员各读各的', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
 	const created = await terminal(first.memberId, { input: 'echo ready\n' });
-	const terminalId = /\[终端 (T_\w+)，运行中\]/.exec(created)![1]!;
+	const terminalId = /\[terminal (T_\w+), running\]/.exec(created)![1]!;
 	// 负载高时 shell 启动、响应都慢，一次可能读不全：接着读，直到读到 expected。
 	const readUntil = async (lines: string[], expected: string) => {
 		for (let index = 0; index < 30 && !lines.includes(expected); index++) {
@@ -101,7 +102,7 @@ test('同一行没变时下一次读不再给一遍：转后台时通知和结�
 	// 光标停在 a1 这一行上（a1 后面没有换行）。再读一次时这一行没变，不该重复给：转后台时通知读完、
 	// 后台任务的结果接着读，共用成员的读游标，重复给的话成员会看到两遍同一段。
 	let created = await terminal(first.memberId, { input: `bash -c 'printf a1; sleep 30'\n` });
-	const terminalId = /\[终端 (T_\w+)/.exec(created)![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(created)![1]!;
 	// 负载高时 shell 启动得慢，a1 可能晚于这里 1 秒的 idle 窗口才输出（下面那条用例的注释也写了这点）。
 	// 接着读到它出现为止：后面「再读一次不该重复给」才有东西可测。
 	// 每次等一个 1 秒的 idle 窗口；上限 10 秒足够跨过慢启动，再多只会把「a1 没出现」变成挂住等超时。
@@ -124,19 +125,19 @@ test('输入的内容没有以回车结尾时，结果第一行写明；带回�
 	const { first, terminal } = setup(t);
 	const head = (text: string) => text.split('\n')[0];
 	const created = await terminal(first.memberId, { input: 'echo typed' });
-	const terminalId = /\[终端 (T_\w+)/.exec(created)![1]!;
-	assert.equal(head(created), `[终端 ${terminalId}，运行中，本次输入未以回车结尾]`);
+	const terminalId = /\[terminal (T_\w+)/.exec(created)![1]!;
+	assert.equal(head(created), `[terminal ${terminalId}, running, the input did not end with Enter]`);
 	// 命令只是打在提示符后面，没有执行：输出里没有单独一行的 typed。（负载高时 shell 还没启动完，可能什么输出都没有。）
 	assert.equal(outputLines(created).includes('typed'), false);
 	// Ctrl+C 是按键，本来就不带回车。
-	assert.equal(head(await terminal(first.memberId, { terminal_id: terminalId, input: '\u0003' })), `[终端 ${terminalId}，运行中]`);
-	assert.equal(head(await terminal(first.memberId, { terminal_id: terminalId, input: 'echo done\n' })), `[终端 ${terminalId}，运行中]`);
+	assert.equal(head(await terminal(first.memberId, { terminal_id: terminalId, input: '\u0003' })), `[terminal ${terminalId}, running]`);
+	assert.equal(head(await terminal(first.memberId, { terminal_id: terminalId, input: 'echo done\n' })), `[terminal ${terminalId}, running]`);
 });
 
 test('终端记下 shell 现在的当前目录，cd 之后跟着变', { skip: !isBash }, async t => {
 	const { runtime, directory, first, terminal } = setup(t);
 	mkdirSync(join(directory, 'sub'));
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, { input: 'cd sub\n' }))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, { input: 'cd sub\n' }))![1]!;
 	// shell 报的路径可能带 8.3 短名，两边都归一化再比。
 	const expected = realPath(join(directory, 'sub'));
 	const current = async () => realPath((await runtime.terminals.currentDirectory(terminalId)) ?? '');
@@ -146,7 +147,7 @@ test('终端记下 shell 现在的当前目录，cd 之后跟着变', { skip: !i
 
 test('交互程序：在 node 里输入表达式，Ctrl+C 退出', { skip: !isBash }, async t => {
 	const { first, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	await terminal(first.memberId, { terminal_id: terminalId, input: 'node\n', idle_ms: 1500 });
 	assert.match(await terminal(first.memberId, { terminal_id: terminalId, input: '1 + 2\n' }), /^3$/m);
 	await terminal(first.memberId, { terminal_id: terminalId, input: '\u0003' });
@@ -157,16 +158,16 @@ test('交互程序：在 node 里输入表达式，Ctrl+C 退出', { skip: !isBa
 
 test('用户接管期间 AI 只能读不能写，调用马上返回；交还后唤醒它；关闭终端会结束里面的程序', { skip: !isBash }, async t => {
 	const { runtime, directory, first, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	const pidFile = join(directory, 'pid.txt').replace(/\\/g, '/');
 
 	// 用户在前端输入就自动接管。
 	runtime.terminals.input(terminalId, `node -e "require('fs').writeFileSync('${pidFile}', String(process.pid)); setInterval(() => {}, 1000)"\r`, 'user');
 	assert.equal(runtime.terminals.get(terminalId).controller, 'user');
-	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, input: 'echo hi\n' }), `用户正在操作终端 ${terminalId}，当前无法输入；用户交还时会通知你`);
+	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, input: 'echo hi\n' }), `The user is operating terminal ${terminalId}. You cannot type until the user hands it back. You will be notified then.`);
 	// 不等新输出，马上返回。
 	const startedAt = Date.now();
-	assert.match(await terminal(first.memberId, { terminal_id: terminalId }), /用户正在操作，交还时会通知你/);
+	assert.match(await terminal(first.memberId, { terminal_id: terminalId }), /the user is operating it; you are notified when it is handed back/);
 	assert.ok(Date.now() - startedAt < 5000);
 
 	runtime.terminals.release(terminalId);
@@ -174,14 +175,14 @@ test('用户接管期间 AI 只能读不能写，调用马上返回；交还后�
 	assert.deepEqual(last.kind === 'terminal_event' && { event: last.event, wakes: last.wakes }, { event: { terminalId, event: 'released', request: null, waiting: true }, wakes: true });
 
 	const pid = await readPid(pidFile);
-	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, close: true }), `已关闭终端 ${terminalId}`);
+	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, close: true }), `Closed terminal ${terminalId}`);
 	assert.deepEqual(runtime.terminals.list(), []);
 	assert.equal(await exited(pid), true);
 });
 
 test('交还时只唤醒在等的成员：请过用户接管的写明请求；没人在等时只给建终端的成员记一条，不唤醒', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	const released = (memberId: string) => runtime.timeline.all(memberId).flatMap(item => item.kind === 'terminal_event' ? [{ event: item.event, wakes: item.wakes }] : []);
 
 	// 接管后什么都没做就交还。
@@ -191,7 +192,7 @@ test('交还时只唤醒在等的成员：请过用户接管的写明请求；�
 
 	// 共用这个终端的另一个成员请用户接管：不等新输出马上返回；交还时只唤醒它，建终端的成员不再记。
 	const askedAt = Date.now();
-	assert.match(await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' }), /已请用户接管，交还时会通知你/);
+	assert.match(await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' }), /the user has been asked to take over; you are notified when it is handed back/);
 	assert.ok(Date.now() - askedAt < 5_000);
 	assert.deepEqual(runtime.terminals.get(terminalId).takeoverRequests.map(({ memberId, request }) => ({ memberId, request })), [{ memberId: second.memberId, request: '输入 sudo 密码' }]);
 	runtime.terminals.takeover(terminalId);
@@ -205,9 +206,9 @@ test('交还时只唤醒在等的成员：请过用户接管的写明请求；�
 
 test('请用户接管后只读不算把终端拿回来：提示留着；输入才撤销，撤销后交还不再唤醒它', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	const requests = () => runtime.terminals.get(terminalId).takeoverRequests.map(({ memberId, request }) => ({ memberId, request }));
-	assert.match(await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' }), /已请用户接管/);
+	assert.match(await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' }), /the user has been asked to take over/);
 	assert.deepEqual(requests(), [{ memberId: second.memberId, request: '输入 sudo 密码' }]);
 
 	// 只读：边等边看，提示保留。
@@ -226,21 +227,21 @@ test('请用户接管后只读不算把终端拿回来：提示留着；输入�
 
 test('用户占用时成员硬输入会被拒绝，接管请求不该被误撤销', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	const released = (memberId: string) => runtime.timeline.all(memberId).flatMap(item => item.kind === 'terminal_event' && item.event.event === 'released' ? [item.event] : []);
 	await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' });
 	runtime.terminals.takeover(terminalId);
 	assert.deepEqual(runtime.terminals.get(terminalId).takeoverRequests, []);
 
 	// 用户正占用：输入被拒绝，它还在等，交还时要带着请求文案唤醒它。
-	assert.match(await terminal(second.memberId, { terminal_id: terminalId, input: 'echo hi\n' }), /用户正在操作终端/);
+	assert.match(await terminal(second.memberId, { terminal_id: terminalId, input: 'echo hi\n' }), /The user is operating terminal/);
 	runtime.terminals.release(terminalId);
 	assert.deepEqual(released(second.memberId), [{ terminalId, event: 'released', request: '输入 sudo 密码', waiting: true }]);
 });
 
 test('用户不用接管：只撤这个成员的请求并唤醒它继续，同一个终端上别人的请求不动', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	const requests = () => runtime.terminals.get(terminalId).takeoverRequests.map(({ memberId, request }) => ({ memberId, request }));
 	const terminalEvents = (memberId: string) => runtime.timeline.all(memberId).flatMap(item => item.kind === 'terminal_event' ? [{ event: item.event, wakes: item.wakes }] : []);
 	await terminal(first.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' });
@@ -265,7 +266,7 @@ test('用户不用接管：只撤这个成员的请求并唤醒它继续，同�
 
 test('decline 的成员已经删除时只摘请求，不记事件', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
-	const terminalId = /\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;
 	await terminal(second.memberId, { terminal_id: terminalId, ask_user: '输入 sudo 密码' });
 	runtime.db.run('UPDATE members SET deleted_at = ? WHERE member_id = ?', Date.now(), second.memberId);
 	const count = runtime.timeline.all(second.memberId).length;
@@ -280,12 +281,33 @@ test('关闭正在执行命令的终端：shell 和命令都结束，不留进�
 	const commandFile = join(directory, 'command-pid.txt').replace(/\\/g, '/');
 	// 命令写下自己的进程号后一直等输入，不再启动新程序（关闭时恰好在启动的程序会漏掉）。
 	const created = await terminal(first.memberId, { input: `cat /proc/$$/winpid > '${shellFile}'; bash -c 'cat /proc/$$/winpid > "${commandFile}"; read'\n` });
-	const terminalId = /\[终端 (T_\w+)/.exec(created)![1]!;
+	const terminalId = /\[terminal (T_\w+)/.exec(created)![1]!;
 	const shell = await readPid(shellFile);
 	const command = await readPid(commandFile);
-	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, close: true }), `已关闭终端 ${terminalId}`);
+	assert.equal(await terminal(first.memberId, { terminal_id: terminalId, close: true }), `Closed terminal ${terminalId}`);
 	assert.equal(await exited(shell), true);
 	assert.equal(await exited(command), true);
+});
+
+test('终端还没输出就立刻关闭：进程没发 exit 时也释放 node-pty 的管道', { skip: process.platform !== 'win32' }, async () => {
+	let killed = false;
+	let released = 0;
+	const pty = {
+		pid: 0x7fffffff,
+		_agent: {
+			_ptyNative: { kill: () => { killed = true; } },
+			_pty: 1,
+			_useConptyDll: true,
+			_conoutSocketWorker: { dispose: () => { released++; } },
+			_inSocket: { destroy: () => { released++; }, on: () => undefined },
+		},
+	} as unknown as Parameters<typeof killPty>[0];
+	await killPty(pty);
+	assert.equal(killed, true);
+	assert.equal(released, 2);
+	// 之后 onExit 再来一次也不重复释放。
+	await killPty(pty);
+	assert.equal(released, 2);
 });
 
 /** 等屏幕快照里出现 marker，返回快照内容。 */
@@ -346,7 +368,7 @@ test('等待被中止时照常返回终端和已有的输出，写明命令可�
 	const terminalId = await printed('mark42');
 	controller.abort();
 	const stopped = (await interrupted).output;
-	assert.equal(stopped.split('\n')[0], `[终端 ${terminalId}，运行中，等待已中止，命令可能仍在运行]`);
+	assert.equal(stopped.split('\n')[0], `[terminal ${terminalId}, running, the wait was aborted; the command may still be running]`);
 	assert.deepEqual(outputLines(stopped), ['mark42']);
 	runtime.terminals.close(terminalId, 'user');
 
@@ -354,7 +376,7 @@ test('等待被中止时照常返回终端和已有的输出，写明命令可�
 	const closedId = await printed('mark43');
 	runtime.terminals.close(closedId, 'user');
 	const closed = (await waiting).output;
-	assert.equal(closed.split('\n')[0], `[终端 ${closedId}，已被用户关闭]`);
+	assert.equal(closed.split('\n')[0], `[terminal ${closedId}, closed by the user]`);
 	assert.deepEqual(outputLines(closed), ['mark43']);
 	assert.deepEqual(runtime.terminals.list(), []);
 });
@@ -363,29 +385,29 @@ test('成员建终端有上限：默认 3 个，满了之后新建被拦下，�
 	const { first, second, terminal } = setup(t);
 	const created: string[] = [];
 	for (let index = 0; index < DEFAULT_MAX_TERMINALS; index++) {
-		created.push(/\[终端 (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!);
+		created.push(/\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!);
 	}
 	const blocked = await terminal(first.memberId, {});
-	assert.match(blocked, new RegExp(`已创建且未退出的终端已达上限（${DEFAULT_MAX_TERMINALS} 个）：${created.join('、')}`));
+	assert.equal(blocked, `Your running terminal limit is ${DEFAULT_MAX_TERMINALS}. Open terminals: ${created.join(', ')}`);
 	// 关掉一个，名额就腾出来了。
 	await terminal(first.memberId, { terminal_id: created[0]!, close: true });
-	assert.match(await terminal(first.memberId, {}), /\[终端 T_\w+/);
+	assert.match(await terminal(first.memberId, {}), /\[terminal T_\w+/);
 	// 另一个成员有自己的额度。
-	assert.match(await terminal(second.memberId, {}), /\[终端 T_\w+/);
+	assert.match(await terminal(second.memberId, {}), /\[terminal T_\w+/);
 });
 
 test('上限按成员配置：member.json 里写了 maxTerminals 就按它算', { skip: !isBash }, async t => {
 	const { runtime, terminal } = setup(t);
 	const strict = addAi(runtime, '严格', { maxTerminals: 1 });
-	assert.match(await terminal(strict.memberId, {}), /\[终端 T_\w+/);
-	assert.match(await terminal(strict.memberId, {}), /已创建且未退出的终端已达上限（1 个）：T_\w+/);
+	assert.match(await terminal(strict.memberId, {}), /\[terminal T_\w+/);
+	assert.match(await terminal(strict.memberId, {}), /Your running terminal limit is 1. Open terminals: T_\w+/);
 });
 
 test('用户自己建的终端不算进成员的额度', { skip: !isBash }, async t => {
 	const { runtime, directory, first, terminal } = setup(t);
 	for (let index = 0; index < DEFAULT_MAX_TERMINALS + 1; index++) runtime.terminals.create(null, directory);
 	for (let index = 0; index < DEFAULT_MAX_TERMINALS; index++) {
-		assert.match(await terminal(first.memberId, {}), /\[终端 T_\w+/);
+		assert.match(await terminal(first.memberId, {}), /\[terminal T_\w+/);
 	}
 });
 
@@ -393,19 +415,19 @@ test('已经退出的终端不占名额：shell 结束就释放，不用关掉',
 	const { runtime, directory, first, terminal } = setup(t);
 	const ids = [0, 1, 2].map(() => runtime.terminals.create(first.memberId, directory).terminalId);
 	// 三个都开着，这时新建被拦下。
-	assert.match(await terminal(first.memberId, {}), /已创建且未退出的终端已达上限（3 个）/);
+	assert.match(await terminal(first.memberId, {}), /Your running terminal limit is 3/);
 	runtime.terminals.input(ids[0]!, 'exit\n', { memberId: first.memberId });
 	for (let index = 0; index < 50 && runtime.terminals.get(ids[0]!)?.status !== 'exited'; index++) await delay(100);
 	assert.equal(runtime.terminals.get(ids[0]!)?.status, 'exited');
 	// 退出后不占名额，不关也能再建。
-	assert.match(await terminal(first.memberId, {}), /\[终端 T_\w+/);
+	assert.match(await terminal(first.memberId, {}), /\[terminal T_\w+/);
 });
 
 test('AI 成员合计的上限：不同成员建的算在一起，配置的小值立刻生效', { skip: !isBash }, async t => {
 	const { runtime, directory, first, second } = setup(t, { maxAiTerminals: 2 });
 	runtime.terminals.create(first.memberId, directory);
 	runtime.terminals.create(second.memberId, directory);
-	assert.throws(() => runtime.terminals.create(first.memberId, directory), /AI 成员已创建且未退出的终端已达上限（2 个）/);
+	assert.throws(() => runtime.terminals.create(first.memberId, directory), /AI members have reached the shared limit of 2 running terminals/);
 	// 用户自己建的不算在 AI 的额度里。
 	assert.ok(runtime.terminals.create(null, directory).terminalId);
 	// 上限改了立刻按新值算。

@@ -52,7 +52,7 @@ export function toolResultHandler(resources: Resources, toolName: string, struct
 			const content = typeof value === 'object' && value !== null ? shown.get(value) : undefined;
 			if (content) {
 				const omitted = content.images.length - MAX_IMAGES;
-				const note = omitted > 0 ? `\n\n[最多附上 ${MAX_IMAGES} 张图片，另有 ${omitted} 张未附上，需要时可用 view_image 查看]` : '';
+				const note = omitted > 0 ? `\n\n[Attached the first ${MAX_IMAGES} images. Omitted ${omitted} more. Use view_image to view them.]` : '';
 				return { text: limit(content.text) + note, images: content.images.slice(0, MAX_IMAGES) };
 			}
 			if (!structured) return value as IToolText;
@@ -80,21 +80,21 @@ function convert(resources: Resources, result: CallToolResult, toolName: string)
 				break;
 			case 'image':
 				try {
-					const image = resources.toolImage(Buffer.from(block.data, 'base64'), `${toolName} 返回的第 ${images.length + 1} 张图片`);
+					const image = resources.toolImage(Buffer.from(block.data, 'base64'), `${toolName} image ${images.length + 1}`);
 					images.push(image);
-					annotated.push(`[图片 ${images.length}，文件位于 ${image.path}${images.length > MAX_IMAGES ? '，未附上' : ''}]`);
+					annotated.push(`[Image ${images.length} | Path: ${image.path}${images.length > MAX_IMAGES ? ' | Not attached' : ''}]`);
 				} catch {
-					add('[图片，格式不支持，未附上]');
+					add('[Image | Unsupported format | Not attached]');
 				}
 				break;
 			case 'audio':
-				add('[音频，未附上]');
+				add('[Audio | Not attached]');
 				break;
 			case 'resource_link':
-				add(`[资源：${block.name} ${block.uri}]`);
+				add(`[Resource: ${block.name} ${block.uri}]`);
 				break;
 			case 'resource':
-				add('text' in block.resource ? block.resource.text : `[资源：${block.resource.uri}，二进制内容未附上]`);
+				add('text' in block.resource ? block.resource.text : `[Resource: ${block.resource.uri} | Binary content omitted]`);
 				break;
 		}
 	}

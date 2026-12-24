@@ -2,6 +2,7 @@ import { isAbsolute, parse } from 'node:path';
 import { errorMessage } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { memberDescriptionProblem } from '../common/names.ts';
+import { REASONING_LEVELS, selectionProblem, type MemberCompactionModel } from '../models/compaction.ts';
 import { MAX_TERMINALS_PER_MEMBER } from '../terminals/limits.ts';
 import {
 	DEFAULT_IDLE_COMPACTION, MAX_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_TOKENS, MIN_IDLE_COMPACTION_MINUTES, MIN_IDLE_COMPACTION_TOKENS, type IIdleCompaction,
@@ -15,9 +16,6 @@ export const INDEX_FILE = 'INDEX.md';
 /** 按顺序找头像文件，用第一个存在的。 */
 export const AVATAR_FILES = ['avatar.png', 'avatar.jpg', 'avatar.jpeg', 'avatar.webp', 'avatar.gif'] as const;
 
-/** 思考强度。不写时不发这个参数，用供应商的默认。 */
-const REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-
 /** 对其他 AI 成员的限制：都不允许、都允许、只允许名单里的、除了名单里的都允许。私聊和群聊共用。 */
 export type MemberRuleDefinition = 'none' | 'all' | { readonly allow: readonly string[] } | { readonly deny: readonly string[] };
 
@@ -28,6 +26,7 @@ export interface IMemberDefinition {
 	readonly workingDirectory?: string | null;
 	readonly model?: { readonly provider: string; readonly name: string };
 	readonly reasoning?: string;
+	readonly compactionModel?: MemberCompactionModel;
 	readonly directMessage?: MemberRuleDefinition;
 	/** 哪些 AI 成员能把它拉进群聊；省略时都能。 */
 	readonly groupInvite?: MemberRuleDefinition;
@@ -64,7 +63,7 @@ export function isAbsoluteWorkingDirectory(value: string): boolean {
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
 
-const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction', 'autonomy'];
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'compactionModel', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction', 'autonomy'];
 
 type DefinitionParseResult =
 	| { readonly definition: IMemberDefinition; readonly issues?: undefined }
@@ -124,6 +123,11 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if ((REASONING_LEVELS as readonly unknown[]).includes(reasoning)) definition.reasoning = reasoning as string;
 		else issues.push(`reasoning 只能是 ${REASONING_LEVELS.join('、')} 之一`);
 	}
+	if ('compactionModel' in value) {
+		const problem = selectionProblem(value.compactionModel, 'member');
+		if (problem) issues.push(problem);
+		else definition.compactionModel = value.compactionModel as MemberCompactionModel;
+	}
 	for (const key of ['directMessage', 'groupInvite'] as const) {
 		if (!(key in value)) continue;
 		const rule = parseMemberRule(value[key], key, issues);
@@ -180,6 +184,7 @@ export function serializeDefinition(definition: IMemberDefinition): string {
 	if (definition.workingDirectory !== undefined) output['workingDirectory'] = definition.workingDirectory;
 	if (definition.model) output['model'] = { provider: definition.model.provider, name: definition.model.name };
 	if (definition.reasoning) output['reasoning'] = definition.reasoning;
+	if (definition.compactionModel) output['compactionModel'] = definition.compactionModel;
 	if (definition.directMessage !== undefined) output['directMessage'] = definition.directMessage;
 	if (definition.groupInvite !== undefined) output['groupInvite'] = definition.groupInvite;
 	if (definition.skills) output['skills'] = definition.skills;

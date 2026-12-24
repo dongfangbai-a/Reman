@@ -1,6 +1,5 @@
 import { errorMessage, RuntimeError } from '../common/errors.ts';
 import type { Workspaces } from '../members/workspaces.ts';
-import { promptText } from '../prompts/index.ts';
 import type { Approvals } from './approvals.ts';
 import { compactDuration, RECENT_LINES, recentOutput } from './backgroundText.ts';
 import { ExecutionClock } from './clock.ts';
@@ -10,17 +9,19 @@ import { resolveMoreToolsCall } from './moreTools.ts';
 import type { Tasks } from './tasks.ts';
 import type { ITool, IToolCallResult, IToolContext, Tools } from './tools.ts';
 
+export const NOT_EXECUTED = '[not run]';
+
 /** 可能耗时很久的工具执行多久还没完成就转为后台任务。工具说明里写的时间也用它。 */
 export const BACKGROUND_AFTER_MS = 30 * 1000;
 /** 要早点转后台的调用（shell 的 background）等多久：一启动就报错的多在一两秒内结束，等一会儿能当场拿到结果；还在跑的也带上这几秒的输出。 */
 export const EARLY_BACKGROUND_AFTER_MS = 3 * 1000;
 
 function notRunResult(): IToolCallResult {
-	return { output: promptText().stoppedBefore, isError: true, stopped: 'before' };
+	return { output: NOT_EXECUTED, isError: true, stopped: 'before' };
 }
 
 function interruptedResult(): IToolCallResult {
-	return { output: promptText().stoppedDuring, isError: true, stopped: 'during' };
+	return { output: '[interrupted]\nThe tool may have run partially.', isError: true, stopped: 'during' };
 }
 
 /** 转后台时要知道是谁的、哪次运行、哪个调用：直接发起的调用有 itemId，脚本里的调用共用脚本那次的。 */
@@ -130,7 +131,7 @@ export class ToolExecutor {
 	 */
 	async callInCode(context: IToolContext, scope: CodeScope, name: string, args: Record<string, unknown>): Promise<IToolCallResult & { value?: unknown }> {
 		const found = this.tools.get(name);
-		if (!found) return { output: `不存在工具 ${name}`, isError: true };
+		if (!found) return { output: `No such tool: ${name}`, isError: true };
 		const target = this.target(found, args);
 		if ('output' in target) return target;
 		const tool = target.tool;
@@ -182,7 +183,7 @@ export class ToolExecutor {
 	private async authorize(
 		tool: ITool, context: IToolContext, args: Record<string, unknown>, nested: { readonly scope: CodeScope; readonly index: number } | undefined,
 	): Promise<IToolContext | IToolCallResult> {
-		if (!this.tools.enabled(context.memberId, tool)) return { output: `未为你启用工具 ${tool.name}`, isError: true };
+		if (!this.tools.enabled(context.memberId, tool)) return { output: `Tool not enabled for you: ${tool.name}`, isError: true };
 		// 不能做的调用直接报错，不用等审批。
 		const refused = await this.check(() => tool.refuseReason?.(context, args));
 		if (typeof refused === 'object') return refused;
@@ -276,7 +277,7 @@ export class ToolExecutor {
 		// 工具自己要求现在转后台时，用它叫醒下面这个赛跑。
 		let requestBackground!: () => void;
 		const requested = new Promise<void>(resolve => { requestBackground = resolve; });
-		const clock = new ExecutionClock();
+		const clock = new ExecutionClock(context.clock);
 		const startedAt = Date.now();
 		const background: IToolContext = { ...context, signal: controller.signal, clock, mayBackground: true, backgroundNow: () => requestBackground() };
 		const running = start(background);
@@ -301,14 +302,14 @@ export class ToolExecutor {
 			...tool.taskDelivery && { delivery: () => tool.taskDelivery!(args) },
 		});
 		try {
-			return { output: await this.backgroundNotice(call, tool, background, args, taskId, soon), isError: false };
+			return { output: await this.backgroundNotice(call, tool, background, args, taskId), isError: false };
 		} finally {
 			setImmediate(recorded);
 		}
 	}
 
 	/** 转为后台任务时交给模型的内容：工具自己写的，或者通用的写法。 */
-	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string, soon: boolean): Promise<string> {
+	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string): Promise<string> {
 		try {
 			const notice = await tool.backgroundNotice?.(context, args, taskId);
 			if (notice !== undefined) return notice;
@@ -317,12 +318,15 @@ export class ToolExecutor {
 			console.error(error);
 		}
 		// 写明最多运行多久（免得以为转后台就能一直跑）和到这时的输出（看得出启动成功没有）。
-		const text = promptText().tools.background;
-		const lines = [text.movedToBackground(soon, taskId)];
+		const lines = [
+			`Background task | ${taskId} | Tool ${tool.name} | Started`,
+			'The result will be delivered automatically when the task finishes.',
+			'You can continue other work or end this run while waiting. No need to run sleep or poll the task status.',
+		];
 		const timeoutMs = tool.timeoutMs?.(args);
-		if (timeoutMs !== undefined) lines.push(text.maxRuntime(compactDuration(Math.round(timeoutMs / 1000))));
+		if (timeoutMs !== undefined) lines.push(`Maximum runtime: ${compactDuration(Math.round(timeoutMs / 1000))}. The task stops at this limit.`);
 		const recent = recentOutput(this.liveOutputs.read(call.runId, call.callId)?.output);
-		if (recent !== null) lines.push(recent ? `${text.outputSoFar(RECENT_LINES)}\n${recent}` : text.noOutputYet);
+		if (recent !== null) lines.push(recent ? `Output so far (last ${RECENT_LINES} lines at most):\n${recent}` : 'No output yet.');
 		return lines.join('\n');
 	}
 }

@@ -8,8 +8,9 @@ import { CUSTOM_PREFIX } from '../customTools/definition.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
-import { chinesePrompts, addAi, isolateHome, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
+import { addAi, isolateHome, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
+import { runScript } from '../code/quickjs.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { createFileTools } from './files/fileTools.ts';
 import { DataProtection } from './protection.ts';
@@ -49,7 +50,7 @@ function describe(input: readonly object[]): string[] {
 function setup(t: TestContext, model: FakeModel, options: Partial<IRuntimeOptions>) {
 	isolateHome(t);
 	const config = testModels([{ model: 'fake' }]);
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	const directories = runtimeDirectories(directory);
 	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...directories, models: config, modelClient: model, portableGitDirectory: null, ...options });
 	const human = runtime.members.createHuman('张三');
@@ -91,9 +92,9 @@ test('禁用的工具不发给模型，调用时报错；需要审批的工具�
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
 		'收到:开始',
 		'调用:guarded', '结果:做完了',
-		'调用:guarded', '结果:用户拒绝了本次调用，理由：先别做',
-		'调用:guarded', '结果:审批超时，已自动拒绝。',
-		'调用:search_history', '结果:未为你启用工具 search_history',
+		'调用:guarded', '结果:The user denied this tool call. Reason: 先别做',
+		'调用:guarded', '结果:The approval request timed out. The tool call was denied.',
+		'调用:search_history', '结果:Tool not enabled for you: search_history',
 	]);
 	assert.deepEqual(runtime.approvals.list().map(item => item.status), ['expired', 'denied', 'approved']);
 	await runtime.close();
@@ -151,8 +152,8 @@ test('执行太久的工具转为后台任务，运行照常结束；任务完�
 	await runtime.runs.idle();
 	assert.deepEqual(model.requests.map(request => describe(request.input).join(' | ')), [
 		'收到:做个慢活',
-		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。',
-		'收到:做个慢活 | 调用:slow | 结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。 | 收到:慢活的结果',
+		'收到:做个慢活 | 调用:slow | 结果:Background task | B_* | Tool slow | Started\nThe result will be delivered automatically when the task finishes.\nYou can continue other work or end this run while waiting. No need to run sleep or poll the task status.',
+		'收到:做个慢活 | 调用:slow | 结果:Background task | B_* | Tool slow | Started\nThe result will be delivered automatically when the task finishes.\nYou can continue other work or end this run while waiting. No need to run sleep or poll the task status. | 收到:No background tasks remain to wake you again. /  / Output: / 慢活的结果',
 	]);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.status}/${task.output}`), ['completed/慢活的结果']);
 	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.requestCount}`), ['completed/1', 'completed/2']);
@@ -203,9 +204,9 @@ test('执行中的调用看得到到目前为止的输出：有新输出时发�
 	assert.equal(running!.recentOutput!.split('\n').length, 20);
 	assert.match(running!.recentOutput!, /^第 6 行\n[\s\S]*第 25 行$/);
 	assert.match(String(list.format!([{ taskId: 'B_X', toolName: 'shell', call: 'npm test', runningSeconds: 3725, timeoutInSeconds: 95, recentOutput: '' }])),
-		/^- B_X：shell，已运行 1h2m5s，1m35s 后超时\n  内容：npm test\n  最近的输出：（尚无输出）$/);
+		/^- B_X: shell, running for 1h2m5s, times out in 1m35s\n  Content: npm test\n  Recent output: \(nothing yet\)$/);
 	assert.match(String(list.format!([{ taskId: 'B_X', toolName: 'shell', call: 'npm test', runningSeconds: 600, timeoutInSeconds: 0, recentOutput: null }])),
-		/^- B_X：shell，已运行 10m0s，即将超时\n  内容：npm test$/);
+		/^- B_X: shell, running for 10m0s, timing out soon\n  Content: npm test$/);
 
 	release();
 	await runtime.tasks.idle();
@@ -337,9 +338,9 @@ test('运行停止时每个调用都记下停在哪一步：等审批的没有�
 	const input = describe(model.requests.at(-1)!.input);
 	assert.deepEqual(input.filter(line => !line.startsWith('结果:')), ['收到:开始', '调用:slow', '调用:wrapped', '调用:guarded', '收到:进展如何']);
 	assert.deepEqual(input.filter(line => line.startsWith('结果:')).sort(), [
-		'结果:[已中断]\n工具可能已执行了一部分。',
-		'结果:[已中断]\n工具可能已执行了一部分。\n\n做了一半',
-		'结果:[未执行]',
+		'结果:[interrupted]\nThe tool may have run partially.',
+		'结果:[interrupted]\nThe tool may have run partially.\n\n做了一半',
+		'结果:[not run]',
 	].sort());
 	const stopped = runtime.timeline.list(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [`${item.result.name}/${item.result.stopped}`] : []);
 	assert.deepEqual(stopped.sort(), ['guarded/before', 'slow/during', 'wrapped/during']);
@@ -367,7 +368,7 @@ test('成员被删除时取消它的后台任务：恢复后看到的是删除�
 	await runtime.runs.idle();
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['cancelled']);
 	// 工具被中止时直接停下，没有中途输出；不写成「执行出错」。
-	assert.equal(describe(model.requests.at(-1)!.input).at(-1), '收到:后台任务 B_*（工具 slow）因你被删除而取消，取消前无输出。');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), 'Background task | B_* | Tool slow | Cancelled\nCancelled because your member account was deleted.\n\nNo output before cancellation.');
 	await runtime.close();
 });
 
@@ -404,7 +405,7 @@ test('用户取消后台任务：取消前的输出照样交给成员，网页�
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.status}/${task.output}`), ['cancelled/做到一半\n[已取消]']);
-	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 half_done）已被用户取消（已没有任何后台任务，之后无法再唤醒你），取消前的输出：\n做到一半\n[已取消]');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), 'Background task | B_* | Tool half_done | Cancelled\nCancelled by the user.\nNo background tasks remain to wake you again.\n\nOutput before cancellation:\n做到一半\n[已取消]');
 	await runtime.close();
 });
 
@@ -426,7 +427,7 @@ test('成员自己取消后台任务：等它结束，取消前的输出写在�
 	const [first] = runtime.tasks.list(ai.memberId);
 
 	// 等到了结束：输出在这次取消的结果里，不再另发、不唤醒。
-	assert.equal(await manage.execute(context, { action: 'cancel', task_id: first!.taskId }), `已取消后台任务 ${first!.taskId}，取消前的输出：\n做到一半\n[已取消]`);
+	assert.equal(await manage.execute(context, { action: 'cancel', task_id: first!.taskId }), `Cancelled background task ${first!.taskId}; output before the cancellation:\n做到一半\n[已取消]`);
 	await runtime.runs.idle();
 	assert.equal(model.requests.length, 2);
 	assert.equal(runtime.tasks.list(ai.memberId)[0]?.output, '做到一半\n[已取消]');
@@ -435,17 +436,17 @@ test('成员自己取消后台任务：等它结束，取消前的输出写在�
 	send('再做一个');
 	await runtime.runs.idle();
 	const second = runtime.tasks.list(ai.memberId).find(task => task.status === 'running')!;
-	assert.equal(await manage.execute(context, { action: 'cancel', task_id: second.taskId }), `已取消后台任务 ${second.taskId}，任务正在结束；结束后，取消前的输出会作为新内容送达给你。`);
+	assert.equal(await manage.execute(context, { action: 'cancel', task_id: second.taskId }), `Cancelled background task ${second.taskId}; it is finishing. When it is done, the output from before the cancellation is delivered to you as new content.`);
 	release('最后的输出');
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
-	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 stubborn）已被你取消（已没有任何后台任务，之后无法再唤醒你），取消前的输出：\n最后的输出');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), 'Background task | B_* | Tool stubborn | Cancelled\nCancelled by you.\nNo background tasks remain to wake you again.\n\nOutput before cancellation:\n最后的输出');
 	await runtime.close();
 });
 
 test('运行时退出时存下后台任务到那时的输出，下次启动标为中断时交给成员', async t => {
 	const model = new FakeModel();
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	const databasePath = join(directory, 'runtime.db');
 	const options: IRuntimeOptions = {
 		dataDirectory: directory, ...runtimeDirectories(directory), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, extraTools: [halfDone], backgroundAfterMs: 10,
@@ -467,7 +468,7 @@ test('运行时退出时存下后台任务到那时的输出，下次启动标�
 	assert.equal(`${task?.status}/${task?.output}`, 'interrupted/做到一半\n[运行时退出]');
 	// 结束时间是退出的时候，不是下次启动的时候。
 	assert.ok(task!.endedAt! <= closedAt);
-	assert.equal(lastReceived(model.requests.at(-1)!.input), '后台任务 B_*（工具 half_done）因运行时退出而中断，中断前的输出：\n做到一半\n[运行时退出]');
+	assert.equal(lastReceived(model.requests.at(-1)!.input), 'Background task | B_* | Tool half_done | Interrupted\nThe runtime exited while this task was running.\n\nOutput before interruption:\n做到一半\n[运行时退出]');
 	await after.close();
 });
 
@@ -496,7 +497,7 @@ test('审批终端时选了「这个终端里都允许」：之后这个成员�
 	await runtime.runs.idle();
 
 	assert.deepEqual(runtime.approvals.list().map(item => [item.status, item.arguments]), [['approved', first]]);
-	assert.ok(describe(model.requests.at(-1)!.input).at(-1)!.startsWith(`结果:[终端 ${terminal!.terminalId}，运行中]`));
+	assert.ok(describe(model.requests.at(-1)!.input).at(-1)!.startsWith(`结果:[terminal ${terminal!.terminalId}, running]`));
 });
 
 /** 给成员开终端工具、不用审批，终端开在仓库目录里（不开在临时目录里，免得终端还没结束时删不掉）。断言失败也要关掉终端，不然进程不退出。 */
@@ -537,23 +538,23 @@ test('终端的等待超过转后台的时间转为后台任务：返回里有�
 	assert.equal(task!.status, 'running');
 	// 结果里只写事实；之后会怎样是时间线里单独的一条系统提示，排在这次的工具结果后面。
 	const notice = lastResult(model.requests[1]!.input);
-	assert.ok(notice.startsWith(`结果:[终端 ${terminal!.terminalId}，运行中，本次调用已转到后台]\n`));
+	assert.ok(notice.startsWith(`结果:[terminal ${terminal!.terminalId}, running, this call moved to the background]\n`));
 	// 输出后面不再接别的话：接在终端画面后面会被当成终端里的内容。
-	assert.ok(!notice.includes('后台任务'));
+	assert.ok(!notice.includes('Background task'));
 	const [told] = notices(runtime, ai.memberId);
-	assert.equal(told!.text, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。\n终端 ${terminal!.terminalId} 的输出停止 2 秒后，或程序退出（包括出错退出）时，该调用结束，结果会自动推送给你。无需再调用 terminal 工具；可继续其他工作，或结束本轮等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。`);
-	// 网页端那一行只取第一行（不靠标点猜）。
-	assert.equal(told!.brief, `系统提示：本次调用已转为后台任务 ${task!.taskId}；终端 ${terminal!.terminalId} 仍在运行。`);
-	assert.ok(lastReceived(model.requests[1]!.input).startsWith('系统提示：本次调用已转为后台任务 B_*；'));
+	assert.equal(told!.text, `Background task | ${task!.taskId} | Tool terminal | Started\nTerminal: ${terminal!.terminalId}\nTerminal ${terminal!.terminalId} pushes its next output or exit to you automatically, which ends this call: 2 s of quiet after new output, or the program exiting (errors included). There is no need to call terminal on it again; do other work, or end this reply and wait. Ending this reply does not affect the background task. No need to run sleep or poll the task status repeatedly.`);
+	// 网页端保留简短的中文说明。
+	assert.equal(told!.brief, `终端 ${terminal!.terminalId} 的调用已转为后台任务 ${task!.taskId}`);
+	assert.ok(lastReceived(model.requests[1]!.input).startsWith('Background task | B_* | Tool terminal | Started'));
 	// 查看后台任务：写等哪个终端、最晚还剩多久返回。
 	const listed = await runtime.tools.call({ memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal }, 'manage_background_tasks', JSON.stringify({ action: 'list' }));
-	assert.match(listed.output, new RegExp(`^- ${task!.taskId}：terminal，已等待 \\d+s，最晚 (\\d+s|1m0s) 后返回\\n  内容：等待终端 ${terminal!.terminalId}：出现新输出后停止 2 秒或程序退出时结束$`));
+	assert.match(listed.output, new RegExp(`^- ${task!.taskId}: terminal, waiting for \\d+s, returns at the latest in (\\d+s|1m0s)\\n  Content: Waiting on terminal ${terminal!.terminalId}: ends after new output and 2 s of quiet, or when the program exits$`));
 
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	const [result] = taskResults(runtime, ai.memberId);
 	assert.equal(result!.wakes, true);
-	assert.equal(result!.output.split('\n')[0], `[终端 ${terminal!.terminalId}，运行中，输出已停止 2 秒]`);
+	assert.equal(result!.output.split('\n')[0], `[terminal ${terminal!.terminalId}, running, output paused for 2 s]`);
 	// 转后台时给过的输出，结束时不再给一遍。
 	const all = `${notice}\n${result!.output}`;
 	// CI 的提示符里可能带 git 提交号，按子串数会把恰好含 b4 的提交号也算进去；按整行比。
@@ -589,7 +590,7 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	// 输出一直不会停够，但这次最多等到转后台的时间就返回，不产生第二个任务。
 	assert.ok(Date.now() - calledAt < 3000);
 	// 结果的第一行多一项状态；再读不追加「仍在后台执行」的提示：转后台时那条已经说过，状态里也有任务号。
-	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，后台任务 B_* 结束时自动推送结果]\n`));
+	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[terminal ${terminalId()}, running, the result is pushed automatically when background task B_* finishes]\n`));
 	const told = notices(runtime, ai.memberId);
 	assert.equal(told.length, 1);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(item => `${item.taskId}/${item.status}`), [`${task!.taskId}/running`]);
@@ -600,7 +601,7 @@ test('已经有后台任务在等这个终端时再调用它：照常返回、�
 	const ended = runtime.tasks.list(ai.memberId)[0]!;
 	assert.ok(ended.endedAt! >= calledAt + 4000);
 	const [result] = taskResults(runtime, ai.memberId);
-	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[终端 ${terminalId()}，运行中，已等待 [5-9] 秒，等待已到时结束，此后终端 ${terminalId()} 的新输出不会再自动推送\\]$`));
+	assert.match(result!.output.split('\n')[0]!, new RegExp(`^\\[terminal ${terminalId()}, running, waited [5-9] s, The wait ended at its limit; new output from terminal ${terminalId()} is no longer pushed to you automatically.\\]$`));
 	assert.equal(result!.wakes, true);
 	// 中途读过的输出，结束时不再给一遍：a2 在这次调用或那次调用里读到过（shell 启动得慢时哪一次读到不确定），
 	// 两次加起来整行只出现一次。和上面那条用例一样按整行数，不按子串（提示符里可能带含 a2 的提交号）。
@@ -629,7 +630,7 @@ test('已经有后台任务在等这个终端时，再带 background 调用也�
 	await runtime.runs.idle();
 	// 带 background 也没用：这个成员在这个终端上已经有等待，这次调用搭上它，不再转成新任务。
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => `${task.taskId}/${task.status}`), [`${first!.taskId}/running`]);
-	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，后台任务 B_* 结束时自动推送结果]\n`));
+	assert.ok(lastResult(model.requests.at(-1)!.input).startsWith(`结果:[terminal ${terminalId()}, running, the result is pushed automatically when background task B_* finishes]\n`));
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 });
@@ -657,7 +658,7 @@ test('终端的等待任务：用户接管时结束，结果不唤醒成员，�
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	const [first] = taskResults(runtime, ai.memberId);
-	assert.deepEqual([first!.output.split('\n')[0], first!.wakes], [`[终端 ${id}，运行中，用户正在操作，交还时会通知你]`, false]);
+	assert.deepEqual([first!.output.split('\n')[0], first!.wakes], [`[terminal ${id}, running, the user is operating it; you are notified when it is handed back]`, false]);
 	assert.equal(model.requests.length, 2);
 
 	runtime.terminals.release(id);
@@ -669,7 +670,7 @@ test('终端的等待任务：用户接管时结束，结果不唤醒成员，�
 	await runtime.runs.idle();
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
-	assert.equal(describe(model.requests.at(-1)!.input).at(-1), `结果:已关闭终端 ${id}，等待该终端的后台任务 B_* 随之结束`);
+	assert.equal(describe(model.requests.at(-1)!.input).at(-1), `结果:Closed terminal ${id}. Background task B_* ended with it.`);
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['completed', 'completed']);
 	// 第二个任务没有结果进时间线，也没有再唤醒成员。
 	assert.deepEqual(taskResults(runtime, ai.memberId).map(item => item.taskId), [first!.taskId]);
@@ -707,9 +708,9 @@ test('终端的等待转为后台任务时读过一次输出：调用之前就�
 	const notice = lastResult(model.requests[1]!.input);
 	// d2 是调用之前就有的输出，要出现在通知里。d2 后面有没有换行取决于那一刻 shell 的提示符画出来没有，
 	// 两种情况都对：成员拿到的都是完整读到的那几行。
-	assert.match(notice, /^结果:\[终端 T_\w+，运行中，本次调用已转到后台\]\n[^]*\nd2(\n|$)/);
+	assert.match(notice, /^结果:\[terminal T_\w+, running, this call moved to the background\]\n[^]*\nd2(\n|$)/);
 	const [result] = taskResults(runtime, ai.memberId);
-	assert.equal(result!.output.split('\n')[0], `[终端 ${terminalId()}，运行中，输出已停止 3 秒]`);
+	assert.equal(result!.output.split('\n')[0], `[terminal ${terminalId()}, running, output paused for 3 s]`);
 	assert.ok(Date.now() - calledAt < 10_000);
 });
 
@@ -732,7 +733,7 @@ test('成员在等用户交还终端时，终端被用户关闭、里面的程�
 	runtime.terminals.close(first, 'user');
 	await runtime.runs.idle();
 	assert.equal(model.requests.length, 3);
-	assert.equal(lastReceived(model.requests.at(-1)!.input), `你此前使用终端 ${first} 时用户正在操作。该终端现已被用户关闭。`);
+	assert.equal(lastReceived(model.requests.at(-1)!.input), `Terminal event | ${first} | Closed\nThe user closed this terminal while you were waiting.`);
 
 	send('再开一个等着');
 	await runtime.runs.idle();
@@ -741,7 +742,7 @@ test('成员在等用户交还终端时，终端被用户关闭、里面的程�
 	runtime.terminals.input(second, 'exit\r', 'user');
 	await until(() => model.requests.length === 6);
 	await runtime.runs.idle();
-	assert.equal(lastReceived(model.requests.at(-1)!.input), `你此前使用终端 ${second} 时用户正在操作。该终端中的程序现已退出，退出码 0。`);
+	assert.equal(lastReceived(model.requests.at(-1)!.input), `Terminal event | ${second} | Program exited\nExit code: 0\nThe program exited while you were waiting for the user.`);
 	assert.deepEqual(taskResults(runtime, ai.memberId).map(item => item.wakes), [false, false]);
 });
 
@@ -750,7 +751,7 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 	// 别让 bash 写仓库的 .bash_history。
 	isolateHome(t);
 	const model = new FakeModel();
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	const databasePath = join(directory, 'runtime.db');
 	const options: IRuntimeOptions = {
 		dataDirectory: directory, ...runtimeDirectories(directory), models: testModels([{ model: 'fake' }]), modelClient: model, portableGitDirectory: null, backgroundAfterMs: 400,
@@ -783,7 +784,7 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 		await after.close();
 	}
 	assert.deepEqual(statuses, ['interrupted']);
-	assert.ok(lastReceived(model.requests.at(-1)!.input).startsWith('后台任务 B_*（工具 terminal）因运行时退出而中断，中断前的输出：\n[终端 T_'));
+	assert.ok(lastReceived(model.requests.at(-1)!.input).startsWith('Background task | B_* | Tool terminal | Interrupted\nThe runtime exited while this task was running.\n\nOutput before interruption:\n[terminal T_'));
 });
 
 test('同一次运行里连续只读终端 3 次、程序还在运行时，结果里提示改为等待一次；输入过就重新数', { skip: !isBash }, async t => {
@@ -805,9 +806,9 @@ test('同一次运行里连续只读终端 3 次、程序还在运行时，结�
 	// 又读满 3 次（c8）时不再追加：同一次运行里对同一个终端最多一条。
 	const told = notices(runtime, ai.memberId);
 	assert.equal(told.length, 1);
-	assert.equal(told[0]!.text, `系统提示：已连续 3 次读取终端 ${runtime.terminals.list()[0]!.terminalId}，程序仍在运行。\n如果是在等它完成，无需反复读取：再调用一次并把 background 设为 true，这次调用会在 idle_ms 之后转为后台任务，终端出现新输出或程序退出时结果自动推送给你。`);
-	assert.deepEqual(model.requests.map(request => lastReceivedText(request.input).includes('系统提示：已连续 3 次读取终端') ? 1 : 0), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
-	assert.ok(lastReceivedText(model.requests[4]!.input).startsWith('系统提示：已连续 3 次读取终端'));
+	assert.equal(told[0]!.text, `System notice: you have read terminal ${runtime.terminals.list()[0]!.terminalId} 3 times in a row and the program is still running.\nIf you are waiting for it to finish, do not keep reading: call once more with background set to true, and that call moves to a background task after idle_ms; its result is pushed to you when new output appears or the program exits.`);
+	assert.deepEqual(model.requests.map(request => lastReceivedText(request.input).includes('System notice: you have read terminal') ? 1 : 0), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+	assert.ok(lastReceivedText(model.requests[4]!.input).startsWith('System notice: you have read terminal'));
 });
 
 test('终端上已经有自己的后台任务时，连续只读同样提示一次；转后台那条只说这个成员自己的任务', { skip: !isBash }, async t => {
@@ -824,11 +825,11 @@ test('终端上已经有自己的后台任务时，连续只读同样提示一�
 	send('跑个慢的');
 	await runtime.runs.idle();
 	const told = notices(runtime, ai.memberId);
-	assert.ok(told.some(item => /已转为后台任务 B_/.test(item.text)));
+	assert.ok(told.some(item => /Background task \| B_/.test(item.text)));
 	// 没有自己的等待时也能提示：以前这一条被「已经有后台任务」挡住了。
-	assert.ok(told.some(item => /已连续 3 次读取终端/.test(item.text)));
+	assert.ok(told.some(item => /you have read terminal .+ 3 times in a row/.test(item.text)));
 	// 同一次运行里只提示一次。
-	assert.equal(told.filter(item => /已连续 3 次读取终端/.test(item.text)).length, 1);
+	assert.equal(told.filter(item => /you have read terminal .+ 3 times in a row/.test(item.text)).length, 1);
 	// 不再按运行反复发「仍在后台执行」。
 	assert.ok(!told.some(item => item.text.includes('仍在后台执行')));
 	await runtime.tasks.idle();
@@ -849,7 +850,7 @@ test('连续只读的计数和提示按成员分开：别的成员读写同一�
 	runtime.terminals.close(terminalId, { memberId: ai.memberId });
 });
 
-test('转后台的等待到时结束：结果里写明此后这个终端的新输出不会再自动推送', { skip: !isBash }, async t => {
+test('转后台的等待到时结束：结果里写明此后这个终端的新输出no longer pushed to you automatically', { skip: !isBash }, async t => {
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 400, terminalWaitMs: 800 });
 	useTerminal(t, runtime, ai.memberId);
@@ -861,8 +862,8 @@ test('转后台的等待到时结束：结果里写明此后这个终端的新�
 	await runtime.runs.idle();
 	const [result] = taskResults(runtime, ai.memberId);
 	const lines = result!.output.split('\n');
-	assert.match(lines[0]!, /，运行中，已等待 \d/);
-	assert.ok(lines[0]!.includes('不会再自动推送'));
+	assert.match(lines[0]!, /, running, waited \d/);
+	assert.ok(lines[0]!.includes('no longer pushed to you automatically'));
 });
 
 test('终端里一直没有新输出：等满 idle_ms 就返回、写明等了多久，不转后台；输入漏了回车时结果第一行写明', { skip: !isBash }, async t => {
@@ -881,9 +882,9 @@ test('终端里一直没有新输出：等满 idle_ms 就返回、写明等了�
 	send('跑一下');
 	await runtime.runs.idle();
 
-	assert.ok(lastResult(model.requests[1]!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，本次输入未以回车结尾]\n`));
-	assert.ok(lastResult(model.requests[2]!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，1 秒内无新输出]\n`));
-	assert.ok(lastResult(model.requests[3]!.input).startsWith(`结果:[终端 ${terminalId()}，运行中，1 秒内无新输出]\n`));
+	assert.ok(lastResult(model.requests[1]!.input).startsWith(`结果:[terminal ${terminalId()}, running, the input did not end with Enter]\n`));
+	assert.ok(lastResult(model.requests[2]!.input).startsWith(`结果:[terminal ${terminalId()}, running, no new output for 1 s]\n`));
+	assert.ok(lastResult(model.requests[3]!.input).startsWith(`结果:[terminal ${terminalId()}, running, no new output for 1 s]\n`));
 	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
 	assert.deepEqual(notices(runtime, ai.memberId), []);
 });
@@ -906,7 +907,7 @@ test('terminal 的 background：等到 idle_ms、看到输入后的反应再转�
 	const id = runtime.terminals.list()[0]!.terminalId;
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 	const notice = lastResult(model.requests[1]!.input);
-	assert.ok(notice.startsWith(`结果:[终端 ${id}，运行中，本次调用已转到后台]\n`));
+	assert.ok(notice.startsWith(`结果:[terminal ${id}, running, this call moved to the background]\n`));
 	// 转后台之前已经读到的那一行不能丢：模型要靠它判断启动成功没有。
 	assert.match(notice, /ready2/);
 	// 转后台以后一直没有新输出也算在等：不能因为又「停了 idle_ms」就把任务结束掉。
@@ -914,18 +915,76 @@ test('terminal 的 background：等到 idle_ms、看到输入后的反应再转�
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 });
 
+test('shell 等沙箱进程就绪不计入转后台时间：沙箱初始化慢时立刻完成的命令仍在本次返回', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		placement: async () => {
+			await new Promise(resolve => setTimeout(resolve, 150));
+			return { sandboxed: true as const };
+		},
+		run: (_directory: string, _shell: string, _command: string, onOutput: (text: string) => void) => {
+			onOutput('sandbox-hi\n');
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	model.script = [[call('c1', 'shell', { command: 'echo hi' })], []];
+	runtime.runs.start();
+	send('跑一下');
+	await runtime.runs.idle();
+
+	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
+	const result = lastResult(model.requests[1]!.input);
+	assert.match(result, /sandbox-hi/);
+	assert.doesNotMatch(result, /moved to the background/);
+	await runtime.close();
+});
+
+test('run_tool_script 里的 shell 等沙箱就绪也不计入脚本超时和转后台', async t => {
+	// 第一次用 QuickJS 要编译 WASM，在慢的机器上会超过这里的转后台时间；先把模块加载好，只量脚本执行本身。
+	await runScript({ code: '1', functions: new Map(), cpuLimitMs: 1000, memoryLimitBytes: 16 * 1024 * 1024, signal: new AbortController().signal });
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 60 });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		placement: async () => {
+			await new Promise(resolve => setTimeout(resolve, 150));
+			return { sandboxed: true as const };
+		},
+		run: (_directory: string, _shell: string, _command: string, onOutput: (text: string) => void) => {
+			onOutput('sandbox-hi\n');
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	model.script = [[call('c1', 'run_tool_script', {
+		script: 'const r = await tools.shell({ command: "echo hi" });\nconsole.log(r.output);',
+		timeout_ms: 120,
+	})], []];
+	runtime.runs.start();
+	send('跑个脚本');
+	await runtime.runs.idle();
+
+	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
+	const result = lastResult(model.requests[1]!.input);
+	assert.match(result, /sandbox-hi/);
+	assert.doesNotMatch(result, /Timed out|moved to the background/);
+	await runtime.close();
+});
+
 test('terminal 的 background：程序已经结束时照常返回结果，不转后台', { skip: !isBash }, async t => {
 	const model = new FakeModel();
-	const { runtime, ai, send } = setup(t, model, {});
+	const { runtime, ai, send } = setup(t, model, { earlyBackgroundAfterMs: 10_000 });
 	useTerminal(t, runtime, ai.memberId);
 	// 命令自己把 shell 退掉：程序结束时不转后台。
-	model.script = [[call('c1', 'terminal', { input: 'echo fin$((2+2))\nexit\n', background: true, idle_ms: 1000 })], []];
+	// 等退出要留够余量：全量并发时 shell 启动偶尔超过 1 秒，原来 idle_ms=1000 会被当成仍在运行。
+	model.script = [[call('c1', 'terminal', { input: 'echo fin$((2+2))\nexit\n', background: true, idle_ms: 4000 })], []];
 	runtime.runs.start();
 	send('跑一下就完');
 	await runtime.runs.idle();
 	assert.deepEqual(runtime.tasks.list(ai.memberId), []);
 	const result = lastResult(model.requests[1]!.input);
-	assert.match(result, /已退出，退出码 0/);
+	assert.match(result, /exited with code 0/);
 	assert.match(result, /fin4/);
 });
 
@@ -966,8 +1025,8 @@ test('后台任务输出很长时只裁一次、整份存文件：任务结果�
 	assert.ok(result!.output.startsWith('x'.repeat(1000)));
 	assert.ok(result!.output.endsWith('x'.repeat(1000)));
 	// 只裁一次、只存一份文件：工具结果那边已经裁过，任务这边不再重复裁。
-	assert.equal(result!.output.match(/中间省略/g)!.length, 1);
-	const path = /中间省略 \d+ 字，完整内容已保存到 (.+?\.txt)/.exec(result!.output)![1]!;
+	assert.equal(result!.output.match(/characters omitted/g)!.length, 1);
+	const path = /[\d,]+ characters omitted\. Full output saved to (.+?\.txt)/.exec(result!.output)![1]!;
 	// 存的是整份内容，不是被省略的那一段。
 	assert.equal(readFileSync(path, 'utf8'), 'x'.repeat(40_000));
 });
@@ -987,7 +1046,7 @@ test('run_tool_script 里的 terminal 调用也能转后台：脚本拿到说明
 	await runtime.runs.idle();
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 	const result = lastResult(model.requests[1]!.input);
-	assert.match(result, /本次调用已转到后台/);
+	assert.match(result, /this call moved to the background/);
 	assert.match(result, /up6/);
 });
 
@@ -1021,14 +1080,14 @@ test('后台任务的结果里带上还在跑的其它任务：写在第一行�
 	};
 	releaseFirst('一做完');
 	await until(() => lastText().includes('一做完'));
-	// 剩一个：写在第一行，带上编号和工具名。
-	assert.ok(lastText().includes('已完成（仍有 1 个后台任务未结束：B_*（slow2））：'));
+	// 剩一个：写在输出之前，带上编号和工具名。
+	assert.ok(lastText().includes('Finished\nOther running background tasks (1):\n- B_* (slow2)\n\nOutput:'));
 
 	releaseSecond('二做完');
 	await until(() => lastText().includes('二做完'));
-	// 都结束了：不再写「仍有」，改说这是最后一次叫醒。
-	assert.ok(!lastText().includes('仍有'));
-	assert.ok(lastText().includes('已没有任何后台任务'));
+	// 都结束了：不再列出其他运行中的任务，改说这是最后一次叫醒。
+	assert.ok(!lastText().includes('Other running background tasks'));
+	assert.ok(lastText().includes('No background tasks remain'));
 });
 
 test('后台任务恰好在转后台时结束：任务的结果仍然排在那次调用的结果后面', async t => {
@@ -1043,7 +1102,7 @@ test('后台任务恰好在转后台时结束：任务的结果仍然排在那�
 		},
 	};
 	const model = new FakeModel();
-	const { runtime, send } = setup(t, model, { extraTools: [quick], backgroundAfterMs: 10 });
+	const { runtime, ai, send } = setup(t, model, { extraTools: [quick], backgroundAfterMs: 10 });
 	model.script = [[call('c1', 'quick')]];
 	runtime.runs.start();
 	send('开始');
@@ -1051,8 +1110,11 @@ test('后台任务恰好在转后台时结束：任务的结果仍然排在那�
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 
+	const task = runtime.timeline.all(ai.memberId).find(item => item.kind === 'task_result')!.task;
+	assert.equal(task.status, 'completed');
+	const wake = task.wokeFromIdle ? 'No background tasks remain to wake you again. /  / ' : '';
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
-		'收到:开始', '调用:quick', '结果:执行时间较长，已转为后台任务 B_*。完成后会自动推送结果；可继续其他工作，或结束本轮回复等待推送；本轮结束不影响后台任务。无需执行 sleep 或反复查询任务状态。', '收到:做完了',
+		'收到:开始', '调用:quick', '结果:Background task | B_* | Tool quick | Started\nThe result will be delivered automatically when the task finishes.\nYou can continue other work or end this run while waiting. No need to run sleep or poll the task status.', `收到:${wake}Output: / 做完了`,
 	]);
 	await runtime.close();
 });
@@ -1098,7 +1160,7 @@ test('shell 执行太久转为后台任务；取消任务会结束整个命令',
 	runtime.tasks.cancel(task.taskId);
 	await runtime.tasks.idle();
 	assert.equal(runtime.tasks.list(ai.memberId)[0]?.status, 'cancelled');
-	assert.match(runtime.tasks.list(ai.memberId)[0]!.output!, /\[已中断\]\n命令没有正常结束，输出可能不完整。$/);
+	assert.match(runtime.tasks.list(ai.memberId)[0]!.output!, /\[interrupted\]\nThe command did not finish normally. Output may be incomplete.$/);
 	assert.ok(Date.now() - started < 5000);
 	await runtime.close();
 });
@@ -1117,11 +1179,11 @@ test('shell 设了 background 只等几秒：那时结束了照常返回结果�
 	await runtime.runs.idle();
 
 	// 一启动就报错的当场拿到结果，不建后台任务。
-	assert.match(describe(model.requests[1]!.input).at(-1)!, /^结果:端口被占用\s+\[退出码 3\]$/);
+	assert.match(describe(model.requests[1]!.input).at(-1)!, /^结果:端口被占用\s+\[exit code 3\]$/);
 	const tasks = runtime.tasks.list(ai.memberId);
 	assert.deepEqual(tasks.map(task => `${task.callId}/${task.status}`), ['c2/running']);
 	assert.match(describe(model.requests[2]!.input).at(-1)!,
-		/^结果:仍在执行，已转为后台任务 B_\*。[^\n]*\n最长运行 10m0s，到时将终止。\n截至目前的输出（最后 20 行以内）：\n启动成功$/);
+		/^结果:Background task \| B_\* \| Tool shell \| Started\n[^\n]+\n[^\n]+\nMaximum runtime: 10m0s\. The task stops at this limit\.\nOutput so far \(last 20 lines at most\):\n启动成功$/);
 
 	runtime.tasks.cancel(tasks[0]!.taskId);
 	await runtime.tasks.idle();
@@ -1155,15 +1217,15 @@ test('write_file 和 edit_file：覆盖已有文件要明说；几处按顺序�
 	await runtime.runs.idle();
 
 	assert.deepEqual(describe(model.requests.at(-1)!.input).filter(line => line.startsWith('结果:')), [
-		`结果:已新建 ${join('dir', 'new.txt')}，1 行`,
-		'结果:文件已存在：a.txt。如需整体替换，将 overwrite 设为 true',
-		'结果:已修改 a.txt，1 处',
-		'结果:原文在文件中出现了 2 处。请多带几行上下文使其唯一，或设置 replace_all 全部替换',
-		'结果:已修改 b.txt，3 处',
-		'结果:第 2 处：文件中未找到原文',
-		'结果:文件不存在：missing.txt。新建文件请使用 write_file',
-		'结果:已覆盖 a.txt，原有 3 行，现有 2 行',
-		`结果:已新建 ${outside}，1 行`,
+		`结果:Created ${join('dir', 'new.txt')}, 1 line`,
+		'结果:The file already exists: a.txt. To replace it entirely, set overwrite to true',
+		'结果:Edited a.txt, 1 place',
+		'结果:the original text appears 2 times in the file. Include more surrounding lines to make it unique, or set replace_all to replace every occurrence',
+		'结果:Edited b.txt, 3 places',
+		'结果:Place 2: the original text was not found in the file',
+		'结果:File does not exist: missing.txt. Use write_file to create a new file',
+		'结果:Overwrote a.txt. Line count changed from 3 to 2',
+		`结果:Created ${outside}, 1 line`,
 	]);
 	const read = (path: string) => readFileSync(path, 'utf8');
 	assert.deepEqual(
@@ -1184,7 +1246,7 @@ test('edit_file：两次调用同时改同一个文件的不同处，两处修�
 		edit.execute(context, { path: 'a.txt', edits: [{ old_text: 'one', new_text: 'ONE' }] }),
 		edit.execute(context, { path: 'a.txt', edits: [{ old_text: 'three', new_text: 'THREE' }] }),
 	]);
-	assert.deepEqual(results, ['已修改 a.txt，1 处', '已修改 a.txt，1 处']);
+	assert.deepEqual(results, ['Edited a.txt, 1 place', 'Edited a.txt, 1 place']);
 	assert.equal(readFileSync(join(workspace, 'a.txt'), 'utf8'), 'ONE\ntwo\nTHREE\n');
 });
 
@@ -1219,9 +1281,9 @@ test('shell 默认按规则自动判断：只读命令直接执行，其余要�
 	await runtime.runs.idle();
 
 	assert.deepEqual(describe(model.requests.at(-1)!.input).slice(1), [
-		'调用:shell', '结果:hi\n\n[退出码 0]',
-		'调用:shell', '结果:用户拒绝了本次调用。',
-		'调用:shell', '结果:用户拒绝了本次调用。',
+		'调用:shell', '结果:hi\n\n[exit code 0]',
+		'调用:shell', '结果:The user denied this tool call.',
+		'调用:shell', '结果:The user denied this tool call.',
 	]);
 	assert.deepEqual(runtime.approvals.list().map(item => item.reasons).reverse(), [
 		['不在免审批范围内：rm'],
@@ -1409,7 +1471,7 @@ test('run_tool_script：脚本里同时调用工具、处理工具错误、筛�
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
 		'收到:开始',
 		'调用:run_tool_script', '结果:捕获:坏了\nundefined undefined\n[\n  "回声:1",\n  "回声:3"\n]',
-		'调用:run_tool_script', '结果:错误：TypeError: cannot read property \'foo\' of null\n  at <anonymous> (script.js:2:5)',
+		'调用:run_tool_script', '结果:Error: TypeError: cannot read property \'foo\' of null\n  at <anonymous> (script.js:2:5)',
 	]);
 	const run = runtime.runs.list(ai.memberId)[0]!;
 	assert.deepEqual(runtime.codeCalls.list(run.runId, 'c1').map(item => `${item.callIndex}/${item.toolName}/${item.status}/${item.output}`), [
@@ -1447,8 +1509,8 @@ test('run_tool_script：脚本里的调用要审批时脚本暂停，可以选�
 
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
 		'收到:开始',
-		'调用:run_tool_script', '结果:用户拒绝了本次调用，理由：不行 | 做完了 | 做完了',
-		'调用:run_tool_script', '结果:错误：脚本执行超过 0.2 秒仍未结束（可能是死循环），已中断',
+		'调用:run_tool_script', '结果:The user denied this tool call. Reason: 不行 | 做完了 | 做完了',
+		'调用:run_tool_script', '结果:Error: the script exceeded the CPU time limit (0.2 s) and was interrupted. Check for an infinite loop.',
 	]);
 	assert.deepEqual(runtime.approvals.list().map(item => `${item.nestedIndex}/${item.status}`), ['1/approved', '0/denied']);
 	await runtime.close();
@@ -1478,17 +1540,17 @@ test('more_tools：渐进式工具只在说明里列出；describe 看完整定�
 	await runtime.runs.idle();
 
 	const moreTool = model.requests[0]!.tools.find(tool => tool.name === 'more_tools')!;
-	assert.match(moreTool.description, /\n\n- manage_background_tasks：.*\n- view_image：.*\n- search_history：.*\n- manage_reminders：.*\n- guarded：需要审批的工具。$/);
+	assert.match(moreTool.description, /\n\n- manage_background_tasks: .*\n- view_image: .*\n- search_history: .*\n- manage_reminders: .*\n- guarded: 需要审批的工具。$/);
 	const described = describe(model.requests.at(-1)!.input);
 	assert.deepEqual(described.slice(0, 9), [
 		'收到:开始',
-		'调用:more_tools', '结果:工具 guarded\n\n需要审批的工具。\n\n参数（JSON Schema）：\n{\n  "type": "object",\n  "properties": {\n    "text": {\n      "type": "string"\n    }\n  },\n  "additionalProperties": false\n}\n\n在 run_tool_script 的脚本中调用时的返回类型：string',
+		'调用:more_tools', '结果:Tool | guarded\n\n需要审批的工具。\n\nParameters (JSON Schema):\n{\n  "type": "object",\n  "properties": {\n    "text": {\n      "type": "string"\n    }\n  },\n  "additionalProperties": false\n}\n\nReturn type in run_tool_script: string',
 		'调用:more_tools', '结果:做完了：一',
 		'调用:guarded', '结果:做完了：二',
-		'调用:more_tools', '结果:不存在工具 nothing',
+		'调用:more_tools', '结果:No such tool: nothing',
 	]);
-	assert.match(described[10]!, /^结果:工具 manage_memory\n\n/);
-	assert.equal(described[12], '结果:已添加。记忆当前 8 字，上限 3000 字。');
+	assert.match(described[10]!, /^结果:Tool \| manage_memory\n\n/);
+	assert.equal(described[12], '结果:Added. Memory contains 8 of 3000 characters.');
 	assert.deepEqual(runtime.approvals.list().map(item => `${item.toolName}/${JSON.stringify(item.arguments)}`), ['guarded/{"text":"二"}', 'guarded/{"text":"一"}']);
 	await runtime.close();
 });
@@ -1543,8 +1605,8 @@ test('view_image 和 read_pdf：图片作为工具结果进上下文；PDF 默�
 	const outputs = (withoutNumbers(model.requests.at(-1)!.input) as Record<string, any>[]).filter(item => item['type'] === 'function_call_output').map(item => item['output']);
 	const describeOutput = (output: unknown) => typeof output === 'string' ? output
 		: (output as Record<string, string>[]).map(part => part['type'] === 'input_text' ? part['text'] : `[图片 ${part['image_url']!.slice(0, 22)}]`).join('\n');
-	assert.deepEqual(outputs.map(output => describeOutput(output).replace(/\[图片 \d+，文件位于 [^\]]+\]/g, '[图片]')), [
-		`${join(workspace, 'a.png')}：第 1 张\n${join(workspace, 'missing.png')}：文件不存在\n[图片 data:image/png;base64,]`,
+	assert.deepEqual(outputs.map(output => describeOutput(output).replace(/\[Image \d+ \| Path: [^\]]+\]/g, '[图片]')), [
+		`${join(workspace, 'a.png')}: image 1\n${join(workspace, 'missing.png')}: File does not exist\n[图片 data:image/png;base64,]`,
 		`${join(workspace, 'doc.pdf')}: 2 pages; reading pages 1–2.\n\n--- page 1 ---\nHello page one\n\n--- page 2 ---\nSecond page`,
 		`${join(workspace, 'doc.pdf')}: 2 pages; reading pages 2–2.\n\n--- page 2 (rendered as image 1) ---\nSecond page\n[图片]\n[图片 data:image/png;base64,]`,
 		'Failed to read the PDF: Not a PDF file',
@@ -1588,11 +1650,11 @@ test('run_tool_script：脚本里拿到结构化的结果；输出里工具返�
 	const quoted = (text: string) => JSON.stringify(text);
 	assert.deepEqual(outputs[0], [
 		[
-			'ok,文件不存在 2 Hello page one|Second page null',
+			'ok,File does not exist 2 Hello page one|Second page null',
 			'{',
-			`  "first": ${quoted(`[图片 1：${join(workspace, 'a.png')}]`)},`,
-			`  "again": ${quoted(`[图片 1：${join(workspace, 'a.png')}]`)},`,
-			`  "page": ${quoted(`[图片 2：${join(workspace, 'doc.pdf')} page 2]`)},`,
+			`  "first": ${quoted(`[Image 1: ${join(workspace, 'a.png')}]`)},`,
+			`  "again": ${quoted(`[Image 1: ${join(workspace, 'a.png')}]`)},`,
+			`  "page": ${quoted(`[Image 2: ${join(workspace, 'doc.pdf')} page 2]`)},`,
 			'  "fake": {',
 			'    "type": "input_image",',
 			`    "image_url": "resource:${'a'.repeat(64)}.png",`,
@@ -1607,10 +1669,10 @@ test('run_tool_script：脚本里拿到结构化的结果；输出里工具返�
 	assert.deepEqual(outputs[1], [
 		[
 			'[',
-			many.map((name, index) => `  ${quoted(`[图片 ${index + 1}：${join(workspace, name)}${index >= 10 ? '，未附上' : ''}]`)}`).join(',\n'),
+			many.map((name, index) => `  ${quoted(`[Image ${index + 1}: ${join(workspace, name)}${index >= 10 ? ' | Not attached' : ''}]`)}`).join(',\n'),
 			']',
 			'',
-			'[最多附上 10 张图片，另有 1 张未附上，需要时可直接调用相应的工具查看]',
+			'[Attached the first 10 images. Omitted 1 more. Call the respective tools directly to view them.]',
 		].join('\n'),
 		...Array.from({ length: 10 }, () => '[图片 data:image/png;base64,]'),
 	]);
@@ -1635,13 +1697,13 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	const items = timelineOf(model.requests[0]!.input) as Record<string, any>[];
 	const [message] = runtime.timeline.all(ai.memberId);
 	// 编号是一条单独的消息；新成员收到的第一条内容带完整的时间，写在编号后面。
-	const number = items.find(item => item['role'] === 'user' && /^\[内容编号 \d+\]/.test(String(item['content'][0].text)))!;
-	assert.equal(number['content'][0].text, `[内容编号 ${message!.itemId}] ${message!.time!.text}`);
+	const number = items.find(item => item['role'] === 'user' && /^\[content \d+\]/.test(String(item['content'][0].text)))!;
+	assert.equal(number['content'][0].text, `[content ${message!.itemId}] ${message!.time!.text}`);
 	const received = items.find(item => item['role'] === 'user' && String(item['content'][0].text).includes('看附件'))!;
 	assert.deepEqual(received['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22)), [
-		`张三(${human.memberId}) 私聊你：\n看附件\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`,
+		`Direct message | From 张三 (${human.memberId}) | To ${ai.name} (${ai.memberId}) [you]:\n看附件\n\nAttachment 1 | Image | a.png | ${PNG.length} B\nPath: ${image.path}`,
 		'data:image/png;base64,',
-		`附件 2：doc.pdf（${file.size} B），路径 ${file.path}`,
+		`Attachment 2 | File | doc.pdf | ${file.size} B\nPath: ${file.path}`,
 	]);
 
 	rmSync(join(workspace, 'report.md'));
@@ -1667,18 +1729,18 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	// 编号各是一条单独的消息：第一条带完整的时间，写在编号后面；紧接着的第二条不带。
 	const [first, second] = runtime.timeline.all(ai.memberId);
 	assert.equal(second!.time, undefined);
-	assert.deepEqual(timeline.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => /^\[内容编号 \d+\]/.test(text)), [
-		`[内容编号 ${first!.itemId}] ${first!.time!.text}`, `[内容编号 ${second!.itemId}]`,
+	assert.deepEqual(timeline.map(item => String(item['content']?.[0]?.text ?? '')).filter(text => /^\[content \d+\]/.test(text)), [
+		`[content ${first!.itemId}] ${first!.time!.text}`, `[content ${second!.itemId}]`,
 	]);
 	// 编号后面先是来源行，再是正文；只有附件时，来源行下面就是附件。
 	assert.deepEqual(inputs.map(input => input['content'].map((part: Record<string, string>) => part['type'] === 'input_text' ? part['text'] : part['image_url']!.slice(0, 22))), [
-		[`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`, 'data:image/png;base64,', `附件 2：doc.pdf（${file.size} B），路径 ${file.path}`],
-		[`用户输入：\n附件 1：doc.pdf（${file.size} B），路径 ${file.path}`],
+		[`User input:\n看看这两个\n\nAttachment 1 | Image | a.png | ${PNG.length} B\nPath: ${image.path}`, 'data:image/png;base64,', `Attachment 2 | File | doc.pdf | ${file.size} B\nPath: ${file.path}`],
+		[`User input:\nAttachment 1 | File | doc.pdf | ${file.size} B\nPath: ${file.path}`],
 	]);
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	leaveContext(runtime, ai.memberId);
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['看看这两个'] }));
-	assert.ok(output.includes(`用户输入：\n看看这两个\n\n附件 1：a.png（图片，${PNG.length} B），路径 ${image.path}`), output);
+	assert.ok(output.includes(`User input:\n看看这两个\n\nAttachment 1 | Image | a.png | ${PNG.length} B\nPath: ${image.path}`), output);
 	await runtime.close();
 });
 
@@ -1700,8 +1762,8 @@ test('上下文里的编号用成员内 contentNumber，不是全局 itemId', as
 	});
 	assert.ok(index > 0);
 	// 正文前面一条是只写着编号的消息：成员内的第一条是 1，全局的 itemId 更大。
-	assert.match(items[index - 1]!['content'][0]['text'], /^\[内容编号 1\]( 时间：[^\n]*)?$/);
-	assert.match(items[index]!['content'][0]['text'], /^用户输入：\n我的第一条/);
+	assert.match(items[index - 1]!['content'][0]['text'], /^\[content 1\]( Time: [^\n]*)?$/);
+	assert.match(items[index]!['content'][0]['text'], /^User input:\n我的第一条/);
 	await runtime.close();
 });
 
@@ -1719,16 +1781,16 @@ test('查历史不查上下文里看得到的内容：自己发的消息按发�
 	assert.equal(runtime.db.get<{ id: number }>('SELECT sender_item_id AS id FROM messages WHERE sender_member_id = ?', ai.memberId)!.id, callItem.itemId);
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	const search = async (args: object) => (await runtime.tools.call(context, 'search_history', JSON.stringify(args))).output;
-	const none = '未找到匹配的历史记录。本工具只查找你已看不到原文的早期内容（已被摘要代替或删除的内容），你现在仍能看到原文的内容不会被查找。';
+	const none = 'History search | No matches\n\nOnly earlier content no longer visible in your current context is searched.\nContent still visible in your context is excluded.';
 	assert.deepEqual([await search({ keywords: ['会议纪要'] }), await search({ keywords: ['cat.png'] })], [none, none]);
 
 	leaveContext(runtime, ai.memberId);
-	assert.match(await search({ keywords: ['会议纪要'] }), /^找到 1 条.*\n\n\[.+\] 你私聊 张三\(M_\w+\)：\n会议纪要发你了$/s);
+	assert.match(await search({ keywords: ['会议纪要'] }), /^History search \| 1 match.*\n\n\[.+\] Direct message \| From .+\(M_\w+\) \[you\] \| To 张三 \(M_\w+\):\n会议纪要发你了$/s);
 	const found = await search({ keywords: ['cat.png'] });
-	assert.ok(found.startsWith('找到 1 条') && found.includes(`看看这张图\n\n附件 1：cat.png（图片，${PNG.length} B），路径 ${image.path}`), found);
+	assert.ok(found.startsWith('History search | 1 match') && found.includes(`看看这张图\n\nAttachment 1 | Image | cat.png | ${PNG.length} B\nPath: ${image.path}`), found);
 	// 只查含图片的：发出的消息和工具结果都没有图片。
-	assert.match(await search({ images_only: true }), /^找到 1 条.*看看这张图/s);
-	await assert.rejects(async () => runtime.tools.get('search_history')!.execute(context, { images_only: 'yes' }), /images_only 必须是布尔值/);
+	assert.match(await search({ images_only: true }), /^History search \| 1 match.*看看这张图/s);
+	await assert.rejects(async () => runtime.tools.get('search_history')!.execute(context, { images_only: 'yes' }), /images_only must be a boolean/);
 	await runtime.close();
 });
 
@@ -1739,10 +1801,10 @@ test('查历史按时间范围：两端都包含，只写日期时包含那一�
 	const context = { memberId: ai.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	const search = async (args: object) => (await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['开会'], ...args }))).output;
 	const today = formatLocalTime(Date.now()).slice(0, 10);
-	assert.match(await search({ start_time: today, end_time: today }), /^找到 1 条，时区为 [\w/]+（UTC[+-]\d{2}:\d{2}）：\n\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /);
-	assert.equal(await search({ end_time: '2000-01-01' }), '未找到匹配的历史记录。本工具只查找你已看不到原文的早期内容（已被摘要代替或删除的内容），你现在仍能看到原文的内容不会被查找。');
-	assert.match(await search({ start_time: '2026-11-01 25:00' }), /start_time 的格式为 YYYY-MM-DD HH:mm:ss/);
-	assert.match(await search({ start_time: '2026-11-02', end_time: '2026-11-01' }), /start_time 不能晚于 end_time/);
+	assert.match(await search({ start_time: today, end_time: today }), /^History search \| 1 match\nTime zone: [\w/]+ \(UTC[+-]\d{2}:\d{2}\)\n\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /);
+	assert.equal(await search({ end_time: '2000-01-01' }), 'History search | No matches\n\nOnly earlier content no longer visible in your current context is searched.\nContent still visible in your context is excluded.');
+	assert.match(await search({ start_time: '2026-11-01 25:00' }), /start_time must be formatted YYYY-MM-DD HH:mm:ss/);
+	assert.match(await search({ start_time: '2026-11-02', end_time: '2026-11-01' }), /start_time must not be later than end_time/);
 	await runtime.close();
 });
 
@@ -1755,14 +1817,14 @@ test('连续直接查看后台任务 3 次：结果之后追加一次系统提�
 	send('看看后台任务');
 	await runtime.runs.idle();
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('checked background tasks 3 times in a row'));
 	assert.equal(told.length, 1);
-	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务，当前没有正在运行的任务，无需反复查看。');
+	assert.equal(told[0]!.text, 'System notice: you have checked background tasks 3 times in a row, and none are running; there is no need to keep checking.');
 	const items = runtime.timeline.all(ai.memberId);
 	const resultAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
-	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('checked background tasks 3 times in a row'));
 	assert.ok(resultAt >= 0 && noticeAt > resultAt);
-	assert.ok(!(items[resultAt] as { result: { output: string } }).result.output.includes('已连续 3 次查看后台任务'));
+	assert.ok(!(items[resultAt] as { result: { output: string } }).result.output.includes('checked background tasks 3 times in a row'));
 	await runtime.close();
 });
 
@@ -1776,14 +1838,14 @@ test('直接查看 2 次、脚本查看第 3 次：共用计数，提示在脚�
 	send('再看看');
 	await runtime.runs.idle();
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('checked background tasks 3 times in a row'));
 	assert.equal(told.length, 1);
 	const items = runtime.timeline.all(ai.memberId);
 	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
-	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('checked background tasks 3 times in a row'));
 	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
 	const scriptResult = (items[scriptAt] as { result: { output: string } }).result;
-	assert.ok(!scriptResult.output.includes('已连续 3 次查看后台任务'));
+	assert.ok(!scriptResult.output.includes('checked background tasks 3 times in a row'));
 	assert.ok(!('notices' in scriptResult));
 	await runtime.close();
 });
@@ -1802,13 +1864,13 @@ test('连续用脚本查看后台任务 3 次：每次脚本只查一次也累�
 	send('脚本看看');
 	await runtime.runs.idle();
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('checked background tasks 3 times in a row'));
 	assert.equal(told.length, 1);
 	const items = runtime.timeline.all(ai.memberId);
 	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c3');
-	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('checked background tasks 3 times in a row'));
 	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
-	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('已连续 3 次查看后台任务'));
+	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('checked background tasks 3 times in a row'));
 	await runtime.close();
 });
 
@@ -1827,13 +1889,13 @@ test('连续用脚本只读同一个终端 3 次：提示在脚本结果之后�
 	send('脚本看终端');
 	await runtime.runs.idle();
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次读取终端'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('3 times in a row and the program is still running'));
 	assert.equal(told.length, 1);
 	const items = runtime.timeline.all(ai.memberId);
 	const scriptAt = items.findIndex(item => item.kind === 'tool_result' && item.result.callId === 'c4');
-	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次读取终端'));
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('3 times in a row and the program is still running'));
 	assert.ok(scriptAt >= 0 && noticeAt > scriptAt);
-	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('已连续 3 次读取终端'));
+	assert.ok(!(items[scriptAt] as { result: { output: string } }).result.output.includes('3 times in a row and the program is still running'));
 });
 
 test('有正在运行的后台任务时连续查看 3 次：提示写明任务结束会自动推送', async t => {
@@ -1851,9 +1913,9 @@ test('有正在运行的后台任务时连续查看 3 次：提示写明任务�
 	await runtime.runs.idle();
 	assert.equal(runtime.tasks.list(ai.memberId).filter(task => task.status === 'running').length, 1);
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('checked background tasks 3 times in a row'));
 	assert.equal(told.length, 1);
-	assert.equal(told[0]!.text, '系统提示：已连续 3 次查看后台任务。任务结束时会自动把结果推送给你，无需反复查看；可继续其他工作或结束本轮等待推送；本轮结束不影响后台任务。要取消任务时仍可调用 cancel。');
+	assert.equal(told[0]!.text, 'System notice: you have checked background tasks 3 times in a row. Their results are pushed to you automatically when they finish; there is no need to keep checking. Do other work or end this reply and wait; ending it does not affect the background tasks. To cancel a task, call cancel.');
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	await runtime.close();
@@ -1879,14 +1941,14 @@ test('脚本自己转为后台任务时：最终任务结果之后追加系统�
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 
-	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('已连续 3 次查看后台任务'));
+	const told = notices(runtime, ai.memberId).filter(item => item.text.includes('checked background tasks 3 times in a row'));
 	assert.equal(told.length, 1);
 	const [task] = taskResults(runtime, ai.memberId);
 	assert.equal(task!.output, '完成');
-	assert.ok(!task!.output.includes('已连续 3 次查看后台任务'));
+	assert.ok(!task!.output.includes('checked background tasks 3 times in a row'));
 	const items = runtime.timeline.all(ai.memberId);
 	const taskAt = items.findIndex(item => item.kind === 'task_result');
-	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('已连续 3 次查看后台任务'));
+	const noticeAt = items.findIndex(item => item.kind === 'change_notice' && item.notice.text.includes('checked background tasks 3 times in a row'));
 	assert.ok(taskAt >= 0 && noticeAt > taskAt);
 	await runtime.close();
 });
@@ -1908,7 +1970,7 @@ test('工具结果超过 3 万字时保留开头和结尾，完整内容存成 b
 		const { output, isError } = await runtime.tools.call(context, name, '{}');
 		assert.equal(isError, name === 'huge_error');
 		assert.ok(output.startsWith('开头') && output.endsWith('结尾') && output.length < 31_000, `${name}：${output.length}`);
-		const path = /……（中间省略 \d+ 字，完整内容已保存到 (.+)）……/.exec(output)?.[1] ?? '';
+		const path = /\.\.\. \[[\d,]+ characters omitted\. Full output saved to (.+)\] \.\.\./.exec(output)?.[1] ?? '';
 		assert.ok(path.startsWith(join(outputs, 'builtin', name)), path);
 		assert.equal(readFileSync(path, 'utf8'), `开头${'x'.repeat(100_000)}结尾`);
 	}

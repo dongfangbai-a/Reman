@@ -18,7 +18,7 @@ const Workbench = lazy(() => loadCode(() => import('../workbench/Workbench.tsx')
 export type WideKind = 'workbench' | 'timeline';
 
 /**
- * 右侧功能区：宽的那一栏和概况栏。放得下时各占一栏，放不下中间的最窄宽度时从右边滑出、盖在中间上。
+ * 右侧功能区：宽的那一栏和概况栏。放得下时各占一栏，放不下中间的最窄宽度时宽的那一栏顶替中间（中间隐藏，和最大化时一样），不再盖住列表栏。
  * 工作台最大化时中间隐藏，工作台占满中间和它自己那一栏。toggles 是右上角开关占的宽度，最右边那一栏的顶部一行让出来。
  */
 export function FunctionArea({ page, layout, wide, maximized, windowWidth, toggles }: {
@@ -34,11 +34,14 @@ export function FunctionArea({ page, layout, wide, maximized, windowWidth, toggl
 	const overviewPane = useRef<HTMLDivElement>(null);
 	const overviewShown = layout.overview > 0;
 	if (!wide && !overviewShown) return null;
-	const docked = layout.docked || maximized;
-	// 功能区加起来最多能多宽：占栏时是中间留够最窄宽度后剩下的（最大化时中间隐藏，给工作台留最窄宽度），盖在中间上时是窗口的 OVERLAY_RATIO。
-	const room = docked ? windowWidth - ICON_BAR_WIDTH - layout.list - (maximized ? WIDE_WIDTH.min : CENTER_MIN_WIDTH) : Math.floor(windowWidth * OVERLAY_RATIO);
-	// 只挤分隔线移过去那一边的栏：拉宽概况栏，room 里空着的用完后挤工作台（最大化时没有可挤的）；拉宽工作台到中间最窄就停，不挤另一边的概况栏。
-	const wideShown = !!wide && !maximized;
+	/** 宽的那一栏顶替中间：工作台最大化，或者窗口放不下中间最窄宽度。中间不渲染，列表栏和概况栏仍各占一栏。 */
+	const replaced = maximized || (!!wide && !layout.docked);
+	// 功能区加起来最多能多宽：占栏时是中间留够最窄宽度后剩下的；顶替中间时是列表栏之外的全部（给宽的那一栏留最窄宽度）；只有概况栏浮在中间上时是窗口的 OVERLAY_RATIO。
+	const room = layout.docked ? windowWidth - ICON_BAR_WIDTH - layout.list - (maximized ? WIDE_WIDTH.min : CENTER_MIN_WIDTH) : replaced ? windowWidth - ICON_BAR_WIDTH - layout.list - WIDE_WIDTH.min : Math.floor(windowWidth * OVERLAY_RATIO);
+	// 只挤分隔线移过去那一边的栏：拉宽概况栏，room 里空着的用完后挤工作台（最大化、顶替中间时没有可挤的）；拉宽工作台到中间最窄就停，不挤另一边的概况栏。
+	const wideShown = !!wide && !replaced;
+	// 概况栏最多能拖到多宽；没有余地时（窗口很窄，宽的那一栏已经只剩最窄宽度以下）不给拖把手，免得最宽比最窄还小。
+	const overviewMax = Math.min(OVERVIEW_WIDTH.max, room - (wideShown ? WIDE_WIDTH.min : 0));
 	const closeWide = () => set(wide === 'timeline' ? { timelineOpen: false } : { workbenchOpen: false, workbenchMaximized: false });
 	const content = (
 		<>
@@ -59,13 +62,13 @@ export function FunctionArea({ page, layout, wide, maximized, windowWidth, toggl
 			{wide && (
 				<div
 					ref={widePane}
-					style={{ ...(maximized ? {} : { width: layout.wide }), ...togglesSpace(overviewShown ? 0 : toggles) }}
-					className={clsx('flex min-h-0 min-w-0 flex-col border-l border-line bg-page', maximized ? 'flex-1' : 'shrink-0')}
+					style={{ ...(replaced ? {} : { width: layout.wide }), ...togglesSpace(overviewShown ? 0 : toggles) }}
+					className={clsx('flex min-h-0 min-w-0 flex-col border-l border-line bg-page', replaced ? 'flex-1' : 'shrink-0')}
 				>
 					<FunctionPanel kind={wide} />
 				</div>
 			)}
-			{overviewShown && (
+			{overviewShown && overviewMax > OVERVIEW_WIDTH.min && (
 				<ResizeHandle
 					pane={overviewPane}
 					width={layout.overview}
@@ -87,7 +90,7 @@ export function FunctionArea({ page, layout, wide, maximized, windowWidth, toggl
 			)}
 		</>
 	);
-	if (docked) return content;
+	if (layout.docked || replaced) return content;
 	return <div className="absolute inset-y-0 right-0 z-20 flex bg-page shadow-xl">{content}</div>;
 }
 

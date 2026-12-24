@@ -1,10 +1,15 @@
 import { invalid } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import { clipEnd } from '../../common/text.ts';
 import { compactDuration, RECENT_LINES, recentOutput } from '../backgroundText.ts';
 import type { LiveOutputs } from '../liveOutputs.ts';
 import type { ITask, Tasks } from '../tasks.ts';
 import type { ITool } from '../tools.ts';
+
+const manageBackgroundTasksDescription = 'View or cancel your background tasks. Tool calls that take a long time become background tasks automatically, and the result is delivered to you as new content when they finish.';
+
+const formatRepeatedList = (times: number, running: boolean) => running
+	? `System notice: you have checked background tasks ${times} times in a row. Their results are pushed to you automatically when they finish; there is no need to keep checking. Do other work or end this reply and wait; ending it does not affect the background tasks. To cancel a task, call cancel.`
+	: `System notice: you have checked background tasks ${times} times in a row, and none are running; there is no need to keep checking.`;
 
 /** 「做什么」最多写多少字。 */
 const CALL_CHARS = 200;
@@ -45,12 +50,12 @@ export function createManageBackgroundTasksTool(
 		name: 'manage_background_tasks',
 		label: '管理后台任务',
 		progressive: true,
-		description: promptText().tools.manageBackgroundTasks.description,
+		description: manageBackgroundTasksDescription,
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ['list', 'cancel'], description: promptText().tools.manageBackgroundTasks.action },
-				task_id: { type: 'string', description: promptText().tools.manageBackgroundTasks.taskId },
+				action: { type: 'string', enum: ['list', 'cancel'], description: 'list lists the running background tasks; cancel cancels one task' },
+				task_id: { type: 'string', description: 'required for cancel: the background task ID (starts with B_)' },
 			},
 			required: ['action'],
 			additionalProperties: false,
@@ -79,7 +84,7 @@ export function createManageBackgroundTasksTool(
 					}
 					if (state.count >= LIST_READS_BEFORE_HINT && !state.hinted) {
 						state.hinted = true;
-						notice = promptText().tools.manageBackgroundTasks.repeatedList(LIST_READS_BEFORE_HINT, running.length > 0);
+						notice = formatRepeatedList(LIST_READS_BEFORE_HINT, running.length > 0);
 					}
 				}
 				const result = running.map(task => {
@@ -102,23 +107,22 @@ export function createManageBackgroundTasksTool(
 			if (args['action'] === 'cancel') {
 				listReads.delete(context.memberId);
 				const taskId = args['task_id'];
-				if (typeof taskId !== 'string' || !taskId) throw invalid(promptText().tools.manageBackgroundTasks.errorTaskId);
-				const t = promptText().tools.manageBackgroundTasks;
+				if (typeof taskId !== 'string' || !taskId) throw invalid('cancel requires task_id');
 				return tasks.cancelOwn(taskId, context.memberId, context.signal).then(output =>
-					output === undefined ? t.cancelledPending(taskId)
-					: output ? t.cancelledWithOutput(taskId, output)
-						: t.cancelledNoOutput(taskId));
+					output === undefined ? `Cancelled background task ${taskId}; it is finishing. When it is done, the output from before the cancellation is delivered to you as new content.`
+					: output ? `Cancelled background task ${taskId}; output before the cancellation:\n${output}`
+						: `Cancelled background task ${taskId}; there was no output before the cancellation.`);
 			}
-			throw invalid(promptText().tools.manageBackgroundTasks.errorAction);
+			throw invalid('action must be list or cancel');
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
-			const text = result.length === 0 ? promptText().tools.manageBackgroundTasks.none : result.map(task => [
-				(() => { const b = promptText().tools.manageBackgroundTasks; return b.item(task.taskId, task.toolName, task.returnsOnTimeout ? b.phaseWaiting : b.phaseRunning, compactDuration(task.runningSeconds), timeLeft(task)); })(),
-				promptText().tools.manageBackgroundTasks.content(task.call),
+			const text = result.length === 0 ? 'No background tasks are running' : result.map(task => [
+				`- ${task.taskId}: ${task.toolName}, ${task.returnsOnTimeout ? 'waiting for' : 'running for'} ${compactDuration(task.runningSeconds)}${timeLeft(task)}`,
+				`  Content: ${task.call}`,
 				...task.recentOutput === null ? []
-					: task.recentOutput ? [promptText().tools.manageBackgroundTasks.recentHead(RECENT_LINES), ...task.recentOutput.split('\n').map(line => promptText().tools.manageBackgroundTasks.recentLine(line))]
-						: [promptText().tools.manageBackgroundTasks.recentEmpty],
+					: task.recentOutput ? [`  Recent output (last ${RECENT_LINES} lines at most):`, ...task.recentOutput.split('\n').map(line => `    ${line}`)]
+						: ['  Recent output: (nothing yet)'],
 			].join('\n')).join('\n');
 			const notices = noticesByResult.get(result);
 			return notices?.length ? { text, images: [], notices } : text;
@@ -129,9 +133,8 @@ export function createManageBackgroundTasksTool(
 /** 还剩多久到时限：到时被结束的写「1m40s 后超时」，到时只是返回的写「最晚 21m40s 后返回」。 */
 function timeLeft(task: IRunningTask): string {
 	if (task.timeoutInSeconds === null) return '';
-	const b = promptText().tools.manageBackgroundTasks;
-	if (task.returnsOnTimeout) return task.timeoutInSeconds > 0 ? b.returnsBy(compactDuration(task.timeoutInSeconds)) : b.returning;
-	return task.timeoutInSeconds > 0 ? b.timesOutAfter(compactDuration(task.timeoutInSeconds)) : b.timingOut;
+	if (task.returnsOnTimeout) return task.timeoutInSeconds > 0 ? `, returns at the latest in ${compactDuration(task.timeoutInSeconds)}` : ', returns soon';
+	return task.timeoutInSeconds > 0 ? `, times out in ${compactDuration(task.timeoutInSeconds)}` : ', timing out soon';
 }
 
 /** 做什么：shell 写命令，其他工具写参数 JSON；长的截断。 */

@@ -5,7 +5,7 @@ import { useState, type ReactNode } from 'react';
 import { useCopy } from '../lib/clipboard.ts';
 import { Button, IconButton } from '../ui/Button.tsx';
 
-const PLACEHOLDER = '可选，长期稳定的内容';
+const PLACEHOLDER = '可选，长期稳定的内容。内置的 3 个成员的提示词是按各自需要写的示例，不要模仿；不确定是否需要或者是否有效时，不建议写。';
 
 /**
  * 页面里的提示词：高度固定，两栏时撑满左栏剩下的空间，内容多时在框里滚动，不把页面撑长。

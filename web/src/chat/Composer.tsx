@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { CircleAlert, FileText, Paperclip, SendHorizontal, X } from 'lucide-react';
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type Ref } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type Ref } from 'react';
 import type { IMember } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { formatSize, historyTime } from '../lib/format.ts';
@@ -40,7 +40,7 @@ const RULER_CLASS = 'composer-scroll pointer-events-none invisible absolute left
  * 文字、点子和附件按 draftKey 存成草稿；完成的附件刷新页面后也能恢复。对话和时间线底部都用它。
  * 输入框空着时上下键翻这个输入框里最近发过的几条（见 history.ts、sentHistory.ts），连着发同一句不用重打。
  */
-export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFocus = true, className = 'px-5 pb-4 pt-1', onSend }: {
+export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFocus = true, className = 'px-5 pb-4 pt-1', children, onSend }: {
 	ref: Ref<IComposerHandle>;
 	draftKey: string;
 	placeholder: string;
@@ -50,6 +50,8 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	autoFocus?: boolean;
 	/** 四周的留白。 */
 	className?: string;
+	/** 底部一行中间放的东西（附件和发送按钮之间）；有提示时先让给提示。 */
+	children?: ReactNode;
 	onSend: (outgoing: IOutgoing) => void;
 }) {
 	const setDraft = usePreferences(state => state.setDraft);
@@ -325,6 +327,7 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 	const shown = historyIndex === undefined ? undefined : { index: historyIndex, entry: history[historyIndex] };
 	// 翻历史时告诉用户翻到了第几条、什么时候发的：翻出来的文字和刚打的看不出区别。
 	const historyHint = shown?.entry ? `第 ${shown.index + 1}/${history.length} 条 · ${historyTime(shown.entry.sentAt)}` : '';
+	const hint = failed ? '有附件上传失败，请重新上传或移除后再发送' : notice || historyHint;
 	// 光标进来、框里空着、又有历史可翻时，在提示后面接一句：光看界面不知道上下键能翻出以前发过的。带附件时翻不动，就照旧。
 	const placeholderText = focused && history.length > 0 && attachments.length === 0 ? `${placeholder} · ↑↓ 翻看发送历史` : placeholder;
 
@@ -415,7 +418,10 @@ export function Composer({ ref, draftKey, placeholder, mentionCandidates, autoFo
 							event.target.value = '';
 						}} />
 					</label>
-					<span className={clsx('flex-1 truncate text-xs', failed || notice ? 'text-danger' : 'text-fg-3')}>{failed ? '有附件上传失败，请重新上传或移除后再发送' : notice || historyHint}</span>
+					{/* 中间：有提示先显示提示，没有提示时放传进来的东西。中间这一块始终占着剩下的地方，发送按钮才一直贴右。 */}
+					{hint
+						? <span className={clsx('min-w-0 flex-1 truncate text-xs', failed || notice ? 'text-danger' : 'text-fg-3')}>{hint}</span>
+						: <div className="flex min-w-0 flex-1 items-center">{children}</div>}
 					<span className="hidden text-xs text-fg-3 sm:inline">{mentionCandidates ? '@ 点名，' : ''}Shift+Enter 换行</span>
 					{/* 可以发送时悬停稍微放大：按钮平时小一点，放大了也不显得笨重。 */}
 					<IconButton

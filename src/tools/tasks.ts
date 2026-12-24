@@ -131,7 +131,7 @@ export class Tasks {
 			const stopped = task.cancelledBy !== undefined || this.closing;
 			if (!stopped) console.error(outcome.error);
 			// 取消、退出时直接停下的工具没有中途输出。取消不是出错，不写成「执行出错」。
-			this.finish(taskId, task, 'failed', stopped ? '' : `执行出错：${errorMessage(outcome.error)}`);
+			this.finish(taskId, task, 'failed', stopped ? '' : `Execution failed: ${errorMessage(outcome.error)}`);
 		});
 		return taskId;
 	}

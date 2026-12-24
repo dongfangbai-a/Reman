@@ -15,11 +15,32 @@ export class ModelError extends Error {
 	readonly code: string;
 	readonly retryable: boolean;
 
-	constructor(code: string, message: string, retryable: boolean) {
+	/** 只在上游明确拒绝过长输入时为真。普通参数错误、限流和连接中断不应改变分段。 */
+	readonly inputTooLong: boolean;
+
+	constructor(code: string, message: string, retryable: boolean, upstreamCode?: string | null) {
 		super(message);
 		this.code = code;
 		this.retryable = retryable;
+		this.inputTooLong = inputTooLong(code, upstreamCode, message);
 	}
+}
+
+/** 兼容服务有的只返回错误码，有的只返回说明。HTTP 200 后的流式错误也可能带状态码。 */
+function inputTooLong(code: string, upstreamCode: string | null | undefined, message: string): boolean {
+	const overflow = /\b(?:context_length_exceeded|context_window_exceeded|input_length_exceeded|input_too_long|prompt_too_long)\b/i;
+	if (overflow.test(code)) return true;
+	if (code === 'response_failed' || code === 'stream_error') {
+		const status = /<(\d{3})>/.exec(message)?.[1];
+		if (status && !['400', '413', '422'].includes(status)) return false;
+	} else if (!['http_400', 'http_413', 'http_422'].includes(code)) return false;
+	if (overflow.test(upstreamCode ?? '') || overflow.test(message)) return true;
+	// 内容大小、输出参数超限等错误同样会提到长度，不能只看状态码或单独的 exceeded。
+	if (/max_(?:output|completion)_tokens|max_tokens/i.test(message) && !/requested|resulted in/i.test(message)) return false;
+	return /\b(?:input|prompt|context)(?: (?:length|window))? (?:is )?too long\b/i.test(message)
+		|| /\b(?:context (?:length|window) (?:is )?exceeded|maximum context length (?:is|of) \d+)/i.test(message)
+		|| /\b(?:exceeds?|exceeded) (?:the )?(?:model['’]s )?(?:maximum )?context (?:length|window)/i.test(message)
+		|| /(?:输入|提示词|上下文)(?:长度|窗口)?(?:过长|超限)|(?:输入长度|上下文(?:长度|窗口)?)(?:超出|超过|已超过)|(?:超出|超过)(?:模型的?)?上下文(?:长度|窗口)/.test(message);
 }
 
 export interface IFunctionTool {
@@ -115,12 +136,12 @@ export class OpenAIModelClient implements IModelClient {
 						// 有的服务先返回 200，再在这里报错，原因开头带着状态码（「<400> …」）：带着的照状态码算能不能重试。
 						const message = event.response.error?.message ?? '未知原因';
 						const status = /^<(\d{3})>/.exec(message)?.[1];
-						throw new ModelError('response_failed', `模型响应失败：${message}`, status === undefined || retryableStatus(Number(status)));
+						throw new ModelError('response_failed', `模型响应失败：${message}`, status === undefined || retryableStatus(Number(status)), event.response.error?.code);
 					}
 					case 'response.incomplete':
 						throw new ModelError('response_incomplete', `模型响应不完整：${event.response.incomplete_details?.reason ?? '未知原因'}`, true);
 					case 'error':
-						throw new ModelError('stream_error', `模型服务报错：${event.message}`, true);
+						throw new ModelError('stream_error', `模型服务报错：${event.message}`, true, event.code);
 				}
 			}
 		} catch (error) {
@@ -182,12 +203,12 @@ function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal, 
 	if (error instanceof sdk.APIConnectionError) return new ModelError('network', `连接模型服务失败：${clipEnd(error.message, ERROR_CHARS)}`, true);
 	if (error instanceof sdk.APIError) {
 		// 流里的 error 事件（或带 error 字段的事件）：SDK 抛出来的 APIError 没有状态码，原因就是服务在流里报的错，照流里的报错算，能重试。
-		if (error.status === undefined) return new ModelError('stream_error', `模型服务报错：${clipEnd(error.message, ERROR_CHARS)}`, true);
+		if (error.status === undefined) return new ModelError('stream_error', `模型服务报错：${clipEnd(error.message, ERROR_CHARS)}`, true, error.code);
 		const status = error.status;
 		const retryable = retryableStatus(status);
 		// SDK 的说明开头已经写了状态码（「401 Incorrect API key」），没有内容时写「401 status code (no body)」：去掉，不写两遍。
 		const detail = error.message.replace(new RegExp(`^${status} (status code \\(no body\\)$)?`), '');
-		return new ModelError(`http_${status}`, detail ? `模型服务返回 ${status}：${clipEnd(detail, ERROR_CHARS)}` : `模型服务返回 ${status}`, retryable);
+		return new ModelError(`http_${status}`, detail ? `模型服务返回 ${status}：${clipEnd(detail, ERROR_CHARS)}` : `模型服务返回 ${status}`, retryable, error.code);
 	}
 	// 流读了一半连接断了（如网关重启，SDK 直接抛出 undici 的 terminated），或者流里的数据坏了：都算连接中断，能重试。
 	if (reading) return new ModelError('network', `连接模型服务中断：${clipEnd(errorMessage(error), ERROR_CHARS)}`, true);

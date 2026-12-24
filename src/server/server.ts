@@ -8,7 +8,7 @@ import { RuntimeError, invalid, notFound } from '../common/errors.ts';
 import { MEMBER_BROWSER_HEADER } from '../browsers/browsers.ts';
 import type { Broadcast } from '../common/events.ts';
 import { mimeType } from '../common/mime.ts';
-import { systemTimeZone } from '../common/time.ts';
+import { isTimeZone, systemTimeZone } from '../common/time.ts';
 import { parseDefinition, type IMemberDefinition } from '../members/definition.ts';
 import type { IMemberFiles } from '../members/folders.ts';
 import type { GitDiffArea } from '../git/git.ts';
@@ -43,8 +43,14 @@ interface IRoute {
 	readonly raw: boolean;
 }
 
-/** 网页端用的 Cookie：值就是访问令牌。 */
+/** 网页端用的 Cookie：值就是访问令牌。Cookie 按主机名共享、不按端口隔离，所以名字带上运行时自己的端口，同一浏览器开多个运行时互不覆盖。 */
 const SESSION_COOKIE = 'reman_token';
+
+/** 这个请求所属运行时的会话 Cookie 名：带本机监听的端口，避免同一主机的其他端口读到/覆盖。 */
+function sessionCookieName(request: IncomingMessage): string {
+	const port = request.socket.localPort;
+	return port ? `${SESSION_COOKIE}_${port}` : SESSION_COOKIE;
+}
 /** 浏览器允许的最长有效期（400 天）。 */
 const SESSION_MAX_AGE = 400 * 24 * 60 * 60;
 /** 请求的 Host 只接受这些主机名，端口不限（开发服务器转发时带的是它自己的端口）。 */
@@ -99,6 +105,8 @@ export class RuntimeServer {
 	private readonly maxPendingEventBytes: number;
 	/** 试运行事件路由的独立令牌：不给完整的访问令牌，只允许 POST /v1/external/trial。 */
 	private readonly trialToken = randomBytes(32).toString('base64url');
+	/** 通知流的连接：response -> 客户端类型。只有 desktop 计入 presence。 */
+	private readonly notificationClients = new Map<ServerResponse, 'desktop' | 'browser'>();
 
 	constructor(runtime: Runtime, token: string, webDirectory?: string, maxPendingEventBytes = MAX_PENDING_EVENT_BYTES) {
 		this.runtime = runtime;
@@ -148,14 +156,23 @@ export class RuntimeServer {
 		this.route('GET', '/v1/state', () => ({ epoch: events.epoch, revision: events.currentRevision, platform: process.platform }));
 		// 网页端拿链接里的令牌换 Cookie，之后的请求（包括图片和下载）都靠 Cookie。
 		this.route('POST', '/v1/session', (_, _body, _url, _raw, request) => new CookieReply(
-			`${SESSION_COOKIE}=${this.token}; Path=/; Max-Age=${SESSION_MAX_AGE}; HttpOnly; SameSite=Strict${request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
+			`${sessionCookieName(request)}=${this.token}; Path=/; Max-Age=${SESSION_MAX_AGE}; HttpOnly; SameSite=Strict${request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
 		));
+		// 通知设置存在运行时自己的数据目录里，网页端设置页和桌面壳的通知生成都用它。
+		this.route('GET', '/v1/notification-settings', () => this.runtime.notifications.settingsSnapshot());
+		this.route('PUT', '/v1/notification-settings', (_, body) => this.runtime.notifications.updateSettings(body));
 
 		this.route('GET', '/v1/models', () => models.list());
 		// 整个替换 models.json；供应商没给 apiKey 时沿用原来的。
 		this.route('PUT', '/v1/models', (_, body) => {
 			const list = models.update(body);
 			events.emit({ type: 'models.changed' });
+			// 配置已经保存，更新索引失败不能让用户以为设置未生效。
+			try {
+				memberFolders.refreshCompactionWarnings();
+			} catch (error) {
+				console.error('刷新成员压缩模型警告失败：', error);
+			}
 			return list;
 		});
 		this.route('GET', '/v1/providers/:providerId/upstream-models', async ({ providerId }) => ({
@@ -455,18 +472,19 @@ export class RuntimeServer {
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
 				const state = work.snapshot(member.memberId).state;
+				const compactionCooldown = runs.cooldown(member.memberId);
 				if (runs.isRunning(member.memberId)) {
 					return {
 						memberId: member.memberId,
-						state,
+						state, compactionCooldown,
 						status: approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running',
 						error: null,
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
-				if (member.paused) return { memberId: member.memberId, state, status: 'paused', error: null, activity: null };
+				if (member.paused) return { memberId: member.memberId, state, compactionCooldown, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, state, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
+				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
@@ -521,6 +539,20 @@ export class RuntimeServer {
 			const groupBy = url.searchParams.get('groupBy') ?? 'model';
 			if (groupBy !== 'model' && groupBy !== 'member') throw invalid(`查询参数 groupBy 只能是 model 或 member`);
 			return { usage: runs.usage({ memberId, since: queryNumber(url, 'since'), until: queryNumber(url, 'until'), groupBy }) };
+		});
+		// 用量看板：按本地日历切当前/上一周期，返回合计、分桶趋势、请求类型、模型和成员排行。
+		this.route('GET', '/v1/usage/overview', (_, __, url) => {
+			const range = url.searchParams.get('range');
+			if (range !== 'today' && range !== '24h' && range !== '7d' && range !== '30d' && range !== 'all') {
+				throw invalid('查询参数 range 只能是 today、24h、7d、30d 或 all');
+			}
+			const timeZone = url.searchParams.get('timeZone');
+			if (!timeZone || !isTimeZone(timeZone)) throw invalid('查询参数 timeZone 必须是有效的 IANA 时区名');
+			const granularity = url.searchParams.get('granularity') ?? 'auto';
+			if (granularity !== 'auto' && granularity !== 'hour' && granularity !== 'day' && granularity !== 'week' && granularity !== 'month' && granularity !== 'year') {
+				throw invalid('查询参数 granularity 只能是 auto、hour、day、week、month 或 year');
+			}
+			return { usage: runs.usageOverview({ range, timeZone, granularity }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
 			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
@@ -688,6 +720,10 @@ export class RuntimeServer {
 			if (request.method === 'GET' && url.pathname === '/v1/events') {
 				return this.streamEvents(request, response, url);
 			}
+			// 桌面壳用的通知流：只推成品通知（见 NotificationCenter），和 /v1/events 的补发/重连互不影响。
+			if (request.method === 'GET' && url.pathname === '/v1/notifications/stream') {
+				return this.streamNotifications(request, response, url);
+			}
 			for (const route of this.routes) {
 				const match = route.method === request.method ? route.pattern.exec(url.pathname) : null;
 				if (!match) continue;
@@ -713,6 +749,73 @@ export class RuntimeServer {
 			console.error(error);
 			if (!response.destroyed) send(response, 500, { error: { code: 'internal', message: '运行时内部错误' } });
 		}
+	}
+
+	/**
+	 * 桌面壳/浏览器订阅的通知流：先发 presence（不带 id），再按游标补发最近通知，最后推新的。
+	 * 游标 id 是 `<epoch>:<notification.id>`；Last-Event-ID 优先于 URL 的 after=；after=latest 或 epoch 不一致不补历史。
+	 */
+	private streamNotifications(request: IncomingMessage, response: ServerResponse, url: URL): void {
+		response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+		response.flushHeaders();
+		const notifications = this.runtime.notifications;
+		const epoch = this.runtime.events.epoch;
+		const clientKind = url.searchParams.get('client') === 'desktop' ? 'desktop' : 'browser';
+		const desktopBefore = this.desktopNotificationCount();
+		this.notificationClients.set(response, clientKind);
+		if (this.desktopNotificationCount() !== desktopBefore) this.broadcastNotificationPresence();
+		else this.sendNotificationPresence(response);
+		const send = (text: string) => {
+			if (response.destroyed) return;
+			response.write(text);
+			if (response.writableLength > this.maxPendingEventBytes) response.destroy();
+		};
+		let header = request.headers['last-event-id']?.toString();
+		const query = url.searchParams.get('after');
+		let after: number | null | undefined;
+		if (header) after = parseResume(header, epoch);
+		else if (query === 'latest') after = null;
+		else if (query) after = parseResume(query, epoch);
+		else after = 0;
+		if (after !== null && after !== undefined) {
+			for (const notification of notifications.since(after)) {
+				send(`id: ${epoch}:${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+			}
+		}
+		const unsubscribe = notifications.subscribe(notification => {
+			send(`id: ${epoch}:${notification.id}\nevent: notification\ndata: ${JSON.stringify(notification)}\n\n`);
+		});
+		const heartbeat = setInterval(() => send(': heartbeat\n\n'), HEARTBEAT_MS);
+		request.on('close', () => {
+			clearInterval(heartbeat);
+			unsubscribe();
+			if (this.notificationClients.delete(response) && clientKind === 'desktop') this.broadcastNotificationPresence();
+		});
+	}
+
+	/** 当前有几个桌面壳通知连接。 */
+	private desktopNotificationCount(): number {
+		let desktop = 0;
+		for (const kind of this.notificationClients.values()) if (kind === 'desktop') desktop++;
+		return desktop;
+	}
+
+	/** 给单个连接发当前 presence。 */
+	private sendNotificationPresence(response: ServerResponse): void {
+		const text = `event: presence\ndata: ${JSON.stringify({ desktop: this.desktopNotificationCount() })}\n\n`;
+		this.writeNotificationPresence(response, text);
+	}
+
+	/** 桌面壳连接数量变了：向所有连接广播；不带 id，不能冲掉浏览器的通知游标。 */
+	private broadcastNotificationPresence(): void {
+		const text = `event: presence\ndata: ${JSON.stringify({ desktop: this.desktopNotificationCount() })}\n\n`;
+		for (const [response] of this.notificationClients) this.writeNotificationPresence(response, text);
+	}
+
+	private writeNotificationPresence(response: ServerResponse, text: string): void {
+		if (response.destroyed) return;
+		response.write(text);
+		if (response.writableLength > this.maxPendingEventBytes) response.destroy();
 	}
 
 	/**
@@ -752,8 +855,18 @@ export class RuntimeServer {
 	/** 用哪种方式通过了认证。 */
 	private authorize(request: IncomingMessage): 'bearer' | 'cookie' | 'none' {
 		if (request.headers.authorization !== undefined) return sameSecret(request.headers.authorization, `Bearer ${this.token}`) ? 'bearer' : 'none';
-		const cookie = (request.headers.cookie ?? '').split(';').map(part => part.trim()).find(part => part.startsWith(`${SESSION_COOKIE}=`));
-		return cookie !== undefined && sameSecret(cookie.slice(SESSION_COOKIE.length + 1), this.token) ? 'cookie' : 'none';
+		const cookies = new Map<string, string>();
+		for (const part of (request.headers.cookie ?? '').split(';')) {
+			const index = part.indexOf('=');
+			if (index === -1) continue;
+			cookies.set(part.slice(0, index).trim(), part.slice(index + 1).trim());
+		}
+		// 先认带端口的 Cookie；旧版本留下的 reman_token 仍认（值必须对得上这个运行时），升级后旧书签不至于马上失效。
+		const names = [sessionCookieName(request), SESSION_COOKIE];
+		return names.some(name => {
+			const value = cookies.get(name);
+			return value !== undefined && sameSecret(value, this.token);
+		}) ? 'cookie' : 'none';
 	}
 
 	/** 网页端的静态文件；不是文件的路径交给前端路由，返回 index.html。 */

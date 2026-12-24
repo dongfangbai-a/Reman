@@ -99,14 +99,14 @@ export function withUsage(output: readonly IModelOutputItem[], inputTokens: numb
 }
 
 /** 压缩方案。 */
-export function proposal(ops: readonly object[]): IModelOutputItem[] {
-	return [output(JSON.stringify({ ops }))];
+export function proposal(ops: readonly object[], memory: readonly object[] = []): IModelOutputItem[] {
+	return [output(JSON.stringify({ ops, memory }))];
 }
 
 /** 请求里出现的内容编号，按先后排；不算开头的规则里举的例子。 */
 export function numbers(request: IModelRequest): number[] {
 	const timeline = request.input.filter(item => (item as Record<string, unknown>)['role'] !== 'developer');
-	return [...JSON.stringify(timeline).matchAll(/\[内容编号 (\d+)\]/g)].map(match => Number(match[1]));
+	return [...JSON.stringify(timeline).matchAll(/\[content (\d+)\]/g)].map(match => Number(match[1]));
 }
 
 export const direct = (member: IMember): ConversationTarget => ({ kind: 'direct', memberId: member.memberId });
@@ -344,7 +344,8 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 			c.proposal(host, request => {
 				const [first, second] = numbers(request);
 				return proposal([
-					{ op: 'summarize', ids: [first, second], summary: '张三让我订周五下午两点到四点的会议室（十个人，要投影仪和白板），我答应了' },
+					{ op: 'summarize', ids: [first, second], summary: '张三让我订周五下午两点到四点的会议室（十个人，要投影仪和白板），我答应了', keywords: ['投影仪', '白板'] },
+				], [
 					{ op: 'memory_add', text: '张三常订周五下午的会议室' },
 				]);
 			});
@@ -408,7 +409,7 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 
 			// 按摘要写的时间范围和关键词查：找到张三的消息和沈安自己发出的消息。时间范围按真实时间写，从请求里的摘要取。
 			const range = (request: IModelRequest) => {
-				const match = /时间范围为 (\S+ \S+) 到 (\S+ \S+)（([^，）]+)/.exec(JSON.stringify(request.input));
+				const match = /Summary \| Covers (\S+ \S+) to (\S+ \S+) \(([^,)]+)/.exec(JSON.stringify(request.input));
 				if (!match) throw new Error('请求里没有摘要的时间范围');
 				return { start_time: match[1], end_time: match[2], timezone: match[3] };
 			};
@@ -669,7 +670,7 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 			c.reply(host, withUsage([send(c.human, '订好了，302 会议室，投影仪和白板都有')], 75_000));
 			c.proposal(host, request => {
 				const [first, second] = numbers(request);
-				return proposal([{ op: 'summarize', ids: [first, second], summary: '张三让我订周五下午两点到四点的会议室（十个人，要投影仪和白板），我答应了' }]);
+				return proposal([{ op: 'summarize', ids: [first, second], summary: '张三让我订周五下午两点到四点的会议室（十个人，要投影仪和白板），我答应了', keywords: ['投影仪', '白板'] }]);
 			});
 			c.say(direct(host), '订好了吗');
 			await c.settle();

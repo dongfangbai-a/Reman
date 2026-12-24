@@ -5,12 +5,24 @@ import {
 	errorText, NAVIGATION_TIMEOUT_MS, VIEWPORT, type Browsers, type BrowserSession, type IBrowserRecord,
 } from '../../browsers/browsers.ts';
 import { RuntimeError, invalid } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import { clipMiddle } from '../../common/text.ts';
 import { formatDuration } from '../../common/time.ts';
 import type { IToolImage, Resources } from '../../resources/resources.ts';
 import { DataProtection } from '../protection.ts';
 import type { ITool } from '../tools.ts';
+
+/*
+操作你自己的浏览器：打开网页、读取页面、点击、输入、截图、查看页面日志。用于验证网页、查找资料。浏览器没有窗口，用户无法看到。
+- 点击、输入、打开等会改变页面的操作完成后，直接返回新的页面内容，无需再调用 snapshot。
+- 有 run_tool_script 时，无需根据中间页面做判断的连续操作（如按读取到的编号填写表单后提交、逐个打开多个页面检查报错），可写在 run_tool_script 的脚本中一次完成：中间的页面内容保留在脚本中，只输出所需的结果。
+- 页面弹出的提示框会自动确认；页面打开的新标签页会自动切换过去。
+- 登录状态会保存，下次打开时仍然有效。遇到需要输入密码、验证码，或需要用户本人确认的页面时，不要猜测，也不要让用户把密码发给你，应停止操作并告知用户。
+**/
+const browserDescription = `Operate your own browser: open pages, read them, click, type, take screenshots, read page logs. Use it to verify web pages and look things up. The browser has no window, so the user cannot see it.
+- After an action that changes the page (click, type, open), the new page content is returned directly, so there is no need to call snapshot again.
+- When run_tool_script is available, consecutive actions that need no decision from an intermediate page (filling in a form by the refs you just read and submitting it, opening several pages one by one to check for errors) can be done in one run_tool_script script: intermediate page content stays in the script and only the needed result is printed.
+- Dialogs the page opens are confirmed automatically, and new tabs the page opens are switched to automatically.
+- Login state is saved and still valid the next time. When a page asks for a password, a verification code, or confirmation from the user in person, do not guess and never ask the user to send you the password; stop and tell the user.`;
 
 const ACTIONS = ['open', 'snapshot', 'click', 'type', 'press', 'select', 'hover', 'scroll', 'resize', 'screenshot', 'back', 'reload', 'restore', 'tabs', 'switch_tab', 'close_tab', 'evaluate', 'console', 'wait', 'close'] as const;
 type Action = typeof ACTIONS[number];
@@ -37,10 +49,9 @@ const HEIGHT_RANGE = [200, 2160] as const;
 const SETTLE_MS = 500;
 const SETTLE_LOAD_MS = 5_000;
 
-const DESCRIPTION = () => promptText().tools.browser.description;
 
 /** 只说明名字看不出来或者容易误解的动作，其他的用法见各自参数的说明。 */
-const ACTION_DESCRIPTION = () => promptText().tools.browser.actionDescription;
+const ACTION_DESCRIPTION = `snapshot reads the page: returns the whole page structure and text, not only the visible part, with operable elements numbered (e.g. [ref=e5]); screenshot takes a picture; scroll scrolls: usually not needed while reading, only when a long list shows just the visible part (infinite scroll) or when you need to capture the scrolled area; console shows console output, page errors and failed requests since you last looked; close closes the whole browser`;
 
 /** 一次操作后的页面：当前标签页、地址、标题，以及这次操作要返回的内容。 */
 export interface IBrowserPage {
@@ -77,33 +88,32 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 		} catch {
 			return undefined;
 		}
-		return await protection.isProtected(path) ? promptText().tools.browser.protectedPath(path) : undefined;
+		return await protection.isProtected(path) ? `Cannot open files in the runtime data directory: ${path}` : undefined;
 	};
-	const t = promptText().tools.browser;
 	return {
 		name: 'browser',
 		label: '使用浏览器',
-		description: DESCRIPTION(),
+		description: browserDescription,
 		parameters: {
 			type: 'object',
 			properties: {
-				action: { type: 'string', enum: ACTIONS, description: ACTION_DESCRIPTION() },
-				url: { type: 'string', description: t.url },
-				new_tab: { type: 'boolean', description: t.newTab },
-				ref: { type: 'string', description: t.ref },
-				element: { type: 'string', description: t.element },
-				text: { type: 'string', description: t.text },
-				submit: { type: 'boolean', description: t.submit },
-				key: { type: 'string', description: t.key },
-				values: { type: 'array', items: { type: 'string' }, description: t.values },
-				direction: { type: 'string', enum: DIRECTIONS, description: t.direction },
-				amount: { type: 'number', exclusiveMinimum: 0, maximum: MAX_SCROLL_SCREENS, description: t.amount(MAX_SCROLL_SCREENS) },
-				width: { type: 'integer', minimum: WIDTH_RANGE[0], maximum: WIDTH_RANGE[1], description: t.width(WIDTH_RANGE[0], WIDTH_RANGE[1], VIEWPORT.width) },
-				height: { type: 'integer', minimum: HEIGHT_RANGE[0], maximum: HEIGHT_RANGE[1], description: t.height(HEIGHT_RANGE[0], HEIGHT_RANGE[1], VIEWPORT.height) },
-				full_page: { type: 'boolean', description: t.fullPage },
-				tab: { type: 'integer', minimum: 1, description: t.tab },
-				script: { type: 'string', description: t.script },
-				seconds: { type: 'number', exclusiveMinimum: 0, maximum: MAX_WAIT_SECONDS, description: t.seconds(MAX_WAIT_SECONDS, DEFAULT_WAIT_SECONDS) },
+				action: { type: 'string', enum: ACTIONS, description: ACTION_DESCRIPTION },
+				url: { type: 'string', description: 'open: the URL to open' },
+				new_tab: { type: 'boolean', description: 'open: when true, open it in a new tab' },
+				ref: { type: 'string', description: 'Element number such as e5; valid only for the page read most recently. Required for click, type, select and hover; optional for press and screenshot' },
+				element: { type: 'string', description: 'The element to operate on: a short description shown to the user, e.g. "login button"' },
+				text: { type: 'string', description: 'type: the text to type, replacing existing content; wait: the text to wait for' },
+				submit: { type: 'boolean', description: 'type: when true, press Enter after typing' },
+				key: { type: 'string', description: 'press: the key, e.g. Enter, Escape, ArrowDown, Control+A' },
+				values: { type: 'array', items: { type: 'string' }, description: 'select: the option or options to choose (option text or value)' },
+				direction: { type: 'string', enum: DIRECTIONS, description: 'scroll: direction to scroll' },
+				amount: { type: 'number', exclusiveMinimum: 0, maximum: MAX_SCROLL_SCREENS, description: `scroll: how many screens to scroll, 1 by default, at most ${MAX_SCROLL_SCREENS}; with ref, scroll the element's scroll container, otherwise the area at the centre of the page` },
+				width: { type: 'integer', minimum: WIDTH_RANGE[0], maximum: WIDTH_RANGE[1], description: `resize: page width, ${WIDTH_RANGE[0]}–${WIDTH_RANGE[1]}, default ${VIEWPORT.width}` },
+				height: { type: 'integer', minimum: HEIGHT_RANGE[0], maximum: HEIGHT_RANGE[1], description: `resize: page height, ${HEIGHT_RANGE[0]}–${HEIGHT_RANGE[1]}, default ${VIEWPORT.height}` },
+				full_page: { type: 'boolean', description: 'screenshot: when true, capture the whole page' },
+				tab: { type: 'integer', minimum: 1, description: 'switch_tab, close_tab: tab number, starting at 1; close_tab without it closes the current tab' },
+				script: { type: 'string', description: 'evaluate: a JavaScript expression, e.g. document.title; for several statements write (() => { ... })(); the value must be convertible to JSON' },
+				seconds: { type: 'number', exclusiveMinimum: 0, maximum: MAX_WAIT_SECONDS, description: `wait: seconds to wait, at most ${MAX_WAIT_SECONDS}; with text, the longest time to wait, default ${DEFAULT_WAIT_SECONDS}` },
 			},
 			required: ['action'],
 			additionalProperties: false,
@@ -119,8 +129,7 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 			// 要做什么网页端按参数显示；成员给的元素说明可能和页面上的不一样，所以页面上实际的元素写在原因里。
 			const ref = typeof args['ref'] === 'string' ? args['ref'] : undefined;
 			const element = ref && await browsers.describeElement(context.memberId, ref);
-			const b = promptText().tools.browser;
-		return element ? [b.approvalSite(url), b.approvalElement(element)] : b.approvalSite(url);
+			return element ? [`其他网站：${url}`, `元素：${element}`] : `其他网站：${url}`;
 		},
 		// 要打开的网址不能打开时直接报错，不用审批，也不开浏览器。
 		refuseReason: async (_, args) => parseAction(args) === 'open' ? await forbidden(normalizeUrl(requiredString(args, 'url'))) : undefined,
@@ -147,11 +156,11 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 				const reason = await forbidden(normalizeUrl(requiredString(args, 'url')));
 				if (reason !== undefined) throw invalid(reason);
 			}
-			if (action === 'close') return await browsers.close(memberId) ? promptText().tools.browser.closed : promptText().tools.browser.notOpen;
+			if (action === 'close') return await browsers.close(memberId) ? 'Browser closed' : 'The browser is not open';
 			if (action === 'restore') {
-				if (browsers.isOpen(memberId)) throw invalid(promptText().tools.browser.errorAlreadyOpen);
+				if (browsers.isOpen(memberId)) throw invalid('The browser is already open; no need to resume');
 				const record = browsers.lastTabs(memberId);
-				if (!record) throw invalid(promptText().tools.browser.errorNoTab);
+				if (!record) throw invalid('No tab to resume');
 				return run(session => restore(session, record, forbidden));
 			}
 			if (action !== 'open' && !browsers.isOpen(memberId)) throw invalid(closedText(browsers.lastTabs(memberId), browsers.idleCloseMs));
@@ -159,15 +168,14 @@ export function createBrowserTool(browsers: Browsers, resources: Resources, prot
 		},
 		format(result) {
 			if (typeof result === 'string') return result;
-			const b = promptText().tools.browser;
-			const lines = [result.tabCount === 0 ? b.noTabs : b.tabLine(result.tab, result.tabCount, result.title || b.untitled, result.url)];
+			const lines = [result.tabCount === 0 ? '[no open tabs]' : `[tab ${result.tab}/${result.tabCount}] ${result.title || '(untitled)'} — ${result.url}`];
 			lines.push(...result.notes ?? []);
 			if (result.tabs) lines.push(...tabLines(result.tabs, result.tab));
-			if (result.logs) lines.push(result.logs.length > 0 ? result.logs.join('\n') : b.noLogs);
-			if ('result' in result) lines.push(b.returnValue(resultText(result.result)));
-			if (result.image) lines.push(b.imageLine(result.image.path));
-			if (result.snapshot !== undefined) lines.push(result.snapshot || b.emptyPage);
-			if (result.newErrors > 0 && !result.logs) lines.push(b.newErrors(result.newErrors));
+			if (result.logs) lines.push(result.logs.length > 0 ? result.logs.join('\n') : '(no new logs)');
+			if ('result' in result) lines.push(`Return value: ${resultText(result.result)}`);
+			if (result.image) lines.push(`Screenshot 1, file at ${result.image.path}`);
+			if (result.snapshot !== undefined) lines.push(result.snapshot || '(the page is empty)');
+			if (result.newErrors > 0 && !result.logs) lines.push(`New page errors: ${result.newErrors}. Use console to see details.`);
 			return { text: lines.join('\n'), images: result.image ? [result.image] : [] };
 		},
 	};
@@ -179,7 +187,7 @@ async function perform(session: BrowserSession, action: Action, args: Record<str
 	switch (action) {
 		case 'open': {
 			const url = normalizeUrl(requiredString(args, 'url'));
-			if (args['new_tab'] !== undefined && typeof args['new_tab'] !== 'boolean') throw invalid('new_tab 只能是 true 或 false');
+			if (args['new_tab'] !== undefined && typeof args['new_tab'] !== 'boolean') throw invalid('new_tab must be true or false');
 			const page = args['new_tab'] === true ? await session.newTab() : session.currentPage() ?? await session.newTab();
 			await navigate(() => page.goto(url, { waitUntil: 'load' }), notes);
 			break;
@@ -205,7 +213,7 @@ async function perform(session: BrowserSession, action: Action, args: Record<str
 		}
 		case 'select': {
 			const values = args['values'];
-			if (!Array.isArray(values) || values.length === 0 || !values.every(value => typeof value === 'string')) throw invalid('values 必须是非空的字符串数组');
+			if (!Array.isArray(values) || values.length === 0 || !values.every(value => typeof value === 'string')) throw invalid('values must be a non-empty array of strings');
 			await (await locate(session, args)).selectOption(values as string[]);
 			break;
 		}
@@ -221,15 +229,15 @@ async function perform(session: BrowserSession, action: Action, args: Record<str
 			break;
 		case 'screenshot': {
 			const page = session.requirePage();
-			if (args['full_page'] !== undefined && typeof args['full_page'] !== 'boolean') throw invalid('full_page 只能是 true 或 false');
+			if (args['full_page'] !== undefined && typeof args['full_page'] !== 'boolean') throw invalid('full_page must be true or false');
 			const bytes = args['ref'] !== undefined ? await (await locate(session, args)).screenshot() : await page.screenshot({ fullPage: args['full_page'] === true });
-			extra = { image: resources.toolImage(bytes, `浏览器截图 ${page.url()}`) };
+			extra = { image: resources.toolImage(bytes, `Browser screenshot ${page.url()}`) };
 			break;
 		}
 		case 'back': {
 			const page = session.requirePage();
 			const response = await navigate(() => page.goBack({ waitUntil: 'load' }), notes);
-			if (response === null) notes.push('没有可后退的页面');
+			if (response === null) notes.push('There is no previous page.');
 			break;
 		}
 		case 'reload': {
@@ -279,7 +287,7 @@ async function closeForbiddenPages(session: BrowserSession, forbidden: (url: str
 		await page.goto('about:blank');
 		if (!reasons.includes(reason)) reasons.push(reason);
 	}
-	if (reasons.length > 0) throw invalid(reasons.map(reason => `${reason}，已替换为空白页`).join('\n'));
+	if (reasons.length > 0) throw invalid(reasons.map(reason => `${reason}. Replaced with a blank page.`).join('\n'));
 }
 
 /** 重新打开记下的标签页，恢复页面大小，切到当时的标签页。打不开、不能打开的页面写进说明，不算出错。 */
@@ -291,14 +299,14 @@ async function restore(session: BrowserSession, record: IBrowserRecord, forbidde
 	await Promise.all(record.tabs.map(async ({ url }, index) => {
 		const reason = await forbidden(url);
 		if (reason !== undefined) {
-			notes.push(`未打开 ${url}：${reason}`);
+			notes.push(`Did not open ${url}: ${reason}`);
 			return;
 		}
 		try {
 			await pages[index]!.goto(url, { waitUntil: 'load' });
 		} catch (error) {
 			const timeout = error instanceof Error && error.name === 'TimeoutError';
-			notes.push(timeout ? `${url} 在 ${NAVIGATION_TIMEOUT_MS / 1000} 秒内未加载完成` : `无法打开 ${url}：${errorText(error)}`);
+			notes.push(timeout ? `${url} did not load within ${NAVIGATION_TIMEOUT_MS / 1000} seconds` : `Could not open ${url}: ${errorText(error)}`);
 		}
 	}));
 	if (record.current >= 1 && record.current <= pages.length) await session.switchTo(record.current);
@@ -308,14 +316,14 @@ async function restore(session: BrowserSession, record: IBrowserRecord, forbidde
 
 /** 浏览器没开时的说明：浏览器自己关掉的，写明原因和当时开着的标签页。 */
 function closedText(record: IBrowserRecord | undefined, idleCloseMs: number): string {
-	if (!record) return '浏览器尚未打开，请先用 open 打开网页';
-	const reason = record.idle ? `浏览器闲置超过 ${formatDuration(idleCloseMs, true)}，已自动关闭` : '浏览器已关闭（运行时曾重启或浏览器意外退出）';
-	return [`${reason}。关闭前打开的标签页：`, ...tabLines(record.tabs, record.current), '可用 restore 重新打开这些标签页，或用 open 打开网页。'].join('\n');
+	if (!record) return 'The browser is not open. Use open to open a page first.';
+	const reason = record.idle ? `The browser closed after ${formatDuration(idleCloseMs, true)} of inactivity` : 'The browser closed after a runtime restart or an unexpected exit';
+	return [`${reason}. Previously open tabs:`, ...tabLines(record.tabs, record.current), 'Use restore to reopen these tabs or open to visit a page.'].join('\n');
 }
 
 /** 标签页列表，每个一行，标出当前的。 */
 function tabLines(tabs: readonly { readonly url: string; readonly title: string }[], current: number): string[] {
-	return tabs.map((tab, index) => `${index + 1}. ${tab.title || '（无标题）'} — ${tab.url}${index + 1 === current ? '（当前）' : ''}`);
+	return tabs.map((tab, index) => `${index + 1}. ${tab.title || '(untitled)'} — ${tab.url}${index + 1 === current ? ' (current)' : ''}`);
 }
 
 /** 当前页面的情况；要快照时带上快照。 */
@@ -339,7 +347,7 @@ async function describePage(session: BrowserSession, withSnapshot: boolean, note
 async function locate(session: BrowserSession, args: Record<string, unknown>): Promise<Locator> {
 	const ref = requiredString(args, 'ref');
 	const locator = session.requirePage().getByRef(ref);
-	if (await locator.count() === 0) throw invalid(`未找到元素 ${ref}：页面可能已变化，或元素不可见。请先用 snapshot 重新读取页面`);
+	if (await locator.count() === 0) throw invalid(`Element ${ref} not found. The page may have changed or the element may be hidden. Use snapshot to read the page again.`);
 	return locator;
 }
 
@@ -349,10 +357,10 @@ async function navigate<T>(go: () => Promise<T>, notes: string[]): Promise<T | u
 		return await go();
 	} catch (error) {
 		if (error instanceof Error && error.name === 'TimeoutError') {
-			notes.push(`页面在 ${NAVIGATION_TIMEOUT_MS / 1000} 秒内未加载完成，以下是当前的页面内容`);
+			notes.push(`The page did not load within ${NAVIGATION_TIMEOUT_MS / 1000} seconds. Current page content follows.`);
 			return undefined;
 		}
-		throw invalid(`无法打开网页：${errorText(error)}`);
+		throw invalid(`Could not open the page: ${errorText(error)}`);
 	}
 }
 
@@ -361,19 +369,19 @@ async function wait(session: BrowserSession, args: Record<string, unknown>, note
 	const page = session.requirePage();
 	const text = args['text'];
 	const seconds = args['seconds'];
-	if (seconds !== undefined && (typeof seconds !== 'number' || !(seconds > 0) || seconds > MAX_WAIT_SECONDS)) throw invalid(`seconds 必须是 0 到 ${MAX_WAIT_SECONDS} 之间的数值`);
+	if (seconds !== undefined && (typeof seconds !== 'number' || !(seconds > 0) || seconds > MAX_WAIT_SECONDS)) throw invalid(`seconds must be greater than 0 and at most ${MAX_WAIT_SECONDS}`);
 	if (text === undefined) {
-		if (seconds === undefined) throw invalid('wait 须提供 text 或 seconds');
+		if (seconds === undefined) throw invalid('wait requires text or seconds');
 		await delay(seconds * 1000, undefined, { signal });
 		return;
 	}
-	if (typeof text !== 'string' || !text) throw invalid('text 必须是非空的字符串');
+	if (typeof text !== 'string' || !text) throw invalid('text must be a non-empty string');
 	const timeout = (seconds ?? DEFAULT_WAIT_SECONDS) * 1000;
 	try {
 		await page.getByText(text).first().waitFor({ state: 'visible', timeout });
 	} catch (error) {
 		if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
-		notes.push(`已等待 ${timeout / 1000} 秒，未出现「${text}」`);
+		notes.push(`Text "${text}" did not appear within ${timeout / 1000} s.`);
 	}
 }
 
@@ -383,9 +391,9 @@ async function wait(session: BrowserSession, args: Record<string, unknown>, note
  */
 async function scroll(session: BrowserSession, args: Record<string, unknown>, notes: string[]): Promise<void> {
 	const direction = args['direction'];
-	if (typeof direction !== 'string' || !(DIRECTIONS as readonly string[]).includes(direction)) throw invalid(`direction 只能是 ${DIRECTIONS.join('、')}`);
+	if (typeof direction !== 'string' || !(DIRECTIONS as readonly string[]).includes(direction)) throw invalid(`direction must be one of ${DIRECTIONS.join(', ')}`);
 	const amount = args['amount'] ?? 1;
-	if (typeof amount !== 'number' || !(amount > 0) || amount > MAX_SCROLL_SCREENS) throw invalid(`amount 必须是 0 到 ${MAX_SCROLL_SCREENS} 之间的数值`);
+	if (typeof amount !== 'number' || !(amount > 0) || amount > MAX_SCROLL_SCREENS) throw invalid(`amount must be greater than 0 and at most ${MAX_SCROLL_SCREENS}`);
 	const page = session.requirePage();
 	const point = args['ref'] !== undefined ? await visibleCenter(page, await locate(session, args)) : await viewportCenter(page);
 	const vertical = direction === 'up' || direction === 'down';
@@ -398,7 +406,7 @@ async function scroll(session: BrowserSession, args: Record<string, unknown>, no
 		await page.mouse.wheel(vertical ? 0 : distance, vertical ? distance : 0);
 		await settle(session);
 		const after = await area.evaluate(measure).catch(() => undefined);
-		notes.push(after ? scrollNote(direction as Direction, before, after) : '滚动后页面已变化，请查看以下内容');
+		notes.push(after ? scrollNote(direction as Direction, before, after) : 'The page changed after scrolling. Current page content follows.');
 	} finally {
 		await area.dispose();
 	}
@@ -446,7 +454,7 @@ async function scrollArea(page: Page, point: { x: number; y: number }, vertical:
 		return window.document.scrollingElement ?? window.document.documentElement;
 	}, { ...point, vertical });
 	const element = handle.asElement();
-	if (!element) throw invalid('未找到可滚动的区域');
+	if (!element) throw invalid('No scrollable area found');
 	return element;
 }
 
@@ -463,7 +471,7 @@ async function viewportCenter(page: Page): Promise<{ x: number; y: number }> {
 async function visibleCenter(page: Page, locator: Locator): Promise<{ x: number; y: number }> {
 	await locator.scrollIntoViewIfNeeded();
 	const box = await locator.boundingBox();
-	if (!box) throw invalid('该元素不可见，无法在其上滚动');
+	if (!box) throw invalid('Cannot scroll over a hidden element');
 	const center = await viewportCenter(page);
 	const left = Math.max(box.x, 0);
 	const top = Math.max(box.y, 0);
@@ -479,14 +487,14 @@ export function scrollNote(direction: Direction, before: IScrollMetrics, after: 
 	const position = (metrics: IScrollMetrics) => vertical ? metrics.top : metrics.left;
 	const view = vertical ? after.clientHeight : after.clientWidth;
 	const total = vertical ? after.scrollHeight : after.scrollWidth;
-	const end = ({ down: '底部', up: '顶部', right: '最右侧', left: '最左侧' } as const)[direction];
-	const side = ({ down: '下方', up: '上方', right: '右侧', left: '左侧' } as const)[direction];
-	if (total <= view + 1) return `未滚动：此处无法${vertical ? '上下' : '左右'}滚动，可用 ref 指定要滚动的区域`;
+	const end = ({ down: 'bottom', up: 'top', right: 'right edge', left: 'left edge' } as const)[direction];
+	const side = ({ down: 'below', up: 'above', right: 'to the right', left: 'to the left' } as const)[direction];
+	if (total <= view + 1) return `Cannot scroll ${vertical ? 'vertically' : 'horizontally'} here. Use ref to select a scrollable area.`;
 	const remaining = forward ? total - view - position(after) : position(after);
 	const moved = Math.abs(position(after) - position(before)) >= 1;
-	if (remaining <= 1) return moved ? `已到${end}` : `未滚动：已位于${end}`;
+	if (remaining <= 1) return moved ? `Reached the ${end}` : `Already at the ${end}`;
 	const screens = Math.round(remaining / view * 10) / 10;
-	return `${moved ? '' : '未滚动：页面无响应，'}${side}还有约 ${screens} 屏`;
+	return `${moved ? '' : 'The page did not scroll. '}About ${screens} ${screens === 1 ? 'screen' : 'screens'} ${side}`;
 }
 
 /** 操作后等页面反应，点击打开了新页面时等它加载完。 */
@@ -523,34 +531,34 @@ export function normalizeUrl(input: string): string {
 	try {
 		url = new URL(withScheme);
 	} catch {
-		throw invalid(`网址格式有误：${input}`);
+		throw invalid(`Invalid URL: ${input}`);
 	}
-	if (!['http:', 'https:', 'file:', 'about:'].includes(url.protocol)) throw invalid(`只能打开 http、https、file 网址和 about:blank：${input}`);
+	if (!['http:', 'https:', 'file:', 'about:'].includes(url.protocol)) throw invalid(`Only http, https, file and about:blank are supported: ${input}`);
 	return url.href;
 }
 
 function parseAction(args: Record<string, unknown>): Action {
 	const action = args['action'];
-	if (typeof action !== 'string' || !(ACTIONS as readonly string[]).includes(action)) throw invalid(`action 只能是 ${ACTIONS.join('、')}`);
+	if (typeof action !== 'string' || !(ACTIONS as readonly string[]).includes(action)) throw invalid(`action must be one of ${ACTIONS.join(', ')}`);
 	return action as Action;
 }
 
 function requiredString(args: Record<string, unknown>, name: string, allowEmpty = false): string {
 	const value = args[name];
-	if (typeof value !== 'string' || (!allowEmpty && !value.trim())) throw invalid(`${name} 必须是${allowEmpty ? '' : '非空的'}字符串`);
+	if (typeof value !== 'string' || (!allowEmpty && !value.trim())) throw invalid(`${name} must be a ${allowEmpty ? '' : 'non-empty '}string`);
 	return value;
 }
 
 function integer(args: Record<string, unknown>, name: string): number {
 	const value = args[name];
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid(`${name} 必须是正整数`);
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid(`${name} must be a positive integer`);
 	return value;
 }
 
 /** 范围里的整数，不给时用 fallback。 */
 function inRange(args: Record<string, unknown>, name: string, [min, max]: readonly [number, number], fallback: number): number {
 	const value = args[name] ?? fallback;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw invalid(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw invalid(`${name} must be an integer from ${min} to ${max}`);
 	return value;
 }
 

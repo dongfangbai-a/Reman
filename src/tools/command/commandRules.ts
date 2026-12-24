@@ -568,23 +568,34 @@ const FIND_VALUES: ReadonlySet<string> = new Set([
 	'-gid', '-links', '-inum', '-samefile', '-used', '-fstype', '-printf', '-regextype', '-context',
 ]);
 
-/** find：只列出文件名、不读内容；有执行程序、删除、写文件的写法（-exec、-delete、-fprint 这类）要审批。 */
+/** find 写文件的选项：后面跟要写的文件（-fprintf 再跟格式）。 */
+const FIND_WRITES: ReadonlySet<string> = new Set(['-fprint', '-fprint0', '-fprintf', '-fls']);
+
+/** find：只列出文件名、不读内容；有执行程序、删除、写文件的写法（-exec、-delete、-fprint 这类）要审批，写文件的选项的目标按写检查。 */
 function find(args: readonly IWord[], name: string): Effect[] {
 	let index = 0;
+	const effects: Effect[] = [];
 	while (index < args.length && /^-[HLP]$|^-O\d$/.test(args[index]!.text) && !args[index]!.dynamic) index++;
 	for (; index < args.length; index++) {
 		const arg = args[index]!;
 		const text = arg.text;
-		if (arg.dynamic) return [approve(`无法解析的参数：${text}`)];
+		if (arg.dynamic) return [...effects, approve(`无法解析的参数：${text}`)];
 		if (FIND_FLAGS.has(text) || !text.startsWith('-')) continue;
 		if (FIND_VALUES.has(text) || /^-newer[aBcmt][aBcmt]$/.test(text)) {
 			const value = args[++index];
-			if (value?.dynamic) return [approve(`无法解析的参数：${value.text}`)];
+			if (value?.dynamic) return [...effects, approve(`无法解析的参数：${value.text}`)];
 			continue;
 		}
-		return [approve(`不在免审批范围内：${name} ${text}`)];
+		if (FIND_WRITES.has(text)) {
+			effects.push(approve(`不在免审批范围内：${name} ${text}`));
+			const target = args[++index];
+			if (target) effects.push(access('write', target));
+			if (text === '-fprintf') index++;
+			continue;
+		}
+		return [...effects, approve(`不在免审批范围内：${name} ${text}`)];
 	}
-	return [];
+	return effects;
 }
 
 /** git：只放行查看类子命令；全局参数只认 -C 和 --no-pager。 */
@@ -620,7 +631,15 @@ function git(args: readonly IWord[]): Effect[] {
 		case 'log':
 		case 'show':
 		case 'diff': {
-			const problems = [...unclear, ...denied(['--output', '--ext-diff'])];
+			// --output 写文件：目标按写检查（resources/、tool-outputs/ 的 readable 例外不盖住写），命令本身仍要审批。
+			const outputs = rest.map((word, position) => ({ word, position })).filter(({ word }) => !word.dynamic && isOption(word.text, ['--output']));
+			const outputWrites = outputs.flatMap(({ word, position }) => {
+				const equals = word.text.indexOf('=');
+				if (equals >= 0) return [access('write', slice(word, equals + 1))];
+				const value = rest[position + 1];
+				return value ? [access('write', value)] : [];
+			});
+			const problems = [...unclear, ...denied(['--ext-diff']), ...outputs.map(({ word }) => approve(`不在免审批范围内：git ${subcommand} ${optionName(word.text)}`)), ...outputWrites];
 			// --no-index 比较的是任意两个文件。
 			if (subcommand !== 'diff' || !rest.some(word => word.text === '--no-index')) return problems;
 			if (directory) return [...problems, approve('不在免审批范围内：git -C … diff --no-index')];

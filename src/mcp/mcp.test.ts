@@ -105,13 +105,14 @@ test('MCP：读配置连接服务器，每个服务器是一组工具；成员�
 	assert.equal(outputs[1], '出错了');
 	assert.ok(Array.isArray(outputs[2]) && JSON.stringify(outputs[2]).includes('input_image'));
 	const pictureText = (outputs[2] as { type: string; text?: string }[]).find(part => part.type === 'input_text')!.text!;
-	const picturePath = /^一张图\n\[图片 1，文件位于 (.+)\]$/.exec(pictureText)?.[1];
+	const picturePath = /^一张图\n\[Image 1 \| Path: (.+)\]$/.exec(pictureText)?.[1];
 	assert.ok(picturePath && existsSync(picturePath), pictureText);
 	assert.equal(outputs[3], '22 回声：你好 秘密');
 	assert.equal(outputs[4], '北京 21 度');
 	const runCode = model.requests[0]!.tools.find(tool => tool.name === 'run_tool_script')!.description;
-	assert.match(runCode, /还可调用以下工具.*demo__echo、demo__weather/);
-	assert.match(model.requests[0]!.tools.find(tool => tool.name === 'more_tools')!.description, /\n- demo__echo：原样返回文字\n- demo__weather：查天气\n/);
+	assert.match(runCode, /You can also call these tools.*demo__echo, demo__weather/);
+	assert.match(model.requests[0]!.tools.find(tool => tool.name === 'more_tools')!.description, /\n- demo__echo: 原样返回文字\n- demo__weather: 查天气\n/);
+	assert.equal(runtime.tools.get('demo__weather')!.description, '查天气\n\nMCP server: demo | Tool: weather | Read-only');
 	assert.equal(runtime.tools.get('demo__weather')!.returns, '{\n\tcity: string;\n\ttemperature: number;\n}');
 	assert.equal(runtime.tools.get('demo__echo')!.returns, '{ text: string; images: InputImage[] }');
 });

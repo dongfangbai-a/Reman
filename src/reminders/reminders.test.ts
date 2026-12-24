@@ -33,11 +33,11 @@ test('时区换算：夏令时开始那天不存在的时刻往后顺延，结�
 	assert.equal(toInstant({ year: 2026, month: 3, day: 8, hour: 2, minute: 30, second: 0 }, CHICAGO), Date.UTC(2026, 2, 8, 8, 30));
 	// 2026-11-01 02:00 芝加哥拨回 01:00，01:30 出现两次，用第一次（CDT）。
 	assert.equal(toInstant({ year: 2026, month: 11, day: 1, hour: 1, minute: 30, second: 0 }, CHICAGO), Date.UTC(2026, 10, 1, 6, 30));
-	assert.equal(formatDuration(2 * 3600_000 + 5 * 60_000 + 30_000), '2 小时 5 分钟');
+	assert.equal(formatDuration(2 * 3600_000 + 5 * 60_000 + 30_000), '2 hours 5 minutes');
 	assert.equal(formatDuration(59_000), '');
 	assert.equal(toInstant({ year: 2026, month: 7, day: 1, hour: 7, minute: 0, second: 30 }, CHICAGO), Date.UTC(2026, 6, 1, 12, 0, 30));
-	assert.equal(formatDuration(140_000, true), '2 分钟 20 秒');
-	assert.equal(formatDuration(59_000, true), '59 秒');
+	assert.equal(formatDuration(140_000, true), '2 minutes 20 seconds');
+	assert.equal(formatDuration(59_000, true), '59 seconds');
 });
 
 test('定时：新建、修改、取消；时间按定时自己的时区算，夏令时切换后重复的还是当地同一时刻', async t => {
@@ -81,8 +81,9 @@ test('定时：新建、修改、取消；时间按定时自己的时区算，�
 	assert.equal(reminders.add(ai.memberId, { time: '09:00', repeat: 'weekday', timezone: CHICAGO, note: '站会' }).next, '3 月 9 日 周一 09:00');
 	assert.deepEqual(reminders.list(ai.memberId).map(item => item.when), ['每天 06:00', '每周一、三 07:30', '工作日 09:00']);
 	// 列出时记下的事缩进写在定时下面，多行的每行都缩进。
-	const listed = String(createManageRemindersTool(reminders).format!(reminders.list(ai.memberId)));
-	assert.ok(listed.includes(`- ${weekly.reminderId}：每周一、三 07:30（America/Chicago），下次时间 3 月 9 日 周一 07:30\n  记录的事项：写周报\n  发到群里\n- R_`), listed);
+	const tool = createManageRemindersTool(reminders);
+	const listed = String(tool.format!(await tool.execute({ memberId: ai.memberId, workingDirectory: '', signal: new AbortController().signal }, { action: 'list' })));
+	assert.ok(listed.includes(`- ${weekly.reminderId} | Every Monday, Wednesday at 07:30 (America/Chicago), next at 2026-03-09 07:30\n  Note: 写周报\n  发到群里\n- R_`), listed);
 
 	// 3 月 8 日夏令时开始，06:00 还是当地 06:00（UTC 早一小时）。
 	now = Date.UTC(2026, 2, 8, 11, 0, 5);
@@ -98,13 +99,13 @@ test('定时：新建、修改、取消；时间按定时自己的时区算，�
 	reminders.cancel(long.reminderId, ai.memberId);
 	const notices = () => runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'change_notice' ? [{ ...item.notice, wakes: item.wakes }] : []);
 	assert.deepEqual(notices().slice(-1), [{
-		text: `用户取消了你的定时 ${weekly.reminderId}：每周一、三 07:30（America/Chicago），到时间后不会再提醒你。记录的事项：写周报
+		text: `Reminder | ${weekly.reminderId} | Cancelled\nThe user cancelled this reminder. It will no longer fire.\nSchedule: Every Monday, Wednesday at 07:30 (America/Chicago)\n\nYour reminder note:\n写周报
 发到群里`,
 		brief: '用户取消了定时：每周一、三 07:30', wakes: false,
 	}]);
 	const truncated = reminders.add(ai.memberId, { time: '10:00', repeat: 'day', timezone: CHICAGO, note: '乙'.repeat(101) });
 	reminders.cancel(truncated.reminderId);
-	assert.ok(notices().at(-1)!.text.endsWith(`记录的事项：${'乙'.repeat(100)}…`));
+	assert.ok(notices().at(-1)!.text.endsWith(`Your reminder note:\n${'乙'.repeat(100)}…`));
 	for (let index = reminders.list(ai.memberId).length; index < 20; index++) reminders.add(ai.memberId, { time: '08:00', repeat: 'day', note: `第 ${index} 个` });
 	assert.throws(() => reminders.add(ai.memberId, { time: '08:00', repeat: 'day', note: '多了' }), /最多 20 个/);
 	// 成员删除后定时留着，恢复时继续；彻底删除时删掉。
@@ -129,15 +130,15 @@ test('定时：错过的只补一次并写明晚了多久；到点准时唤醒�
 	offline.check();
 	const fired = runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'reminder' ? [item.reminder] : []);
 	assert.deepEqual(fired.map(item => [item.note, item.time, item.next, formatDuration(item.lateMs)]), [
-		['报天气', '2026-11-01 07:00', '11 月 5 日 周四 07:00', '3 天 2 小时 5 分钟'],
-		['叫我起床', '2026-11-02 06:00', null, '2 天 3 小时 5 分钟'],
+		['报天气', '2026-11-01 07:00', '11 月 5 日 周四 07:00', '3 days 2 hours 5 minutes'],
+		['叫我起床', '2026-11-02 06:00', null, '2 days 3 hours 5 minutes'],
 	]);
 	// 上下文里标明是系统提示，写明原定时间、晚了多久、以后还来不来，最后是记下的事。
 	const describer = new Describer(runtime.members, runtime.groups);
 	assert.equal(describer.reminder(fired[0]!), [
-		`系统提示：定时 ${daily.reminderId} 已到时间`, '原定时间：11 月 1 日 周日 07:00（America/Chicago），延迟 3 天 2 小时 5 分钟', '重复：每天 07:00，下次时间 11 月 5 日 周四 07:00', '你创建定时时记录的事项：', '报天气',
+		`Reminder | ${daily.reminderId} | Due`, 'Scheduled time: 2026-11-01 07:00 (America/Chicago)', 'Delay: 3 days 2 hours 5 minutes', 'Schedule: Every day at 07:00', 'Next reminder: 2026-11-05 07:00', '', 'Your reminder note:', '报天气',
 	].join('\n'));
-	assert.match(describer.reminder(fired[1]!), /^系统提示：定时 R_\w+ 已到时间\n原定时间：11 月 2 日 周一 06:00（America\/Chicago），延迟 2 天 3 小时 5 分钟\n一次性定时，已结束\n你创建定时时记录的事项：\n叫我起床$/);
+	assert.match(describer.reminder(fired[1]!), /^Reminder \| R_\w+ \| Due\nScheduled time: 2026-11-02 06:00 \(America\/Chicago\)\nDelay: 2 days 3 hours 5 minutes\nSchedule: One-time, finished\n\nYour reminder note:\n叫我起床$/);
 	assert.deepEqual(offline.list(ai.memberId).map(item => [item.reminderId, item.next]), [[daily.reminderId, '11 月 5 日 周四 07:00']]);
 	offline.cancel(daily.reminderId);
 
@@ -145,7 +146,7 @@ test('定时：错过的只补一次并写明晚了多久；到点准时唤醒�
 	const tool = createManageRemindersTool(runtime.reminders);
 	const context = { memberId: ai.memberId, workingDirectory: '', signal: new AbortController().signal };
 	const soon = await tool.execute(context, { action: 'add', delay_seconds: 150, note: '提醒张三' });
-	assert.match(String(tool.format!(soon)), /^已新建定时 R_\w+：.+（[\w/]+），约 2 分钟 30 秒后到时间。届时系统会提醒你。$/);
+	assert.match(String(tool.format!(soon)), /^Created reminder R_\w+ \| .+ \([\w/]+\); due in about 2 minutes 30 seconds\. The runtime will remind you then\.$/);
 	runtime.reminders.cancel((soon as { reminderId: string }).reminderId);
 
 	// 成员自己建定时：结果写明还有多久；运行环境里有时间，不列定时。
@@ -155,10 +156,10 @@ test('定时：错过的只补一次并写明晚了多久；到点准时唤醒�
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '2099 年元旦早上 6 点查一下天气告诉我');
 	await runtime.runs.idle();
 	const input = JSON.stringify(model.requests.at(-1)!.input);
-	assert.match(input, /已新建定时 R_\w+：2099 年 1 月 1 日 周四 06:00（America\/Chicago），约 \d+ 天[ \d小时分钟]*后到时间。届时系统会提醒你。/);
+	assert.match(input, /Created reminder R_\w+ \| 2099-01-01 06:00 \(America\/Chicago\); due in about \d+ days[ \da-z]*\. The runtime will remind you then\./);
 	// 新成员收到的第一条内容带完整的时间，写在编号后面；编号是一条单独的消息。
-	assert.match(input, /"\[内容编号 \d+\] 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 周.（[\w/]+，UTC[+-]\d{2}:\d{2}）"/);
-	assert.match(input, /"系统提示：定时 R_\w+ 已到时间/);
+	assert.match(input, /"\[content \d+\] Time: \d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z][a-z]{2} \([\w/]+, UTC[+-]\d{2}:\d{2}\)"/);
+	assert.match(input, /"Reminder \| R_\w+ \| Due/);
 	// note 只在建定时的调用里出现一次。
 	assert.equal(input.split('查天气，私聊告诉张三').length, 2);
 
@@ -174,7 +175,7 @@ test('定时：错过的只补一次并写明晚了多久；到点准时唤醒�
 	while (model.requests.length === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
 	await runtime.runs.idle();
 	const woke = JSON.stringify(model.requests.at(-1)!.input);
-	const notice = [`系统提示：定时 ${reminder.reminderId} 已到时间`, '原定时间：1 月 1 日 周四 06:00（America/Chicago）', '一次性定时，已结束', '你创建定时时记录的事项：', '查天气，私聊告诉张三'].join('\n');
+	const notice = [`Reminder | ${reminder.reminderId} | Due`, 'Scheduled time: 2099-01-01 06:00 (America/Chicago)', 'Schedule: One-time, finished', '', 'Your reminder note:', '查天气，私聊告诉张三'].join('\n');
 	assert.ok(woke.includes(JSON.stringify(notice).slice(1, -1)), woke);
 	assert.deepEqual(runtime.reminders.list(ai.memberId), []);
 });

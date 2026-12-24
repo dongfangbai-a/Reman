@@ -1,10 +1,34 @@
-import { promptText } from '../prompts/index.ts';
 import { runScript } from '../code/quickjs.ts';
 import { invalid } from '../common/errors.ts';
 import { imageResourceId, resourceImage } from '../resources/resources.ts';
 import { ExecutionClock } from './clock.ts';
 import { BACKGROUND_AFTER_MS, CodeScope, type ToolExecutor } from './executor.ts';
 import { MORE_TOOLS_NAME, type ITool, type IToolContext, type IToolText, type Tools } from './tools.ts';
+
+/*
+编写一段 JavaScript 脚本，在脚本中调用工具，中间结果保留在脚本中，只将最终需要的内容输出给你。适合两种情况：
+- 需要调用多次，且下一步无需你查看结果后再判断，如对一批文件、网页、条目逐一做相同的处理；
+- 工具的结果很长而你只需要其中一部分，如对搜索结果、命令输出、网页内容做筛选、汇总。
+只调用一个工具、进行几个互不依赖的调用（在一次回复中同时发出多个调用即可），或每一步都需要查看结果后再决定的，不要用本工具。
+
+- 仅用于调用工具：每次都是全新的环境，不能直接读写文件、访问网络或执行命令，这些操作均须通过 tools 调用工具完成。
+- 脚本在 async 函数中执行，可以使用 await 和 return。调用工具的写法为 await tools.工具名({ 参数 })，返回值类型见下方的工具声明。
+- 用 console.log 输出；return 的值也会输出，非字符串时转换为 JSON。输出中包含工具返回的图片时，图片附在结果之后供你查看。
+- 脚本中的调用与直接调用相同：需要审批时会等待用户审批，用户拒绝时抛出 Error。
+- 执行超过 ${backgroundSec} 秒会转为后台任务，完成后结果会送达给你。
+**/
+const runToolScriptDescription = (backgroundSec: number) => [
+	"Write a JavaScript script that calls tools; intermediate results stay in the script and only what you finally need is printed for you. It suits two cases:",
+	"- the same tool has to be called many times and the next step does not depend on you reading a result, such as doing the same thing to a batch of files, pages or entries;",
+	"- a tool returns a lot and you only need part of it, such as filtering or summarising search results, command output or page content.",
+	"Do not use this tool for a single call, for a few independent calls (just send them together in one reply), or when each step needs you to read the result before deciding.",
+	"",
+	"- It is only for calling tools: every run is a fresh environment that cannot read or write files, reach the network or run commands; all of that must go through tools.",
+	"- The script runs in an async function, so await and return work. Call a tool as await tools.<toolName>({ ... }); the return types are in the tool declarations below.",
+	"- Print with console.log; the return value is printed too, converted to JSON when it is not a string. When the output contains images returned by tools, they are attached after the result for you to look at.",
+	"- Calls in a script behave like direct calls: when approval is needed it waits for the user, and a refusal throws an Error.",
+	`- A run longer than ${backgroundSec} seconds becomes a background task, and the result reaches you when it finishes.`,
+].join('\n');
 
 const NAME = 'run_tool_script';
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -15,7 +39,7 @@ const MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 /** 一段脚本的结果最多附多少张图片。 */
 const MAX_IMAGES = 10;
 
-const description = () => promptText().tools.runToolScript.description(BACKGROUND_AFTER_MS / 1000);
+const DESCRIPTION = runToolScriptDescription(BACKGROUND_AFTER_MS / 1000);
 
 export interface IRunToolScriptDependencies {
 	readonly tools: Tools;
@@ -27,12 +51,12 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 	return {
 		name: NAME,
 		label: '用脚本调用工具',
-		description: description(),
+		description: DESCRIPTION,
 		parameters: {
 			type: 'object',
 			properties: {
-				script: { type: 'string', description: promptText().tools.runToolScript.script },
-				timeout_ms: { type: 'integer', minimum: 1, maximum: MAX_TIMEOUT_MS, description: promptText().tools.runToolScript.timeout(DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) },
+				script: { type: 'string', description: 'The JavaScript script' },
+				timeout_ms: { type: 'integer', minimum: 1, maximum: MAX_TIMEOUT_MS, description: `Longest run time in milliseconds; when it is reached the script is terminated, whether or not it became a background task. Default ${DEFAULT_TIMEOUT_MS}, maximum ${MAX_TIMEOUT_MS}. Time spent waiting for approval does not count` },
 			},
 			required: ['script'],
 			additionalProperties: false,
@@ -42,16 +66,16 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 		background: true,
 		describe(memberId) {
 			const tools = dependencies().tools.available(memberId).filter(tool => tool.name !== NAME);
-			return `${description()}\n\n${promptText().tools.runToolScript.toolsHead}\n\`\`\`ts\n${declareTools(tools)}\n\`\`\``;
+			return `${DESCRIPTION}\n\nTools available in the script:\n\`\`\`ts\n${declareTools(tools)}\n\`\`\``;
 		},
 		async execute(context, args) {
 			const script = args['script'];
-			if (typeof script !== 'string' || !script.trim()) throw invalid(promptText().tools.runToolScript.errorScript);
+			if (typeof script !== 'string' || !script.trim()) throw invalid('script must not be empty');
 			const timeoutMs = args['timeout_ms'] ?? DEFAULT_TIMEOUT_MS;
 			if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
-				throw invalid(promptText().tools.runToolScript.errorTimeout(MAX_TIMEOUT_MS));
+				throw invalid(`timeout_ms must be an integer between 1 and ${MAX_TIMEOUT_MS}`);
 			}
-			if (!context.call) throw invalid(promptText().tools.runToolScript.errorOnlyInRun(NAME));
+			if (!context.call) throw invalid(`${NAME} can only be called during a run`);
 			const { tools, executor } = dependencies();
 			const available = tools.available(context.memberId).filter(tool => tool.name !== NAME);
 
@@ -62,7 +86,7 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 			const clock = context.clock ?? new ExecutionClock();
 			const stopTimer = new AbortController();
 			void clock.after(timeoutMs, stopTimer.signal).then(() => {
-				if (!stopTimer.signal.aborted) controller.abort(new Error(promptText().tools.runToolScript.errorScriptTimeout(timeoutMs / 1000)));
+				if (!stopTimer.signal.aborted) controller.abort(new Error(`Timed out (${timeoutMs / 1000} s)`));
 			});
 			const nested: IToolContext = { ...context, signal: controller.signal, clock, inScript: true };
 			const scope = new CodeScope();
@@ -89,7 +113,7 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 			} finally {
 				stopTimer.abort();
 				context.signal.removeEventListener('abort', onAbort);
-				controller.abort(new Error(promptText().tools.runToolScript.errorScriptEnded));
+				controller.abort(new Error('The script has ended'));
 			}
 		},
 	};
@@ -123,23 +147,23 @@ class ScriptImages {
 		let number = this.numbers.get(id);
 		if (number === undefined) this.numbers.set(id, number = this.numbers.size + 1);
 		const source = this.returned.get(id);
-		return `[图片 ${number}${source ? `：${source}` : ''}${number > MAX_IMAGES ? '，未附上' : ''}]`;
+		return `[Image ${number}${source ? `: ${source}` : ''}${number > MAX_IMAGES ? ' | Not attached' : ''}]`;
 	}
 
 	attach(output: string): IToolText {
 		const ids = [...this.numbers.keys()];
 		const omitted = ids.length - MAX_IMAGES;
-		const note = omitted > 0 ? `\n\n[最多附上 ${MAX_IMAGES} 张图片，另有 ${omitted} 张未附上，需要时可直接调用相应的工具查看]` : '';
+		const note = omitted > 0 ? `\n\n[Attached the first ${MAX_IMAGES} images. Omitted ${omitted} more. Call the respective tools directly to view them.]` : '';
 		return { text: output + note, images: ids.slice(0, MAX_IMAGES).map(resourceImage) };
 	}
 }
 
 /** 脚本里的图片类型：模型接口的图片输入，加上说明来源的 source 和存图片的文件 path。 */
 const TYPE_DECLARATION = "type InputImage = { type: 'input_image'; image_url: string; detail: 'auto'; source: string; path: string };";
-const inputImageDeclaration = () => [promptText().tools.runToolScript.inputImageDeclaration, TYPE_DECLARATION].join('\n');
+const INPUT_IMAGE_DECLARATION = ['/** An image returned by a tool. image_url is a reference to the image whose content the script cannot read; source says where it came from, such as a local file path or a PDF path with a page number; path is the local file path, to be used when the file is needed (as an attachment, for example). Images printed with return or console.log are attached after the result for you to look at. */', TYPE_DECLARATION].join('\n');
 /** 按工具的定义生成 TypeScript 风格的声明，让模型知道脚本里怎么调用、会返回什么。 */
 function declareTools(tools: readonly ITool[]): string {
-	const lines = [inputImageDeclaration(), '', 'declare const tools: {'];
+	const lines = [INPUT_IMAGE_DECLARATION, '', 'declare const tools: {'];
 	// 工具和参数的说明都在直接调用的定义里，这里只写参数和返回的类型。渐进式工具只列名字，参数和返回类型用 more_tools 查；
 	// 脚本里可以直接调用渐进式工具，不用写 more_tools。
 	for (const tool of tools.filter(item => !item.progressive && item.name !== MORE_TOOLS_NAME)) {
@@ -147,7 +171,7 @@ function declareTools(tools: readonly ITool[]): string {
 	}
 	lines.push('};');
 	const progressive = tools.filter(item => item.progressive).map(item => item.name);
-	if (progressive.length > 0) lines.push(promptText().tools.runToolScript.progressiveNote(progressive.join(promptText().directory.listSeparator)));
+	if (progressive.length > 0) lines.push(`// You can also call these tools; look up their parameters and return types with more_tools describe first: ${progressive.join(', ')}`);
 	return lines.join('\n');
 }
 

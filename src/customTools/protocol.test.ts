@@ -130,7 +130,7 @@ process.stdout.write(JSON.stringify({content:[{type:'image',data:image.data,mime
 	const result = await runtime.tools.call(context, 'path_tool', '{}');
 	assert.equal(result.isError, false);
 	assert.equal(result.images?.length, 1);
-	assert.match(result.output, /图片 1，文件位于/);
+	assert.match(result.output, /Image 1 \| Path:/);
 	assert.ok(!result.output.includes('base64'));
 	assert.equal(readFileSync(value.pages[0]!.image.path).length > 0, true);
 });

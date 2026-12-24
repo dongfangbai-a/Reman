@@ -19,6 +19,7 @@ import { ModelPill } from '../chat/ModelPill.tsx';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog } from '../layout/uiState.ts';
 import { issueHint } from '../members/folderIssues.ts';
+import { fullTime } from '../lib/format.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { forgetScroll, recallScroll, rememberScroll, restoreScroll, type IScrollPosition } from '../lib/scrollMemory.ts';
 import { usePreferences } from '../stores.ts';
@@ -107,10 +108,20 @@ function FolderNotice({ folder }: { folder: IMemberFolderState }) {
 	);
 }
 
+function retryProblem(state: IMemberState | undefined) {
+	const cooldown = state?.compactionCooldown;
+	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : undefined;
+}
+
 /**
  * 顶部：左边是状态，右边是操作。在成员页中间时名字后面还有模型和目录标签。
  * 设置齿轮两处都有：视角页里对话顶部的齿轮打开的是私聊对方的设置，AI 视角和真人私聊时，这里是打开这个 AI 设置的唯一地方。
  */
+/** 圆环占的地方：圆环 24px，加它和左边那一项之间的间距 8px。状态文字后面的「·」不管圆环显示与否都占着位置，不算在圆环头上。 */
+const RING_SPACE = 32;
+/** 放圆环之前，空位至少还要再多出这么多：放进去后名字才不会被挤，也免得在边界上来回跳。 */
+const RING_SLACK = 4;
+
 function Header({ member, state, mode }: { member: IMember; state: IMemberState | undefined; mode: 'center' | 'column' }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
@@ -118,6 +129,29 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 	const usage = useContextUsage(member.memberId, !member.deleted);
 	const optimizeProblem = usage.data?.optimizeProblem ?? null;
 	const openSettings = () => openMemberDialog({ kind: 'settings', memberId: member.memberId });
+	const nameRef = useRef<HTMLSpanElement>(null);
+	const spacerRef = useRef<HTMLDivElement>(null);
+	const ringRef = useRef<HTMLSpanElement>(null);
+	const [ringFits, setRingFits] = useState(false);
+	const showRing = !member.deleted && (!!usage.data || usage.isPending);
+	// 圆环只在名字右边空着的地方放得下时才显示。量的是空位，不是顶部宽度：按固定宽度切的话，名字长短、手机还是桌面都对不上；
+	// 放不下就隐藏，不拿名字的位置去换。
+	useLayoutEffect(() => {
+		const name = nameRef.current;
+		const spacer = spacerRef.current;
+		if (!name || !spacer) return;
+		const measure = () => {
+			// 圆环渲染着时，空位已经让出了它的宽度；换算回「不放圆环时」的空位再判断。圆环放进去最多占 RING_SPACE，放进去后至少还剩 RING_SLACK；
+			// 挤到名字就收起来，收起来后空位不到门槛，所以两边不会来回跳。
+			const free = spacer.getBoundingClientRect().width + (ringRef.current ? RING_SPACE : 0);
+			setRingFits(current => current ? name.scrollWidth <= name.clientWidth : free >= RING_SPACE + RING_SLACK);
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(name);
+		observer.observe(spacer);
+		return () => observer.disconnect();
+	}, [showRing, member.name, mode]);
 	const act = async (path: string) => {
 		setError(undefined);
 		try {
@@ -135,22 +169,23 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					<Avatar member={member} size={24} />
 					{!member.deleted && <StatusDot status={status} className="absolute -bottom-0.5 -right-0.5 size-2 ring-2 ring-page" />}
 				</div>
-				<span className="min-w-0 truncate font-semibold">{member.name}</span>
-				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。 */}
-				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden">
+				<span ref={nameRef} className="min-w-0 truncate font-semibold">{member.name}</span>
+				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。手机上模型标签移到了输入框底部一行，状态也只留头像上的圆点。 */}
+				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden max-md:hidden">
 					<span className={status === 'failed' && !member.deleted ? 'text-danger' : 'text-fg-3'}>{member.deleted ? '已删除' : STATUS_LABELS[status]}</span>
-					{/* 切到还没取过用量的成员时先占住圆环的位置，不然取到后模型、目录标签会往右跳一下。 */}
-					{!member.deleted && (usage.data || usage.isPending) && (
-						<>
-							<span className="text-fg-3">·</span>
-							{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
-						</>
-					)}
+					{/* 用量取到后「·」始终占着位置，圆环不显示时只是看不见：这样圆环显示时多占的宽度固定是 RING_SPACE，不会因为状态文字在不在而变。 */}
+					{showRing && <span aria-hidden className={clsx('text-fg-3', !ringFits && 'invisible')}>·</span>}
 				</span>
-				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden"><ModelPill member={member} /></span>}
+				{/* 用量圆环：名字右边空得下才显示（见上面的量法）。切到还没取过用量的成员时先占住圆环的位置，不然取到后模型、目录标签会往右跳一下。 */}
+				{showRing && ringFits && (
+					<span ref={ringRef} className="flex shrink-0 items-center">
+						{usage.data ? <ContextRing memberId={member.memberId} usage={usage.data} /> : <span className="size-6 shrink-0" />}
+					</span>
+				)}
+				{mode === 'center' && !member.deleted && <span className="flex min-w-0 @max-[36rem]:hidden max-md:hidden"><ModelPill member={member} /></span>}
 				{mode === 'center' && !member.deleted && <DirectoryPill member={member} onOpenSettings={openSettings} />}
 				{mode === 'center' && !member.deleted && <IdleCompactionPill member={member} />}
-				<div className="flex-1" />
+				<div ref={spacerRef} className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}
 				<div className="flex shrink-0 items-center gap-0.5">
 					{!member.deleted && (member.paused
@@ -179,7 +214,12 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
 					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
-					<TextButton tone="danger" className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+					<TextButton tone="danger" problem={retryProblem(state)} className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+				</div>
+			)}
+			{state?.compactionCooldown && !member.deleted && (
+				<div className="border-t border-line px-4 py-2 text-xs text-warning">
+					整理冷却至 {fullTime(state.compactionCooldown.until)}，{state.compactionCooldown.blocksReplies ? '暂停自动整理和运行' : '暂停自动整理，七成以下可运行'}，可手动整理。
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}
@@ -629,6 +669,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							member={member}
 							memberById={memberById}
 							canRetry={row.kind === 'run' && row.run.runId === latestFailed}
+							retryProblem={row.kind === 'run' && row.run.runId === latestFailed ? retryProblem(state) : undefined}
 							retry={!member.deleted && row.kind === 'optimization' && row.key === latestRecord && row.entry.optimization.status === 'failed' ? retryRecord : undefined}
 						/>
 					))}
@@ -700,7 +741,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
  * 时间线的一行。行的对象和其他属性都没变时跳过重画（排行时内容没变的行沿用上一次的对象），
  * 所以属性里只放这一行要的：展开状态是布尔，回调不跟着渲染变，运行中的那段才有 live、streamRequestId。
  */
-const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retry }: {
+const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retryProblem, retry }: {
 	row: Row;
 	className: string | undefined;
 	open: boolean;
@@ -711,12 +752,13 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 	member: IMember;
 	memberById: Map<string, IMember>;
 	canRetry: boolean;
+	retryProblem?: string;
 	retry: IRecordRetry | undefined;
 }) {
 	const content = (() => {
 		switch (row.kind) {
 			case 'run':
-				return <RunRow run={row.run} canRetry={canRetry} />;
+				return <RunRow run={row.run} canRetry={canRetry} retryProblem={retryProblem} />;
 			case 'process':
 				return <ProcessBlock steps={row.steps} context={context} open={open} onToggle={() => onToggle(row.key)} live={live} streamRequestId={streamRequestId} />;
 			case 'sent':

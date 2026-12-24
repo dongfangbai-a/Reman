@@ -1,4 +1,5 @@
-import { promptLanguage, promptText } from '../prompts/index.ts';
+import { runtimeRules } from './rules.ts';
+import { USER_INPUT_SOURCE, type Describer } from './describe.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember, Members } from '../members/members.ts';
 import type { Memories } from '../members/memory.ts';
@@ -6,10 +7,11 @@ import type { IMessage, Messages } from '../messages/messages.ts';
 import type { IModelRef } from '../models/config.ts';
 import { planNoteText } from '../plans/plans.ts';
 import { resourceImage } from '../resources/resources.ts';
-import { placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
-import type { Describer } from './describe.ts';
+import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { ContextSnapshots } from './snapshots.ts';
 import { estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
+
+const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\n\nKeywords: ${keywords.join(', ')}` : '';
 
 export type IncomingItem = Extract<TimelineItem, { kind: 'message' | 'group_event' | 'task_result' | 'terminal_event' | 'external_event' | 'user_input' | 'reminder' | 'change_notice' | 'plan' }>;
 type RunItem = Extract<TimelineItem, { kind: 'model_output' | 'tool_result' }>;
@@ -25,7 +27,7 @@ type OmissionItem = Extract<TimelineItem, { kind: 'omission' }>;
  */
 export type ContextUnit =
 	| { readonly kind: 'incoming'; readonly number: number; readonly requestId: null; readonly items: readonly [IncomingItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
-	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly origin?: IModelRef; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'summary'; readonly number: number; readonly requestId: null; readonly items: readonly [SummaryItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens };
 
@@ -60,6 +62,7 @@ interface IPlacedUnit {
 	readonly before: boolean;
 	/** 这次请求是不是别的模型产生的（只对请求单元有意义）。 */
 	readonly foreign: boolean;
+	readonly origin?: IModelRef;
 	readonly runId: number;
 }
 
@@ -119,13 +122,13 @@ export class ContextBuilder {
 		const snapshot = this.snapshots.current(member);
 		const sections: string[] = [];
 		if (member.prompt.trim()) {
-			sections.push([promptText().prefix.memberProfileHeading, promptText().prefix.memberProfileIntro, '', member.prompt.trim()].join('\n'));
+			sections.push(['# Member profile', 'These are the settings the user configured for you; they shape your personality, expertise and way of working. Where they conflict with the runtime rules, the runtime rules win.', '', member.prompt.trim()].join('\n'));
 		}
 		const memory = this.memorySection(member.memberId);
 		if (memory) sections.push(memory);
 		sections.push(snapshot.setting);
 		return [
-			developerMessage(`${promptText().identity(member.name, member.memberId)}\n\n${promptText().rules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
+			developerMessage(`# Identity\n- Name: ${member.name}\n- Member ID: ${member.memberId}\n\n${runtimeRules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
 			userMessage(sections.join('\n\n')),
 		];
 	}
@@ -133,7 +136,7 @@ export class ContextBuilder {
 	/** 开头的记忆一节，用快照；记忆为空时没有。 */
 	memorySection(memberId: string): string | undefined {
 		const memory = this.memories.snapshot(memberId);
-		return memory ? [promptText().prefix.memoryHeading, promptText().prefix.memoryIntro, '', memory].join('\n') : undefined;
+		return memory ? ['# Your memory', 'This is what you wrote down yourself.', '', memory].join('\n') : undefined;
 	}
 
 	/**
@@ -218,15 +221,15 @@ export class ContextBuilder {
 
 	/**
 	 * 单元估算的缓存，按「种类 + 请求或条目 ID + 这一组条目」记：一次请求的输出和工具结果到齐之前，单元的内容会变，键也跟着变。
-	 * 单元的输入只取决于它的内容、提示词的语言和成员现在用的模型（别的模型产生的请求，思考按另一种方式带回）：
-	 * 内容写进时间线后不再改，语言在启动时定下，模型变了就整体换掉。每个成员一份，换成员不会互相清空。
+	 * 单元的输入只取决于它的内容和成员现在用的模型（别的模型产生的请求，思考按另一种方式带回）：
+	 * 内容写进时间线后不再改，模型变了就整体换掉。每个成员一份，换成员不会互相清空。
 	 * 消息的来源行里带着对方和群聊的名字，是拼的时候现查的：成员名和群名现在建了就不能改，所以不影响缓存。
 	 * 哪天能改名了，要在这里加一个通讯录版本号之类的东西，否则缓存里的估算会停在旧名字上。
 	 */
 	private unitCache(memberId: string): IUnitCache {
 		const member = this.members.get(memberId);
 		const model = member?.type === 'ai' ? this.currentModel(member) : undefined;
-		const basis = `${promptLanguage()}/${model?.provider ?? ''}/${model?.model ?? ''}`;
+		const basis = `${model?.provider ?? ''}/${model?.model ?? ''}`;
 		const stored = this.unitCaches.get(memberId);
 		if (stored?.basis === basis) return stored;
 		// 估算跟着模型和语言变，整体重算；usable 只看 payload，和它们无关，留着不用再解析一遍。
@@ -301,7 +304,8 @@ export class ContextBuilder {
 		for (const [requestId, { itemIds, place, firstNumber }] of requests) {
 			const info = requestInfo.get(requestId);
 			const foreign = !!info && !!target && (info.provider !== target.provider || info.model !== target.model);
-			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign, runId: info?.run_id ?? 0 });
+			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign,
+				origin: info && { provider: info.provider, model: info.model }, runId: info?.run_id ?? 0 });
 		}
 		const order = (requestId: number | null) => requestId ?? Number.MAX_SAFE_INTEGER;
 		placed.sort((left, right) => order(left.place.requestId) - order(right.place.requestId)
@@ -318,7 +322,7 @@ export class ContextBuilder {
 			const group = entry.itemIds.map(itemId => items.get(itemId) as RunItem);
 			const { input, number } = requestInput(group, entry.foreign);
 			return {
-				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, items: group, itemIds: entry.itemIds, input,
+				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, origin: entry.origin, items: group, itemIds: entry.itemIds, input,
 				tokens: unitTokens('request', number !== null, input),
 			};
 		}
@@ -348,9 +352,9 @@ export class ContextBuilder {
 	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object[] {
 		const number = numberMessage(item.contentNumber, item.time?.text);
 		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(this.incomingText(viewerMemberId, item))];
-		const source = item.kind === 'user_input' ? promptText().userInputSource : undefined;
+		const source = item.kind === 'user_input' ? USER_INPUT_SOURCE : undefined;
 		const parts = item.kind === 'message'
-			? this.describer.receivedMessageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
+			? this.describer.messageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
 			: this.describer.userInputParts(item.input);
 		const content = parts.map(part => part.type === 'text' ? { type: 'input_text', text: part.text } : resourceImage(part.resourceId));
 		if (source && parts[0]?.type === 'text') content[0] = { type: 'input_text', text: `${source}\n${parts[0].text}` };
@@ -361,20 +365,25 @@ export class ContextBuilder {
 	/** 收到的一条内容在上下文里的文字，不含编号。 */
 	private incomingText(viewerMemberId: string, item: IncomingItem): string {
 		switch (item.kind) {
-			case 'message': return this.describer.receivedMessage(viewerMemberId, this.messages.get(item.messageId)!);
-			case 'group_event': return this.describer.groupEvent(item.event);
+			case 'message': return this.describer.message(viewerMemberId, this.messages.get(item.messageId)!);
+			case 'group_event': return this.describer.groupEvent(viewerMemberId, item.event);
 			case 'task_result': return this.describer.taskResult(item.task);
 			case 'terminal_event': return this.describer.terminalEvent(item.event);
 			case 'external_event': return this.describer.externalEvent(item.external);
 			case 'user_input': return this.describer.userInput(item.input);
 			case 'reminder': return this.describer.reminder(item.reminder);
 			case 'change_notice': return item.notice.text;
-			case 'plan': return planNoteText(item.plan.items);
+			case 'plan': return typeof item.plan.text === 'string' ? item.plan.text : planNoteText(item.plan.items);
 		}
 	}
 }
 
-
+/** 同一批内容可能交给另一个模型整理。按原请求的来源决定思考怎么带，编号和工具结果仍然成组。 */
+export function compactionInput(unit: ContextUnit, target: IModelRef): readonly object[] {
+	if (unit.kind !== 'request') return unit.input;
+	const foreign = unit.origin?.provider !== target.provider || unit.origin.model !== target.model;
+	return requestInput(unit.items, foreign).input;
+}
 
 /**
  * 一次请求的输出和工具结果，以及这次请求的编号：调用了工具的请求在输入最前面加一条只有编号的用户消息，
@@ -406,10 +415,10 @@ function requestInput(group: readonly RunItem[], foreign: boolean): { input: obj
 		answered.add(item.result.callId);
 	}
 	for (const callId of calls) {
-		if (!answered.has(callId)) pushResult(callId, promptText().toolNoResult);
+		if (!answered.has(callId)) pushResult(callId, TOOL_NO_RESULT);
 	}
 	// 有的服务要求工具调用带着思考的明文，别的模型没留下能带回的思考时补一句说明。
-	if (foreign && calls.length > 0 && !output.some(item => (item as { type?: unknown }).type === 'reasoning')) output.unshift(plainReasoning(foreignReasoning()));
+	if (foreign && calls.length > 0 && !output.some(item => (item as { type?: unknown }).type === 'reasoning')) output.unshift(plainReasoning(FOREIGN_REASONING));
 	return { input: number === null ? output : [numberMessage(number), ...output], number };
 }
 
@@ -451,7 +460,7 @@ function numberMessage(contentNumber: number, time?: string): object {
 
 /** 内容编号这一行。写明「内容编号」，不和内容里的 issue 编号、标签之类混。收到的内容带着时间时写在编号后面。 */
 export function numberLine(contentNumber: number, time?: string): string {
-	return time === undefined ? promptText().number(contentNumber) : `${promptText().number(contentNumber)} ${time}`;
+	return `[content ${contentNumber}]${time === undefined ? '' : ` ${time}`}`;
 }
 
 export function isIncoming(item: TimelineItem): item is IncomingItem {
@@ -469,16 +478,22 @@ export function userMessage(text: string): object {
 
 /** 摘要在上下文里的样子：编号下面写明它代替的内容的时间范围（压缩时写下的，原样用），成员要找回细节时知道按哪段时间去查。 */
 export function summaryMessage(summary: Pick<ISummary, 'text' | 'rangeText' | 'keywords'>, contentNumber: number): object[] {
-	const keywords = promptText().keywordsLine(summary.keywords);
-	return [numberMessage(contentNumber), userMessage(`${promptText().summaryHead(summary.rangeText)}\n${summary.text}${keywords}`)];
+	const keywords = formatKeywordsLine(summary.keywords);
+	const heading = summary.rangeText ? `Summary | Covers ${summary.rangeText}` : 'Summary';
+	return [numberMessage(contentNumber), userMessage(`${heading}\n${summary.text}${keywords}`)];
 }
 
 /** 没放进上下文的内容的说明，时间范围是拿出上下文时写下的，原样用。会唤醒的可能夹在中间还留着，所以写「里有 N 条」。 */
 function omissionInput(omission: IOmission, contentNumber: number): object[] {
-	return [numberMessage(contentNumber), userMessage(promptText().omission(omission.rangeText, omission.count))];
+	const count = omission.count === 1 ? '1 item' : `${omission.count} items`;
+	const heading = omission.rangeText ? `Omitted content | ${count} | ${omission.rangeText}` : `Omitted content | ${count}`;
+	const note = omission.count === 1
+		? 'This item was omitted from the current context because there was too much content. The original text is still kept.'
+		: 'These items were omitted from the current context because there was too much content. The original text is still kept.';
+	return [numberMessage(contentNumber), userMessage(`${heading}\n${note}`)];
 }
 
-const foreignReasoning = () => promptText().foreignReasoning;
+const FOREIGN_REASONING = 'This step was produced by another model, which left no reasoning to carry over.';
 
 /** 别的模型产生的输出：思考的加密部分只有产生它的模型能解开，只带明文；没有明文时把摘要当作明文，都没有就不带。 */
 function foreignOutput(output: IModelOutputItem): object | undefined {

@@ -1,4 +1,4 @@
-import { formatLocal, formatOffset, localTime, offset, systemTimeZone, weekday, weekdayName } from '../common/time.ts';
+import { formatLocal, formatOffset, localTime, offset, systemTimeZone, weekday } from '../common/time.ts';
 
 /** 一个时刻，按哪个时区看。 */
 export interface IClock {
@@ -23,10 +23,13 @@ export function clockAt(at: number): IClock {
 	return { at, timeZone: systemTimeZone() };
 }
 
-/** 完整的时间，到分钟：2026-11-01 20:05 周日（America/Chicago，UTC-06:00）。 */
+/** 完整的时间，到分钟：2026-11-01 20:05 Sun (America/Chicago, UTC-06:00)。 */
 export function fullTime(clock: IClock): string {
 	const local = localTime(clock.at, clock.timeZone);
-	return `${formatLocal({ ...local, second: 0 })} ${weekdayName(weekday(local))}（${clock.timeZone}，${formatOffset(offset(clock.at, clock.timeZone))}）`;
+	const minute = formatLocal({ ...local, second: 0 });
+	const zone = formatOffset(offset(clock.at, clock.timeZone));
+	const day = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday(local) - 1];
+	return `${minute} ${day} (${clock.timeZone}, ${zone})`;
 }
 
 /**
@@ -36,9 +39,9 @@ export function fullTime(clock: IClock): string {
  * 不需要完整的时间时，离最晚的一条时间满 10 分钟带到分钟的。
  */
 export function nextTimeNote(latestFull: IClock | undefined, latest: IClock | undefined, now: IClock): ITimeNote | undefined {
-	if (!latestFull || !sameDayAndZone(latestFull, now)) return { ...now, full: true, text: `时间：${fullTime(now)}` };
+	if (!latestFull || !sameDayAndZone(latestFull, now)) return { ...now, full: true, text: `Time: ${fullTime(now)}` };
 	if (!latest || now.at - latest.at < MINUTE_NOTE_INTERVAL_MS) return undefined;
-	return { ...now, full: false, text: `时间：${formatLocal({ ...localTime(now.at, now.timeZone), second: 0 })}` };
+	return { ...now, full: false, text: `Time: ${formatLocal({ ...localTime(now.at, now.timeZone), second: 0 })}` };
 }
 
 /** 日期、时区和 UTC 偏移（包括夏令时切换）都没变。日期各按各的时区算。 */
@@ -57,5 +60,5 @@ export function timeRangeText(startAt: number, endAt: number, timeZone: string =
 	const minute = (at: number) => formatLocal({ ...localTime(at, timeZone), second: 0 });
 	const start = formatOffset(offset(startAt, timeZone));
 	const end = formatOffset(offset(endAt, timeZone));
-	return `${minute(startAt)} 到 ${minute(endAt)}（${timeZone}，${start === end ? start : `${start} 到 ${end}`}）`;
+	return `${minute(startAt)} to ${minute(endAt)} (${timeZone}, ${start === end ? start : `${start} to ${end}`})`;
 }

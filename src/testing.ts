@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -8,7 +8,6 @@ import type { IMember } from './members/members.ts';
 import { cacheKeyFor } from './models/cacheKey.ts';
 import type { IModelRequest } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
-import { setPromptLanguage } from './prompts/language.ts';
 import { Runtime, type IRuntimeOptions } from './runtime.ts';
 
 /** 测试结束时删掉的临时目录。 */
@@ -43,20 +42,9 @@ export function realPath(path: string): string {
 /** 写进上下文的时间默认停在这一刻：测试跨过午夜时，不会多出一行追加的时间。 */
 const TEST_NOW = Date.UTC(2026, 10, 5, 20, 0);
 
-/** 测试固定用中文提示词：产品默认英文，断言中文文案的用例靠数据目录里的 prompt.json 固定语言。 */
-export function chinesePrompts(directory: string): string {
-	writeFileSync(join(directory, 'prompt.json'), '{"language":"zh"}\n');
-	return directory;
-}
-
-/** 有些用例直接调工具函数、不建运行时：把进程内的提示词语言固定成中文（产品默认英文）。 */
-export function pinChineseLanguage(): void {
-	setPromptLanguage('zh');
-}
-
 /** 测试用的运行时：内存数据库，各个目录放在临时目录里。 */
 export function testRuntime(t: TestContext, options: Partial<IRuntimeOptions> = {}): Runtime {
-	const directory = chinesePrompts(temporaryDirectory(t));
+	const directory = temporaryDirectory(t);
 	return new Runtime(':memory:', {
 		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => TEST_NOW, ...options,
 	});
@@ -107,7 +95,7 @@ export function timelineOf(input: readonly object[]): object[] {
 		const item = raw as Record<string, any>;
 		if (item['role'] === 'developer') return false;
 		const text = item['role'] === 'user' && Array.isArray(item['content']) ? item['content'][0]?.text : undefined;
-		return !(typeof text === 'string' && /^# (成员设定|你的记忆|运行环境)\n/.test(text));
+		return !(typeof text === 'string' && /^# (Member profile|Your memory|Runtime environment)\n/.test(text));
 	});
 }
 
@@ -116,9 +104,9 @@ export function openingOf(input: readonly object[]): string {
 	return String((input[1] as Record<string, any>)['content'][0].text);
 }
 
-/** 请求开头「# 你的记忆」一节的正文，没有这一节时是 undefined。 */
+/** 请求开头「# Your memory」一节的正文，没有这一节时是 undefined。 */
 export function memoryOf(input: readonly object[]): string | undefined {
-	return /^# 你的记忆\n以下是你自己记录的内容。\n\n([\s\S]*?)\n\n# 运行环境\n/m.exec(openingOf(input))?.[1];
+	return /^# Your memory\nThis is what you wrote down yourself\.\n\n([\s\S]*?)\n\n# Runtime environment\n/m.exec(openingOf(input))?.[1];
 }
 
 /** 去掉上下文里只有内容编号的消息（连同写在编号后面的时间），方便对比。时间单独在「时间」的测试里看。 */
@@ -126,7 +114,7 @@ export function withoutNumbers(input: readonly object[]): object[] {
 	const isNumber = (raw: unknown) => {
 		const item = raw as Record<string, any>;
 		return item['role'] === 'user' && Array.isArray(item['content']) && item['content'].length === 1
-			&& item['content'][0]?.type === 'input_text' && /^\[内容编号 \d+\]( 时间：[^\n]*)?$/.test(String(item['content'][0]['text']));
+			&& item['content'][0]?.type === 'input_text' && /^\[content \d+\]( Time: [^\n]*)?$/.test(String(item['content'][0]['text']));
 	};
 	return input.filter(raw => !isNumber(raw));
 }

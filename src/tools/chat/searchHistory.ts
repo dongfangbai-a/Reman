@@ -1,12 +1,17 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { invalid } from '../../common/errors.ts';
-import { promptText } from '../../prompts/index.ts';
 import { addDays, firstInstantFrom, formatLocal, formatOffset, instantsOf, isTimeZone, localTime, offset, parseDateTime, systemTimeZone } from '../../common/time.ts';
 import type { ConversationTarget, IMessage, ISearchableMessage, Messages } from '../../messages/messages.ts';
-import { externalBody, searchText, type Describer } from '../../runs/describe.ts';
+import { USER_INPUT_SOURCE, externalBody, searchText, type Describer } from '../../runs/describe.ts';
 import { messageText, type Timeline, type TimelineItem } from '../../timeline/timeline.ts';
 import type { ITool } from '../tools.ts';
 import { parseTarget } from './sendMessage.ts';
+
+/*
+查找你自己的历史记录：私聊和群聊消息、用户输入、外部事件、你的输出、工具调用及其结果。
+用于查找你已看不到原文的早期内容，如已被摘要代替或删除的内容；你现在仍能看到原文的内容不会被查找。新消息会直接送达，不要用本工具检查有没有新消息。
+**/
+const searchHistoryDescription = ['Search your own history: direct and group chat messages, user input, external events, your output, tool calls and their results.', 'Use it for earlier content whose original text you can no longer see, such as content replaced by a summary or deleted; content you can still see is not searched. New messages are delivered to you directly, so do not use this tool to check for new messages.'].join('\n');
 
 const NAME = 'search_history';
 const MAX_KEYWORDS = 16;
@@ -65,23 +70,23 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 		name: NAME,
 		label: '查找历史记录',
 		progressive: true,
-		description: promptText().tools.searchHistory.description,
+		description: searchHistoryDescription,
 		defaultPolicy: 'allow',
 		returns: '{ total: number; omitted: number; timeZone: string; offset: string | null; entries: { time: string; text: string }[] }',
 		parameters: {
 			type: 'object',
 			properties: {
-				keywords: { type: 'array', items: { type: 'string' }, description: promptText().tools.searchHistory.keywords },
-				match: { type: 'string', enum: ['all', 'any'], description: promptText().tools.searchHistory.match },
-				conversation: { type: 'string', description: promptText().tools.searchHistory.conversation },
-				sender: { type: 'string', description: promptText().tools.searchHistory.sender },
-				start_time: { type: 'string', description: promptText().tools.searchHistory.startTime(TIME_FORMAT) },
-				end_time: { type: 'string', description: promptText().tools.searchHistory.endTime(TIME_FORMAT) },
-				timezone: { type: 'string', description: promptText().tools.searchHistory.timezone },
-				order: { type: 'string', enum: ['latest', 'oldest'], description: promptText().tools.searchHistory.order },
-				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: promptText().tools.searchHistory.limit(DEFAULT_LIMIT, MAX_LIMIT) },
-				max_chars_per_entry: { type: 'integer', minimum: 1, description: promptText().tools.searchHistory.maxChars },
-				images_only: { type: 'boolean', description: promptText().tools.searchHistory.imagesOnly },
+				keywords: { type: 'array', items: { type: 'string' }, description: 'Keywords, case-insensitive; when omitted, no keyword filtering' },
+				match: { type: 'string', enum: ['all', 'any'], description: 'all requires every keyword, any requires at least one; default all' },
+				conversation: { type: 'string', description: 'Search only the given direct message or group chat: member ID (starting with M_) or group chat ID (starting with G_)' },
+				sender: { type: 'string', description: 'Search only messages sent by this member (member ID)' },
+				start_time: { type: 'string', description: `Search only content at or after this time, formatted ${TIME_FORMAT}; seconds or the time of day may be omitted; interpreted in timezone` },
+				end_time: { type: 'string', description: 'Search only content at or before this time, in the same format as start_time. A bare date covers the whole day, and a time down to the minute covers that minute' },
+				timezone: { type: 'string', description: 'Time zone used for start_time and end_time, and for the times in the result: an IANA name such as America/Chicago. When omitted, the zone of the machine running the runtime is used' },
+				order: { type: 'string', enum: ['latest', 'oldest'], description: 'latest returns newer content first, oldest returns older content first; default latest' },
+				limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `Maximum number of entries returned, default ${DEFAULT_LIMIT}, maximum ${MAX_LIMIT}; all entries together hold at most 25,000 characters` },
+				max_chars_per_entry: { type: 'integer', minimum: 1, description: 'Maximum characters of each entry body; the rest is cut off. When omitted, the full text is returned' },
+				images_only: { type: 'boolean', description: 'When true, search only content with images: messages and user input with image attachments, and tool results with images' },
 			},
 			additionalProperties: false,
 		},
@@ -94,11 +99,11 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 			const conversation = readConversation(args['conversation']);
 			const imagesOnly = readImagesOnly(args['images_only']);
 			const sender = args['sender'];
-			if (sender !== undefined && typeof sender !== 'string') throw invalid(promptText().tools.searchHistory.errorSender);
+			if (sender !== undefined && typeof sender !== 'string') throw invalid('sender must be a member ID');
 			const timeZone = readTimeZone(args['timezone']);
 			const startTime = readTime(args, 'start_time', false, timeZone);
 			const endTime = readTime(args, 'end_time', true, timeZone);
-			if (startTime !== undefined && endTime !== undefined && startTime > endTime) throw invalid(promptText().tools.searchHistory.errorTimeOrder);
+			if (startTime !== undefined && endTime !== undefined && startTime > endTime) throw invalid('start_time must not be later than end_time');
 
 			const viewer = context.memberId;
 			const lowered = keywords.map(keyword => keyword.toLowerCase());
@@ -184,14 +189,15 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 			};
 		},
 		format(result) {
-			if (result.total === 0) return promptText().tools.searchHistory.empty;
-			const t = promptText().tools.searchHistory;
-			const zone = t.zone(result.timeZone, result.offset);
-			const header = result.total > result.entries.length ? t.headerAll(result.total, result.entries.length, zone) : t.headerSome(result.total, zone);
-			const note = result.omitted > 0
-				? [t.omittedNote(result.omitted)]
-				: [];
-			return [header, ...result.entries.map(entry => t.entry(entry.time, entry.text)), ...note].join('\n\n');
+			if (result.total === 0) return 'History search | No matches\n\nOnly earlier content no longer visible in your current context is searched.\nContent still visible in your context is excluded.';
+			const showing = result.total > result.entries.length ? ` | Showing ${result.entries.length}` : '';
+			const zone = `Time zone: ${result.timeZone}${result.offset === null ? '' : ` (${result.offset})`}`;
+			const header = `History search | ${result.total} ${result.total === 1 ? 'match' : 'matches'}${showing}\n${zone}`;
+			const lines = [header, ...result.entries.map(entry => `[${entry.time}] ${entry.text}`)];
+			if (result.omitted > 0) {
+				lines.push(`[${result.omitted} more ${result.omitted === 1 ? 'entry' : 'entries'} omitted due to the 25,000-character limit]\nNarrow the search, reduce limit, or set max_chars_per_entry.`);
+			}
+			return lines.join('\n\n');
 		},
 	};
 }
@@ -207,7 +213,7 @@ function itemText(item: TimelineItem): string | undefined {
 	}
 	if (item.kind === 'model_output' && item.output.type === 'function_call') {
 		const name = String(item.output['name']);
-		return SKIPPED_TOOLS.includes(name) ? undefined : `${name} ${String(item.output['arguments'] ?? '')}`;
+		return SKIPPED_TOOLS.includes(name) ? undefined : String(item.output['arguments'] ?? '');
 	}
 	if (item.kind === 'tool_result') return SKIPPED_TOOLS.includes(item.result.name) ? undefined : item.result.output;
 	if (item.kind === 'user_input') return item.input.text;
@@ -222,8 +228,9 @@ export function searchableItemText(item: TimelineItem): string | undefined {
 	return text === undefined ? undefined : matchedText(item, text);
 }
 
-/** 匹配用的正文：用户直接说的话加上附件那几行，其他的就是正文。 */
+/** 匹配用的正文：用户输入加上附件说明，工具调用加上工具名。 */
 function matchedText(item: TimelineItem, text: string): string {
+	if (item.kind === 'model_output' && item.output.type === 'function_call') return `${item.output['name']} ${text}`;
 	return item.kind === 'user_input' ? searchText(text, item.input.attachments) : text;
 }
 
@@ -241,18 +248,18 @@ function renderMessage(describer: Describer, viewer: string, message: IMessage, 
 /** 找到的时间线内容写给成员看的样子：body 是要返回的正文（可能已截断）。 */
 function renderItem(describer: Describer, item: TimelineItem, body: string): string {
 	switch (item.kind) {
-		case 'model_output': return item.output.type === 'message' ? promptText().tools.searchHistory.modelMessage(body) : promptText().tools.searchHistory.modelToolCall(body);
-		case 'tool_result': return promptText().tools.searchHistory.toolResult(item.result.name, item.result.isError, body);
-		case 'user_input': return `${promptText().userInputSource}\n${describer.userInput({ ...item.input, text: body })}`;
+		case 'model_output': return item.output.type === 'message' ? `Your direct output:\n${body}` : `Tool call | ${item.output['name']}\n${body}`;
+		case 'tool_result': return `Tool result | ${item.result.name}${item.result.isError ? ' | Error' : ''}\n${body}`;
+		case 'user_input': return `${USER_INPUT_SOURCE}\n${describer.userInput({ ...item.input, text: body })}`;
 		case 'external_event': return describer.externalEvent({ source: item.external.source, meta: {}, text: body });
 		case 'task_result': return describer.taskResult({ ...item.task, output: body });
-		default: throw new Error(promptText().tools.searchHistory.errorUnsearchable(item.kind));
+		default: throw new Error(`Cannot search this content: ${item.kind}`);
 	}
 }
 
 function readTimeZone(value: unknown): string {
 	if (value === undefined || value === null) return systemTimeZone();
-	if (typeof value !== 'string' || !isTimeZone(value)) throw invalid(promptText().tools.searchHistory.errorTimeZone(String(value)));
+	if (typeof value !== 'string' || !isTimeZone(value)) throw invalid(`Unrecognized time zone "${String(value)}"; it must be an IANA name such as America/Chicago`);
 	return value;
 }
 
@@ -260,7 +267,7 @@ function readTime(args: Record<string, unknown>, key: string, end: boolean, time
 	const value = args[key];
 	if (value === undefined || value === null) return undefined;
 	const time = typeof value === 'string' ? timeBoundary(value, end, timeZone) : undefined;
-	if (time === undefined) throw invalid(promptText().tools.searchHistory.errorTimeFormat(key, TIME_FORMAT));
+	if (time === undefined) throw invalid(`${key} must be formatted ${TIME_FORMAT}; seconds or the time of day may be omitted, e.g. 2026-11-01 10:02 or 2026-11-01`);
 	return time;
 }
 
@@ -282,35 +289,35 @@ export function timeBoundary(text: string, end: boolean, timeZone: string): numb
 
 function readKeywords(value: unknown): string[] {
 	if (value === undefined || value === null) return [];
-	if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw invalid(promptText().tools.searchHistory.errorKeywords);
+	if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw invalid('keywords must be an array of strings');
 	const keywords = value.filter(keyword => keyword.trim());
-	if (keywords.length > MAX_KEYWORDS) throw invalid(promptText().tools.searchHistory.errorKeywordsMax(MAX_KEYWORDS));
-	if (keywords.some(keyword => keyword.length > MAX_KEYWORD_LENGTH)) throw invalid(promptText().tools.searchHistory.errorKeywordLength(MAX_KEYWORD_LENGTH));
+	if (keywords.length > MAX_KEYWORDS) throw invalid(`keywords may hold at most ${MAX_KEYWORDS} entries`);
+	if (keywords.some(keyword => keyword.length > MAX_KEYWORD_LENGTH)) throw invalid(`each keyword may have at most ${MAX_KEYWORD_LENGTH} characters`);
 	return keywords;
 }
 
 function readEnum<T extends string>(args: Record<string, unknown>, key: string, values: readonly T[], fallback: T): T {
 	const value = args[key];
 	if (value === undefined || value === null) return fallback;
-	if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) throw invalid(promptText().tools.searchHistory.errorEnum(key, values.join(promptText().tools.searchHistory.valueSeparator)));
+	if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) throw invalid(`${key} must be ${values.join(' or ')}`);
 	return value as T;
 }
 
 function readLimit(value: unknown): number {
 	if (value === undefined || value === null) return DEFAULT_LIMIT;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_LIMIT) throw invalid(promptText().tools.searchHistory.errorLimit(MAX_LIMIT));
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_LIMIT) throw invalid(`limit must be an integer between 1 and ${MAX_LIMIT}`);
 	return value;
 }
 
 function readImagesOnly(value: unknown): boolean {
 	if (value === undefined || value === null) return false;
-	if (typeof value !== 'boolean') throw invalid(promptText().tools.searchHistory.errorImagesOnly);
+	if (typeof value !== 'boolean') throw invalid('images_only must be a boolean');
 	return value;
 }
 
 function readMaxChars(value: unknown): number | undefined {
 	if (value === undefined || value === null) return undefined;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid(promptText().tools.searchHistory.errorMaxChars);
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) throw invalid('max_chars_per_entry must be a positive integer');
 	return value;
 }
 
@@ -319,5 +326,5 @@ function readConversation(value: unknown): ConversationTarget | undefined {
 }
 
 function truncate(text: string, chars: number): string {
-	return text.length > chars ? promptText().tools.searchHistory.truncated(text.slice(0, chars), text.length) : text;
+	return text.length > chars ? `${text.slice(0, chars)}... [Truncated. Original length: ${text.length.toLocaleString('en-US')} characters]` : text;
 }
