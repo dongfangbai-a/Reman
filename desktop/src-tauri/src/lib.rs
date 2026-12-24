@@ -518,28 +518,23 @@ async fn periodic_update_check(app: &AppHandle) {
 		Ok(Some(update)) => {
 			let next = available_status(&update);
 			let changed = match state.status.lock() {
-				Ok(mut slot) => {
-					// 检查期间用户可能已经开始下载或已经下载好了，不要覆盖。
+				Ok(slot) => {
 					if matches!(slot.phase.as_str(), "downloading" | "downloaded") {
 						return;
 					}
-					if slot.phase == next.phase && slot.version == next.version {
-						false
-					} else {
-						*slot = next.clone();
-						true
-					}
+					!(slot.phase == next.phase && slot.version == next.version)
 				}
 				Err(_) => return,
 			};
 			if !changed {
 				return;
 			}
+			// 和 check_updates 一样先写 update 再写 status，别让界面读到新 status、旧 update。
 			if let Ok(mut slot) = state.update.lock() {
 				*slot = Some(update);
 			}
+			set_update_status(app, next.clone());
 			log_startup(&format!("发现新版本 {}，等待用户确认更新", next.version.as_deref().unwrap_or("")));
-			let _ = app.emit("update-state", next);
 		}
 		Ok(None) => {
 			let next = UpdateStatus {
@@ -547,16 +542,11 @@ async fn periodic_update_check(app: &AppHandle) {
 				..UpdateStatus::default()
 			};
 			let changed = match state.status.lock() {
-				Ok(mut slot) => {
+				Ok(slot) => {
 					if matches!(slot.phase.as_str(), "downloading" | "downloaded") {
 						return;
 					}
-					if slot.phase == next.phase {
-						false
-					} else {
-						*slot = next.clone();
-						true
-					}
+					slot.phase != next.phase
 				}
 				Err(_) => return,
 			};
@@ -566,8 +556,8 @@ async fn periodic_update_check(app: &AppHandle) {
 			if let Ok(mut slot) = state.update.lock() {
 				*slot = None;
 			}
+			set_update_status(app, next);
 			log_startup("检查更新：已是最新版本");
-			let _ = app.emit("update-state", next);
 		}
 		Err(error) => {
 			log_startup(&format!("定时检查更新失败：{error}"));
@@ -647,8 +637,12 @@ async fn check_updates(app: &AppHandle) -> Result<UpdateStatus, String> {
 
 #[tauri::command]
 async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
+	let state = app.state::<UpdateState>();
+	// 读 update、算路径、切到 downloading 这一段和定时检查互斥：否则定时检查可能在这中间
+	// 把状态改成新版本或已是最新，并替换掉 state.update。网络下载本身不占这把锁，
+	// 定时检查会看到 downloading 而跳过。
+	let checking = state.check_lock.lock().await;
 	let update = {
-		let state = app.state::<UpdateState>();
 		let slot = state.update.lock().map_err(|_| "更新状态锁已损坏".to_string())?;
 		slot.clone().ok_or_else(|| "还没有可下载的更新".to_string())?
 	};
@@ -666,6 +660,7 @@ async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
 		file: Some(file.display().to_string()),
 		..UpdateStatus::default()
 	});
+	drop(checking);
 	let app_for_progress = app.clone();
 	let mut downloaded = 0u64;
 	let mut total = None;
