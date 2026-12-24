@@ -108,7 +108,8 @@ jobs:
           fi
           if [ ! -s "$NOTES_FILE" ]; then printf 'Reman %s\n' "$VERSION" > "$NOTES_FILE"; fi
           echo "RELEASE_NOTES_FILE=$NOTES_FILE" >> "$GITHUB_ENV"
-          npm --prefix desktop run latest-json -- --notes "$(cat "$NOTES_FILE")"
+          # 直接调 node：npm run 会把多行参数截成第一行，而且 Windows 路径里的反斜杠会被 shell 吃掉。
+          node desktop/scripts/make-latest-json.mjs --notes-file "$NOTES_FILE"
 
       - name: 校验产物
         run: |

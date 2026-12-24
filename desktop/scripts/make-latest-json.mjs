@@ -10,7 +10,11 @@ const value = name => {
 };
 
 const version = value('version') ?? JSON.parse(readFileSync(join(desktop, '..', 'version.json'), 'utf8')).version;
-const notes = value('notes') ?? `Reman ${version}`;
+// 多行的更新说明用 --notes-file 从文件读：npm run 传参数会把换行后的内容丢掉。
+const notesFile = value('notes-file');
+const notes = notesFile !== undefined
+	? readFileSync(resolve(notesFile), 'utf8').replace(/\r\n?/g, '\n').trim()
+	: value('notes') ?? `Reman ${version}`;
 const base = value('base-url') ?? `https://github.com/dongfangbai-a/Reman/releases/download/v${version}`;
 const out = value('out') ?? join(desktop, 'dist', 'latest.json');
 const bundle = join(desktop, 'src-tauri', 'target', 'release', 'bundle', 'nsis');

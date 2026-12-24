@@ -142,6 +142,8 @@ https://github.com/dongfangbai-a/Reman/releases/latest/download/latest.json
 npm --prefix desktop run latest-json -- --notes "第一版"
 ```
 
+多行的更新说明写进文件，用 `--notes-file` 传（`npm run` 会把多行参数截成第一行，发版 workflow 里是直接 `node desktop/scripts/make-latest-json.mjs --notes-file …` 调的）。
+
 版本默认取根目录 `version.json`；只有要生成别的版本时才加 `--version`。
 
 把安装器、`.sig` 和 `desktop/dist/latest.json` 一起上传到对应 tag 的 GitHub Release。`latest.json` 里的 `signature` 必须来自同一把更新私钥。
