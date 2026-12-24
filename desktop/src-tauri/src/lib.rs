@@ -413,7 +413,12 @@ impl Default for UpdateStatus {
 struct UpdateState {
 	status: Mutex<UpdateStatus>,
 	update: Mutex<Option<Update>>,
+	/// 手动检查和定时检查互斥，避免两次检查同时跑、互相覆盖结果。
+	check_lock: tokio::sync::Mutex<()>,
 }
+
+/// 桌面端一直开着时，每隔这么久再检查一次更新。
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub fn run() {
 	let started = Instant::now();
@@ -436,7 +441,16 @@ pub fn run() {
 		create_main_window(app)?;
 		setup_window(app);
 		let update_handle = app.handle().clone();
-		tauri::async_runtime::spawn(check_update(update_handle));
+		tauri::async_runtime::spawn(async move {
+			if cfg!(debug_assertions) || self_test_enabled() {
+				return;
+			}
+			check_update(update_handle.clone()).await;
+			loop {
+				tokio::time::sleep(UPDATE_CHECK_INTERVAL).await;
+				periodic_update_check(&update_handle).await;
+			}
+		});
 		Ok(())
 	});
 
@@ -461,8 +475,93 @@ async fn check_update(app: AppHandle) {
 	if cfg!(debug_assertions) || self_test_enabled() {
 		return;
 	}
+	let state = app.state::<UpdateState>();
+	let _checking = state.check_lock.lock().await;
 	if let Err(error) = check_updates(&app).await {
 		log_startup(&format!("检查更新失败：{error}"));
+	}
+}
+
+fn available_status(update: &Update) -> UpdateStatus {
+	UpdateStatus {
+		phase: "available".to_string(),
+		version: Some(update.version.clone()),
+		current_version: Some(update.current_version.clone()),
+		notes: update.body.clone(),
+		date: update.date.clone().map(|date| date.to_string()),
+		..UpdateStatus::default()
+	}
+}
+
+/// 定时检查更新：不先切到「正在检查」，结果和当前状态一样时不发事件；
+/// 失败只记日志，不把界面上的状态改成「更新失败」。
+async fn periodic_update_check(app: &AppHandle) {
+	if cfg!(debug_assertions) || self_test_enabled() {
+		return;
+	}
+	let state = app.state::<UpdateState>();
+	// 手动检查还在跑时跳过，等下一个周期。
+	let Ok(_checking) = state.check_lock.try_lock() else { return };
+	// 正在检查、正在下载或已经下载好等重启时跳过：不要冲掉进度或已有的结果。
+	let busy = state.status.lock().map(|status| matches!(status.phase.as_str(), "checking" | "downloading" | "downloaded")).unwrap_or(true);
+	if busy {
+		return;
+	}
+	let updater = match app.updater() {
+		Ok(updater) => updater,
+		Err(error) => {
+			log_startup(&format!("定时检查更新失败：更新器不可用：{error}"));
+			return;
+		}
+	};
+	match updater.check().await {
+		Ok(Some(update)) => {
+			let next = available_status(&update);
+			let changed = match state.status.lock() {
+				Ok(slot) => {
+					if matches!(slot.phase.as_str(), "downloading" | "downloaded") {
+						return;
+					}
+					!(slot.phase == next.phase && slot.version == next.version)
+				}
+				Err(_) => return,
+			};
+			if !changed {
+				return;
+			}
+			// 和 check_updates 一样先写 update 再写 status，别让界面读到新 status、旧 update。
+			if let Ok(mut slot) = state.update.lock() {
+				*slot = Some(update);
+			}
+			set_update_status(app, next.clone());
+			log_startup(&format!("发现新版本 {}，等待用户确认更新", next.version.as_deref().unwrap_or("")));
+		}
+		Ok(None) => {
+			let next = UpdateStatus {
+				phase: "up-to-date".to_string(),
+				..UpdateStatus::default()
+			};
+			let changed = match state.status.lock() {
+				Ok(slot) => {
+					if matches!(slot.phase.as_str(), "downloading" | "downloaded") {
+						return;
+					}
+					slot.phase != next.phase
+				}
+				Err(_) => return,
+			};
+			if !changed {
+				return;
+			}
+			if let Ok(mut slot) = state.update.lock() {
+				*slot = None;
+			}
+			set_update_status(app, next);
+			log_startup("检查更新：已是最新版本");
+		}
+		Err(error) => {
+			log_startup(&format!("定时检查更新失败：{error}"));
+		}
 	}
 }
 
@@ -480,6 +579,8 @@ fn get_update_state(state: State<'_, UpdateState>) -> UpdateStatus {
 
 #[tauri::command]
 async fn check_for_updates(app: AppHandle) -> Result<UpdateStatus, String> {
+	let state = app.state::<UpdateState>();
+	let _checking = state.check_lock.lock().await;
 	check_updates(&app).await
 }
 
@@ -502,14 +603,7 @@ async fn check_updates(app: &AppHandle) -> Result<UpdateStatus, String> {
 	};
 	match updater.check().await {
 		Ok(Some(update)) => {
-			let status = UpdateStatus {
-				phase: "available".to_string(),
-				version: Some(update.version.clone()),
-				current_version: Some(update.current_version.clone()),
-				notes: update.body.clone(),
-				date: update.date.clone().map(|date| date.to_string()),
-				..UpdateStatus::default()
-			};
+			let status = available_status(&update);
 			if let Ok(mut slot) = app.state::<UpdateState>().update.lock() {
 				*slot = Some(update);
 			}
@@ -543,8 +637,12 @@ async fn check_updates(app: &AppHandle) -> Result<UpdateStatus, String> {
 
 #[tauri::command]
 async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
+	let state = app.state::<UpdateState>();
+	// 读 update、算路径、切到 downloading 这一段和定时检查互斥：否则定时检查可能在这中间
+	// 把状态改成新版本或已是最新，并替换掉 state.update。网络下载本身不占这把锁，
+	// 定时检查会看到 downloading 而跳过。
+	let checking = state.check_lock.lock().await;
 	let update = {
-		let state = app.state::<UpdateState>();
 		let slot = state.update.lock().map_err(|_| "更新状态锁已损坏".to_string())?;
 		slot.clone().ok_or_else(|| "还没有可下载的更新".to_string())?
 	};
@@ -562,6 +660,7 @@ async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
 		file: Some(file.display().to_string()),
 		..UpdateStatus::default()
 	});
+	drop(checking);
 	let app_for_progress = app.clone();
 	let mut downloaded = 0u64;
 	let mut total = None;
