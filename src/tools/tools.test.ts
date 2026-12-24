@@ -10,6 +10,7 @@ import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
 import { addAi, isolateHome, leaveContext, temporaryDirectory, testModels, withoutNumbers, timelineOf } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
+import { runScript } from '../code/quickjs.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { createFileTools } from './files/fileTools.ts';
 import { DataProtection } from './protection.ts';
@@ -941,8 +942,10 @@ test('shell 等沙箱进程就绪不计入转后台时间：沙箱初始化慢�
 });
 
 test('run_tool_script 里的 shell 等沙箱就绪也不计入脚本超时和转后台', async t => {
+	// 第一次用 QuickJS 要编译 WASM，在慢的机器上会超过这里的转后台时间；先把模块加载好，只量脚本执行本身。
+	await runScript({ code: '1', functions: new Map(), cpuLimitMs: 1000, memoryLimitBytes: 16 * 1024 * 1024, signal: new AbortController().signal });
 	const model = new FakeModel();
-	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 60 });
 	Object.assign(runtime.sandbox, {
 		plannedPlacement: async () => ({ sandboxed: true as const }),
 		placement: async () => {
