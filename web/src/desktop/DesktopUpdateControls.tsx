@@ -7,13 +7,14 @@ import clsx from 'clsx';
 import { Check, ChevronDown, ChevronRight, Download, LoaderCircle, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api/client.ts';
+import { Markdown } from '../chat/Markdown.tsx';
 import type { IRestartMember, IRestartSnapshot, IRestartTask, IRestartTerminal } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { clockTime, formatSize } from '../lib/format.ts';
 import { Button } from '../ui/Button.tsx';
 import { Dialog } from '../ui/Dialog.tsx';
 import { MenuContent, MenuItem, MenuSeparator } from '../ui/Menu.tsx';
-import { updateProgress, updateStatusLabel, updateStatusTitle, type IDesktopUpdateStatus } from './update.ts';
+import { updateProgress, updateStatusLabel, updateStatusTitle, updateDateLabel, type IDesktopUpdateStatus } from './update.ts';
 
 const TOOL_LABELS: Readonly<Record<string, string>> = {
 	shell: '执行命令',
@@ -328,7 +329,7 @@ function UpdateDialog({ open, status, error, problem, progress, busy, beginningR
 				)}
 				{phase === 'available' && (
 					<>
-						<div className="font-medium text-fg">版本 {nextVersion ?? ''}</div>
+						<UpdateHeading version={nextVersion} date={updateDateLabel(status)} />
 						<UpdateNotes notes={status?.notes} />
 					</>
 				)}
@@ -341,7 +342,7 @@ function UpdateDialog({ open, status, error, problem, progress, busy, beginningR
 				)}
 				{phase === 'downloaded' && (
 					<>
-						<div className="font-medium text-fg">版本 {nextVersion ?? ''}</div>
+						<UpdateHeading version={nextVersion} date={updateDateLabel(status)} />
 						<UpdateNotes notes={status?.notes} />
 					</>
 				)}
@@ -350,12 +351,26 @@ function UpdateDialog({ open, status, error, problem, progress, busy, beginningR
 	);
 }
 
+/** 版本号、发布日期和 GitHub 上的 Release 链接。 */
+function UpdateHeading({ version, date }: { version: string | null | undefined; date: string | undefined }) {
+	return (
+		<div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+			<span className="font-medium text-fg">版本 {version ?? ''}</span>
+			{date && <span className="text-xs text-fg-3">{date} 发布</span>}
+			{version && (
+				<a href={`https://github.com/dongfangbai-a/Reman/releases/tag/v${version}`} target="_blank" rel="noreferrer noopener" className="text-xs text-accent hover:underline">在 GitHub 上查看</a>
+			)}
+		</div>
+	);
+}
+
+/** 更新说明按 Markdown 渲染（Release 正文里是列表、链接）；没有说明时明确写出来。 */
 function UpdateNotes({ notes }: { notes: string | null | undefined }) {
 	const text = notes?.trim();
-	if (!text) return null;
+	if (!text) return <div className="mt-4 text-xs text-fg-3">这个版本没有更新说明。</div>;
 	return (
-		<div className="mt-4 max-h-72 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-page px-3 py-2 text-[13px] leading-6 text-fg-2">
-			{text}
+		<div className="mt-4 max-h-72 overflow-y-auto rounded-lg border border-line bg-page px-3 py-2 text-[13px] leading-6 text-fg-2">
+			<Markdown text={text} />
 		</div>
 	);
 }

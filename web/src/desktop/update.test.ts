@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { updateProgress, updateStatusLabel, type IDesktopUpdateStatus } from './update.ts';
+import { updateDateLabel, updateProgress, updateStatusLabel, type IDesktopUpdateStatus } from './update.ts';
 
 const status = (change: Partial<IDesktopUpdateStatus>): IDesktopUpdateStatus => ({
 	phase: 'idle', version: null, currentVersion: null, notes: null, date: null, downloadedBytes: 0, totalBytes: null, file: null, error: null, ...change,
@@ -24,4 +24,12 @@ test('更新下载进度只按总大小算，超过范围时夹在 0 到 1', () 
 	assert.equal(updateProgress(status({ downloadedBytes: -1, totalBytes: 2048 })), 0);
 	assert.equal(updateProgress(status({ downloadedBytes: 512 })), undefined);
 	assert.equal(updateProgress(status({ downloadedBytes: 512, totalBytes: 0 })), undefined);
+});
+
+test('更新发布日期只取日期部分', () => {
+	assert.equal(updateDateLabel(status({ date: '2026-12-23 18:00:00 UTC' })), '2026-12-23');
+	assert.equal(updateDateLabel(status({ date: '2026-12-23T18:00:00Z' })), '2026-12-23');
+	assert.equal(updateDateLabel(status({ date: '不是日期' })), undefined);
+	assert.equal(updateDateLabel(status({})), undefined);
+	assert.equal(updateDateLabel(undefined), undefined);
 });

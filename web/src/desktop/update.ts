@@ -56,3 +56,8 @@ export function updateStatusTitle(status: IDesktopUpdateStatus | undefined): str
 	if (status.phase === 'checking') return '正在检查更新';
 	return '更新';
 }
+
+/** 更新发布日期：状态里是日期时间文本，只取日期部分显示。 */
+export function updateDateLabel(status: IDesktopUpdateStatus | undefined): string | undefined {
+	return /^(\d{4}-\d{2}-\d{2})/.exec(status?.date ?? '')?.[1];
+}

@@ -68,6 +68,8 @@ CI 需要仓库的 Actions secrets：
 
 workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安装包、`.sig` 和 `latest.json`。平时合并 PR 不触发发布，也不需要更新签名私钥。
 
+更新说明默认从上一个发布 tag 以来合并的 PR 里汇总：取每个 PR 正文中「## 更新说明」一节（模板见 `.github/pull_request_template.md`），同时写进 `latest.json` 的 `notes` 和 Release 正文，桌面端的更新弹窗里看到的就是它。手动触发时填的 `notes` 优先；首个版本或没有可用的说明时退回「Reman <version>」。
+
 ## 安装和运行
 
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
