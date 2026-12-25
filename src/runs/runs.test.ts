@@ -972,6 +972,33 @@ test('压缩的输出只有思考、没有文字时，第二次请求不带回�
 	await runtime.close();
 });
 
+test('整理收到空列表后重问，拒绝段即使是合法的方案 JSON 也不能落地', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const refusal = JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [{ op: 'memory_add', text: '不应写入' }] });
+	let attempts = 0;
+	model.script = (_, index, request) => {
+		if (request.textFormat) return ++attempts === 1 ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] }];
+		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
+	};
+	runtime.runs.start();
+	for (const text of [LONG_ORDER, '订好了吗']) {
+		runtime.timeline.appendUserInput(memberId, { text });
+		await runtime.runs.idle();
+	}
+	assert.equal(attempts, 2);
+	const items = runtime.timeline.all(memberId);
+	const record = items.find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.status, 'failed');
+	assert.deepEqual(record.optimization.requests.map(request => request.problems), [[compactionPrompt.problems.invalidJson], [compactionPrompt.problems.refusal]]);
+	assert.equal(record.optimization.requests[1]?.output, refusal);
+	assert.equal(items[0]?.contextState, 'visible');
+	assert.equal(runtime.memories.read(memberId), '');
+});
+
 test('压缩时记忆替换失败或超过容量则整组跳过，不重问，保留原记忆快照和摘要时间范围', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });

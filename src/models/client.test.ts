@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
-import { ModelError, OpenAIModelClient, type IModelResponse, type ModelOutputStart } from './client.ts';
+import { ModelError, OpenAIModelClient, type DeltaListener, type IModelResponse, type ModelOutputStart } from './client.ts';
 
 /** 本地的流式服务：按顺序发出这些事件，end 时随后正常结束连接（不报错），否则一直挂着。发完调 sent。 */
 async function respondWith(
 	t: TestContext, events: readonly Record<string, unknown>[], end: boolean, signal = new AbortController().signal, outputs: ModelOutputStart[] = [], sent = () => {},
+	onDelta: DeltaListener = () => {},
 ): Promise<IModelResponse> {
 	const server = createServer((_request, response) => {
 		response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -23,7 +24,7 @@ async function respondWith(
 	return new OpenAIModelClient().respond({
 		connection: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'test' },
 		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [],
-	}, signal, () => {}, output => outputs.push(output));
+	}, signal, onDelta, output => outputs.push(output));
 }
 
 const REASONING = { type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: '想一想' }] } };
@@ -39,8 +40,7 @@ test('没收到响应完成就断开：开始输出的每一项都收完了才�
 	const done = { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: '好', annotations: [] }] } };
 	const whole = await respondWith(t, [done], true);
 	assert.equal(whole.output.length, 1);
-	// 只有思考、没有正文也没有工具调用：当作空回复，可重试。
-	await assert.rejects(respondWith(t, [REASONING], true), /空回复/);
+	assert.deepEqual((await respondWith(t, [REASONING], true)).output, [REASONING.item]);
 	// 思考收完了，正文写到一半连接就正常结束了：不交回只有思考的半截回复。
 	const text = [
 		{ type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] } },
@@ -49,12 +49,88 @@ test('没收到响应完成就断开：开始输出的每一项都收完了才�
 	await assert.rejects(respondWith(t, [REASONING, ...text], true), /模型输出中途断开/);
 });
 
-test('响应完成但正文是空的：当作空回复报错，可重试', async t => {
-	const empty = { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] } };
-	await assert.rejects(respondWith(t, [empty], true), error => {
-		const failure = error as { code?: string; retryable?: boolean };
-		return failure.code === 'empty_response' && failure.retryable === true;
-	});
+const empty = { type: 'message', id: 'msg_1', role: 'assistant', content: [] };
+const text = { ...empty, content: [{ type: 'output_text', text: '写完了' }] };
+const call = { type: 'function_call', name: 'send_message', call_id: 'call1', arguments: '{"text":"汇报"}' };
+const done = (output_index: number, item: object) => ({ type: 'response.output_item.done', output_index, item });
+const completed = (output: object[]) => ({ type: 'response.completed', response: { status: 'completed', output,
+	usage: { input_tokens: 100, output_tokens: 17, input_tokens_details: { cached_tokens: 45 } } } });
+
+test('空消息、思考、空列表及带可选 phase 的终态都保留原始项和用量', async t => {
+	for (const items of [[], [empty], [REASONING.item], [REASONING.item, empty], [{ ...empty, phase: 'final_answer' }],
+		[{ ...empty, content: [{ type: 'output_text', text: '  ' }] }]]) {
+		const response = await respondWith(t, [completed(items)], true);
+		assert.deepEqual(response.output, items);
+		assert.deepEqual(response.usage, { inputTokens: 100, cachedTokens: 45, outputTokens: 17 });
+		assert.equal(response.diagnostics?.completed, true);
+		assert.equal(response.diagnostics?.textLength, 0);
+	}
+	const solo = await respondWith(t, [done(0, empty)], true);
+	assert.deepEqual(solo.output, [empty]);
+	assert.equal(solo.diagnostics?.completed, false);
+	assert.equal(solo.usage, undefined);
+});
+
+test('最终列表补齐缺失的正文和调用，保留逐项结果、顺序、phase，调用只交一次', async t => {
+	const partial = { type: 'response.output_item.added', output_index: 1, item: { ...empty, status: 'in_progress' } };
+	const joined = await respondWith(t, [REASONING, partial, completed([REASONING.item, text, call])], true);
+	assert.deepEqual(joined.output, [REASONING.item, text, call]);
+	assert.deepEqual(joined.diagnostics, { completed: true, doneItems: 1, finalItems: 3, messages: 1, calls: 1, reasoning: 1, refusals: 0, textLength: 3 });
+	assert.deepEqual((await respondWith(t, [done(0, call), done(0, call), completed([call])], true)).output, [call]);
+	const body = { ...text, phase: 'commentary' };
+	for (const final of [[], [empty], [text, call]]) {
+		const result = await respondWith(t, [done(1, call), done(0, body), completed(final)], true);
+		assert.deepEqual(result.output, [body, call]);
+	}
+});
+
+test('最终列表省略或清空思考时保留逐项交付的加密思考、摘要及消息阶段', async t => {
+	const thinking = { ...REASONING.item, encrypted_content: 'already complete' };
+	const finalText = { ...text, phase: 'final_answer' };
+	for (const final of [[{ ...thinking, encrypted_content: null, summary: [] }, { ...text, phase: null }], [text]]) {
+		const response = await respondWith(t, [done(0, thinking), done(1, finalText), completed(final)], true);
+		assert.deepEqual(response.output, [thinking, finalText]);
+	}
+	const joined = await respondWith(t, [
+		{ type: 'response.output_item.added', output_index: 0, item: { ...thinking, encrypted_content: 'partial' } },
+		done(0, thinking), completed([call]),
+	], true);
+	assert.deepEqual(joined.output, [thinking, call]);
+});
+
+test('结构化拒绝通过文字流展示并保留原始内容，诊断不含回复', async t => {
+	const refusal = { ...empty, content: [{ type: 'refusal', refusal: '无法处理' }] };
+	const deltas: string[] = [];
+	const result = await respondWith(t, [
+		{ type: 'response.refusal.delta', output_index: 0, delta: '无法处理' }, done(0, refusal), completed([refusal]),
+	], true, undefined, [], undefined, (kind, delta) => deltas.push(`${kind}:${delta}`));
+	assert.deepEqual(deltas, ['text:无法处理']);
+	assert.deepEqual(result.output, [refusal]);
+	assert.equal(result.diagnostics?.refusals, 1);
+	assert.doesNotMatch(JSON.stringify(result.diagnostics), /无法处理/);
+});
+
+test('空连接、未结束的正文与工具调用、冲突的工具参数不能静默结束或执行', async t => {
+	const arg = { type: 'response.function_call_arguments.delta', delta: '{"text":', output_index: 1 };
+	const partial = { type: 'response.output_text.delta', delta: '开头', output_index: 0 };
+	for (const events of [[], [{ type: 'response.created', response: {} }], [REASONING, arg], [REASONING, arg, completed([REASONING.item])],
+		[partial, completed([])], [partial, completed([empty])], [done(0, { ...text, status: 'incomplete' })],
+		[completed([{ ...call, status: 'in_progress' }])], [done(0, call), completed([{ ...call, arguments: '{}' }])],
+		[completed([call, call])], [done(0, call), completed([text])], [completed([{ type: 'function_call' }])],
+		[REASONING, arg, completed([REASONING.item, { ...call, arguments: '' }])],
+		[done(0, { ...call, arguments: '{"text":' })], [done(0, call), done(0, { ...call, name: 'other' })]]) {
+		await assert.rejects(respondWith(t, events, true), { code: 'stream_incomplete', retryable: true });
+	}
+});
+
+test('失败和不完整的响应即使有完整输出项也报错，内容过滤不会反复请求', async t => {
+	for (const type of ['response.incomplete', 'response.completed']) {
+		for (const reason of ['content_filter', 'max_output_tokens']) {
+			const event = { type, response: { status: 'incomplete', incomplete_details: { reason }, output: [call] } };
+			await assert.rejects(respondWith(t, [done(0, call), event], true), { code: 'response_incomplete', retryable: reason !== 'content_filter' });
+		}
+	}
+	await assert.rejects(respondWith(t, [done(0, call), { type: 'response.completed', response: { status: 'failed', output: [] } }], true), { code: 'response_failed' });
 });
 
 test('开始输出一项时说是思考、文字还是工具调用和工具名；不认识的项不说', async t => {

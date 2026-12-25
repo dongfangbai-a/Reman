@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IModelOutputItem, IOptimizationRequestRecord, TimelineEntry } from '../api/types.ts';
-import { buildRows, liveOptimizationBlocks, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
+import { buildRows, liveOptimizationBlocks, messageText, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
 
 let nextId = 1;
 
@@ -33,6 +33,14 @@ test('没有实际产出的一轮（运行时记成 unreturned）：思考、其
 		'process: thinking/visible, call, thinking/unreturned, empty/unreturned, other/unreturned, thinking/visible',
 		'output',
 	]);
+});
+
+test('拒绝原因按正文显示，混合的文字和拒绝段按原顺序展示', () => {
+	const refusal = { type: 'refusal', refusal: '无法执行' };
+	const answer = { type: 'message', role: 'assistant', content: [refusal] };
+	assert.deepEqual(shape(buildRows([output(1, answer)], [], true)), ['output']);
+	assert.equal(messageText(answer), '无法执行');
+	assert.equal(messageText({ ...answer, content: [{ type: 'output_text', text: '说明。' }, refusal] }), '说明。无法执行');
 });
 
 function entry(fields: Record<string, unknown>): TimelineEntry {

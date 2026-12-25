@@ -3,6 +3,7 @@ import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
+import { messageText } from '../models/messageContent.ts';
 import type { IPlanItem } from '../plans/plans.ts';
 import type { IReminderFired } from '../reminders/reminders.ts';
 import type { MemoryOperation } from '../members/memory.ts';
@@ -32,10 +33,7 @@ export interface IModelOutputItem {
 	readonly [key: string]: unknown;
 }
 
-/** 文字输出（type 是 message）的 content 里各段文字连起来。 */
-export function messageText(content: unknown): string {
-	return Array.isArray(content) ? content.map((part: { text?: unknown } | null) => typeof part?.text === 'string' ? part.text : '').join('') : '';
-}
+export { messageText };
 
 export interface ITerminalObservation {
 	readonly terminalId: string;

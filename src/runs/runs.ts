@@ -1416,7 +1416,13 @@ export class Runs {
 			// 重试时从头输出，上一次输出到哪一项不算数。
 			if (attempt > 1) onOutput(null);
 			try {
-				return await this.client.respond(request, signal, (kind, delta) => onDelta(kind, delta, attempt), onOutput);
+				const response = await this.client.respond(request, signal, (kind, delta) => onDelta(kind, delta, attempt), onOutput);
+				// 静默结束、拒绝或两个来源不一致时保留结构诊断。只写计数，不写响应内容和调用参数。
+				const info = response.diagnostics;
+				if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
+					console.info('[model.response]', JSON.stringify({ requestId, retries: attempt - 1, ...info, usage: response.usage ?? null }));
+				}
+				return response;
 			} catch (error) {
 				// 明确超窗的整理请求要在下轮重新分段，原样重发无法恢复。普通回复沿用原有重试规则。
 				const retry = !signal.aborted && error instanceof ModelError && error.retryable

@@ -19,6 +19,7 @@ import { TextButton } from '../ui/TextButton.tsx';
 import { FADED } from './faded.ts';
 import { messageSourceLabel, USER_INPUT_LABEL } from './labels.ts';
 import { LongText, type IFold } from './LongText.tsx';
+import { hasRefusal } from '../../../src/models/messageContent.ts';
 import { messageText } from './rows.ts';
 import { useStickyHeader } from './sticky.tsx';
 import { ContextTag, Pre } from './ToolCard.tsx';
@@ -123,7 +124,7 @@ export function OutputRow({ entry }: { entry: Entry<'model_output'> }) {
 				<LongText
 					defaultExpanded
 					bodyClassName={clsx(faded && FADED)}
-					heading={fold => <Heading time={entry.createdAt} state={entry.contextState} copy={text} fold={fold} faded={faded}>直接输出</Heading>}
+					heading={fold => <Heading time={entry.createdAt} state={entry.contextState} copy={text} fold={fold} faded={faded}>{hasRefusal(output['content']) ? '模型拒绝' : '直接输出'}</Heading>}
 				>
 					<Markdown text={text} />
 				</LongText>

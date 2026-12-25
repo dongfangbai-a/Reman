@@ -1,5 +1,6 @@
 import type OpenAI from 'openai';
 import { errorMessage } from '../common/errors.ts';
+import { hasRefusal, messageText } from './messageContent.ts';
 import { apiEndpoint, type EndpointMode } from './endpoint.ts';
 import { clipEnd } from '../common/text.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
@@ -74,6 +75,17 @@ export interface IModelUsage {
 export interface IModelResponse {
 	readonly output: readonly IModelOutputItem[];
 	readonly usage: IModelUsage | undefined;
+	/** 仅记录响应的结构，不能包含正文、思考、工具参数或请求凭据。 */
+	readonly diagnostics?: {
+		readonly completed: boolean;
+		readonly doneItems: number;
+		readonly finalItems: number | null;
+		readonly messages: number;
+		readonly reasoning: number;
+		readonly calls: number;
+		readonly refusals: number;
+		readonly textLength: number;
+	};
 }
 
 export type DeltaListener = (kind: 'text' | 'reasoning', delta: string) => void;
@@ -101,8 +113,9 @@ export class OpenAIModelClient implements IModelClient {
 		const client = this.clientFor(sdk, endpoint, request.connection.apiKey);
 		const params = requestBody(request) as unknown as OpenAI.Responses.ResponseCreateParamsStreaming;
 		const outputs = new Map<number, IModelOutputItem>();
-		/** 开始输出了的项：没收到「响应完成」时，这些都要收完才算完整的回复。 */
-		const started = new Set<number>();
+		// 记下每个已开始的输出项。逐项结束事件和最终响应都能提供完整项。
+		const started = new Map<number, string | undefined>();
+		const streamedContent = new Set<number>();
 		let completed: OpenAI.Responses.Response | undefined;
 		/** 流已经开始读了：这之后 SDK 抛出来的不是 APIError 的错（如连接中途断开时 undici 的 terminated）都是读流时的连接问题。 */
 		let reading = false;
@@ -110,36 +123,43 @@ export class OpenAIModelClient implements IModelClient {
 			const stream = await client.responses.create(params, { signal, path: endpoint });
 			reading = true;
 			for await (const event of stream) {
-				if ('output_index' in event) started.add(event.output_index);
+				if ('output_index' in event && !started.has(event.output_index)) started.set(event.output_index, undefined);
 				switch (event.type) {
 					case 'response.output_item.added': {
 						const item = event.item;
+						started.set(event.output_index, item.type);
 						if (item.type === 'reasoning') onOutput({ type: 'reasoning' });
 						else if (item.type === 'message') onOutput({ type: 'text' });
 						else if (item.type === 'function_call') onOutput({ type: 'call', name: item.name });
 						break;
 					}
+					case 'response.function_call_arguments.delta':
+					case 'response.function_call_arguments.done':
+						started.set(event.output_index, 'function_call');
+						if ((event.type === 'response.function_call_arguments.delta' ? event.delta : event.arguments).trim()) streamedContent.add(event.output_index);
+						break;
+					case 'response.refusal.delta':
 					case 'response.output_text.delta':
+						started.set(event.output_index, 'message');
+						if (event.delta.trim()) streamedContent.add(event.output_index);
 						onDelta('text', event.delta);
 						break;
 					case 'response.reasoning_summary_text.delta':
 					case 'response.reasoning_text.delta':
+						started.set(event.output_index, 'reasoning');
 						onDelta('reasoning', event.delta);
 						break;
-					case 'response.output_item.done':
-						outputs.set(event.output_index, event.item as unknown as IModelOutputItem);
+					case 'response.output_item.done': {
+						const item = event.item as unknown as IModelOutputItem;
+						outputs.set(event.output_index, mergeItem(outputs.get(event.output_index), item));
 						break;
+					}
 					case 'response.completed':
+					case 'response.failed':
+					case 'response.incomplete':
+						checkResponse(event);
 						completed = event.response;
 						break;
-					case 'response.failed': {
-						// 有的服务先返回 200，再在这里报错，原因开头带着状态码（「<400> …」）：带着的照状态码算能不能重试。
-						const message = event.response.error?.message ?? '未知原因';
-						const status = /^<(\d{3})>/.exec(message)?.[1];
-						throw new ModelError('response_failed', `模型响应失败：${message}`, status === undefined || retryableStatus(Number(status)), event.response.error?.code);
-					}
-					case 'response.incomplete':
-						throw new ModelError('response_incomplete', `模型响应不完整：${event.response.incomplete_details?.reason ?? '未知原因'}`, true);
 					case 'error':
 						throw new ModelError('stream_error', `模型服务报错：${event.message}`, true, event.code);
 				}
@@ -149,17 +169,18 @@ export class OpenAIModelClient implements IModelClient {
 		}
 		// SDK 遇到中止时不报错，只是结束流：已经输出完的几项不能当作完整的回复。
 		signal.throwIfAborted();
-		const output = outputs.size > 0
-			? [...outputs.entries()].sort(([left], [right]) => left - right).map(([, item]) => item)
-			: (completed?.output ?? []) as unknown as IModelOutputItem[];
-		// 有些兼容服务不发 response.completed：开始输出的每一项都收完了就接受。有一项没收完是连接没报错就断了，不交回半截回复。
-		if (!completed && (output.length === 0 || [...started].some(index => !outputs.has(index)))) throw new ModelError('stream_incomplete', '模型输出中途断开', true);
-		// 响应正常结束但没有任何能给成员或用户看的内容（正文为空、没有工具调用；只有思考也算）：按可重试错误处理，
-		// 让上层重试；重试用完还是空就报错，不要静默结束成一条「空回复」。
-		if (!hasVisibleOutput(output)) throw new ModelError('empty_response', '模型返回了空回复：既没有正文也没有工具调用', true);
+		const output = completeOutput(started, streamedContent, outputs, completed);
+		const messages = output.filter(item => item.type === 'message');
 		const usage = completed?.usage;
 		return {
 			output,
+			diagnostics: {
+				completed: !!completed, doneItems: outputs.size, finalItems: completed?.output?.length ?? null,
+				messages: messages.length, reasoning: output.filter(item => item.type === 'reasoning').length,
+				calls: output.filter(item => item.type === 'function_call').length,
+				refusals: messages.filter(item => hasRefusal(item['content'])).length,
+				textLength: messages.reduce((size, item) => size + messageText(item['content']).trim().length, 0),
+			},
 			usage: usage && {
 				inputTokens: usage.input_tokens,
 				cachedTokens: usage.input_tokens_details?.cached_tokens ?? 0,
@@ -220,12 +241,84 @@ function retryableStatus(status: number): boolean {
 	return [408, 409, 429].includes(status) || status >= 500;
 }
 
-/** 有没有能给人看的内容：非空的正文，或者一次工具调用。只有思考不算。 */
-function hasVisibleOutput(output: readonly IModelOutputItem[]): boolean {
-	return output.some(item => {
-		if (item.type === 'function_call') return true;
-		if (item.type !== 'message') return false;
-		const content = (item as { content?: readonly { type?: string; text?: string }[] }).content ?? [];
-		return content.some(part => (part.type === 'input_text' || part.type === 'output_text') && (part.text ?? '').trim() !== '');
-	});
+type EndEvent = OpenAI.Responses.ResponseCompletedEvent | OpenAI.Responses.ResponseFailedEvent | OpenAI.Responses.ResponseIncompleteEvent;
+
+/** 兼容服务可能在 completed 事件中报告失败。只有正常结束的响应才可以执行其中的调用。 */
+function checkResponse({ type, response }: EndEvent): void {
+	if (type === 'response.failed' || response?.status === 'failed' || response?.error) {
+		// 有的服务先返回 200，再在这里报错，原因开头带着状态码（「<400> …」）。
+		const message = response?.error?.message ?? '未知原因';
+		const status = /^<(\d{3})>/.exec(message)?.[1];
+		throw new ModelError('response_failed', `模型响应失败：${message}`, status === undefined || retryableStatus(Number(status)), response?.error?.code);
+	}
+	if (type === 'response.incomplete' || response?.incomplete_details || (response?.status && response.status !== 'completed')) {
+		const reason = response?.incomplete_details?.reason ?? response?.status ?? '未知原因';
+		throw new ModelError('response_incomplete', `模型响应不完整：${reason}`, reason !== 'content_filter');
+	}
+	if (!response) throw incompleteStream();
+}
+
+function incompleteStream(): ModelError {
+	return new ModelError('stream_incomplete', '模型输出中途断开', true);
+}
+
+/** 有的网关只在逐项事件里给出正文、phase 或加密思考，另一些只在最终列表补齐。 */
+function mergeItem(previous: IModelOutputItem | undefined, item: IModelOutputItem): IModelOutputItem {
+	if (!item || typeof item.type !== 'string' || !item.type) throw incompleteStream();
+	if (!previous) return item;
+	if (item.type !== previous.type) throw incompleteStream();
+	// 同一位置的工具调用必须一致，冲突时不能把任何一份交给执行器。
+	if (item.type === 'function_call' && (item['call_id'] !== previous['call_id'] || item['name'] !== previous['name']
+		|| item['arguments'] !== previous['arguments'])) throw incompleteStream();
+	const merged = { ...previous, ...item };
+	if (item.type === 'message') {
+		if (!messageText(item['content']).trim() && messageText(previous['content']).trim()) merged['content'] = previous['content'];
+		if (item['phase'] == null && previous['phase']) merged['phase'] = previous['phase'];
+	}
+	if (item.type === 'reasoning') {
+		// store=false 时 SDK 要求回传 output_item.done 中的完整加密思考。
+		if (previous['encrypted_content']) merged['encrypted_content'] = previous['encrypted_content'];
+		if (Array.isArray(item['summary']) && !item['summary'].length && previous['summary']) merged['summary'] = previous['summary'];
+	}
+	return merged;
+}
+
+/** 按 output_index 合并两个来源。只收到完整的思考、空消息或明确完成的空数组也能正常结束。 */
+function completeOutput(
+	started: ReadonlyMap<number, string | undefined>, streamedContent: ReadonlySet<number>,
+	done: ReadonlyMap<number, IModelOutputItem>, completed?: OpenAI.Responses.Response,
+): IModelOutputItem[] {
+	const final = completed?.output as unknown as IModelOutputItem[] | undefined;
+	if (final !== undefined && !Array.isArray(final)) throw incompleteStream();
+	if (!done.size && !final && completed?.status !== 'completed') throw incompleteStream();
+	const items = new Map(done);
+	// 部分兼容服务的最终列表省略逐项已交付的思考。保留这些项，后续消息和调用仍按原顺序对齐。
+	let position = 0;
+	for (const item of final ?? []) {
+		while (item?.type !== 'reasoning' && done.get(position)?.type === 'reasoning') position++;
+		items.set(position, mergeItem(done.get(position), item));
+		position++;
+	}
+	// 兼容省略 completed 的服务，但不能把未收完的正文或调用当成静默结束。
+	for (const [index, type] of started) {
+		if (!items.has(index) || (type && items.get(index)?.type !== type)) throw incompleteStream();
+	}
+	const calls = new Set<string>();
+	for (const [index, item] of items) {
+		if (!Number.isSafeInteger(index) || index < 0) throw incompleteStream();
+		if (['message', 'function_call', 'reasoning'].includes(item.type) && item['status'] != null && item['status'] !== 'completed') throw incompleteStream();
+		if (item.type === 'message') {
+			if (!Array.isArray(item['content']) || (streamedContent.has(index) && !messageText(item['content']).trim())) throw incompleteStream();
+		}
+		if (item.type !== 'function_call') continue;
+		const id = item['call_id'];
+		if (typeof id !== 'string' || !id.trim() || calls.has(id) || typeof item['name'] !== 'string' || !item['name'].trim()
+			|| typeof item['arguments'] !== 'string') throw incompleteStream();
+		// 兼容没有参数时的空串。JSON 中断时整轮都不能执行，完整参数的业务校验仍由工具负责。
+		if (item['arguments'].trim()) {
+			try { JSON.parse(item['arguments']); } catch { throw incompleteStream(); }
+		} else if (streamedContent.has(index)) throw incompleteStream();
+		calls.add(id);
+	}
+	return [...items].sort(([left], [right]) => left - right).map(([, item]) => item);
 }

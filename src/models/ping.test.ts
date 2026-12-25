@@ -54,6 +54,13 @@ test('测试模型：用已保存的地址和 key 发一次英文的 ping，不�
 	assert.equal(requestBody({ ...request!, tools: [tool] })['parallel_tool_calls'], true);
 });
 
+test('模型连通性检查展示结构化拒绝原因', async () => {
+	const client = fakeClient({ output: [{ type: 'message', content: [{ type: 'refusal', refusal: '无法回答' }] }], usage: undefined });
+	const result = await pingModel(testModels(), client, ref, 'test-salt');
+	assert.ok(result.ok);
+	assert.equal(result.reply, '无法回答');
+});
+
 test('测试模型：回复里没有文字时 reply 为空；服务没报告开始输出和用量时是 null', async () => {
 	const client: IModelClient = { respond: async () => ({ output: [{ type: 'reasoning', summary: [] }], usage: undefined }) };
 	assert.deepEqual(await pingModel(testModels(), client, ref, 'test-salt', clock()), { ok: true, reply: '', firstOutputMs: null, totalMs: 100, usage: null });

@@ -1,3 +1,4 @@
+import { messageText as contentText } from '../../../src/models/messageContent.ts';
 import type { ContextState, IModelOutputItem, IOptimizationRequestRecord, IRun, TimelineEntry } from '../api/types.ts';
 
 type Entry<K extends TimelineEntry['kind']> = Extract<TimelineEntry, { kind: K }>;
@@ -191,8 +192,7 @@ function same(left: unknown, right: unknown, depth: number): boolean {
 
 /** 直接输出的文字。 */
 export function messageText(output: IModelOutputItem): string {
-	const content = Array.isArray(output['content']) ? output['content'] as { text?: unknown }[] : [];
-	return content.map(part => typeof part.text === 'string' ? part.text : '').join('');
+	return contentText(output['content']);
 }
 
 /**

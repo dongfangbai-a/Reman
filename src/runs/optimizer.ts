@@ -11,6 +11,7 @@ import { MEMORY_UPDATE_FAILED, LATEST_MEMORY, MEMORY_HARD_LIMIT, MEMORY_LIMIT, a
 import type { Plans } from '../plans/plans.ts';
 import { timeRangeText } from '../timeline/clock.ts';
 import { addCounts, countContent, type IContentCounts } from '../timeline/counts.ts';
+import { hasRefusal } from '../models/messageContent.ts';
 import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
 import { compactionInput, developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
@@ -512,6 +513,10 @@ export class Optimizer {
 		if (calls.length > 0) {
 			const names = [...new Set(calls.map(item => String(item['name'] ?? '?')))];
 			return reject(pr.toolCalled(clipEnd(names.join(pr.listSeparator), 200)));
+		}
+		// 拒绝原因即使恰好是合法的方案 JSON，也只能作为说明展示。
+		if (output.some(item => item.type === 'message' && hasRefusal(item['content']))) {
+			return { ...reject(pr.refusal), omitReplay: true };
 		}
 		let plan: unknown;
 		try {

@@ -1,5 +1,6 @@
 import { errorMessage } from '../common/errors.ts';
 import { cacheKeyFor } from './cacheKey.ts';
+import { messageText } from './messageContent.ts';
 import type { IModelClient, IModelUsage } from './client.ts';
 import type { IModelRef, ModelConfig } from './config.ts';
 
@@ -45,8 +46,7 @@ export async function pingModel(
 			tools: [],
 		}, signal, outputStarted, outputStarted);
 		const reply = response.output
-			.flatMap(output => output.type === 'message' && Array.isArray(output['content']) ? output['content'] as { text?: unknown }[] : [])
-			.map(part => typeof part.text === 'string' ? part.text : '')
+			.map(output => output.type === 'message' ? messageText(output['content']) : '')
 			.join('')
 			.trim();
 		return {

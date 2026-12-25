@@ -111,6 +111,7 @@ Check that ops is nonempty, each operation targets eligible numbers and the summ
 	},
 	problems: {
 		invalidJson: 'The output is not the required JSON format',
+		refusal: 'The model declined to provide a compaction plan',
 		toolCalled: (names: string) => `The output called tools (${names}); no tool may be called in this task`,
 		noUsableContext: 'No summarize or prune operation can be applied',
 		idsNeedNumbers: (count: number) => `Operations missing valid content numbers: ${count}`,
