@@ -106,15 +106,22 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 	return {
 		name: SUB_MEMBERS,
 		label: '管理下属成员',
-		description: 'Create and manage AI members you created. Use catalog to see assignable tools and skills, including new-member defaults you do not have. Use prompt for lasting responsibilities and working style. Send temporary assignments with send_message.',
+		description: [
+			'Create AI members with runtime-assigned names and IDs and manage only those you created directly.',
+			'',
+			"After creation, use the name and member_id returned by create. Do not choose or preassign names or redefine a member's identity.",
+			'The runtime records who created each member, enables two-way direct messaging, and sets tool approval policies. Each member has independent memory and context, with no inheritance from its creator.',
+			'Use catalog to see assignable tools and skills, including new-member defaults you do not have. sub_members and manage_group cannot be assigned.',
+			'Use description to summarize the role and prompt to set long-term responsibilities, area of expertise, and working style. Send temporary assignments with send_message.',
+		].join('\n'),
 		progressive: true, defaultPolicy: 'ask', enabledByDefault: false,
 		parameters: {
 			type: 'object', additionalProperties: false, required: ['action'], properties: {
 				action: { type: 'string', enum: ACTIONS, description: 'catalog, list, get, create, update, or delete (soft delete)' },
-				member_id: { type: 'string', description: 'Required for get, update, and delete' },
-				description: { type: 'string', description: 'Short description for create or update' },
-				prompt: { type: 'string', description: 'Long-term responsibilities and working style for create or update' },
-				subdirectory: { type: 'string', description: 'Existing directory relative to your working directory. Use . for its root.' },
+				member_id: { type: 'string', description: 'Required for get, update, and delete. Use the actual member_id returned by create.' },
+				description: { type: 'string', description: "Short summary of the member's responsibilities for create or update. Do not use it as a name." },
+				prompt: { type: 'string', description: "Long-term responsibilities, area of expertise, and working style for create or update. The runtime supplies the member's name, ID, and identity. Do not name the member or redefine its identity here. Send temporary assignments with send_message." },
+				subdirectory: { type: 'string', description: "Use . for your current working directory or give a relative path to an existing subdirectory. Omit to use your current working directory on create or keep the member's directory on update." },
 				tools: { type: 'array', items: { type: 'string' }, description: 'Tool or group names from catalog. On create, [] assigns no configurable tools. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing tools outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
 				skills: { type: 'array', items: { type: 'string' }, description: 'Skill names from catalog. On create, [] assigns no skills. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing skills outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
 			},

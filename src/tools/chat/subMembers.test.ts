@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { IModelClient } from '../../models/client.ts';
+import type { IModelClient, IModelRequest } from '../../models/client.ts';
 import { runtimeDirectories } from '../../dataDirectory.ts';
 import { Runtime } from '../../runtime.ts';
 import { addAi, temporaryDirectory, testModels, testRuntime } from '../../testing.ts';
 import { SUB_MEMBERS } from './subMembers.ts';
 
 const signal = new AbortController().signal;
+const subMembersSummary = /\bCreate AI members\b.*\bruntime-assigned names and IDs\b.*\bmanage only\b.*\bcreated directly\b/i;
 
 test('下属工具的六个动作遵守归属、配置范围、双向私聊及软删除', async t => {
 	const runtime = testRuntime(t);
@@ -25,7 +26,10 @@ test('下属工具的六个动作遵守归属、配置范围、双向私聊及�
 	assert.equal(catalog.tools.some(tool => tool.name === SUB_MEMBERS || tool.name === 'manage_group'), false);
 	assert.equal(catalog.tools.find(tool => tool.name === 'browser')?.enabled_by_default, false);
 	assert.equal(catalog.tools.find(tool => tool.name === 'shell')?.enabled_by_default, true);
-	assert.match((await call(parent.memberId, { action: 'create', name: '人工取名' })).result.output, /Unknown argument/);
+	const named = await call(parent.memberId, { action: 'create', name: '人工取名' });
+	assert.equal(named.result.isError, true);
+	assert.match(named.result.output, /Unknown argument.*name/);
+	assert.deepEqual((await call(parent.memberId, { action: 'list' })).value, []);
 	assert.match((await call(parent.memberId, { action: 'create', tools: ['manage_group'] })).result.output, /Cannot assign/);
 	assert.match((await call(parent.memberId, { action: 'create', tools: ['write_file'] })).result.output, /Cannot assign/);
 	const root = runtime.members.requireAi(parent.memberId).defaultWorkingDirectory!;
@@ -38,8 +42,16 @@ test('下属工具的六个动作遵守归属、配置范围、双向私聊及�
 	runtime.tools.setPolicy(parent.memberId, 'shell', 'ask');
 	const created = await call(parent.memberId, { action: 'create', description: '网页审查', tools: ['shell', 'browser'], skills: [], subdirectory: 'web' });
 	assert.equal(created.result.isError, false, created.result.output);
-	const id = (created.value as { member_id: string }).member_id;
+	const { member_id: id, name } = JSON.parse(created.result.output) as { member_id: string; name: string };
+	assert.match(id, /^M_/);
+	assert.ok(name);
 	const child = runtime.members.requireAi(id);
+	assert.equal(child.name, name);
+	const fetched = await call(parent.memberId, { action: 'get', member_id: id });
+	assert.equal(fetched.result.isError, false, fetched.result.output);
+	const identity = fetched.value as { member_id: string; name: string };
+	assert.equal(identity.member_id, id);
+	assert.equal(identity.name, name);
 	assert.equal(child.prompt, '');
 	assert.equal(runtime.memories.read(id), '');
 	assert.equal(child.workingDirectory?.endsWith(`${join(root, 'web').slice(-3)}`), true);
@@ -141,6 +153,70 @@ test('取名期间出现同名目录时改名，保留外部目录', async t => 
 	assert.equal(runtime.db.all('SELECT 1 FROM pending_file_operations').length, 0);
 });
 
+test('已有成员看到一次下属身份规则的更新说明，describe 返回现行规则及参数', async t => {
+	const requests: IModelRequest[] = [];
+	const client: IModelClient = { async respond(request) {
+		requests.push(request);
+		return { output: requests.length === 2 ? [{ type: 'function_call', name: 'more_tools', call_id: 'describe-sub-members',
+			arguments: JSON.stringify({ action: 'describe', tool_name: SUB_MEMBERS }) }] : [], usage: undefined };
+	} };
+	const runtime = testRuntime(t, { models: testModels(), modelClient: client });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const oldSummary = 'Create and manage AI members you created. Use catalog to see assignable tools and skills, including new-member defaults you do not have. Use prompt for lasting responsibilities and working style. Send temporary assignments with send_message.';
+	const available = runtime.tools.available.bind(runtime.tools);
+	const oldTools = t.mock.method(runtime.tools, 'available', (id: string) => available(id).map(tool =>
+		tool.name === SUB_MEMBERS ? { ...tool, description: oldSummary } : tool));
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '先用旧版工具说明' });
+	await runtime.runs.idle();
+	assert.ok(requests[0]?.tools.find(tool => tool.name === 'more_tools')?.description.split('\n').includes(`- ${SUB_MEMBERS}: ${oldSummary}`));
+
+	oldTools.mock.restore();
+	runtime.timeline.appendUserInput(memberId, { text: '查看下属工具的现行定义' });
+	await runtime.runs.idle();
+	assert.equal(requests.length, 3);
+	const updates = runtime.timeline.all(memberId).filter(item => item.kind === 'change_notice');
+	assert.equal(updates.length, 1);
+	assert.equal(updates[0]!.wakes, false);
+	const summaryLine = updates[0]!.notice.text.split('\n').find(line => line.startsWith(`- ${SUB_MEMBERS}: `));
+	assert.ok(summaryLine);
+	assert.match(summaryLine, subMembersSummary);
+	for (const request of requests.slice(1)) assert.ok(JSON.stringify(request.input).includes(summaryLine));
+
+	const described = requests[2]!.input.find((item: { call_id?: string; type?: string }) =>
+		item.type === 'function_call_output' && item.call_id === 'describe-sub-members') as { output: string } | undefined;
+	assert.ok(described);
+	const [body, schema] = described.output.split('\n\nParameters (JSON Schema):\n');
+	assert.ok(body);
+	const [heading, summary] = body.split('\n\n');
+	assert.equal(heading, `Tool | ${SUB_MEMBERS}`);
+	assert.equal(`- ${SUB_MEMBERS}: ${summary}`, summaryLine);
+	assert.match(body, /\bAfter creation\b[^.]*\bname and member_id\b[^.]*\breturned by create\b/i);
+	assert.match(body, /\bDo not\b[^.]*\bchoose or preassign names\b[^.]*\bredefine\b[^.]*\bidentity\b/i);
+	assert.match(body, /\bcreated each member\b.*\btwo-way direct messaging\b.*\bapproval policies\b/i);
+	assert.match(body, /\bindependent memory and context\b[^.]*\bno inheritance\b/i);
+	assert.match(body, /\bcatalog\b[^.]*\btools and skills\b[^.]*\bnew-member defaults\b/i);
+	assert.match(body, /\bsub_members and manage_group\b[^.]*\bcannot be assigned\b/i);
+
+	assert.ok(schema);
+	const parameters = JSON.parse(schema.split('\n\nReturn type in run_tool_script:')[0]!) as {
+		additionalProperties: boolean; properties: Record<string, { description: string }>;
+	};
+	assert.equal(parameters.additionalProperties, false);
+	assert.equal(Object.hasOwn(parameters.properties, 'name'), false);
+	const { member_id, description, prompt, subdirectory } = parameters.properties;
+	assert.match(member_id!.description, /\bmember_id returned by create\b/i);
+	assert.match(description!.description, /\bresponsibilities\b.*\bDo not\b[^.]*\bas a name\b/i);
+	assert.match(prompt!.description, /\blong-term responsibilities\b.*\bexpertise\b.*\bworking style\b/i);
+	assert.match(prompt!.description, /\bruntime\b[^.]*\bname, ID, and identity\b/i);
+	assert.match(prompt!.description, /\bDo not\b[^.]*\bname the member\b[^.]*\bredefine its identity\b/i);
+	assert.match(prompt!.description, /\btemporary assignments\b[^.]*\bsend_message\b/i);
+	assert.doesNotMatch(prompt!.description, /\breturned by create\b/i);
+	assert.match(subdirectory!.description, /\bcurrent working directory\b.*\brelative path\b.*\bexisting subdirectory\b/i);
+	assert.match(subdirectory!.description, /\bomit\b[^.]*\bcurrent working directory on create\b[^.]*\bkeep\b[^.]*\bon update\b/i);
+});
+
 test('more_tools 转发下属工具，审批期间撤权后不执行写入', async t => {
 	let count = 0;
 	const client: IModelClient = { async respond() {
@@ -165,11 +241,13 @@ test('more_tools 转发下属工具，审批期间撤权后不执行写入', asy
 	assert.match(JSON.stringify(runtime.timeline.all(parent.memberId)), /Tool not enabled for you/);
 });
 
-test('脚本里的下属创建仅审批一次，归属和分配按当前成员权限落地', async t => {
-	let count = 0;
-	const client: IModelClient = { async respond() {
-		return { output: count++ === 0 ? [{ type: 'function_call', name: 'run_tool_script', call_id: 'c1',
-			arguments: JSON.stringify({ script: 'return await tools.sub_members({action: "create", tools: [], skills: []})' }) }] : [], usage: undefined };
+test('新成员的 more_tools 显示身份摘要，脚本只提示查说明，脚本创建仍仅审批一次', async t => {
+	let firstRequest: IModelRequest | undefined;
+	const client: IModelClient = { async respond(request) {
+		if (firstRequest) return { output: [], usage: undefined };
+		firstRequest = request;
+		return { output: [{ type: 'function_call', name: 'run_tool_script', call_id: 'c1',
+			arguments: JSON.stringify({ script: 'return await tools.sub_members({action: "create", tools: [], skills: []})' }) }], usage: undefined };
 	} };
 	const runtime = testRuntime(t, { models: testModels(), modelClient: client });
 	t.after(() => runtime.close());
@@ -185,6 +263,18 @@ test('脚本里的下属创建仅审批一次，归属和分配按当前成员�
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(parent.memberId, { text: '建立协作者' });
 	await runtime.runs.idle();
+	assert.ok(firstRequest);
+	assert.equal(firstRequest.tools.some(tool => tool.name === SUB_MEMBERS), false);
+	const listing = firstRequest.tools.find(tool => tool.name === 'more_tools');
+	assert.ok(listing);
+	const summaryLine = listing.description.split('\n').find(line => line.startsWith(`- ${SUB_MEMBERS}: `));
+	assert.ok(summaryLine);
+	assert.match(summaryLine, subMembersSummary);
+	assert.doesNotMatch(listing.description, /\breturned by create\b/i);
+	const script = firstRequest.tools.find(tool => tool.name === 'run_tool_script');
+	assert.ok(script);
+	assert.match(script.description, /more_tools describe first: .*\bsub_members\b/);
+	assert.doesNotMatch(script.description, /sub_members\(|runtime-assigned names and IDs/i);
 	assert.deepEqual(approvals, [SUB_MEMBERS]);
 	const child = runtime.db.get<{ member_id: string }>('SELECT member_id FROM members WHERE created_by_member_id = ?', parent.memberId);
 	assert.ok(child);
