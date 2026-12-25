@@ -7,6 +7,7 @@ import { errorMessage, invalid } from '../common/errors.ts';
 import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
+import { REASONING_OFF } from '../members/reasoning.ts';
 import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
@@ -631,7 +632,7 @@ export class Runs {
 		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: input[index]! }));
 		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
 		const requestBase = model ? this.requestBase(member, model) : {
-			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: member.reasoningEffort,
+			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: this.effectiveReasoning(member, this.models.defaultReasoning()),
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
 		};
 		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
@@ -1127,7 +1128,7 @@ export class Runs {
 		let saved: { itemId: number; final: IOptimization & { schedule: NonNullable<IOptimization['schedule']> } };
 		try {
 			// 确认有可整理内容以后才取设置。每轮重新读取，格式降级、重试和重问都使用同一份选择。
-			const target = this.models.resolveCompaction(member.compactionModel, conversation, member.reasoningEffort);
+			const target = this.models.resolveCompaction(member.compactionModel, conversation, this.effectiveReasoning(member, conversation.defaultReasoning));
 			const { model, source, reasoningEffort } = target;
 			const ref = { provider: model.provider.id, model: model.entry.model };
 			compactionModel = { ...ref, source, reasoning: reasoningEffort };
@@ -1376,10 +1377,16 @@ export class Runs {
 		return {
 			connection: { baseUrl: model.provider.baseUrl, endpointMode: model.provider.endpointMode, apiKey: model.provider.apiKey },
 			model: model.entry.model,
-			reasoningEffort: member.reasoningEffort,
+			reasoningEffort: this.effectiveReasoning(member, model.defaultReasoning),
 			maxOutputTokens: model.entry.maxOutputTokens,
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
 		};
+	}
+
+	/** 成员实际用的思考强度：成员自己设置的（none 表示不发）优先，没设置时用模型设置里的默认思考强度。 */
+	private effectiveReasoning(member: IMember, defaultReasoning: string | undefined): string | null {
+		if (member.reasoningEffort === REASONING_OFF) return null;
+		return member.reasoningEffort ?? defaultReasoning ?? null;
 	}
 
 	private insertRequest(runId: number, kind: RunKind, model: IResolvedModel, seenThroughItemId: number): number {

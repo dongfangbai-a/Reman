@@ -2,7 +2,7 @@ import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../../../src/memb
 import { DEFAULT_MAX_TERMINALS } from '../../../src/terminals/limits.ts';
 import type { IMember, IMemberDefinition, IToolInfo, MemberRuleMode, ToolPolicy } from '../api/types.ts';
 
-/** AI 成员表单的内容。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示不指定。 */
+/** AI 成员表单的内容。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示跟随默认思考强度。 */
 export interface IAiForm {
 	readonly name: string;
 	readonly description: string;

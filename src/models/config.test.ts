@@ -54,6 +54,49 @@ test('多个供应商：成员按供应商用对应的地址和 key；修改配�
 	await runtime.close();
 });
 
+test('默认思考强度：成员没指定时用 defaultReasoning，成员自己的优先，none 不发；预览参数里也是实际要发的强度', async t => {
+	let stored: unknown = {
+		defaultModel: { provider: 'only', model: 'a' },
+		defaultReasoning: 'medium',
+		providers: [{ id: 'only', baseUrl: 'http://only.test', apiKey: 'key-only-0000000', models: [{ model: 'a' }] }],
+	};
+	const config = new ModelConfig(() => stored, value => stored = value);
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: config, modelClient: model });
+	const human = runtime.members.createHuman('张三');
+	const follower = addAi(runtime, '沈安');
+	const own = addAi(runtime, '陈屿', { reasoning: 'low' });
+	const off = addAi(runtime, '北辰', { reasoning: 'none' });
+	runtime.runs.start();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: follower.memberId }, '你好');
+	await runtime.runs.idle();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: own.memberId }, '你好');
+	await runtime.runs.idle();
+	runtime.messages.send(human.memberId, { kind: 'direct', memberId: off.memberId }, '你好');
+	await runtime.runs.idle();
+	assert.deepEqual(model.requests.map(request => request.reasoningEffort), ['medium', 'low', null]);
+	assert.deepEqual((await runtime.runs.contextPreview(follower.memberId)).params['reasoning'], { effort: 'medium', summary: 'concise' });
+	assert.deepEqual((await runtime.runs.contextPreview(own.memberId)).params['reasoning'], { effort: 'low', summary: 'concise' });
+	assert.equal('reasoning' in (await runtime.runs.contextPreview(off.memberId)).params, false);
+
+	const providers = [{ id: 'only', baseUrl: 'http://only.test', models: [{ model: 'a' }] }];
+	const base = { defaultModel: { provider: 'only', model: 'a' }, providers };
+	assert.equal(config.resolve(null).defaultReasoning, 'medium');
+	// 旧客户端更新时不带这个字段，沿用原设置；提交 null 清除。
+	assert.equal(config.update(base).defaultReasoning, 'medium');
+	assert.equal(config.resolve(null).defaultReasoning, 'medium');
+	assert.equal(config.update({ ...base, defaultReasoning: null }).defaultReasoning, undefined);
+	assert.equal(config.defaultReasoning(), undefined);
+	assert.equal(config.resolve(null).defaultReasoning, undefined);
+	assert.equal(config.update({ ...base, defaultReasoning: 'high' }).defaultReasoning, 'high');
+	assert.equal(config.defaultReasoning(), 'high');
+	assert.equal(config.resolve(null).defaultReasoning, 'high');
+	for (const invalid of ['minimal', 'off', '', 1, true]) {
+		assert.throws(() => config.update({ ...base, defaultReasoning: invalid }), /defaultReasoning 只能是/);
+	}
+	await runtime.close();
+});
+
 test('key 加密保存：读到明文的 key 加密写回，用的时候解密；换了钥匙时解不开，列表标出来，用到时报错，修改时原样留着；文件开头有 BOM 也能读', t => {
 	const directory = temporaryDirectory(t);
 	const path = join(directory, 'models.json');
@@ -92,7 +135,7 @@ test('key 加密保存：读到明文的 key 加密写回，用的时候解密�
 
 test('没有 models.json 时没有供应商，第一次保存时写出文件', t => {
 	const config = ModelConfig.fromFile(join(temporaryDirectory(t), 'models.json'), Secrets.temporary());
-	assert.deepEqual(config.list(), { defaultModel: undefined, providers: [], error: undefined });
+	assert.deepEqual(config.list(), { defaultModel: undefined, defaultReasoning: undefined, providers: [], error: undefined });
 	config.update({ providers: [{ id: 'first', baseUrl: 'http://first.test', apiKey: 'key-first-0000000', models: [] }] });
 	assert.deepEqual(config.list().providers.map(provider => provider.id), ['first']);
 });

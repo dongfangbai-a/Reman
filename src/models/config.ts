@@ -2,6 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { errorMessage, invalid } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { undecryptable, type Secrets } from '../common/secrets.ts';
+import { REASONING_LEVELS } from '../members/reasoning.ts';
 import { selectionProblem, type IGlobalCompactionModel, type MemberCompactionModel } from './compaction.ts';
 import { ModelError } from './client.ts';
 import type { EndpointMode } from './endpoint.ts';
@@ -43,16 +44,19 @@ export interface IUsableProvider extends IProvider {
 	readonly apiKey: string;
 }
 
-/** 一次请求要用的模型：供应商和模型条目。 */
+/** 一次请求要用的模型：供应商和模型条目，以及成员没设思考强度时用的默认值。 */
 export interface IResolvedModel {
 	readonly provider: IUsableProvider;
 	readonly entry: IModelEntry;
+	readonly defaultReasoning: string | undefined;
 }
 
 /** 给前端看的配置：key 不给原文，只给末几位（key 短时不给）；undecryptable 是加密保存的值解不开。 */
 export interface IModelList {
 	readonly compactionModel?: IGlobalCompactionModel;
 	readonly defaultModel: IModelRef | undefined;
+	/** 成员没指定思考强度时用的默认值；没设置时是 undefined。 */
+	readonly defaultReasoning: string | undefined;
 	readonly providers: readonly (Omit<IProvider, 'apiKey'> & { readonly apiKey: { readonly preview: string; readonly undecryptable: boolean } })[];
 	readonly error: string | undefined;
 }
@@ -63,10 +67,11 @@ type StoredProvider = Omit<IProvider, 'apiKey'> & { readonly apiKey: string };
 interface IModelsFile<P> {
 	readonly compactionModel?: IGlobalCompactionModel;
 	readonly defaultModel: IModelRef | undefined;
+	readonly defaultReasoning: string | undefined;
 	readonly providers: readonly P[];
 }
 
-const TOP_FIELDS = ['defaultModel', 'providers', 'compactionModel'];
+const TOP_FIELDS = ['defaultModel', 'defaultReasoning', 'providers', 'compactionModel'];
 const PROVIDER_FIELDS = ['id', 'name', 'baseUrl', 'endpointMode', 'apiKey', 'models'];
 const MODEL_FIELDS = ['model', 'displayName', 'contextWindow', 'maxOutputTokens', 'vision'];
 const PROVIDER_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -136,7 +141,7 @@ export class ModelConfig {
 		const entry = provider.models.find(model => model.model === target.model);
 		if (!entry) throw new ModelError('config', `供应商 ${provider.id} 未添加模型 ${target.model}`, false);
 		if (provider.apiKey === null) throw new ModelError('config', `供应商 ${provider.id} 的 ${undecryptable('key')}`, false);
-		return { provider: { ...provider, apiKey: provider.apiKey }, entry };
+		return { provider: { ...provider, apiKey: provider.apiKey }, entry, defaultReasoning: parsed.defaultReasoning };
 	}
 
 	provider(id: string): IUsableProvider {
@@ -151,7 +156,16 @@ export class ModelConfig {
 			const parsed = this.parse(true);
 			return { ...parsed, providers: parsed.providers.map(publicProvider), error: undefined };
 		} catch (error) {
-			return { defaultModel: undefined, providers: [], error: errorMessage(error) };
+			return { defaultModel: undefined, defaultReasoning: undefined, providers: [], error: errorMessage(error) };
+		}
+	}
+
+	/** 成员没指定思考强度时用的默认值；没设置或配置读不出来时是 undefined。 */
+	defaultReasoning(): string | undefined {
+		try {
+			return this.parse().defaultReasoning;
+		} catch {
+			return undefined;
 		}
 	}
 
@@ -199,8 +213,15 @@ export class ModelConfig {
 			const previous = current?.providers.find(item => item.id === provider['id']);
 			return previous ? { ...provider, apiKey: previous.apiKey } : provider;
 		});
-		// 旧客户端更新供应商时不带新字段，沿用原设置，避免静默关闭专用模型。
-		const next = { ...current?.compactionModel ? { compactionModel: current.compactionModel } : {}, ...value, providers };
+		// 旧客户端更新供应商时不带新字段，沿用原设置，避免静默关闭专用模型或默认思考强度。
+		const next = {
+			...(current?.defaultReasoning !== undefined ? { defaultReasoning: current.defaultReasoning } : {}),
+			...(current?.compactionModel ? { compactionModel: current.compactionModel } : {}),
+			...value,
+			providers,
+		};
+		// 提交 null 表示不指定默认思考强度。
+		if (value['defaultReasoning'] === null) delete next.defaultReasoning;
 		let parsed: IModelsFile<StoredProvider>;
 		try {
 			parsed = parseFile(next);
@@ -278,10 +299,16 @@ function parseFile(value: unknown, includeCompaction = true): IModelsFile<Stored
 		}
 		defaultModel = { provider: ref['provider'], model: ref['model'] };
 	}
-	if (!includeCompaction || value.compactionModel === undefined) return { defaultModel, providers };
+	let defaultReasoning: string | undefined;
+	if (value['defaultReasoning'] !== undefined) {
+		const effort = value['defaultReasoning'];
+		if (!(REASONING_LEVELS as readonly unknown[]).includes(effort)) throw configError(`defaultReasoning 只能是 ${REASONING_LEVELS.join('、')} 之一`);
+		defaultReasoning = effort as string;
+	}
+	if (!includeCompaction || value.compactionModel === undefined) return { defaultModel, defaultReasoning, providers };
 	const problem = selectionProblem(value.compactionModel, 'global');
 	if (problem) throw configError(problem);
-	return { defaultModel, providers, compactionModel: value.compactionModel as IGlobalCompactionModel };
+	return { defaultModel, defaultReasoning, providers, compactionModel: value.compactionModel as IGlobalCompactionModel };
 }
 
 function parseProvider(value: unknown, path: string): StoredProvider {

@@ -207,6 +207,12 @@ test('思考强度和模型分开写，用默认模型也能设；只认固定�
 	assert.equal(member.model, null);
 	assert.deepEqual(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')), { reasoning: 'low' });
 	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { reasoning: 'minimal' } }), /reasoning 只能是/);
+	// none 表示显式不发 reasoning 参数（不跟随默认思考强度）；压缩模型不认 none。
+	const off = runtime.memberFolders.create('北辰', { definition: { reasoning: 'none' } });
+	assert.equal(off.reasoningEffort, 'none');
+	assert.equal(runtime.memberFolders.setModel(off.memberId, null, 'none').reasoningEffort, 'none');
+	assert.equal(runtime.memberFolders.setModel(off.memberId, null, 'high').reasoningEffort, 'high');
+	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { compactionModel: { mode: 'custom', provider: 'p', model: 'm', reasoning: 'none' } } }), /compactionModel.reasoning 只能是/);
 });
 
 test('时间感知：member.json 没写时开着，写 false 关掉并写回文件；只认 true 和 false；真人总是开着', async t => {

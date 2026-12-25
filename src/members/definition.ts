@@ -2,7 +2,8 @@ import { isAbsolute, parse } from 'node:path';
 import { errorMessage } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { memberDescriptionProblem } from '../common/names.ts';
-import { REASONING_LEVELS, selectionProblem, type MemberCompactionModel } from '../models/compaction.ts';
+import { selectionProblem, type MemberCompactionModel } from '../models/compaction.ts';
+import { MEMBER_REASONING_VALUES } from './reasoning.ts';
 import { MAX_TERMINALS_PER_MEMBER } from '../terminals/limits.ts';
 import {
 	DEFAULT_IDLE_COMPACTION, MAX_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_TOKENS, MIN_IDLE_COMPACTION_MINUTES, MIN_IDLE_COMPACTION_TOKENS, type IIdleCompaction,
@@ -135,8 +136,8 @@ export function parseDefinition(text: string): DefinitionParseResult {
 	}
 	if ('reasoning' in value) {
 		const reasoning = value['reasoning'];
-		if ((REASONING_LEVELS as readonly unknown[]).includes(reasoning)) definition.reasoning = reasoning as string;
-		else issues.push(`reasoning 只能是 ${REASONING_LEVELS.join('、')} 之一`);
+		if ((MEMBER_REASONING_VALUES as readonly unknown[]).includes(reasoning)) definition.reasoning = reasoning as string;
+		else issues.push(`reasoning 只能是 ${MEMBER_REASONING_VALUES.join('、')} 之一`);
 	}
 	if ('compactionModel' in value) {
 		const problem = selectionProblem(value.compactionModel, 'member');

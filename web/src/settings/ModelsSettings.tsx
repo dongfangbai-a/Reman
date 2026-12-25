@@ -9,6 +9,7 @@ import { useMembers } from '../api/queries.ts';
 import type { IModelEntry, IModelList, IModelRef, IMember, IUpstreamModel } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { ModelSelects } from '../members/ModelSelects.tsx';
+import { REASONING_LABELS } from '../members/aiForm.ts';
 import { BackLink } from '../ui/BackLink.tsx';
 import { Button, IconButton } from '../ui/Button.tsx';
 import { CheckMark } from '../ui/Checkbox.tsx';
@@ -27,6 +28,8 @@ type IProviderInput = Omit<IProviderView, 'apiKey'> & { readonly apiKey?: string
 interface IModelsInput {
 	readonly compactionModel?: IModelList['compactionModel'];
 	readonly defaultModel: IModelRef | undefined;
+	/** null 表示不指定默认思考强度；不给时运行时保留原来的设置。 */
+	readonly defaultReasoning?: string | null;
 	readonly providers: readonly IProviderInput[];
 }
 
@@ -223,7 +226,7 @@ function GlobalCompactionModel({ list, followers }: { list: IModelList; follower
 	);
 }
 
-/** 默认模型：一行，名字、下拉框和一句说明。 */
+/** 默认模型和默认思考强度：两行，各自的下拉框和一句说明。 */
 function DefaultModel({ list }: { list: IModelList }) {
 	const save = useSaveModels();
 	const [error, setError] = useState<string>();
@@ -242,30 +245,58 @@ function DefaultModel({ list }: { list: IModelList }) {
 			setBusy(false);
 		}
 	};
+	const chooseReasoning = async (value: string) => {
+		setBusy(true);
+		setError(undefined);
+		try {
+			await save(input => ({ ...input, defaultReasoning: value || null }));
+		} catch (caught) {
+			setError(errorMessage(caught));
+		} finally {
+			setBusy(false);
+		}
+	};
 	return (
-		<section className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-line bg-raised px-4 py-2.5">
-			<h2 className="text-[13px] font-semibold">默认模型</h2>
-			{options.length === 0
-				? <span className="text-[13px] text-fg-3">请先添加模型</span>
-				: (
-					<Select
-						label="默认模型"
-						value={current}
-						disabled={busy}
-						onChange={value => void choose(value)}
-						className="w-64 max-w-full"
-						options={[
-							...!current ? [{ value: '', label: '未设置' }] : [],
-							...list.providers.filter(provider => provider.models.length > 0).map(provider => ({
-								group: provider.name,
-								options: provider.models.map(model => ({ value: modelKey({ provider: provider.id, model: model.model }), label: model.displayName })),
-							})),
-						]}
-					/>
-				)}
-			<span className="text-xs text-fg-3">供未指定模型的成员使用</span>
-			{options.length > 0 && !current && <div className="basis-full text-[13px] text-warning">尚未设置默认模型，未指定模型的成员将运行失败。</div>}
-			{error && <div className="basis-full text-[13px] text-danger">保存失败：{error}</div>}
+		<section className="space-y-1.5 rounded-xl border border-line bg-raised px-4 py-2.5">
+			<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+				<h2 className="text-[13px] font-semibold">默认模型</h2>
+				{options.length === 0
+					? <span className="text-[13px] text-fg-3">请先添加模型</span>
+					: (
+						<Select
+							label="默认模型"
+							value={current}
+							disabled={busy}
+							onChange={value => void choose(value)}
+							className="w-64 max-w-full"
+							options={[
+								...!current ? [{ value: '', label: '未设置' }] : [],
+								...list.providers.filter(provider => provider.models.length > 0).map(provider => ({
+									group: provider.name,
+									options: provider.models.map(model => ({ value: modelKey({ provider: provider.id, model: model.model }), label: model.displayName })),
+								})),
+							]}
+						/>
+					)}
+				<span className="text-xs text-fg-3">供未指定模型的成员使用</span>
+			</div>
+			<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+				<h2 className="text-[13px] font-semibold">默认思考强度</h2>
+				<Select
+					label="默认思考强度"
+					value={list.defaultReasoning ?? ''}
+					disabled={busy}
+					onChange={value => void chooseReasoning(value)}
+					className="w-32 max-w-full"
+					options={[
+						{ value: '', label: '不指定' },
+						...Object.entries(REASONING_LABELS).map(([effort, label]) => ({ value: effort, label })),
+					]}
+				/>
+				<span className="text-xs text-fg-3">供未指定思考强度的成员使用</span>
+			</div>
+			{options.length > 0 && !current && <div className="text-[13px] text-warning">尚未设置默认模型，未指定模型的成员将运行失败。</div>}
+			{error && <div className="text-[13px] text-danger">保存失败：{error}</div>}
 		</section>
 	);
 }
@@ -725,7 +756,7 @@ function useSaveModels(): (change: (input: IModelsInput) => IModelsInput) => Pro
 	return async change => {
 		const current = queryClient.getQueryData<IModelList>(queryKeys.models);
 		if (!current || current.error) throw new Error('模型配置尚未读取');
-		const input: IModelsInput = { defaultModel: current.defaultModel, compactionModel: current.compactionModel, providers: current.providers.map(({ apiKey: _, ...provider }) => provider) };
+		const input: IModelsInput = { defaultModel: current.defaultModel, defaultReasoning: current.defaultReasoning, compactionModel: current.compactionModel, providers: current.providers.map(({ apiKey: _, ...provider }) => provider) };
 		queryClient.setQueryData(queryKeys.models, await api<IModelList>('PUT', '/v1/models', change(input)));
 	};
 }

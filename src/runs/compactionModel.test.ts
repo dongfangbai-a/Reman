@@ -33,6 +33,7 @@ function setup(t: TestContext, definition: IMemberDefinition, chatWindow = 200_0
 	let now = Date.now();
 	const config = {
 		defaultModel: conversation,
+		defaultReasoning: undefined as string | undefined,
 		providers: [
 			{ id: 'main', apiKey: 'main-key', baseUrl: 'https://main.test', models: [{ model: 'large', vision: true, contextWindow: chatWindow }] },
 			{ id: 'other', apiKey: 'cheap-key', baseUrl: 'https://other.test', models: [{ model: 'small', contextWindow: smallWindow, maxOutputTokens: 1234 }] },
@@ -558,6 +559,45 @@ test('同模型单独降低强度时保留缓存前缀，压缩用量独立，�
 	assert.equal(run.records()[0]?.compactionRatio, 2);
 	await run.send(1);
 	assert.equal(run.requests.at(-1)!.reasoningEffort, 'high');
+});
+
+test('跟随对话的整理用成员的实际思考强度：成员没设置时用默认思考强度', async t => {
+	const run = setup(t, {});
+	run.config.defaultReasoning = 'medium';
+	const other = addAi(run.runtime, '小安');
+	run.runtime.runs.pause(other.memberId);
+	for (let i = 0; i < 40; i++) run.runtime.timeline.appendUserInput(other.memberId, { text: `第${i}条 ${'讨论'.repeat(1000)}` });
+	run.runtime.runs.resume(other.memberId);
+	await run.runtime.runs.idle();
+	assert.equal(run.requests.at(-1)!.reasoningEffort, 'medium');
+	run.runtime.runs.optimize(other.memberId);
+	await run.runtime.runs.idle();
+	const compact = run.requests.at(-1)!;
+	assert.ok(compact.textFormat);
+	assert.equal(compact.reasoningEffort, 'medium');
+});
+
+test('默认思考强度不作用于专用压缩模型，跟随对话时成员自己的思考强度优先', async t => {
+	const run = setup(t, { compactionModel: custom });
+	run.config.defaultReasoning = 'medium';
+	await run.send(40);
+	await run.optimize();
+	const dedicated = run.requests.at(-1)!;
+	assert.ok(dedicated.textFormat);
+	assert.equal(dedicated.reasoningEffort, null);
+	assert.equal(run.requests[0]!.reasoningEffort, 'high');
+
+	const own = addAi(run.runtime, '小安', { reasoning: 'low' });
+	run.runtime.runs.pause(own.memberId);
+	for (let i = 0; i < 40; i++) run.runtime.timeline.appendUserInput(own.memberId, { text: `第${i}条 ${'讨论'.repeat(1000)}` });
+	run.runtime.runs.resume(own.memberId);
+	await run.runtime.runs.idle();
+	assert.equal(run.requests.at(-1)!.reasoningEffort, 'low');
+	run.runtime.runs.optimize(own.memberId);
+	await run.runtime.runs.idle();
+	const follow = run.requests.at(-1)!;
+	assert.ok(follow.textFormat);
+	assert.equal(follow.reasoningEffort, 'low');
 });
 
 test('跨窗口重问：压缩模型的 5% 限制决定是否回放，报告已占满压缩窗口时不再请求', async t => {
