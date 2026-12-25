@@ -41,15 +41,14 @@ try {
 			model: { provider, name: model },
 			// 思考强度显式给定，不依赖运行时的默认值。
 			...(reasoning ? { reasoning } : {}),
-			tools: JSON.parse(toolsJson),
-			// 和 Claude Code / dsh 的子智能体对齐：给成员 manage-members 技能和自主协作授权，它才能自己建子成员。
+			tools: [...new Set([...JSON.parse(toolsJson), 'sub_members'])],
+			// 评测允许主成员自主创建协作者。
 			skills: ['manage-members'],
-			autonomy: true,
 			directMessage: 'all',
 			timeAwareness: false,
 		};
 		// 无人值守：能设审批方式的工具都设成 allow（不问就执行）。有些工具本身就无需审批，写了会报错。
-		const wanted = JSON.parse(toolsJson);
+		const wanted = definition.tools;
 		const info = (await call('GET', '/v1/tools')).tools;
 		const toolPolicies = Object.fromEntries(
 			info.filter(tool => wanted.includes(tool.name) && tool.policies.length > 0).map(tool => [tool.name, 'allow']),

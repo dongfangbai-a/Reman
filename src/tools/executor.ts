@@ -107,6 +107,8 @@ export class ToolExecutor {
 			throw error;
 		}
 		if ('output' in authorized) return authorized;
+		const revoked = this.revoked(tool, context.memberId);
+		if (revoked) return revoked;
 		let result: IToolCallResult;
 		try {
 			result = await this.execute(call, tool, authorized, args);
@@ -146,7 +148,9 @@ export class ToolExecutor {
 		let value: unknown;
 		try {
 			const authorized = await this.authorize(tool, context, args, { scope, index });
+			const revoked = this.revoked(tool, context.memberId);
 			if ('output' in authorized) result = authorized;
+			else if (revoked) result = revoked;
 			else if (tool.background && !tool.staysForeground?.(authorized, args)) {
 				// 脚本里也能转后台：这里拿到的是说明，脚本接着往下跑，任务结果由运行时推送。任务可能在脚本还没跑完时就结束、
 				// 结果先送达（它排在那次调用的结果之后只对直接调用成立）：结果里有后台任务 ID，脚本的返回里也有，对得上。
@@ -167,6 +171,11 @@ export class ToolExecutor {
 		}
 		this.codeCalls.finish(context.memberId, runId, callId, index, result.isError ? 'failed' : 'completed', result.output);
 		return { ...result, value };
+	}
+
+	private revoked(tool: ITool, memberId: string): IToolCallResult | undefined {
+		return this.tools.get(tool.name) === tool && this.tools.enabled(memberId, tool)
+			? undefined : { output: `Tool not enabled for you: ${tool.name}`, isError: true };
 	}
 
 	/** more_tools 的 call 换成对目标工具的调用。 */
@@ -302,17 +311,18 @@ export class ToolExecutor {
 			...tool.taskDelivery && { delivery: () => tool.taskDelivery!(args) },
 		});
 		try {
-			return { output: await this.backgroundNotice(call, tool, background, args, taskId), isError: false };
+			return await this.backgroundNotice(call, tool, background, args, taskId);
 		} finally {
 			setImmediate(recorded);
 		}
 	}
 
 	/** 转为后台任务时交给模型的内容：工具自己写的，或者通用的写法。 */
-	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string): Promise<string> {
+	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string): Promise<IToolCallResult> {
 		try {
 			const notice = await tool.backgroundNotice?.(context, args, taskId);
-			if (notice !== undefined) return notice;
+			if (typeof notice === 'string') return { output: notice, isError: false };
+			if (notice) return { output: notice.text, isError: false, terminals: notice.terminals };
 		} catch (error) {
 			// 工具写不出来时用通用的写法：任务已经转了，不能让这次调用因此出错。
 			console.error(error);
@@ -327,7 +337,7 @@ export class ToolExecutor {
 		if (timeoutMs !== undefined) lines.push(`Maximum runtime: ${compactDuration(Math.round(timeoutMs / 1000))}. The task stops at this limit.`);
 		const recent = recentOutput(this.liveOutputs.read(call.runId, call.callId)?.output);
 		if (recent !== null) lines.push(recent ? `Output so far (last ${RECENT_LINES} lines at most):\n${recent}` : 'No output yet.');
-		return lines.join('\n');
+		return { output: lines.join('\n'), isError: false };
 	}
 }
 

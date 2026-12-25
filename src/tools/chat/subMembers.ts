@@ -1,0 +1,273 @@
+import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
+import { forbidden, invalid, notFound } from '../../common/errors.ts';
+import type { Database } from '../../database/database.ts';
+import { DEFINITION_FILE, parseDefinition, ruleNames, type IMemberDefinition, type MemberRuleDefinition } from '../../members/definition.ts';
+import { PendingFileOperationError, type MemberFileOperations } from '../../members/fileOperations.ts';
+import type { MemberFolders, IMemberFiles } from '../../members/folders.ts';
+import { suggestMemberName } from '../../members/memberNames.ts';
+import type { IMember, Members } from '../../members/members.ts';
+import type { Workspaces } from '../../members/workspaces.ts';
+import type { Skills } from '../../skills/skills.ts';
+import type { ITool, IToolInfo, ToolPolicy, Tools } from '../tools.ts';
+
+export const SUB_MEMBERS = 'sub_members';
+const EXCLUDED_TOOLS = new Set([SUB_MEMBERS, 'manage_group']);
+const ACTIONS = ['catalog', 'list', 'get', 'create', 'update', 'delete'] as const;
+const EDITABLE = ['description', 'prompt', 'subdirectory', 'tools', 'skills'] as const;
+const STRICTNESS: Record<ToolPolicy, number> = { allow: 0, auto: 1, ask: 2 };
+type Action = typeof ACTIONS[number];
+
+interface ISubMembers {
+	readonly db: Database;
+	readonly members: Members;
+	readonly folders: () => MemberFolders;
+	readonly fileOperations: MemberFileOperations;
+	readonly workspaces: Workspaces;
+	readonly tools: () => Tools;
+	readonly skills: Skills;
+}
+
+interface IAllocation {
+	readonly tools: ReadonlyMap<string, { owner: IToolInfo; defaults: IToolInfo }>;
+	readonly skills: ReadonlyMap<string, { description: string; owner: boolean; defaults: boolean }>;
+}
+
+interface IArguments {
+	readonly action: Action;
+	readonly member_id?: string;
+	readonly description?: string;
+	readonly prompt?: string;
+	readonly subdirectory?: string;
+	readonly tools?: string[];
+	readonly skills?: string[];
+}
+
+export function createSubMembersTool(deps: ISubMembers): ITool {
+	const { db, members, folders, fileOperations, workspaces, skills } = deps;
+	const requireOwner = (ownerId: string, targetId: string) => {
+		const owned = db.get(`SELECT 1 FROM members WHERE member_id = ? AND created_by_member_id = ? AND purged_at IS NULL`, targetId, ownerId);
+		if (!owned || ownerId === targetId) throw notFound(`No subordinate member with ID ${targetId}.`);
+		fileOperations.assertReady(targetId);
+		return members.requireIncludingDeleted(targetId);
+	};
+	const requireEnabled = (ownerId: string) => {
+		const owner = members.requireAi(ownerId);
+		fileOperations.assertReady(ownerId);
+		const tools = deps.tools();
+		const tool = tools.get(SUB_MEMBERS);
+		if (!tool || !tools.enabled(ownerId, tool)) throw forbidden(`Tool not enabled for you: ${SUB_MEMBERS}`);
+		return owner;
+	};
+	const definitionOf = (member: IMember) => {
+		const text = member.deleted ? members.backup(member.memberId).definitionJson : fileOperations.read(member.name, DEFINITION_FILE);
+		const parsed = text === null ? undefined : parseDefinition(text);
+		if (!parsed?.definition) throw invalid(`Member configuration is unavailable or invalid for ${member.name}.`);
+		return parsed.definition;
+	};
+	const allocationFor = (owner: IMember): IAllocation => {
+		const registry = deps.tools();
+		const byOwner = new Map(registry.list(owner.memberId).map(tool => [tool.name, tool]));
+		const tools = registry.list().flatMap(defaults => {
+			const actual = byOwner.get(defaults.name)!;
+			return defaults.configurable && !EXCLUDED_TOOLS.has(defaults.name) && (actual.enabled || defaults.enabled)
+				? [[defaults.name, { owner: actual, defaults }] as const] : [];
+		});
+		return {
+			tools: new Map(tools),
+			skills: new Map(skills.snapshot().skills.flatMap(skill => {
+				const enabled = owner.skills.includes(skill.name);
+				return enabled || skill.defaultEnabled ? [[skill.name, { description: skill.description, owner: enabled, defaults: skill.defaultEnabled }] as const] : [];
+			})),
+		};
+	};
+	const status = (member: IMember) => ({ member_id: member.memberId, name: member.name, description: member.description,
+		status: member.deleted ? 'deleted' : member.paused ? 'paused' : 'active' });
+	const describe = (member: IMember) => ({
+		...status(member), prompt: member.prompt, working_directory: member.workingDirectory ?? member.defaultWorkingDirectory,
+		tools: deps.tools().list(member.memberId).filter(tool => tool.configurable && tool.enabled)
+			.map(tool => ({ name: tool.name, ...(tool.policies.length > 0 && { policy: tool.policy }) })),
+		skills: member.skills,
+	});
+	const validate = (ownerId: string, raw: Record<string, unknown>) => {
+		const args = readArguments(raw);
+		const owner = requireEnabled(ownerId);
+		const target = args.member_id === undefined ? undefined : requireOwner(ownerId, args.member_id);
+		if (target?.deleted && args.action !== 'get') throw invalid(`Member ${target.name} is deleted.`);
+		if (args.tools || args.skills) {
+			const allocation = allocationFor(owner);
+			checkList(args.tools, allocation.tools, 'tools');
+			checkList(args.skills, allocation.skills, 'skills');
+		}
+		return { args, owner, target };
+	};
+	const directoryFor = (owner: IMember, args: IArguments) => args.action === 'create' || args.subdirectory !== undefined
+		? resolveDirectory(workspaces.directory(owner.memberId), args.subdirectory) : undefined;
+	return {
+		name: SUB_MEMBERS,
+		label: '管理下属成员',
+		description: 'Create and manage AI members you created. Use catalog to see assignable tools and skills, including new-member defaults you do not have. Use prompt for lasting responsibilities and working style. Send temporary assignments with send_message.',
+		progressive: true, defaultPolicy: 'ask', enabledByDefault: false,
+		parameters: {
+			type: 'object', additionalProperties: false, required: ['action'], properties: {
+				action: { type: 'string', enum: ACTIONS, description: 'catalog, list, get, create, update, or delete (soft delete)' },
+				member_id: { type: 'string', description: 'Required for get, update, and delete' },
+				description: { type: 'string', description: 'Short description for create or update' },
+				prompt: { type: 'string', description: 'Long-term responsibilities and working style for create or update' },
+				subdirectory: { type: 'string', description: 'Existing directory relative to your working directory. Use . for its root.' },
+				tools: { type: 'array', items: { type: 'string' }, description: 'Tool or group names from catalog. On create, [] assigns no configurable tools. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing tools outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
+				skills: { type: 'array', items: { type: 'string' }, description: 'Skill names from catalog. On create, [] assigns no skills. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing skills outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
+			},
+		},
+		returns: 'any',
+		format: value => JSON.stringify(value, null, 2),
+		refuseReason(context, raw) { validate(context.memberId, raw); return undefined; },
+		async captureExecution(context, raw) {
+			const { args, owner } = validate(context.memberId, raw);
+			const directory = directoryFor(owner, args);
+			if (directory === undefined) return undefined;
+			return { protectedReasons: [], verify: async () => {
+				const { owner } = validate(context.memberId, raw);
+				if (directory !== directoryFor(owner, args)) throw invalid('The working directory changed while this call was awaiting approval.');
+			} };
+		},
+		execute(context, raw) {
+			context.signal.throwIfAborted();
+			const { args, owner, target } = validate(context.memberId, raw);
+			const registry = deps.tools();
+			const manager = folders();
+			switch (args.action) {
+				case 'catalog': {
+					const scope = allocationFor(owner);
+					return {
+						tools: [...scope.tools].map(([name, { owner, defaults }]) => ({ name, description: defaults.description.split('\n')[0], enabled_by_default: owner.enabled && defaults.enabled })),
+						skills: [...scope.skills].map(([name, skill]) => ({ name, description: skill.description, enabled_by_default: skill.owner && skill.defaults })),
+					};
+				}
+				case 'list': return db.all<{ member_id: string }>('SELECT member_id FROM members WHERE created_by_member_id = ? AND purged_at IS NULL ORDER BY created_at, member_id', owner.memberId)
+					.map(({ member_id }) => status(members.requireIncludingDeleted(member_id)));
+				case 'get': return describe(target!);
+				case 'delete': manager.remove(target!.memberId); return { ...status(target!), status: 'deleted' };
+				case 'update':
+				case 'create': {
+					const scope = allocationFor(owner);
+					const previous = target ? definitionOf(target) : {};
+					const oldTools = target ? registry.list(target.memberId) : [];
+					const currentTools = previous.tools ?? oldTools.filter(tool => tool.configurable && tool.enabled).map(tool => tool.name);
+					const currentSkills = previous.skills ?? target?.skills ?? [];
+					const nextTools = assign(args.tools, currentTools, scope.tools, !target,
+						item => item.owner.enabled && item.defaults.enabled);
+					const nextSkills = assign(args.skills, currentSkills, scope.skills, !target, item => item.owner && item.defaults);
+					const workingDirectory = directoryFor(owner, args);
+					const definition: IMemberDefinition = { ...previous,
+						...(args.description !== undefined && { description: args.description }),
+						...(workingDirectory !== undefined && { workingDirectory }),
+						...(nextTools !== undefined && { tools: nextTools }),
+						...(nextSkills !== undefined && { skills: nextSkills }),
+					};
+					const files: IMemberFiles = { ...(Object.keys(args).some(key => key !== 'prompt' && EDITABLE.includes(key as typeof EDITABLE[number])) || !target ? { definition } : {}), prompt: args.prompt };
+					const pin = (member: IMember) => {
+						for (const name of nextTools ?? []) {
+							const entry = scope.tools.get(name);
+							if (!entry?.defaults.policies.length) continue;
+							const { owner, defaults } = entry;
+							const old = oldTools.find(tool => tool.name === name);
+							if (old?.enabled) continue;
+							const candidates = [defaults.policy, ...(owner.enabled ? [owner.policy] : []), ...(old ? [old.policy] : [])];
+							const policy = candidates.filter(policy => defaults.policies.includes(policy)).sort((a, b) => STRICTNESS[b] - STRICTNESS[a])[0]!;
+							registry.setPolicy(member.memberId, name, policy);
+						}
+					};
+					let changed: IMember;
+					if (target) {
+						changed = manager.applyFiles('sub_member_update', [{ memberId: target.memberId, files }], ([member]) => pin(member!))[0]!;
+					} else {
+						const occupied = [...members.list().filter(member => !member.purged).map(member => member.name), ...readdirSync(manager.directory)];
+						for (;;) {
+							const name = suggestMemberName(occupied);
+							if (!name) throw invalid('No available member name.');
+							try {
+								const currentOwner = definitionOf(owner);
+								changed = manager.applyFiles('sub_member_create', [
+									{ name, creatorId: owner.memberId, files: { ...files, definition: { ...definition, directMessage: { allow: [owner.name] } } } },
+									{ memberId: owner.memberId, files: { definition: { ...currentOwner, directMessage: allowContact(currentOwner.directMessage, name) } } },
+								], ([child]) => {
+									pin(child!);
+									if (!members.canDirectMessage(members.requireAi(owner.memberId), members.requireAi(child!.memberId))) throw invalid('Private messaging could not be established.');
+								})[0]!;
+								break;
+							} catch (error) {
+								if (error instanceof PendingFileOperationError || (!members.findByName(name)
+									&& !readdirSync(manager.directory).some(entry => entry.toLowerCase() === name.toLowerCase()))) throw error;
+								occupied.push(name);
+							}
+						}
+					}
+					const warnings = manager.snapshot().folders.find(folder => folder.memberId === changed.memberId)?.issues
+						.filter(issue => !issue.startsWith('已忽略未知字段 ')) ?? [];
+					return { ...describe(members.requireAi(changed!.memberId)), warnings };
+				}
+			}
+		},
+	};
+}
+
+function readArguments(raw: Record<string, unknown>): IArguments {
+	const action = raw['action'] as Action;
+	if (!ACTIONS.includes(action)) throw invalid('Invalid sub_members action.');
+	const hasTarget = action === 'get' || action === 'update' || action === 'delete';
+	const editable = action === 'create' || action === 'update';
+	for (const key of Object.keys(raw)) {
+		if (key !== 'action' && !(hasTarget && key === 'member_id') && !(editable && EDITABLE.includes(key as typeof EDITABLE[number]))) {
+			throw invalid(`Parameter ${key} is not allowed for ${action}.`);
+		}
+	}
+	if (hasTarget && (typeof raw['member_id'] !== 'string' || !raw['member_id'].trim())) throw invalid('member_id is required.');
+	if (action === 'update' && !EDITABLE.some(key => key in raw)) throw invalid('Specify at least one field to update.');
+	for (const key of ['description', 'prompt', 'subdirectory']) {
+		if (key in raw && typeof raw[key] !== 'string') throw invalid(`${key} must be a string.`);
+	}
+	for (const key of ['tools', 'skills']) {
+		const value = raw[key];
+		if (key in raw && (!Array.isArray(value) || !value.every(name => typeof name === 'string' && name.length > 0))) throw invalid(`${key} must be an array of names.`);
+	}
+	return raw as unknown as IArguments;
+}
+
+function checkList<T>(names: readonly string[] | undefined, allowed: ReadonlyMap<string, T>, label: string): void {
+	const unknown = names?.find(name => !allowed.has(name));
+	if (unknown !== undefined) throw invalid(`Cannot assign ${label}: ${unknown}.`);
+}
+
+function assign<T>(names: readonly string[] | undefined, current: readonly string[], allowed: ReadonlyMap<string, T>, creating: boolean,
+	defaultEnabled: (item: T) => boolean): readonly string[] | undefined {
+	if (names === undefined) return creating ? [...allowed].filter(([, item]) => defaultEnabled(item)).map(([name]) => name) : undefined;
+	return [...new Set([...current.filter(name => !allowed.has(name)), ...names])];
+}
+
+function resolveDirectory(directory: string, subdirectory: string | undefined): string {
+	try {
+		if (subdirectory !== undefined && (!subdirectory.trim() || isAbsolute(subdirectory) || win32.isAbsolute(subdirectory) || /^[a-z]:/i.test(subdirectory))) {
+			throw new Error('subdirectory must be relative');
+		}
+		const root = realpathSync.native(directory);
+		const lexical = resolve(root, subdirectory ?? '.');
+		const inside = (target: string) => {
+			const path = relative(root, target);
+			return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+		};
+		if (!inside(lexical)) throw new Error('subdirectory is outside the working directory');
+		const target = realpathSync.native(lexical);
+		if (!inside(target) || !statSync(target).isDirectory()) throw new Error('subdirectory is outside the working directory or is not a directory');
+		return target;
+	} catch (error) {
+		throw invalid(`Cannot resolve the working subdirectory: ${error instanceof Error ? error.message : String(error)}.`);
+	}
+}
+
+function allowContact(rule: MemberRuleDefinition = 'none', name: string): MemberRuleDefinition {
+	if (rule === 'all') return rule;
+	if (rule === 'none') return { allow: [name] };
+	const names = ruleNames(rule).filter(entry => entry.toLowerCase() !== name.toLowerCase());
+	return 'allow' in rule ? { allow: [...names, name] } : { deny: names };
+}

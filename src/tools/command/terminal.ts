@@ -118,6 +118,7 @@ export function createTerminalTool(
 	const callTerminals = new WeakMap<Record<string, unknown>, string>();
 	/** 这次调用的结果之后要追加的系统提示；只作为内部元数据，不写进终端画面。 */
 	const noticesByResult = new WeakMap<ITerminalResult, readonly string[]>();
+	const closedResults = new Map<string, string>();
 	const waitKey = (memberId: string, terminalId: string) => `${memberId}\n${terminalId}`;
 	const afterText = durationText(backgroundAfterMs);
 	const description = terminalDescription(afterText);
@@ -219,7 +220,9 @@ export function createTerminalTool(
 				// 它自己在等这个终端的后台任务随之结束，不另发结果、不唤醒（见下面的 delivery），在这里说一声。
 				const waiting = waits.get(waitKey(memberId, terminalId));
 				terminals.close(terminalId, { memberId });
-				return waiting?.taskId ? `Closed terminal ${terminalId}. Background task ${waiting.taskId} ended with it.` : `Closed terminal ${terminalId}`;
+				const text = waiting?.taskId ? `Closed terminal ${terminalId}. Background task ${waiting.taskId} ended with it.` : `Closed terminal ${terminalId}`;
+				closedResults.set(text, terminalId);
+				return text;
 			}
 			// 从这里到开始等待之间不让出：登记等待要赶在同时发出的另一个调用之前，见 ITool.staysForeground。
 			const id = terminalId ?? terminals.create(memberId, context.workingDirectory).terminalId;
@@ -336,7 +339,10 @@ export function createTerminalTool(
 				.map(other => other.taskId!);
 			const first = `Background task | ${taskId} | Tool terminal | Started\nTerminal: ${terminalId}`;
 			notify(context.memberId, [first, ...others.map(other => `You also have background task ${other} waiting on this terminal.`), wait ? waitText(wait) : formatWaitText(terminalId, undefined)].join('\n'), `终端 ${terminalId} 的调用已转为后台任务 ${taskId}`);
-			return `[terminal ${terminalId}, ${status}${wait?.noEnter ? `, ${NO_ENTER_TEXT}` : ''}, this call moved to the background]\n${output || '(no output)'}`;
+			return {
+				text: `[terminal ${terminalId}, ${status}${wait?.noEnter ? `, ${NO_ENTER_TEXT}` : ''}, this call moved to the background]\n${output || '(no output)'}`,
+				images: [], terminals: [{ terminalId, state: status === 'running' ? 'running' : 'exited' }],
+			};
 		},
 		taskDelivery: args => waitsByArgs.get(args)?.delivery ?? 'wake',
 		taskStatus: taskId => {
@@ -346,7 +352,11 @@ export function createTerminalTool(
 			return undefined;
 		},
 		format(result) {
-			if (typeof result === 'string') return result;
+			if (typeof result === 'string') {
+				const terminalId = closedResults.get(result);
+				closedResults.delete(result);
+				return terminalId ? { text: result, images: [], terminals: [{ terminalId, state: 'closed' }] } : result;
+			}
 			const status = result.closedBy !== null
 				? [result.closedBy === 'user' ? 'closed by the user' : `closed by member ${result.closedBy}`]
 				: [
@@ -360,7 +370,8 @@ export function createTerminalTool(
 				];
 			const text = `[terminal ${result.terminalId}, ${status.join(', ')}]\n${result.output || '(no output)'}`;
 			const notices = noticesByResult.get(result);
-			return notices?.length ? { text, images: [], notices } : text;
+			return { text, images: [], notices, terminals: [{ terminalId: result.terminalId,
+				state: result.closedBy !== null ? 'closed' : result.running ? 'running' : 'exited' }] };
 		},
 	};
 }

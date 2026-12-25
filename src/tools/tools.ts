@@ -1,3 +1,4 @@
+import type { ITerminalObservation } from '../timeline/timeline.ts';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
@@ -68,6 +69,12 @@ export type ToolPolicy = 'ask' | 'auto' | 'allow';
  * 一个工具只定义一次：直接调用的函数定义和 run_tool_script 脚本里的函数声明都从这里生成。
  * execute 返回结构化的结果：脚本里调用时原样交给脚本；直接调用时用 format 写成文字和图片交给模型。
  */
+export interface IToolListing {
+	readonly skills: readonly (readonly [string, string])[];
+	readonly progressive: readonly (readonly [string, string])[];
+	readonly scripts: readonly (readonly [string, string])[];
+}
+
 export interface ITool<T = unknown> {
 	readonly name: string;
 	/** 给用户看的短说明，网页端显示在工具名后面，如「执行命令」。内置工具都写。 */
@@ -76,6 +83,8 @@ export interface ITool<T = unknown> {
 	readonly parameters: Record<string, unknown>;
 	/** 说明随成员设置变化时提供，例如 run_tool_script 要列出这个成员能用的工具。 */
 	describe?(memberId: string): string;
+	/** 只用显式的旧或当前动态清单渲染随请求发送的说明。 */
+	describeListing?(listing: IToolListing): string;
 	/** 可设置的工具给出默认审批方式：成员文件里可以不给这个工具，用户可以改审批方式。不给的工具总是可用、直接执行。 */
 	readonly defaultPolicy?: ToolPolicy;
 	/** 可设置的工具里，新成员内置默认不启用的写 false。 */
@@ -101,7 +110,7 @@ export interface ITool<T = unknown> {
 	 * 转后台的工具：转为后台任务时交给模型的内容。不提供、返回 undefined 时用通用的写法（后台任务 ID、最多运行多久、最近的输出）。
 	 * terminal 转后台的是「等待」，要写终端 ID、到这时的输出和什么时候结束等待。
 	 */
-	backgroundNotice?(context: IToolContext, args: Record<string, unknown>, taskId: string): string | undefined | Promise<string | undefined>;
+	backgroundNotice?(context: IToolContext, args: Record<string, unknown>, taskId: string): string | IToolText | undefined | Promise<string | IToolText | undefined>;
 	/**
 	 * 转后台的工具：后台任务结束时结果怎么交给成员。wake 是进时间线并唤醒它（不提供时都是这样）；
 	 * noWake 是进时间线、不唤醒；none 是不进时间线。被取消的任务不问，照取消的规则。
@@ -158,6 +167,7 @@ export interface IToolText {
 	readonly images: readonly IInputImage[];
 	/** 运行时内部：这条结果之后追加的系统提示；不写进结果正文。 */
 	readonly notices?: readonly string[];
+	readonly terminals?: readonly ITerminalObservation[];
 	/** 工具自己把中止写成了结果时，标成出错。 */
 	readonly isError?: boolean;
 	/** 运行停止时这次调用没做完：before 是还没开始执行，during 是执行到一半。 */
@@ -173,6 +183,7 @@ export interface IToolCallResult {
 	readonly stopped?: 'before' | 'during';
 	/** 运行时内部：这条结果之后追加的系统提示；不写进结果本身。 */
 	readonly notices?: readonly string[];
+	readonly terminals?: readonly ITerminalObservation[];
 }
 
 /** auto 这种审批方式在这个工具上的名字和规则说明，给用户看。规则写在 needsApproval 里，用户不能改。 */
@@ -346,13 +357,17 @@ export class Tools {
 		};
 	}
 
-	/** 按现在的设置生成的工具定义：这个成员有的、不是渐进式提供的工具；有渐进式工具时加上 more_tools。请求用的是快照，见 runs/snapshots.ts。 */
-	definitions(memberId: string): IFunctionTool[] {
-		const available = this.available(memberId);
-		const hasProgressive = available.some(tool => tool.progressive);
-		return available.filter(tool => !tool.progressive && (tool.name !== MORE_TOOLS_NAME || hasProgressive)).map(tool => ({
-			type: 'function', name: tool.name, description: tool.describe?.(memberId) ?? tool.description, parameters: tool.parameters, strict: false,
-		}));
+	/** 按现在的设置生成的工具定义；快照可传入同一次采集的动态清单。 */
+	definitions(memberId: string, available = this.available(memberId), listing?: IToolListing): IFunctionTool[] {
+		return available.filter(tool => !tool.progressive).map(tool => this.definition(memberId, tool, listing));
+	}
+
+	definition(memberId: string, tool: ITool, listing?: IToolListing): IFunctionTool {
+		return {
+			type: 'function', name: tool.name,
+			description: (listing && tool.describeListing?.(listing)) ?? tool.describe?.(memberId) ?? tool.description,
+			parameters: tool.parameters, strict: false,
+		};
 	}
 
 	/** 这个成员有的工具，只看成员设置。自定义工具停用、未配置时照常给，调用时才返回错误。 */
@@ -628,9 +643,9 @@ export class Tools {
 		}
 		const content = tool.format ? tool.format(value) : value;
 		if (typeof content === 'string') return { result: { output: this.clipOutput(tool, content), isError: false }, value };
-		const { text, images, notices, isError, stopped } = content as IToolText;
+		const { text, images, notices, terminals, isError, stopped } = content as IToolText;
 		const ids = images.map(image => imageResourceId(image)).filter(id => id !== undefined);
-		return { result: { output: this.clipOutput(tool, text), isError: isError ?? false, ...stopped !== undefined && { stopped }, ...ids.length > 0 && { images: ids }, ...notices?.length && { notices } }, value };
+		return { result: { output: this.clipOutput(tool, text), isError: isError ?? false, ...stopped !== undefined && { stopped }, ...ids.length > 0 && { images: ids }, ...notices?.length && { notices }, ...terminals?.length && { terminals } }, value };
 	}
 
 	/** 保底上限：完整内容存在 builtin/<工具名>/，自定义工具和 MCP 工具存在它们自己存过长结果的目录。 */

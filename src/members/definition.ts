@@ -35,8 +35,6 @@ export interface IMemberDefinition {
 	readonly tools?: readonly string[];
 	/** 时间感知：收到的内容带不带收到时的时间；省略时带。 */
 	readonly timeAwareness?: boolean;
-	/** 自主协作：在提示词里授权成员自己创建成员/群聊来协助工作（只是提示词，不做限制）；省略时关着。 */
-	readonly autonomy?: boolean;
 	/** 最多同时保留几个自己建的终端（只算这个成员建的、还没关闭的）；省略时 3，最多 16。 */
 	readonly maxTerminals?: number;
 	/** 缓存过期前整理：成员停止运行满 idleMinutes 分钟、下一次请求的输入到了 tokens 时整理一次。省略时不开。 */
@@ -63,26 +61,45 @@ export function isAbsoluteWorkingDirectory(value: string): boolean {
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
 
-const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'compactionModel', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction', 'autonomy'];
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'compactionModel', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction'];
+
+const NESTED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+	model: ['provider', 'name'], compactionModel: ['mode', 'provider', 'model', 'reasoning'],
+	idleCompaction: ['enabled', 'tokens', 'idleMinutes'], directMessage: ['allow', 'deny'], groupInvite: ['allow', 'deny'],
+};
 
 type DefinitionParseResult =
-	| { readonly definition: IMemberDefinition; readonly issues?: undefined }
-	| { readonly definition?: undefined; readonly issues: readonly string[] };
+	| { readonly definition: IMemberDefinition; readonly issues?: undefined; readonly warnings: readonly string[]; readonly raw: Record<string, unknown> }
+	| { readonly definition?: undefined; readonly issues: readonly string[]; readonly warnings?: undefined; readonly raw?: Record<string, unknown> };
 
-/** 严格解析 member.json：不认识的字段、类型不对都算写错，一次列出全部问题。 */
+/** 严格校验已知字段，未知字段只报告路径。 */
 export function parseDefinition(text: string): DefinitionParseResult {
-	let value: unknown;
+	let parsed: unknown;
 	try {
-		value = parseJson(text);
+		parsed = parseJson(text);
 	} catch (error) {
 		return { issues: [`member.json 不是合法的 JSON：${errorMessage(error)}`] };
 	}
-	if (!isRecord(value)) return { issues: ['member.json 的内容必须是一个 JSON 对象，例如 {}'] };
+	if (!isRecord(parsed)) return { issues: ['member.json 的内容必须是一个 JSON 对象，例如 {}'] };
+	const raw = parsed;
+	const warnings: string[] = [];
+	const known = Object.entries(raw).filter(([key, entry]) => {
+		if (!FIELDS.includes(key)) {
+			warnings.push(key);
+			return false;
+		}
+		const fields = NESTED_FIELDS[key];
+		if (fields && isRecord(entry)) {
+			for (const field of Object.keys(entry)) if (!fields.includes(field)) warnings.push(`${key}.${field}`);
+		}
+		return true;
+	}).map(([key, entry]) => {
+		const fields = NESTED_FIELDS[key];
+		return [key, fields && isRecord(entry) ? Object.fromEntries(Object.entries(entry).filter(([field]) => fields.includes(field))) : entry];
+	});
+	const value = Object.fromEntries(known) as Record<string, unknown>;
 	const issues: string[] = [];
 	const definition: { -readonly [K in keyof IMemberDefinition]: IMemberDefinition[K] } = {};
-	for (const key of Object.keys(value)) {
-		if (!FIELDS.includes(key)) issues.push(`无法识别的字段「${key}」；可用字段：${FIELDS.join('、')}`);
-	}
 	if ('description' in value) {
 		const description = value['description'];
 		if (typeof description !== 'string') {
@@ -109,8 +126,6 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if (!isRecord(model)) {
 			issues.push('model 必须是对象，例如 { "provider": "供应商 id", "name": "模型名" }');
 		} else {
-			const unknown = Object.keys(model).filter(key => key !== 'provider' && key !== 'name');
-			if (unknown.length > 0) issues.push(`model 中无法识别的字段：${unknown.join('、')}；只能包含 provider 和 name`);
 			const provider = typeof model['provider'] === 'string' ? model['provider'].trim() : '';
 			if (!provider) issues.push('model.provider 必须是非空字符串（models.json 中的供应商 id）');
 			const name = typeof model['name'] === 'string' ? model['name'].trim() : '';
@@ -143,11 +158,6 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if (typeof timeAwareness === 'boolean') definition.timeAwareness = timeAwareness;
 		else issues.push('timeAwareness 必须是 true 或 false');
 	}
-	if ('autonomy' in value) {
-		const autonomy = value['autonomy'];
-		if (typeof autonomy === 'boolean') definition.autonomy = autonomy;
-		else issues.push('autonomy 必须是 true 或 false');
-	}
 	if ('maxTerminals' in value) {
 		const maxTerminals = value['maxTerminals'];
 		const valid = typeof maxTerminals === 'number' && Number.isInteger(maxTerminals)
@@ -160,26 +170,24 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if (!isRecord(idle)) {
 			issues.push('idleCompaction 必须是对象，例如 { "enabled": true, "tokens": 200000, "idleMinutes": 55 }');
 		} else {
-			const unknown = Object.keys(idle).filter(key => key !== 'enabled' && key !== 'tokens' && key !== 'idleMinutes');
-			if (unknown.length > 0) issues.push(`idleCompaction 中无法识别的字段：${unknown.join('、')}；只能包含 enabled、tokens 和 idleMinutes`);
 			const enabled = idle['enabled'];
 			if (typeof enabled !== 'boolean') issues.push('idleCompaction.enabled 必须是 true 或 false');
 			// tokens 和 idleMinutes 可以不写，不写时用默认值。
-			const tokens = idle['tokens'] ?? DEFAULT_IDLE_COMPACTION.tokens;
+			const tokens = 'tokens' in idle ? idle['tokens'] : DEFAULT_IDLE_COMPACTION.tokens;
 			if (!isIntegerBetween(tokens, MIN_IDLE_COMPACTION_TOKENS, MAX_IDLE_COMPACTION_TOKENS)) issues.push(`idleCompaction.tokens 必须是 ${MIN_IDLE_COMPACTION_TOKENS} 到 ${MAX_IDLE_COMPACTION_TOKENS} 的整数`);
-			const idleMinutes = idle['idleMinutes'] ?? DEFAULT_IDLE_COMPACTION.idleMinutes;
+			const idleMinutes = 'idleMinutes' in idle ? idle['idleMinutes'] : DEFAULT_IDLE_COMPACTION.idleMinutes;
 			if (!isIntegerBetween(idleMinutes, MIN_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_MINUTES)) issues.push(`idleCompaction.idleMinutes 必须是 ${MIN_IDLE_COMPACTION_MINUTES} 到 ${MAX_IDLE_COMPACTION_MINUTES} 的整数`);
-			if (unknown.length === 0 && typeof enabled === 'boolean' && isIntegerBetween(tokens, MIN_IDLE_COMPACTION_TOKENS, MAX_IDLE_COMPACTION_TOKENS) && isIntegerBetween(idleMinutes, MIN_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_MINUTES)) {
+			if (typeof enabled === 'boolean' && isIntegerBetween(tokens, MIN_IDLE_COMPACTION_TOKENS, MAX_IDLE_COMPACTION_TOKENS) && isIntegerBetween(idleMinutes, MIN_IDLE_COMPACTION_MINUTES, MAX_IDLE_COMPACTION_MINUTES)) {
 				definition.idleCompaction = { enabled, tokens, idleMinutes };
 			}
 		}
 	}
-	return issues.length > 0 ? { issues } : { definition };
+	return issues.length > 0 ? { issues, raw } : { definition, warnings, raw };
 }
 
 /** 写回 member.json：只写出明确设置的字段，字段顺序固定。 */
-export function serializeDefinition(definition: IMemberDefinition): string {
-	const output: Record<string, unknown> = {};
+export function serializeDefinition(definition: IMemberDefinition, previous?: Record<string, unknown>): string {
+	const output: Record<string, unknown> = Object.create(null);
 	if (definition.description) output['description'] = definition.description;
 	if (definition.workingDirectory !== undefined) output['workingDirectory'] = definition.workingDirectory;
 	if (definition.model) output['model'] = { provider: definition.model.provider, name: definition.model.name };
@@ -190,14 +198,25 @@ export function serializeDefinition(definition: IMemberDefinition): string {
 	if (definition.skills) output['skills'] = definition.skills;
 	if (definition.tools) output['tools'] = definition.tools;
 	if (definition.timeAwareness !== undefined) output['timeAwareness'] = definition.timeAwareness;
-	if (definition.autonomy !== undefined) output['autonomy'] = definition.autonomy;
 	if (definition.maxTerminals !== undefined) output['maxTerminals'] = definition.maxTerminals;
 	// 和默认一样（关着、阈值和空闲时间都是默认值）时不写：写回文件时保持省略。
 	const idle = definition.idleCompaction;
-	if (idle && (idle.enabled || idle.tokens !== DEFAULT_IDLE_COMPACTION.tokens || idle.idleMinutes !== DEFAULT_IDLE_COMPACTION.idleMinutes)) {
+	if (idle && (hasUnknownNestedFields(previous?.['idleCompaction'], NESTED_FIELDS['idleCompaction']!) || idle.enabled || idle.tokens !== DEFAULT_IDLE_COMPACTION.tokens || idle.idleMinutes !== DEFAULT_IDLE_COMPACTION.idleMinutes)) {
 		output['idleCompaction'] = { enabled: idle.enabled, tokens: idle.tokens, idleMinutes: idle.idleMinutes };
 	}
+	for (const [key, value] of Object.entries(previous ?? {})) {
+		if (!FIELDS.includes(key)) output[key] = value;
+		else if (isRecord(value) && isRecord(output[key]) && NESTED_FIELDS[key]) {
+			output[key] = Object.fromEntries([
+				...Object.entries(output[key]), ...Object.entries(value).filter(([field]) => !NESTED_FIELDS[key]!.includes(field)),
+			]);
+		}
+	}
 	return `${JSON.stringify(output, null, 2)}\n`;
+}
+
+function hasUnknownNestedFields(value: unknown, fields: readonly string[]): boolean {
+	return isRecord(value) && Object.keys(value).some(key => !fields.includes(key));
 }
 
 function isIntegerBetween(value: unknown, min: number, max: number): value is number {

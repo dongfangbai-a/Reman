@@ -85,7 +85,7 @@ GET /v1/members/<id>/work/wait?quietMs=0&timeoutMs=60000
   不能用 `POST /v1/messages`——那是成员私聊，成员看到的是一条带来源说明的成员消息，行为不同；
 - 工具：`shell files terminal view_image custom:pdf search_history manage_reminders manage_group run_tool_script`
   （容器里没浏览器，`browser` 不装；`read_pdf` 现在是 `custom:pdf` 组的工具，旧包里裸的 `read_pdf` 会被自动清掉）；
-  另外给成员 `manage-members` 技能、`autonomy: true`、`directMessage: 'all'`——和 Claude Code / dsh 的子智能体对齐
+  另外显式启用 `sub_members`，保留 `manage-members` 技能和 `directMessage: 'all'`，以便主成员创建协作者
   （2026-12-17 起）；等停时还会用 `probe busy` 等它建出来的其他 AI 成员；
 - 审批：工具策略全设 `allow`，启动运行时再带 `REMAN_AUTO_APPROVE=1`——无人值守，没人点确认；
   受保护的调用（改运行时数据、读令牌和密钥）也会因此直接执行，不再等人批；

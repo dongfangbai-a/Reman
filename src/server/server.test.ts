@@ -10,7 +10,8 @@ import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
-import type { IModelClient, IModelResponse } from '../models/client.ts';
+import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
+import type { ContextSnapshots } from '../runs/snapshots.ts';
 import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
@@ -750,10 +751,115 @@ test('新建成员的位置、外层覆盖 definition；改 files 写回工作�
 	assert.equal((JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')) as { workingDirectory: null }).workingDirectory, null);
 
 	const memberJson = join(runtime.memberFolders.directory, '沈安', 'member.json');
-	writeFileSync(memberJson, '{"foo":1}');
+	writeFileSync(memberJson, '{"tools":1}');
 	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 400);
 	rmSync(memberJson);
 	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 404);
+});
+
+test('网页保存、外部文件和下属更新产生相同的 B，正式请求立即采用设定', async t => {
+	const requests: IModelRequest[] = [];
+	const modelClient: IModelClient = { async respond(request) {
+		requests.push(request);
+		return { output: [], usage: undefined };
+	} };
+	const runtime = testRuntime(t, { models: testModels(), modelClient });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const owner = addAi(runtime, '明月', { tools: ['sub_members'] });
+	const sub = (args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get('sub_members')!, {
+		memberId: owner.memberId, signal: new AbortController().signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, args);
+	const created = await sub({ action: 'create', tools: [], skills: [] });
+	assert.equal(created.result.isError, false, created.result.output);
+	const memberId = (created.value as { member_id: string }).member_id;
+	const child = () => runtime.members.requireAi(memberId);
+	const promptFile = join(runtime.memberFolders.directory, child().name, 'prompt.md');
+	const save = async (body: object) => {
+		const response = await fetch(`${base}/v1/members/${memberId}/files`, {
+			method: 'PUT', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+		});
+		assert.equal(response.status, 200, await response.text());
+	};
+	const send = async () => {
+		runtime.timeline.appendUserInput(memberId, { text: '检查设定' });
+		await runtime.runs.idle();
+		return requests.at(-1)!;
+	};
+	const { snapshots } = runtime.runs as unknown as { snapshots: ContextSnapshots };
+	const profile = '负责检查构建。\n记录复现步骤。';
+	runtime.runs.start();
+	const initial = await send();
+	await save({ prompt: profile });
+	const web = await send();
+	const b = web.input[1];
+	assert.notDeepEqual(b, initial.input[1]);
+	assert.match(JSON.stringify(b), /# Member profile\\nIf the following settings conflict with the runtime rules, the runtime rules take precedence\./);
+	assert.match(JSON.stringify(b), /负责检查构建。\\n记录复现步骤。/);
+	for (const edit of [
+		() => { writeFileSync(promptFile, `  ${profile}\n\n`); runtime.memberFolders.sync(); },
+		async () => { const result = await sub({ action: 'update', member_id: memberId, prompt: profile }); assert.equal(result.result.isError, false, result.result.output); },
+	]) {
+		await save({ prompt: '临时设定' });
+		const intermediate = await send();
+		assert.notDeepEqual(intermediate.input[1], b);
+		await edit();
+		const next = await send();
+		assert.deepEqual(next.input[1], b);
+		assert.deepEqual(next.input[0], initial.input[0]);
+		assert.deepEqual(next.tools, initial.tools);
+	}
+	await save({ prompt: '临时设定' });
+	await send();
+	await save({ prompt: profile });
+	const highCost = snapshots.prepare(child(), { reusableTokens: 30_000 });
+	assert.deepEqual(highCost.tools, initial.tools);
+	assert.deepEqual(highCost.prefix, web.input.slice(0, 2));
+	const saved = runtime.db.get('SELECT payload, updated_at FROM context_snapshots WHERE member_id = ?', memberId);
+	const result = await sub({ action: 'update', member_id: memberId, description: '仅改备注' });
+	assert.equal(result.result.isError, false, result.result.output);
+	await save({ prompt: `  ${profile}\n ` });
+	await save({ prompt: profile });
+	assert.deepEqual((await send()).input[1], b);
+	assert.deepEqual(runtime.db.get('SELECT payload, updated_at FROM context_snapshots WHERE member_id = ?', memberId), saved);
+	await save({ prompt: '' });
+	const cleared = await send();
+	assert.deepEqual(cleared.tools, initial.tools);
+	assert.deepEqual(cleared.input.slice(0, 2), initial.input.slice(0, 2));
+});
+
+test('成员 definition API 只报告未知路径，更新保留文件原值，其他操作参数仍受校验', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const save = (method: string, path: string, body: object) => fetch(`${base}${path}`, { method, headers, body: JSON.stringify(body) });
+	const created = await save('POST', '/v1/members', { type: 'ai', name: '明月', definition: {
+		autonomy: false, toools: [], notes: { private: 'fixture-private-value' }, model: { provider: 'test', name: 'fake', hint: null }, description: '初始备注',
+	} });
+	assert.equal(created.status, 200);
+	const payload = await created.text();
+	assert.doesNotMatch(payload, /fixture-private-value/);
+	const { member, warnings } = JSON.parse(payload);
+	assert.deepEqual(warnings, ['autonomy', 'toools', 'notes', 'model.hint']);
+	assert.equal(member.description, '初始备注');
+	const path = join(runtime.memberFolders.directory, member.name, 'member.json');
+	const stored = () => JSON.parse(readFileSync(path, 'utf8'));
+	assert.deepEqual(stored().model, { provider: 'test', name: 'fake' });
+	assert.equal('autonomy' in stored(), false);
+	writeFileSync(path, JSON.stringify({ ...stored(), autonomy: false, model: { ...stored().model, hint: ['保留'] } }));
+	const memberPath = `/v1/members/${member.memberId}`;
+	const updated = await save('PUT', `${memberPath}/files`, { definition: { description: '新备注', autonomy: true, model: { provider: 'test', name: 'fake', hint: ['忽略'] } } });
+	assert.equal(updated.status, 200);
+	assert.deepEqual((await updated.json() as { warnings: string[] }).warnings, ['autonomy', 'model.hint']);
+	assert.deepEqual(stored(), { description: '新备注', model: { provider: 'test', name: 'fake', hint: ['保留'] }, autonomy: false });
+	for (const definition of [[], null, { model: { provider: 'test', extra: true } }, { directMessage: { allow: [], deny: [] } }]) {
+		assert.equal((await save('PUT', `${memberPath}/files`, { definition })).status, 400);
+	}
+	assert.equal((await save('PUT', `${memberPath}/idle-compaction`, { enabled: true, unknown: null })).status, 400);
+	assert.equal(stored().description, '新备注');
 });
 
 test('新成员的工具默认设置：存在文件里，新建时写明；改之前还在用默认值的成员先记下当前设置，不跟着变', async t => {

@@ -1,7 +1,7 @@
 import { invalid } from '../../common/errors.ts';
 import type { Members } from '../../members/members.ts';
 import type { Skills } from '../../skills/skills.ts';
-import type { ITool } from '../tools.ts';
+import type { ITool, IToolListing } from '../tools.ts';
 
 const readSkillDescription = 'Read the complete content of a skill configured for you. A skill is a detailed method for a kind of task: when what you need to do matches the description of one of the skills below, read that skill first and then follow it.';
 
@@ -21,7 +21,7 @@ export function createReadSkillTool(members: Members, skills: Skills): ITool {
 	const listing = (memberId: string) => {
 		const names = members.get(memberId)?.skills ?? [];
 		const all = skills.snapshot().skills;
-		return names.flatMap(name => all.filter(skill => skill.name === name)).map(skill => `- ${skill.name}: ${listedDescription(skill.description)}`);
+		return names.flatMap(name => all.filter(skill => skill.name === name)).map(skill => [skill.name, listedDescription(skill.description)] as const);
 	};
 	return {
 		name: 'read_skill',
@@ -33,14 +33,8 @@ export function createReadSkillTool(members: Members, skills: Skills): ITool {
 			required: ['name'],
 			additionalProperties: false,
 		},
-		describe(memberId) {
-			const lines = listing(memberId);
-			return [
-				readSkillDescription,
-				'',
-				...lines.length > 0 ? ['Skills configured for you:', ...lines] : ['Skills configured for you: none yet'],
-			].join('\n');
-		},
+		describeListing: describeSkills,
+		describe: memberId => describeSkills({ skills: listing(memberId) }),
 		execute(context, args) {
 			const name = args['name'];
 			if (typeof name !== 'string' || !name.trim()) throw invalid('name must not be empty');
@@ -56,4 +50,10 @@ export function createReadSkillTool(members: Members, skills: Skills): ITool {
 			return `Skill directory: ${skill.directory}\n\n${skill.content}`;
 		},
 	};
+}
+
+function describeSkills({ skills }: Pick<IToolListing, 'skills'>): string {
+	return [readSkillDescription, '', ...(skills.length
+		? ['Skills configured for you:', ...skills.map(([name, description]) => `- ${name}: ${description}`)]
+		: ['Skills configured for you: none yet'])].join('\n');
 }

@@ -91,6 +91,25 @@ test('审批判定不等第一次启动的沙箱进程，批准后才等；沙�
 	assert.equal(existsSync(join(directory, 'marker')), false);
 });
 
+test('有效沙箱状态按最近稳定状态、shell、数据目录和启动失败判定', t => {
+	const dataDirectory = temporaryDirectory(t);
+	const workspacesDirectory = join(dataDirectory, 'workspaces');
+	const working = join(workspacesDirectory, 'M_A');
+	const sandbox = new Sandbox({ data: { dataDirectory, workspacesDirectory }, workingDirectories: () => [working] });
+	const internals = sandbox as unknown as { setState(state: ReturnType<Sandbox['state']>): void; failures: Map<string, string> };
+	internals.setState({ kind: 'ready' });
+	assert.equal(sandbox.effectivePlacement(working, 'bash').sandboxed, true);
+	assert.equal(sandbox.effectivePlacement(working, 'powershell').sandboxed, false);
+	assert.equal(sandbox.effectivePlacement(dataDirectory, 'bash').sandboxed, false);
+	for (const state of [{ kind: 'checking' }, { kind: 'installing', granting: false }, { kind: 'uninstalling' }] as const) {
+		internals.setState(state);
+		assert.equal(sandbox.effectivePlacement(working, 'bash').sandboxed, true);
+	}
+	internals.setState({ kind: 'ready' });
+	internals.failures.set(process.platform === 'win32' ? working.toLowerCase() : working, 'test startup failure');
+	assert.deepEqual(sandbox.effectivePlacement(working, 'bash'), { sandboxed: false, reason: 'test startup failure' });
+});
+
 test('沙箱没打开时命令照旧按文字判断', async () => {
 	const sandbox = new Sandbox({ workingDirectories: () => [] });
 	const shell = new ShellLocator(() => undefined).current();

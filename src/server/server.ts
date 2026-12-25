@@ -194,24 +194,30 @@ export class RuntimeServer {
 			for (const [toolName, policy] of policies) tools.checkPolicy(toolName, policy);
 			const hasWorkingDirectory = 'workingDirectory' in body;
 			const workingDirectory = hasWorkingDirectory ? checkWorkingDirectory(nullable(body, 'workingDirectory')) : undefined;
-			const files = memberFiles(body);
-			let member = memberFolders.create(string(body, 'name'), files);
-			// 没给的工具设置和技能按现在的默认记下来，以后改默认设置不影响它。
-			this.runtime.pinToolSettings([member.memberId]);
-			this.runtime.pinSkills([member.memberId]);
-			for (const [toolName, policy] of policies) tools.setPolicy(member.memberId, toolName, policy);
-			if (hasWorkingDirectory && (files.definition?.workingDirectory ?? null) !== (workingDirectory ?? null)) {
-				member = memberFolders.setWorkingDirectory(member.memberId, workingDirectory ?? null);
-			}
-			return { member: members.get(member.memberId)! };
+			const { files, warnings } = memberFiles(body);
+			const member = memberFolders.applyFiles('member_create', [{ name: string(body, 'name'), files: {
+				...files, definition: {
+					...files.definition,
+					tools: files.definition?.tools ?? tools.defaultEnabledNames(),
+					skills: files.definition?.skills ?? this.runtime.skills.defaults(),
+					...(hasWorkingDirectory ? { workingDirectory } : {}),
+				},
+			} }], ([created]) => {
+				tools.pinPolicies([created!.memberId]);
+				for (const [toolName, policy] of policies) tools.setPolicy(created!.memberId, toolName, policy);
+			})[0]!;
+			return { member: members.requireAi(member.memberId), ...(warnings.length > 0 && { warnings }) };
 		});
 		this.route('GET', '/v1/members/:memberId', ({ memberId }) => ({ member: members.get(memberId!) ?? throwNotFound(`成员不存在：${memberId}`) }));
 		this.route('PUT', '/v1/members/:memberId/model', ({ memberId }, body) => {
 			if (!('model' in body) || !('reasoning' in body)) throw invalid('须提供 model 和 reasoning，不指定时填 null');
 			return { member: memberFolders.setModel(memberId!, body['model'], body['reasoning']) };
 		});
-		// 改 AI 成员的文件：definition 整个替换 member.json，prompt 替换 prompt.md；没给的不变。
-		this.route('PUT', '/v1/members/:memberId/files', ({ memberId }, body) => ({ member: memberFolders.update(memberId!, memberFiles(body)) }));
+		// definition 替换已知配置，原文件的未知字段由服务端保留。
+		this.route('PUT', '/v1/members/:memberId/files', ({ memberId }, body) => {
+			const { files, warnings } = memberFiles(body);
+			return { member: memberFolders.update(memberId!, files), ...(warnings.length > 0 && { warnings }) };
+		});
 		this.route('DELETE', '/v1/members/:memberId', ({ memberId }) => (memberFolders.remove(memberId!), {}));
 		this.route('POST', '/v1/members/:memberId/restore', ({ memberId }) => ({ member: this.runtime.restoreMember(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/purge', async ({ memberId }) => (await this.runtime.purgeMember(memberId!), {}));
@@ -962,14 +968,16 @@ function sendFile(response: ServerResponse, file: FileReply): void {
 }
 
 /** 请求里的成员文件：definition 按 member.json 的规则检查。 */
-function memberFiles(body: Body): IMemberFiles {
+function memberFiles(body: Body): { files: IMemberFiles; warnings: readonly string[] } {
 	let definition: IMemberDefinition | undefined;
+	let warnings: readonly string[] = [];
 	if (body['definition'] !== undefined) {
 		const parsed = parseDefinition(JSON.stringify(body['definition']));
 		if (parsed.issues) throw invalid(`成员配置有误：${parsed.issues.join('；')}`);
 		definition = parsed.definition;
+		warnings = parsed.warnings;
 	}
-	return { definition, prompt: optional(body, 'prompt', 'string') };
+	return { files: { definition, prompt: optional(body, 'prompt', 'string') }, warnings };
 }
 
 /** 客户端中途断开时 Node 抛的错：ECONNRESET，或者请求被 abort 时的 `aborted`。 */

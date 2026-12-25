@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { addAi, testRuntime } from '../testing.ts';
+import { addAi, temporaryDirectory, testRuntime } from '../testing.ts';
 
 test('成员文件夹：新建、更新；有误时保持上一次的配置；删除后软删除并离开群聊，同名文件夹不读取', async t => {
 	const runtime = testRuntime(t);
@@ -24,11 +24,11 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 		张三: 'error:名字已被真人「张三」使用',
 		沈安: 'warning:私聊名单中的「不存在」不是现有的 AI 成员，已忽略',
 		陈屿: 'ok:',
-		顾宁: 'error:无法识别的字段「foo」；可用字段：description、workingDirectory、model、reasoning、compactionModel、directMessage、groupInvite、skills、tools、timeAwareness、maxTerminals、idleCompaction、autonomy',
+		顾宁: 'warning:已忽略未知字段 foo',
 	});
 	const host = runtime.members.findByName('沈安')!;
 	const alice = runtime.members.findByName('陈屿')!;
-	assert.equal(runtime.members.findByName('顾宁'), undefined);
+	assert.equal(runtime.members.findByName('顾宁')?.type, 'ai');
 	assert.deepEqual([host.description, host.prompt, host.tools, host.directMessage], ['主持人', '你是主持人', ['shell'], { mode: 'allow', memberIds: [alice.memberId] }]);
 	assert.ok(runtime.tools.available(host.memberId).some(tool => tool.name === 'send_message'));
 	assert.ok(!runtime.tools.available(host.memberId).some(tool => tool.name === 'search_history'));
@@ -221,16 +221,56 @@ test('时间感知：member.json 没写时开着，写 false 关掉并写回文�
 	await runtime.close();
 });
 
-test('自主协作：member.json 没写时关着，写 true 打开并写回文件；只认 true 和 false；真人总是关着', async t => {
+test('未知配置警告只列字段路径，已知设置生效，已有未知值写回保留', async t => {
 	const runtime = testRuntime(t);
 	const member = addAi(runtime, '沈安');
-	assert.equal(member.autonomy, false);
-	assert.equal(runtime.memberFolders.update(member.memberId, { definition: { autonomy: true } }).autonomy, true);
-	assert.deepEqual(JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')), { autonomy: true });
-	assert.throws(() => runtime.memberFolders.update(member.memberId, { definition: { autonomy: 'on' as never } }), /autonomy 必须是 true 或 false/);
-	assert.equal(runtime.members.get(member.memberId)!.autonomy, true);
-	assert.equal(runtime.members.createHuman('张三').autonomy, false);
+	const path = join(runtime.memberFolders.directory, member.name, 'member.json');
+	writeFileSync(path, JSON.stringify({ autonomy: true, myNotes: { secret: 'hidden' }, model: { provider: 'test', name: 'fake', displayHint: ['local'] } }));
+	runtime.memberFolders.sync();
+	const folder = runtime.memberFolders.snapshot().folders.find(folder => folder.memberId === member.memberId)!;
+	assert.equal(folder.status, 'warning');
+	assert.deepEqual(folder.issues.filter(issue => issue.startsWith('已忽略')), ['已忽略未知字段 autonomy', '已忽略未知字段 myNotes', '已忽略未知字段 model.displayHint']);
+	assert.deepEqual(runtime.members.requireAi(member.memberId).model, { provider: 'test', model: 'fake' });
+	assert.equal('autonomy' in runtime.members.requireAi(member.memberId), false);
+	runtime.memberFolders.update(member.memberId, { definition: { description: '新备注', model: { provider: 'test', name: 'fake' } } });
+	assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { description: '新备注', model: { provider: 'test', name: 'fake', displayHint: ['local'] }, autonomy: true, myNotes: { secret: 'hidden' } });
+	runtime.memberFolders.update(member.memberId, { definition: { tools: [] } });
+	assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { tools: [], autonomy: true, myNotes: { secret: 'hidden' } });
+	assert.equal(runtime.tools.available(member.memberId).some(tool => tool.name === 'sub_members'), false);
+	const effective = runtime.members.requireAi(member.memberId);
+	writeFileSync(path, JSON.stringify({ tools: [], autonomy: false }));
+	runtime.memberFolders.sync();
+	assert.deepEqual(runtime.members.requireAi(member.memberId), effective);
+	runtime.memberFolders.update(member.memberId, { definition: { tools: [], description: '再次保存' } });
+	assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { tools: [], description: '再次保存', autonomy: false });
 	await runtime.close();
+});
+
+test('固定默认设置涵盖软删除成员并保留未知配置，固定失败时默认设置不变', async t => {
+	const directory = temporaryDirectory(t);
+	const runtime = testRuntime(t, { toolDefaultsPath: join(directory, 'tools.json'), skillDefaultsPath: join(directory, 'skills.json') });
+	t.after(() => runtime.close());
+	const active = addAi(runtime, '明月');
+	const deleted = addAi(runtime, '浮云');
+	const config = (name: string) => join(runtime.memberFolders.directory, name, 'member.json');
+	writeFileSync(config(deleted.name), JSON.stringify({ autonomy: false, userData: [null, 2] }));
+	runtime.memberFolders.sync();
+	runtime.memberFolders.remove(deleted.memberId);
+	writeFileSync(config(active.name), '{');
+	assert.throws(() => runtime.setToolDefault('sub_members', { enabled: true }), /无法固定/);
+	assert.equal(runtime.tools.list().find(tool => tool.name === 'sub_members')!.enabled, false);
+	writeFileSync(config(active.name), '{}');
+	runtime.setToolDefault('sub_members', { enabled: true });
+	runtime.setSkillDefault('manage-members', true);
+	const restored = runtime.restoreMember(deleted.memberId);
+	for (const member of [active, restored]) {
+		assert.equal(runtime.tools.available(member.memberId).some(tool => tool.name === 'sub_members'), false);
+		assert.deepEqual(runtime.members.requireAi(member.memberId).skills, []);
+	}
+	const stored = JSON.parse(readFileSync(config(deleted.name), 'utf8'));
+	assert.equal(stored.autonomy, false);
+	assert.deepEqual(stored.userData, [null, 2]);
+	assert.equal(runtime.tools.list().find(tool => tool.name === 'sub_members')!.enabled, true);
 });
 
 test('缓存过期前整理：member.json 没写时是默认设置；只改这一项写回文件，其他字段原样保留；写错时不改', async t => {
@@ -323,7 +363,7 @@ test('改工作目录时 member.json 缺失或本身有错会直接报错，不�
 	try {
 		rmSync(file);
 		assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, directory), /缺少 member\.json/);
-		writeFileSync(file, '{"foo":1}');
+		writeFileSync(file, '{"tools":1}');
 		assert.throws(() => runtime.memberFolders.setWorkingDirectory(member.memberId, directory), /成员配置有误/);
 	} finally {
 		writeFileSync(file, saved);

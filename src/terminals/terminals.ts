@@ -9,6 +9,7 @@ import { spawn, type IPty } from 'node-pty';
 import type { EventHub } from '../common/events.ts';
 import { invalid, notFound } from '../common/errors.ts';
 import { newId, wrongKind } from '../common/ids.ts';
+import type { Database } from '../database/database.ts';
 import { clipMiddle } from '../common/text.ts';
 import { DEFAULT_MAX_TERMINALS, MAX_HUMAN_TERMINALS } from './limits.ts';
 import type { ITerminalLimits, TerminalSettings } from './settings.ts';
@@ -174,7 +175,15 @@ interface ISession {
  * 终端由 AI 成员共享，用户可以在前端接管（例如输入密码），交还时唤醒在等的成员。
  * 终端只在内存里，运行时重启后就没有了。
  */
+export type TerminalState = 'running' | 'exited' | 'closed' | 'restarted';
+
+export interface ITerminalState {
+	readonly terminal_id: string;
+	readonly state: TerminalState;
+}
+
 export class Terminals {
+	private readonly db: Database;
 	private readonly events: EventHub;
 	private readonly shells: ShellLocator;
 	private readonly members: Members;
@@ -184,12 +193,31 @@ export class Terminals {
 	/** 正在结束的终端：运行时退出时等它们结束。 */
 	private readonly killing = new Set<Promise<void>>();
 
-	constructor(events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings) {
+	constructor(db: Database, events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings) {
+		this.db = db;
 		this.events = events;
 		this.shells = shells;
 		this.members = members;
 		this.timeline = timeline;
 		this.settings = settings;
+		this.db.run("UPDATE terminal_states SET state = 'restarted' WHERE state = 'running'");
+	}
+
+	states(memberId: string): ITerminalState[] {
+		return this.db.all<ITerminalState>('SELECT terminal_id, state FROM terminal_states WHERE member_id = ? ORDER BY rowid', memberId);
+	}
+
+	consumeState(memberId: string, terminalId: string): void {
+		this.db.run("DELETE FROM terminal_states WHERE member_id = ? AND terminal_id = ? AND state <> 'running'", memberId, terminalId);
+	}
+
+	private saveState(session: ISession, state: 'exited' | 'closed'): void {
+		const { createdBy, terminalId } = session.info;
+		if (createdBy === null) return;
+		this.db.run(`INSERT INTO terminal_states (terminal_id, member_id, state)
+			SELECT ?, member_id, ? FROM members WHERE member_id = ? AND purged_at IS NULL
+			ON CONFLICT(terminal_id) DO UPDATE SET state = excluded.state WHERE terminal_states.member_id = excluded.member_id`,
+		terminalId, state, createdBy);
 	}
 
 	/** 终端数量的全局上限（AI 成员合计；用户自己建的另有固定上限）。 */
@@ -213,7 +241,7 @@ export class Terminals {
 		} else {
 			// 成员自己的上限：只算它建的。
 			const mine = running.filter(session => session.info.createdBy === createdBy);
-			const limit = this.members.get(createdBy)?.maxTerminals ?? DEFAULT_MAX_TERMINALS;
+			const limit = this.members.requireAi(createdBy).maxTerminals ?? DEFAULT_MAX_TERMINALS;
 			if (mine.length >= limit) {
 				throw invalid(`Your running terminal limit is ${limit}. Open terminals: ${mine.map(session => session.info.terminalId).join(', ')}`);
 			}
@@ -224,7 +252,7 @@ export class Terminals {
 			}
 		}
 		const shell = this.shells.current();
-		const terminalId = newId('T', id => this.sessions.has(id));
+		const terminalId = newId('T', id => this.sessions.has(id) || this.db.get('SELECT 1 FROM terminal_states WHERE terminal_id = ?', id) !== undefined);
 		// Windows 上用 node-pty 自带的新版 ConPTY（conpty.dll 和 OpenConsole.exe），不用系统的；node-pty 把这个选项标为实验性。
 		// Windows 10 自带的很旧：程序清屏重画时（例如改大小后 Claude Code 重画界面）会把整屏推进回滚区，每改一次大小就多一份画面。
 		// 新版和系统的不同之处：启动时先查询终端（ESC[c），等到回复才开始工作，回复见下面的 screen.onData；
@@ -270,6 +298,14 @@ export class Terminals {
 		screen.onData(data => {
 			if (session.info.status === 'running') pty.write(data);
 		});
+		try {
+			if (createdBy !== null) this.db.run("INSERT INTO terminal_states (terminal_id, member_id, state) VALUES (?, ?, 'running')", terminalId, createdBy);
+		} catch (error) {
+			pty.onExit(() => releaseWindowsHandles(pty));
+			this.kill(session);
+			screen.dispose();
+			throw error;
+		}
 		this.sessions.set(terminalId, session);
 		const releaseInput = () => {
 			clearTimeout(holdTimer);
@@ -288,6 +324,7 @@ export class Terminals {
 		pty.onExit(({ exitCode }) => {
 			releaseWindowsHandles(pty);
 			if (this.sessions.get(terminalId) !== session) return;
+			this.saveState(session, 'exited');
 			this.update(session, { status: 'exited', exitCode, exitedAt: Date.now() });
 			this.notifyWaiting(session, { event: 'exited', exitCode });
 		});
@@ -415,6 +452,7 @@ export class Terminals {
 	close(terminalId: string, actor: TerminalActor): void {
 		const session = this.require(terminalId);
 		if (actor !== 'user' && session.info.controller === 'user') throw invalid(`You cannot close terminal ${terminalId} while the user is operating it.`);
+		this.saveState(session, 'closed');
 		session.closedBy = actor;
 		if (session.info.status === 'running') this.kill(session);
 		this.remove(terminalId);
@@ -566,10 +604,10 @@ export class Terminals {
 
 	/** 运行时退出时关闭全部终端，等里面的进程（包括之前关闭的终端里的）结束，最多等 SHUTDOWN_WAIT_MS。 */
 	async shutdown(): Promise<void> {
-		for (const session of this.sessions.values()) {
+		for (const session of [...this.sessions.values()]) {
+			this.remove(session.info.terminalId);
 			if (session.info.status === 'running') this.kill(session);
 		}
-		for (const terminalId of [...this.sessions.keys()]) this.remove(terminalId);
 		await Promise.race([Promise.all(this.killing), delay(SHUTDOWN_WAIT_MS, undefined, { ref: false })]);
 	}
 

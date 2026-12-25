@@ -1,5 +1,41 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 40;
+
+/** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
+export const SCHEMA_V40_ADDITIONS = `
+ALTER TABLE members ADD COLUMN created_by_member_id TEXT REFERENCES members(member_id);
+CREATE INDEX members_created_by_idx ON members (created_by_member_id);
+
+CREATE TABLE context_snapshots (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	format_version INTEGER NOT NULL,
+	payload TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE memory_snapshots (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	opening TEXT NOT NULL,
+	known TEXT NOT NULL,
+	pending TEXT,
+	notified TEXT
+);
+
+CREATE TABLE terminal_states (
+	terminal_id TEXT PRIMARY KEY NOT NULL,
+	member_id TEXT NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	state TEXT NOT NULL CHECK (state IN ('running', 'exited', 'closed', 'restarted'))
+);
+CREATE INDEX terminal_states_member_idx ON terminal_states (member_id, state);
+CREATE INDEX timeline_items_optimization_idx ON timeline_items (member_id, item_id) WHERE kind = 'optimization';
+
+CREATE TABLE pending_file_operations (
+	operation_id TEXT PRIMARY KEY NOT NULL,
+	kind TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+`;
 
 export const SCHEMA_SQL = `
 CREATE TABLE members (
@@ -310,4 +346,5 @@ CREATE TABLE timeline_views (
 	member_id TEXT PRIMARY KEY REFERENCES members(member_id),
 	viewed_through_item_id INTEGER NOT NULL
 );
+${SCHEMA_V40_ADDITIONS}
 `;

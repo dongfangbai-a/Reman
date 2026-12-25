@@ -23,7 +23,6 @@ export interface IAiForm {
 	/** 时间感知：收到的内容带不带收到时的时间，默认带。 */
 	readonly timeAwareness: boolean;
 	/** 自主协作：提示词里告不告诉成员用户已授权它自主创建成员/群聊，默认关。 */
-	readonly autonomy: boolean;
 	/** 最多同时保留几个自己建的终端，默认 3。 */
 	readonly maxTerminals: number;
 	/** 缓存过期前整理的设置：不在这里改（在时间线顶部改），保存时原样带回去，免得被整个替换掉。 */
@@ -36,7 +35,7 @@ export interface IAiForm {
 export const EMPTY_FORM: IAiForm = {
 	name: '', description: '', model: '', reasoning: '', prompt: '', tools: {}, skills: [],
 	compactionMode: 'conversation', compactionModel: '', compactionReasoning: '',
-	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, autonomy: false, maxTerminals: DEFAULT_MAX_TERMINALS, idleCompaction: DEFAULT_IDLE_COMPACTION,
+	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, maxTerminals: DEFAULT_MAX_TERMINALS, idleCompaction: DEFAULT_IDLE_COMPACTION,
 	customDirectory: false, workingDirectory: '',
 };
 
@@ -77,7 +76,6 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
 		groupMode: member.groupInvite.mode,
 		groupMemberIds: member.groupInvite.memberIds,
 		timeAwareness: member.timeAwareness,
-		autonomy: member.autonomy,
 		maxTerminals: member.maxTerminals,
 		idleCompaction: member.idleCompaction,
 		customDirectory: !!member.workingDirectory,
@@ -138,7 +136,6 @@ export function toDefinition(form: IAiForm, nameOf: (memberId: string) => string
 	if (form.groupMode === 'deny') definition.groupInvite = { deny: form.groupMemberIds.map(nameOf) };
 	if (form.maxTerminals !== DEFAULT_MAX_TERMINALS) definition.maxTerminals = form.maxTerminals;
 	if (!form.timeAwareness) definition.timeAwareness = false;
-	if (form.autonomy) definition.autonomy = true;
 	// 和默认一样时运行时不会写进 member.json。
 	definition.idleCompaction = form.idleCompaction;
 	// 技能和启用的工具都写明，以后改新成员的默认设置不影响这个成员。工具列表还没取到时不写工具。

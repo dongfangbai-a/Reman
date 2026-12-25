@@ -1,10 +1,13 @@
 import { runtimeRules } from '../runs/rules.ts';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
-import { addAi, memoryOf, testModels, testRuntime } from '../testing.ts';
+import { runtimeDirectories } from '../dataDirectory.ts';
+import type { ContextSnapshots } from '../runs/snapshots.ts';
+import { Runtime } from '../runtime.ts';
+import { addAi, memoryOf, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { applyMemoryOperation, checkMemoryLimit, MEMORY_LIMIT } from './memory.ts';
 
@@ -28,6 +31,157 @@ function memorySection(request: IModelRequest): string | undefined {
 	return memoryOf(request.input);
 }
 
+function snapshotsOf(runtime: Runtime): ContextSnapshots {
+	return (runtime.runs as unknown as { snapshots: ContextSnapshots }).snapshots;
+}
+
+for (const restart of [false, true]) {
+	test(`成员目录缺失保留记忆，软删除恢复后继续请求（启动时 ${restart}）`, async t => {
+		let runtime: Runtime;
+		t.after(() => runtime.close());
+		const directory = temporaryDirectory(t);
+		const model = new FakeModel();
+		const options = { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(), modelClient: model };
+		const open = () => new Runtime(join(directory, 'runtime.sqlite'), options);
+		runtime = open();
+		const { memberId, name } = addAi(runtime, '沈安');
+		const folder = join(options.membersDirectory, name);
+		const file = join(folder, 'memory.md');
+		runtime.memories.write(memberId, '开头记忆', true);
+		snapshotsOf(runtime).prepare(runtime.members.requireAi(memberId));
+		runtime.memories.write(memberId, '成员更新', false);
+		const saved = runtime.memories.stored(memberId);
+		if (restart) await runtime.close();
+		rmSync(folder, { recursive: true });
+		if (restart) runtime = open();
+		else {
+			runtime.memories.checkExternalChanges();
+			assert.equal(runtime.memories.read(memberId), '成员更新');
+			runtime.memberFolders.sync();
+		}
+		assert.equal(runtime.members.get(memberId)?.deleted, true);
+		assert.equal(runtime.members.backup(memberId).memory, '成员更新');
+		assert.deepEqual(runtime.memories.stored(memberId), saved);
+		runtime.restoreMember(memberId);
+		assert.equal(readFileSync(file, 'utf8'), '成员更新\n');
+		assert.deepEqual(runtime.memories.stored(memberId), saved);
+		runtime.runs.start();
+		const send = async () => {
+			runtime.timeline.appendUserInput(memberId, { text: '继续' });
+			await runtime.runs.idle();
+			return memorySection(model.requests.at(-1)!);
+		};
+		assert.equal(await send(), '开头记忆');
+		rmSync(file);
+		runtime.memberFolders.sync();
+		assert.equal(runtime.members.get(memberId)?.deleted, false);
+		assert.equal(runtime.members.backup(memberId).memory, '');
+		assert.equal(await send(), undefined);
+	});
+}
+
+for (const synced of [false, true]) {
+	test(`外部记忆回到开头后自改保留 B，旧全文不恢复（先对账 ${synced}）`, async t => {
+		const runtime = testRuntime(t);
+		t.after(() => runtime.close());
+		const ai = addAi(runtime, '沈安');
+		const id = ai.memberId;
+		const file = join(runtime.memberFolders.directory, ai.name, 'memory.md');
+		const snapshots = snapshotsOf(runtime);
+		const compact = () => snapshots.prepare(ai, { reusableTokens: 30_000 });
+		const memoryNotices = () => runtime.timeline.all(id).flatMap(item => item.kind === 'change_notice' ? [{ id: item.itemId, text: item.notice.text }] : []);
+		runtime.memories.write(id, 'M0 开头', true);
+		const opening = snapshots.prepare(ai).prefix[1];
+		runtime.memories.write(id, '原全文', false);
+		compact();
+		const oldNotice = memoryNotices()[0]!;
+		assert.match(oldNotice.text, /原全文/);
+		writeFileSync(file, 'M1 用户改动\n');
+		runtime.memories.checkExternalChanges();
+		writeFileSync(file, 'M0 开头\n');
+		if (synced) {
+			runtime.memories.checkExternalChanges();
+			assert.equal(runtime.memories.stored(id)?.pending, null);
+			assert.equal(runtime.memories.stored(id)?.notified, null);
+			assert.deepEqual(snapshots.prepare(ai).prefix[1], opening);
+			assert.match(memoryNotices().at(-1)!.text, /Disregard earlier updates/);
+		}
+		runtime.memories.write(id, 'M2 成员改动', false);
+		assert.equal(runtime.memories.stored(id)?.pending, 'member');
+		assert.equal(runtime.memories.stored(id)?.notified, null);
+		assert.deepEqual(snapshots.prepare(ai).prefix[1], opening);
+		runtime.timeline.setContextState(id, [oldNotice.id], 'pruned', null);
+		compact();
+		assert.equal(memoryNotices().filter(notice => notice.text.includes('原全文')).length, 1);
+		assert.match(memoryNotices().at(-1)!.text, /M2 成员改动/);
+		writeFileSync(file, '尚未采用的用户改动\n');
+		runtime.memories.write(id, '成员接着编辑', false);
+		assert.equal(runtime.memories.stored(id)?.pending, 'user');
+		assert.equal(memoryOf(snapshots.prepare(ai).prefix), '成员接着编辑');
+	});
+}
+
+test('监听前正式准备同步记忆备份，预览与外层回滚不落地', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const ai = addAi(runtime, '沈安');
+	const id = ai.memberId;
+	const file = join(runtime.memberFolders.directory, ai.name, 'memory.md');
+	const snapshots = snapshotsOf(runtime);
+	runtime.memories.write(id, 'M2 旧备份', true);
+	snapshots.prepare(ai);
+	writeFileSync(file, 'M3 外部文件\n');
+	const checkOld = () => {
+		assert.equal(runtime.members.backup(id).memory, 'M2 旧备份');
+		assert.equal(runtime.memories.stored(id)?.known, 'M2 旧备份');
+	};
+	const preview = await runtime.runs.contextPreview(id);
+	const previewInput = preview.items.map(item => item.value).filter(value => value !== null && typeof value === 'object');
+	assert.equal(memoryOf(previewInput), 'M3 外部文件');
+	checkOld();
+	assert.throws(() => runtime.db.transaction(() => {
+		assert.equal(memoryOf(snapshots.prepare(ai).prefix), 'M3 外部文件');
+		assert.equal(runtime.members.backup(id).memory, 'M3 外部文件');
+		throw new Error('rollback');
+	}), /rollback/);
+	checkOld();
+	assert.equal(memoryOf(snapshots.prepare(ai).prefix), 'M3 外部文件');
+	assert.equal(runtime.members.backup(id).memory, 'M3 外部文件');
+	assert.equal(runtime.memories.stored(id)?.known, 'M3 外部文件');
+	runtime.memberFolders.remove(id);
+	assert.equal(existsSync(file), false);
+	runtime.restoreMember(id);
+	assert.equal(readFileSync(file, 'utf8'), 'M3 外部文件\n');
+	assert.equal(memoryOf(snapshots.prepare(runtime.members.requireAi(id)).prefix), 'M3 外部文件');
+});
+
+for (const known of ['M3 已提交', '']) {
+	test(`记忆读取失败保留已提交的 known 和来源（空值 ${known === ''}）`, async t => {
+		const runtime = testRuntime(t);
+		t.after(() => runtime.close());
+		const ai = addAi(runtime, '沈安');
+		const id = ai.memberId;
+		const snapshots = snapshotsOf(runtime);
+		runtime.memories.write(id, 'M0 开头', true);
+		const opening = snapshots.prepare(ai).prefix[1];
+		runtime.memories.write(id, known, false);
+		const saved = runtime.memories.stored(id);
+		// 复现旧代码在监听前采用新文件后留下不同步的恢复备份。
+		runtime.members.saveMemory(id, 'M2 旧备份');
+		const file = join(runtime.memberFolders.directory, ai.name, 'memory.md');
+		rmSync(file, { force: true });
+		mkdirSync(file);
+		const warn = t.mock.method(console, 'warn', () => {});
+		assert.equal(runtime.memories.read(id), known);
+		assert.equal(warn.mock.callCount(), 1);
+		assert.match(String(warn.mock.calls[0]!.arguments[0]), /读取成员.*记忆失败/);
+		runtime.memories.checkExternalChanges();
+		assert.deepEqual(snapshots.prepare(ai).prefix[1], opening);
+		assert.deepEqual(runtime.memories.stored(id), saved);
+		assert.equal(runtime.members.backup(id).memory, 'M2 旧备份');
+	});
+}
+
 test('记忆说明写清由成员自己维护，只长期保留稳定内容', t => {
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());
@@ -36,7 +190,7 @@ test('记忆说明写清由成员自己维护，只长期保留稳定内容', t 
 	assert.match(description, /never compacted into a summary/);
 	assert.match(description, /at most 3000 characters/);
 	assert.doesNotMatch(description, /You maintain memory yourself|remains valid long term|still need later/);
-	const rules = runtimeRules(false, false, false, false);
+	const rules = runtimeRules(false);
 	assert.match(rules, /# Memory\n/);
 	assert.match(rules, /Your memory is your own long-term record, maintained by you/);
 	assert.match(rules, /only what remains valid long term/);

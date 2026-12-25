@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, isolateHome, realPath } from '../testing.ts';
+import { addAi, isolateHome, realPath, testModels } from '../testing.ts';
+import type { IModelRequest } from '../models/client.ts';
+import type { ContextSnapshots } from '../runs/snapshots.ts';
 import { ShellLocator } from '../shells/shells.ts';
 import { DEFAULT_MAX_TERMINALS } from './limits.ts';
 import { killPty } from './terminals.ts';
@@ -73,6 +77,144 @@ async function exited(pid: number): Promise<boolean> {
 	}
 	return false;
 }
+
+test('创建真实终端后模型再次请求前进程崩溃，重启只向创建者说明一次', async t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-terminal-crash-'));
+	t.after(() => removeDirectory(directory));
+	const databasePath = join(directory, 'runtime.sqlite');
+	const script = `
+		import { Runtime } from ${JSON.stringify(new URL('../runtime.ts', import.meta.url).href)};
+		import { runtimeDirectories } from ${JSON.stringify(new URL('../dataDirectory.ts', import.meta.url).href)};
+		import { testModels } from ${JSON.stringify(new URL('../testing.ts', import.meta.url).href)};
+		const [databasePath, directory] = process.argv.slice(1);
+		const requests = [];
+		const modelClient = { async respond(request) { requests.push({ tools: request.tools, input: request.input }); return { output: [], usage: undefined }; } };
+		const runtime = new Runtime(databasePath, { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(), modelClient });
+		process.on('disconnect', () => void runtime.close());
+		const member = runtime.memberFolders.create('明月', {});
+		const other = runtime.memberFolders.create('浮云', {});
+		runtime.runs.start();
+		runtime.timeline.appendUserInput(member.memberId, { text: '建立基线' });
+		await runtime.runs.idle();
+		// 交互式 Node 是真实 PTY 的唯一程序，便于强制退出后按 PID 回收。
+		runtime.shells.current = () => ({ kind: 'sh', label: 'Node REPL', executable: process.execPath });
+		const terminal = runtime.terminals.create(member.memberId, directory);
+		const pid = runtime.terminals.sessions.get(terminal.terminalId).pty.pid;
+		process.send({ terminalId: terminal.terminalId, pid, memberId: member.memberId, otherId: other.memberId, requests });
+	`;
+	const child = spawn(process.execPath, ['--input-type=module', '-e', script, databasePath, directory], {
+		cwd: directory, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+		env: { ...process.env, NODE_REPL_HISTORY: '' },
+	});
+	const childExit = once(child, 'exit');
+	interface IReady {
+		readonly terminalId: string;
+		readonly pid: number;
+		readonly memberId: string;
+		readonly otherId: string;
+		readonly requests: readonly Pick<IModelRequest, 'tools' | 'input'>[];
+	}
+	let ready: IReady | undefined;
+	try {
+		[ready] = await Promise.race([
+			once(child, 'message', { signal: AbortSignal.timeout(15_000) }),
+			childExit.then(([code, signal]) => { throw new Error(`测试运行时提前退出：${code ?? signal}`); }),
+		]) as [IReady];
+		assert.equal(ready.requests.length, 1);
+		assert.ok(Number.isSafeInteger(ready.pid) && ready.pid > 0);
+		assert.equal(child.kill('SIGKILL'), true);
+		await childExit;
+	} finally {
+		if (child.connected) child.disconnect();
+		const deadline = setTimeout(() => child.kill('SIGKILL'), 6_000).unref();
+		try { await childExit; } finally { clearTimeout(deadline); }
+		const pid = ready?.pid;
+		if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0 && !await exited(pid)) {
+			try { process.kill(pid, 'SIGKILL'); }
+			catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+			assert.ok(await exited(pid), '已退出运行时的终端进程应被回收');
+		}
+	}
+	const { terminalId, memberId, otherId } = ready;
+	const requests: IModelRequest[] = [];
+	const open = () => new Runtime(databasePath, {
+		...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(),
+		modelClient: { async respond(request) { requests.push(request); return { output: [], usage: undefined }; } },
+	});
+	for (let restart = 0; restart < 3; restart++) {
+		const runtime = open();
+		try {
+			assert.deepEqual(runtime.terminals.states(memberId).map(row => ({ ...row })), restart < 2 ? [{ terminal_id: terminalId, state: 'restarted' }] : []);
+			assert.deepEqual(runtime.terminals.list(), []);
+			if (restart === 0) continue;
+			runtime.runs.start();
+			for (const id of [otherId, memberId]) {
+				runtime.timeline.appendUserInput(id, { text: '检查终端状态' });
+				await runtime.runs.idle();
+			}
+			assert.doesNotMatch(JSON.stringify(requests.at(-2)!.input), new RegExp(terminalId));
+			const owner = requests.at(-1)!;
+			const baseline: Pick<IModelRequest, 'tools' | 'input'> = ready.requests[0]!;
+			assert.deepEqual(owner.tools, baseline.tools);
+			assert.deepEqual(owner.input.slice(0, baseline.input.length), baseline.input);
+			const invalidations = runtime.timeline.all(memberId).filter(item => item.kind === 'change_notice' && item.notice.text.includes(terminalId));
+			assert.equal(invalidations.length, 1);
+			assert.equal(invalidations[0]!.wakes, false);
+			assert.match(JSON.stringify(owner.input), new RegExp(`previous terminal ${terminalId} is no longer available`));
+			assert.deepEqual(runtime.terminals.states(memberId), []);
+		} finally {
+			await runtime.close();
+		}
+	}
+});
+
+test('下属彻底删除且同名重建后，旧终端的迟到退出不复活数据', async t => {
+	const { runtime, directory } = setup(t);
+	const history = process.env['NODE_REPL_HISTORY'];
+	process.env['NODE_REPL_HISTORY'] = '';
+	t.after(() => {
+		if (history === undefined) delete process.env['NODE_REPL_HISTORY'];
+		else process.env['NODE_REPL_HISTORY'] = history;
+	});
+	const shell = t.mock.method(runtime.shells, 'current', () => ({ kind: 'sh', label: 'Node REPL', executable: process.execPath }));
+	const owner = addAi(runtime, '明月', { tools: ['sub_members'] });
+	const created = await runtime.tools.runWithValue(runtime.tools.get('sub_members')!, {
+		memberId: owner.memberId, signal: new AbortController().signal, workingDirectory: directory,
+	}, { action: 'create', tools: [] });
+	assert.equal(created.result.isError, false, created.result.output);
+	const id = (created.value as { member_id: string }).member_id;
+	const member = runtime.members.requireAi(id);
+	const { terminalId } = runtime.terminals.create(id, directory);
+	shell.mock.restore();
+	const { snapshots } = runtime.runs as unknown as { snapshots: ContextSnapshots };
+	snapshots.prepare(member);
+	runtime.memories.write(id, '待纳入上下文的记忆', false);
+	runtime.terminals.requestTakeover(terminalId, id, '等待用户交还');
+	assert.deepEqual(runtime.terminals.states(id).map(row => row.state), ['running']);
+	assert.equal(runtime.memories.stored(id)?.pending, 'member');
+	runtime.memberFolders.remove(id);
+	const restored = runtime.restoreMember(id);
+	assert.equal(runtime.memories.stored(id)?.pending, 'member');
+	assert.deepEqual(runtime.terminals.states(id).map(row => row.state), ['running']);
+	assert.ok(runtime.db.get('SELECT 1 FROM context_snapshots WHERE member_id = ?', id));
+	assert.equal(restored.memberId, member.memberId);
+	runtime.memberFolders.remove(id);
+	await runtime.purgeMember(id);
+	const replacement = addAi(runtime, member.name);
+	assert.notEqual(replacement.memberId, id);
+	assert.equal(runtime.terminals.get(terminalId).status, 'running');
+	runtime.terminals.input(terminalId, '.exit\r', 'user');
+	for (let attempt = 0; attempt < 100 && runtime.terminals.get(terminalId).status === 'running'; attempt++) await delay(100);
+	assert.equal(runtime.terminals.get(terminalId).status, 'exited');
+	assert.equal(runtime.members.get(id)?.purged, true);
+	for (const memberId of [id, replacement.memberId]) {
+		assert.deepEqual(runtime.terminals.states(memberId), []);
+		assert.equal(runtime.db.get('SELECT 1 FROM context_snapshots WHERE member_id = ?', memberId), undefined);
+		assert.equal(runtime.db.get('SELECT 1 FROM memory_snapshots WHERE member_id = ?', memberId), undefined);
+		assert.equal(runtime.timeline.latestItemId(memberId), 0);
+	}
+	assert.equal(runtime.db.get('SELECT 1 FROM pending_file_operations'), undefined);
+});
 
 test('新建终端、输入命令、读新输出；两个成员各读各的', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);

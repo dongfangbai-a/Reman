@@ -4,45 +4,20 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { addAi, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
-import { autonomyOff, autonomyOn, runtimeRules } from './rules.ts';
+import { BASE_RULES, TIME_RULES, runtimeRules } from './rules.ts';
 
 const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/;
 
-test('运行规则只使用英文', () => {
-	const texts = [
-		runtimeRules(false, false, false, false),
-		runtimeRules(true, true, false, true),
-		runtimeRules(false, false, true, true),
-		runtimeRules(false, false, true, false),
-		autonomyOn(true, true),
-		autonomyOn(false, false),
-		autonomyOff,
-	];
-	for (const text of texts) assert.doesNotMatch(text, CJK);
-	// 参数为空时英文也不该冒中文，防止哪天加了默认值。
-	assert.doesNotMatch(runtimeRules(false, true, false, false), CJK);
-	assert.doesNotMatch(runtimeRules(true, false, false, false), CJK);
-});
-
-test('英文运行规则跟着开关走：提到群聊、时间和自主协作只在对应开关打开时出现', () => {
-	const plain = runtimeRules(false, false, false, false);
-	assert.doesNotMatch(plain, /manage_group/);
-	assert.doesNotMatch(plain, /# Time/);
-	assert.doesNotMatch(plain, /# Autonomous collaboration/);
-	assert.match(runtimeRules(true, true, false, false), /manage_group/);
-	assert.match(runtimeRules(true, true, false, false), /# Time/);
-	assert.doesNotMatch(runtimeRules(true, true, false, false), /# Autonomous collaboration/);
-	assert.ok(runtimeRules(true, false, true, true).includes(autonomyOn(true, true)));
-	// 开着自主协作、但没有 manage-members 技能或 manage_group 工具时补说明。
-	const missing = runtimeRules(false, false, true, false);
-	assert.ok(missing.includes(autonomyOn(false, false)));
-	assert.match(missing, /do not have the manage-members skill/);
-	assert.match(missing, /do not have the manage_group tool/);
-	assert.ok(!runtimeRules(true, false, true, true).includes('do not have the'));
+test('运行规则正文和附加的时间段使用英文', () => {
+	assert.doesNotMatch(BASE_RULES, CJK);
+	assert.doesNotMatch(TIME_RULES, CJK);
+	assert.equal(runtimeRules(false), BASE_RULES);
+	assert.equal(runtimeRules(true), BASE_RULES + TIME_RULES);
+	assert.match(TIME_RULES, /^\n\n# Time\n/);
 });
 
 test('英文里固定术语只有一个说法，避免同义混用', () => {
-	const all = runtimeRules(true, true, true, true);
+	const all = runtimeRules(true);
 	// 指「后台任务」时只用 background task。
 	assert.doesNotMatch(all, /async task|background job/i);
 	// 指「内容编号」时只用 content number。
@@ -52,7 +27,7 @@ test('英文里固定术语只有一个说法，避免同义混用', () => {
 });
 
 test('运行规则按主题组织：记忆独立成节，后台任务和通讯录规则归到对应小节', () => {
-	const rules = runtimeRules(true, false, false, false);
+	const rules = runtimeRules(false);
 	const section = (title: string, next: string) => {
 		const start = rules.indexOf(`# ${title}\n`);
 		const end = rules.indexOf(`# ${next}\n`);
@@ -78,7 +53,7 @@ test('运行规则按主题组织：记忆独立成节，后台任务和通讯�
 });
 
 test('运行规则说明摘要、省略内容和恢复后的计划', () => {
-	const rules = runtimeRules(false, false, false, false);
+	const rules = runtimeRules(false);
 	assert.match(rules, /# Summaries and omitted content\n/);
 	assert.match(rules, /Content omitted from the current context because there was too much of it is marked "Omitted content"/);
 	assert.match(rules, /marked "Omitted content"; the original text is still kept and can be found with search_history/);

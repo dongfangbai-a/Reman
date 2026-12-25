@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import type { IMemberDefinition } from '../members/definition.ts';
+import { PendingFileOperationError } from '../members/fileOperations.ts';
 import { ModelError, type IModelRequest, type IModelResponse } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
@@ -198,6 +200,95 @@ test('跨模型整理后重开 SQLite，沿用对话校准和后续变化，不�
 	assert.equal(run.requests.at(-1)!.model, 'large');
 	run.runtime.memberFolders.setModel(run.memberId, { provider: 'other', name: 'small' }, null);
 	assert.equal((await run.runtime.runs.contextPreview(run.memberId)).calibrationBasis, 'estimate');
+});
+
+for (const interruption of ['提交前', '替换前', '替换后'] as const) {
+	test(`整理和记忆在${interruption}中断，重启只恢复已提交的操作`, async t => {
+		const run = setup(t, {}, 200_000);
+		await run.send(38);
+		const { runtime, memberId } = run;
+		const path = join(runtime.memberFolders.directory, runtime.members.requireAi(memberId).name, 'memory.md');
+		runtime.memories.write(memberId, '初始记忆', true);
+		run.client.reply = req => ({
+			output: req.textFormat ? [say(JSON.stringify({ ops: [{ op: 'prune', ids: ids(req).slice(0, 20) }],
+				memory: [{ op: 'memory_add', text: '整理所得' }] }))] : [say('好')],
+			usage: undefined,
+		});
+		const files = runtime.memberFiles as unknown as { finish(): void; replaceTarget(staging: string, target: unknown): void };
+		if (interruption === '提交前') {
+			t.mock.method(runtime.timeline, 'updateOptimization', () => { throw new Error('interrupted'); });
+		} else if (interruption === '替换前') {
+			t.mock.method(files, 'finish', () => { throw new PendingFileOperationError('test', 'interrupted'); });
+		} else {
+			const replace = files.replaceTarget.bind(files);
+			t.mock.method(files, 'replaceTarget', (staging: string, target: unknown) => {
+				replace(staging, target);
+				throw new Error('interrupted');
+			});
+		}
+		await run.optimize();
+		const committed = interruption !== '提交前';
+		const status = committed ? 'completed' : 'failed';
+		assert.deepEqual(run.records().map(record => record.status), [status]);
+		assert.equal(runtime.db.all('SELECT 1 FROM pending_file_operations').length, committed ? 1 : 0);
+		assert.equal(readFileSync(path, 'utf8'), interruption === '替换后' ? '初始记忆\n整理所得\n' : '初始记忆\n');
+		const count = run.requests.length;
+		for (let restart = 0; restart < 2; restart++) {
+			await run.restart();
+			assert.equal(run.runtime.memories.read(memberId), committed ? '初始记忆\n整理所得' : '初始记忆');
+			assert.equal(run.runtime.db.all('SELECT 1 FROM pending_file_operations').length, 0);
+			assert.deepEqual(readdirSync(join(run.runtime.memberFolders.directory, '.pending-file-operations')), []);
+			assert.deepEqual(run.records().map(record => record.status), [status]);
+			assert.equal(run.runtime.timeline.all(memberId).filter(item => item.kind === 'memory_change').length, committed ? 1 : 0);
+		}
+		assert.equal(run.requests.length, count);
+	});
+}
+
+test('连续跨模型整理重启后沿用已缩短的范围，新普通回复后才能扩大', async t => {
+	const run = setup(t, { compactionModel: custom }, 200_000, 200_000);
+	await run.send(42);
+	const response = run.requests.length;
+	run.client.reply = req => ({ output: req.textFormat ? prune(ids(req).slice(10, 20)) : [say('好')], usage: undefined });
+	await run.optimize();
+	const first = run.records()[0]!;
+	assert.equal(first.status, 'completed');
+	assert.equal(first.reuse?.units, 10);
+	await run.restart();
+	await run.optimize();
+	const second = run.records()[1]!;
+	assert.equal(second.status, 'completed');
+	assert.deepEqual(second.reuse, first.reuse);
+	assert.ok(run.requests.slice(response).every(request => request.textFormat));
+	await run.send(22);
+	run.client.reply = req => ({ output: req.textFormat ? prune(ids(req).slice(14, 24)) : [say('好')], usage: undefined });
+	await run.optimize();
+	const third = run.records()[2]!;
+	assert.equal(third.status, 'completed');
+	assert.equal(third.reuse?.units, 14);
+	assert.ok(third.reuse!.responseRequestId! > first.reuse!.responseRequestId!);
+});
+
+test('重启后同模型整理实际发送更长的原样前缀，可以扩展已发范围', async t => {
+	const run = setup(t, { compactionModel: globalChoice }, 200_000, 200_000);
+	await run.send(42);
+	const response = run.requests.length;
+	run.client.reply = req => ({ output: prune(ids(req).slice(10, 20)), usage: undefined });
+	await run.optimize();
+	const first = run.records()[0]!;
+	assert.equal(first.status, 'completed');
+	assert.equal(first.reuse?.units, 10);
+	await run.restart();
+	run.config.compactionModel.enabled = false;
+	run.client.reply = req => ({ output: prune(ids(req).slice(14, 24)), usage: undefined });
+	await run.optimize();
+	const second = run.records()[1]!;
+	assert.equal(second.status, 'completed');
+	assert.equal(second.reuse?.units, 14);
+	assert.equal(second.reuse?.responseRequestId, first.reuse?.responseRequestId);
+	assert.equal(second.reuse?.requestId, second.requests[0]?.requestId);
+	assert.ok(run.requests.slice(response).every(request => request.textFormat));
+	assert.equal(run.requests.at(-1)?.model, conversation.model);
 });
 
 test('跨供应商同名模型：去掉外来加密思考，保留摘要，图片占位参与预算，后续对话仍带原来的图片和思考', async t => {

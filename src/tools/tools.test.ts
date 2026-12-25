@@ -784,7 +784,8 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 		await after.close();
 	}
 	assert.deepEqual(statuses, ['interrupted']);
-	assert.ok(lastReceived(model.requests.at(-1)!.input).startsWith('Background task | B_* | Tool terminal | Interrupted\nThe runtime exited while this task was running.\n\nOutput before interruption:\n[terminal T_'));
+	assert.match(JSON.stringify(model.requests.at(-1)!.input), /Tool terminal \| Interrupted/);
+	assert.match(lastReceived(model.requests.at(-1)!.input), /previous terminal.*no longer available/);
 });
 
 test('同一次运行里连续只读终端 3 次、程序还在运行时，结果里提示改为等待一次；输入过就重新数', { skip: !isBash }, async t => {
@@ -1553,6 +1554,58 @@ test('more_tools：渐进式工具只在说明里列出；describe 看完整定�
 	assert.equal(described[12], '结果:Added. Memory contains 8 of 3000 characters.');
 	assert.deepEqual(runtime.approvals.list().map(item => `${item.toolName}/${JSON.stringify(item.arguments)}`), ['guarded/{"text":"二"}', 'guarded/{"text":"一"}']);
 	await runtime.close();
+});
+
+test('新增的直接工具通过已声明的 more_tools 审批和执行，停用后的旧定义失效', async t => {
+	let executed = 0;
+	const guarded: ITool = {
+		name: 'guarded', description: '需要审批的直接工具。', defaultPolicy: 'ask', enabledByDefault: false,
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => { executed++; return '执行完成'; },
+	};
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { extraTools: [guarded] });
+	t.after(() => runtime.close());
+	const approved: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'approval.changed') return;
+		const pending = runtime.approvals.list({ pendingOnly: true }).find(approval => approval.approvalId === event.approvalId);
+		if (!pending) return;
+		approved.push(pending.toolName);
+		runtime.approvals.approve(event.approvalId);
+	});
+	const indirect = (callId: string, action: 'describe' | 'call') => call(callId, 'more_tools', { action, tool_name: 'guarded' });
+	model.script = [[], [indirect('c1', 'describe')], [indirect('c2', 'call')], [], [call('c3', 'guarded'), indirect('c4', 'call')], []];
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [] } });
+	runtime.runs.start();
+	send('建立前缀');
+	await runtime.runs.idle();
+	const first = model.requests[0]!;
+	assert.ok(first.tools.some(tool => tool.name === 'more_tools'));
+	assert.ok(!first.tools.some(tool => tool.name === 'guarded'));
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['guarded'] } });
+	send('查询和使用新增工具');
+	await runtime.runs.idle();
+	for (const request of model.requests) {
+		assert.deepEqual(request.tools, first.tools);
+		assert.deepEqual(request.input.slice(0, 2), first.input.slice(0, 2));
+	}
+	assert.match(JSON.stringify(model.requests[2]!.input), /Tool \| guarded/);
+	assert.equal(executed, 1);
+	assert.deepEqual(approved, ['guarded']);
+	// 重新建立的快照已包含 guarded，停用后请求仍带旧定义，执行器重新检查权限。
+	runtime.db.run('DELETE FROM context_snapshots WHERE member_id = ?', ai.memberId);
+	await runtime.runs.contextPreview(ai.memberId);
+	const snapshots = (runtime.runs as unknown as { snapshots: { prepare(member: typeof ai): void } }).snapshots;
+	snapshots.prepare(runtime.members.requireAi(ai.memberId));
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [] } });
+	send('尝试已停用的工具');
+	await runtime.runs.idle();
+	assert.ok(model.requests[4]!.tools.some(tool => tool.name === 'guarded'));
+	const results = runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'tool_result' && item.result.isError ? [item.result.output] : []);
+	assert.deepEqual(results, ['Tool not enabled for you: guarded', 'Tool not enabled for you: guarded']);
+	assert.equal(executed, 1);
+	assert.deepEqual(approved, ['guarded']);
 });
 
 /** 2×2 的红色 PNG。 */

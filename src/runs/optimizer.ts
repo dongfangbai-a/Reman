@@ -15,7 +15,8 @@ import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReductio
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
 import { compactionInput, developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
-import type { ContextSnapshots } from './snapshots.ts';
+import type { IFunctionTool } from '../models/client.ts';
+import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { estimateTokens } from './tokens.ts';
 
 interface ICompactionTarget {
@@ -28,6 +29,10 @@ interface ICompactionTarget {
 
 export interface IOptimizationRequest {
 	readonly input: object[];
+	/** 实际发出的时间线在对话输入中原样连续保留了几个单元。 */
+	readonly sharedUnits: number;
+	/** 生成整理任务时读取的记忆正文，用于落地前识别并发修改。 */
+	readonly memoryBefore: string;
 	/** inputTokens 用校准值，before 是全部按估算算的输入。 */
 	readonly inputTokens: number;
 	readonly before: number;
@@ -198,6 +203,11 @@ export class Optimizer {
 		if (pending && inputTokens !== undefined && inputTokens > 0) this.anchors.set(memberId, { ...pending, real: inputTokens });
 	}
 
+	forget(memberId: string): void {
+		this.anchors.delete(memberId);
+		this.pendingAnchors.delete(memberId);
+	}
+
 	/** 最近一次压缩生效的时间，没压缩过是 0。 */
 	private optimizedAt(memberId: string): number {
 		return this.db.get<{ optimized_at: number }>('SELECT optimized_at FROM member_states WHERE member_id = ?', memberId)?.optimized_at ?? 0;
@@ -207,23 +217,23 @@ export class Optimizer {
 	 * 下一次请求的输入长度：以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算）。
 	 * 压缩生效后也一样：估算变短多少，就按比值折算成实际变短多少，不用回到整体估算。units 是已经拼好的上下文，同一时刻要用好几次时只拼一次。
 	 */
-	inputTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
-		return this.measure(member, prefix, units).tokens;
+	inputTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId), tools?: readonly IFunctionTool[]): number {
+		return this.measure(member, prefix, units, tools).tokens;
 	}
 
 	/** 预览和整理共用对话侧的用量与校准依据，和成员页的上下文环一致。 */
-	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
-		return this.measure(member, prefix, units);
+	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], tools?: readonly IFunctionTool[]): IMeasuredUsage {
+		return this.measure(member, prefix, units, tools);
 	}
 
 	/** 上下文用量和各部分的分布。各部分是估算，按比例分摊到 inputTokens 算出的输入上。 */
-	usage(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): IContextUsage {
-		const inputTokens = this.measure(member, prefix, units).tokens;
-		const memorySection = this.context.memorySection(member.memberId);
+	usage(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId), snapshot = this.snapshots.current(member)): IContextUsage {
+		const inputTokens = this.measure(member, prefix, units, snapshot.tools).tokens;
+		const memorySection = this.context.memorySection(member, snapshot);
 		const memory = memorySection ? estimateTokens([userMessage(memorySection)]) : 0;
 		const estimates: Record<ContextCategory, number> = {
 			system: Math.max(0, estimateTokens(prefix) - memory),
-			tools: estimateTokens(this.snapshots.current(member).tools),
+			tools: estimateTokens(snapshot.tools),
 			memory,
 			incoming: 0, toolCalls: 0, outputs: 0, summaries: 0,
 		};
@@ -237,7 +247,7 @@ export class Optimizer {
 		return { usedTokens: inputTokens, categories: distribute(estimates, inputTokens) };
 	}
 
-	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[]): IMeasuredUsage {
+	private measure(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], tools?: readonly IFunctionTool[]): IMeasuredUsage {
 		const anchor = this.anchors.get(member.memberId);
 		// 三条路都要和当前模型比。currentModel 每次调用都要重读 models.json 并解密 key，这里只取一次，三条路看到的也是同一个模型。
 		const current = this.currentModel(member);
@@ -245,7 +255,7 @@ export class Optimizer {
 		if (anchor && anchor.model === modelKey(current) && anchor.estimate >= CALIBRATION_MIN_ESTIMATE) {
 			const ratio = anchor.real / anchor.estimate;
 			if (ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX) {
-				return { tokens: this.calibratedTokens(member, prefix, units, ratio), basis: 'anchor', ratio };
+				return { tokens: this.calibratedTokens(member, prefix, units, ratio, tools), basis: 'anchor', ratio };
 			}
 		}
 		// 没有可用的锚点（运行时刚启动、模型没报告过用量、报告的数字和估算对不上）：按库里的记录算。
@@ -266,16 +276,17 @@ export class Optimizer {
 			ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
 		`, member.memberId, current.provider, current.model) : undefined;
 		if (last && Number.isFinite(last.input_tokens) && last.ended_at > this.optimizedAt(member.memberId)) {
-			const tokens = last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId > last.seen_through_item_id)));
-			return { tokens, basis: 'record', ratio: calibrationRatio(tokens, this.estimate(member, prefix, units)) };
+			// 预览用负 ID 表示即将追加的说明，它们也晚于上次请求。
+			const tokens = last.input_tokens + totalTokens(units.filter(unit => unit.itemIds.some(itemId => itemId < 0 || itemId > last.seen_through_item_id)));
+			return { tokens, basis: 'record', ratio: calibrationRatio(tokens, this.estimate(member, prefix, units, tools)) };
 		}
 		// 压缩之后、还没有新的请求（运行时刚启动，内存里没有锚点，库里的回复请求又都结束在压缩之前）：
 		// 从成功记录恢复对话侧校准比值。专用模型报的数字不能用作对话模型的实测值。
 		// 不这样做的话会回到全部估算：实测一个成员重启后显示 1.5M，模型报告的实际约 41 万，偏高 3.7 倍，
 		// 每轮运行结束都误判成「到了七成」，陷入反复压缩。
 		const ratio = this.scaledAfterCompaction(member, current);
-		if (ratio !== null) return { tokens: this.calibratedTokens(member, prefix, units, ratio), basis: 'scaled', ratio };
-		return { tokens: this.fixedTokens(member, prefix) + totalTokens(units), basis: 'estimate' };
+		if (ratio !== null) return { tokens: this.calibratedTokens(member, prefix, units, ratio, tools), basis: 'scaled', ratio };
+		return { tokens: this.fixedTokens(member, prefix, tools) + totalTokens(units), basis: 'estimate' };
 	}
 
 	/** 反馈和重启后的校准都只取最近一条完成的记录。 */
@@ -340,9 +351,9 @@ export class Optimizer {
 	}
 
 	/** 按当前可见单元重算，覆盖上次整理后到达的内容、计划、记忆和快照变化。 */
-	calibratedTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], ratio: number): number {
+	calibratedTokens(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], ratio: number, tools?: readonly IFunctionTool[]): number {
 		// 压缩把思考压掉后，平均比值可能低估其余内容，以下限保护。
-		const fixed = this.fixedTokens(member, prefix);
+		const fixed = this.fixedTokens(member, prefix, tools);
 		const { other, thinking } = splitTokens(units);
 		return Math.max(0, Math.round(Math.max(ratio * (fixed + other + thinking), fixed + other)));
 	}
@@ -351,13 +362,13 @@ export class Optimizer {
 	 * 全部按估算算的输入长度，不用模型报告的用量。比较压缩前后有没有变短时用它：实际用量和估算可能差得多，
 	 * 拿压缩前的实际用量和压缩后的估算比，变短了也会被当成没变短。
 	 */
-	estimate(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId)): number {
-		return this.fixedTokens(member, prefix) + totalTokens(units);
+	estimate(member: IMember, prefix: readonly object[], units: readonly IUnitShape[] = this.context.unitInfos(member.memberId), tools?: readonly IFunctionTool[]): number {
+		return this.fixedTokens(member, prefix, tools) + totalTokens(units);
 	}
 
 	/** 每次请求都有的固定内容的估算：工具定义，开头的规则、设定、记忆、运行环境和通讯录。 */
-	fixedTokens(member: IMember, prefix: readonly object[]): number {
-		return estimateTokens(this.snapshots.current(member).tools) + estimateTokens(prefix);
+	fixedTokens(member: IMember, prefix: readonly object[], tools = this.snapshots.current(member).tools): number {
+		return estimateTokens(tools) + estimateTokens(prefix);
 	}
 
 	/** 有没有可以压缩的内容：最近的内容以外还有别的。 */
@@ -399,7 +410,7 @@ export class Optimizer {
 	 */
 	request(
 		member: IMember, prefix: readonly object[], contextWindow: number, units: readonly ContextUnit[] = this.context.units(member.memberId),
-		inputTokens = this.inputTokens(member, prefix, units), target?: ICompactionTarget,
+		inputTokens = this.inputTokens(member, prefix, units), target?: ICompactionTarget, snapshot: IContextSnapshot = this.snapshots.current(member),
 	): IOptimizationRequest | undefined {
 		const groups = this.groups(member.memberId, units, contextWindow);
 		const open = groups.filter(group => !group.protected);
@@ -409,8 +420,9 @@ export class Optimizer {
 		const { freedPercent, afterPercent } = this.lastCompleted(member.memberId)?.lowReduction ?? {};
 		const feedback = typeof freedPercent === 'number' && typeof afterPercent === 'number' && Number.isFinite(freedPercent) && Number.isFinite(afterPercent)
 			? compactionPrompt.previousReduction(clampPercent(freedPercent), clampPercent(afterPercent)) : undefined;
-		const memory = memoryTask(this.memories.read(member.memberId), this.memories.snapshot(member.memberId));
-		const fixed = this.fixedTokens(member, prefix);
+		const memoryBefore = this.memories.read(member.memberId);
+		const memory = memoryTask(memoryBefore, snapshot.memory);
+		const fixed = this.fixedTokens(member, prefix, snapshot.tools);
 		const before = fixed + totalTokens(units);
 		// 分组和校验始终引用原始单元。按目标模型重放时只替换要发的输入和预算，不改变内容编号或对话侧估算。
 		const converted = new Map<ContextUnit, { input: readonly object[]; tokens: number }>();
@@ -425,7 +437,7 @@ export class Optimizer {
 		const groupCost = (group: IGroup<ContextUnit>) => group.units.reduce((sum, unit) => sum + cost(unit), 0);
 		const targetEstimate = converted.size ? units.reduce((sum, unit) => sum + cost(unit), fixed) : before;
 		const separate = target && (target.dedicated || converted.size > 0);
-		const conversationRatio = separate ? this.measured(member, prefix, units).ratio : undefined;
+		const conversationRatio = separate ? this.measured(member, prefix, units, snapshot.tools).ratio : undefined;
 		const history = target && this.compactionHistory(member.memberId, target);
 		// 同模型可以借用对话倍率。跨模型即使模型同名也独立起算，且两者都只乘实际要发的内容。
 		const initial = target?.crossModel ? INITIAL_CROSS_MODEL_SCALE : conversationRatio ?? 1;
@@ -469,9 +481,17 @@ export class Optimizer {
 		const { partial, processable, share, task, firstEstimate, measured } = plan;
 		// 任务说明是运行时的指令，用 developer 角色：上下文里用户说过的话同样是 user 消息，任务不能和它们同级。
 		// 位置必须在末尾：缓存按前缀匹配，挪到开头就全失效了。
-		const carried = (partial ? included.flatMap(group => group.units) : units).flatMap(unit => converted.get(unit)?.input ?? unit.input);
+		const carriedUnits = partial ? included.flatMap(group => group.units) : units;
+		const carried = carriedUnits.flatMap(unit => converted.get(unit)?.input ?? unit.input);
+		let sharedUnits = 0;
+		if (!target?.crossModel) {
+			for (const unit of carriedUnits) {
+				if (unit !== units[sharedUnits]) break;
+				sharedUnits++;
+			}
+		}
 		return {
-			input: [...prefix, ...carried, task],
+			input: [...prefix, ...carried, task], sharedUnits, memoryBefore,
 			inputTokens, contextWindow, before, compactionWindow, compactionScale: scale, separateCalibration: !!separate, conversationRatio,
 			overBudget: measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
 			textFormat: OUTPUT_FORMAT,
@@ -654,13 +674,15 @@ export class Optimizer {
 		const order = new Map([...request.groups.keys()].map((number, index) => [number, index]));
 		return this.db.transaction(() => {
 			// 核对关键词或等待第二次请求期间用户可能改过记忆。写入前按最新内容重新试算整组。
-			const memory = simulateMemory(this.memories.read(memberId), proposal.memory);
+			const currentMemory = this.memories.read(memberId);
+			const memory = simulateMemory(currentMemory, proposal.memory);
+			if (proposal.memory.length && !memory.problems.length && currentMemory !== request.memoryBefore) {
+				memory.problems.push('Long-term memory changed after this request. The proposed memory edits were skipped.');
+			}
 			if (proposal.context.length && proposal.memory.length && !memory.problems.length) {
-				this.memories.write(memberId, memory.text, true);
+				this.memories.write(memberId, memory.text, 'compaction');
 				this.timeline.appendMemoryChange(memberId, { operations: proposal.memory, length: memory.text.length });
 			}
-			this.memories.refresh(memberId);
-			this.snapshots.refresh(memberId);
 			// 之后是摘要，最后是这次的删除记录：一次压缩的删除合成一条，记下删掉了哪些内容。
 			const pruned: IContentCounts[] = [];
 			for (const operation of proposal.context) {

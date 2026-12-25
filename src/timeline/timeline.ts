@@ -37,6 +37,11 @@ export function messageText(content: unknown): string {
 	return Array.isArray(content) ? content.map((part: { text?: unknown } | null) => typeof part?.text === 'string' ? part.text : '').join('') : '';
 }
 
+export interface ITerminalObservation {
+	readonly terminalId: string;
+	readonly state: 'running' | 'exited' | 'closed';
+}
+
 export interface IToolResult {
 	readonly callId: string;
 	readonly name: string;
@@ -46,10 +51,12 @@ export interface IToolResult {
 	readonly images?: readonly string[];
 	/** 运行停止时这次调用没做完：before 是还没开始执行，during 是执行到一半。 */
 	readonly stopped?: 'before' | 'during';
+	readonly terminals?: readonly ITerminalObservation[];
 }
 
 /** 后台任务结束：完成、出错、被取消（用户、成员自己，或者成员被删除时），或者运行时退出时中断。 */
 export interface ITaskResult {
+	readonly terminals?: readonly ITerminalObservation[];
 	readonly taskId: string;
 	readonly toolName: string;
 	readonly status: 'completed' | 'failed' | 'cancelled' | 'interrupted';
@@ -200,6 +207,8 @@ export interface IOptimization {
 	};
 	/** 实际采用的压缩请求的报告值与对应估算之比，只用于该压缩模型的预算。 */
 	readonly compactionRatio?: number;
+	/** 成功整理后仍能复用的连续对话单元，与产生依据的普通请求关联。 */
+	readonly reuse?: { readonly responseRequestId: number | null; readonly requestId: number; readonly units: number };
 	/** 上游明确拒绝过长输入时，记下压缩窗口和本轮首请求估算，供下轮缩段。 */
 	readonly compactionOverflow?: { readonly window: number; readonly firstEstimate: number };
 	readonly schedule?: ICompactionState;
@@ -228,9 +237,19 @@ export interface IOptimization {
  * 变动说明：成员能用的工具、技能、运行环境和通讯录变了，或者用户清空了它的计划、取消了它的定时。text 进上下文，brief 是给用户看的一句概括。
  * 运行时给成员的系统提示（如有后台任务在等终端、不必反复读取）也是这一种，brief 见 systemNotice。
  */
+export interface INoticePart {
+	readonly key: string;
+	readonly title: string;
+	readonly text: string;
+	readonly brief: string;
+	readonly value: string;
+	readonly correction?: boolean;
+}
+
 export interface IChangeNotice {
 	readonly text: string;
 	readonly brief: string;
+	readonly parts?: readonly INoticePart[];
 }
 
 /**
@@ -578,8 +597,8 @@ export class Timeline {
 	}
 
 	/** 变动说明：请求前比较出来的，或者用户清空了计划、取消了定时时写的，不唤醒。运行时给成员的系统提示也用它。 */
-	appendChangeNotice(memberId: string, notice: IChangeNotice): void {
-		this.append(memberId, [{ kind: 'change_notice', payload: notice }]);
+	appendChangeNotice(memberId: string, notice: IChangeNotice): number {
+		return this.append(memberId, [{ kind: 'change_notice', payload: notice }])[0]!;
 	}
 
 	/** 计划说明：压缩后放回的计划，不唤醒。返回 itemId。 */
@@ -758,6 +777,25 @@ export class Timeline {
 	/** 一次模型请求的输出和工具结果，按先后。 */
 	forRequest(memberId: string, requestId: number): TimelineItem[] {
 		return this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.request_id = ? ORDER BY item.item_id`, memberId, requestId).map(row => this.toItem(row));
+	}
+
+	nextContentNumber(memberId: string): number {
+		return (this.db.get<{ number: number }>('SELECT MAX(content_number) AS number FROM timeline_items WHERE member_id = ?', memberId)?.number ?? 0) + 1;
+	}
+
+	/** 只检查模型仍能看到的终端结果与生命周期事件。 */
+	terminalObservation(memberId: string, terminalId: string, state?: ITerminalObservation['state']): { itemId: number; state: ITerminalObservation['state'] } | undefined {
+		return this.db.get(`SELECT item_id AS itemId, state FROM (
+			SELECT item.item_id, CASE
+				WHEN item.kind = 'terminal_event' AND json_extract(item.payload_json, '$.event') IN ('exited', 'closed')
+					THEN json_extract(item.payload_json, '$.event')
+				WHEN item.kind IN ('tool_result', 'task_result') THEN json_extract(terminal.value, '$.state') END AS state
+			FROM timeline_items AS item
+			LEFT JOIN json_each(CASE WHEN json_valid(item.payload_json) THEN item.payload_json ELSE '{}' END, '$.terminals') AS terminal
+			WHERE item.member_id = ? AND item.context_state = 'visible' AND json_valid(item.payload_json)
+				AND ((item.kind = 'terminal_event' AND json_extract(item.payload_json, '$.terminalId') = ?)
+					OR (item.kind IN ('tool_result', 'task_result') AND json_extract(terminal.value, '$.terminalId') = ?))
+		) WHERE state IN ('running', 'exited', 'closed') AND (? IS NULL OR state = ?) ORDER BY itemId DESC LIMIT 1`, memberId, terminalId, terminalId, state ?? null, state ?? null);
 	}
 
 	latestItemId(memberId: string): number {

@@ -1,3 +1,4 @@
+import type { ITerminalObservation } from '../timeline/timeline.ts';
 import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid, notFound } from '../common/errors.ts';
 import { newId, wrongKind } from '../common/ids.ts';
@@ -125,7 +126,7 @@ export class Tasks {
 		const settled = running.then(result => ({ result }), (error: unknown) => ({ error }));
 		task.done = Promise.all([settled, options.recorded]).then(([outcome]) => {
 			if ('result' in outcome) {
-				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output, outcome.result.notices);
+				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output, outcome.result.notices, outcome.result.terminals);
 				return;
 			}
 			const stopped = task.cancelledBy !== undefined || this.closing;
@@ -209,7 +210,7 @@ export class Tasks {
 		task.controller.abort(new Error('已取消'));
 	}
 
-	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string, notices: readonly string[] = []): void {
+	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string, notices: readonly string[] = [], terminals?: readonly ITerminalObservation[]): void {
 		this.active.delete(taskId);
 		if (this.closing) {
 			// 状态留着「运行中」，下次启动时改成中断、告诉成员。
@@ -233,7 +234,7 @@ export class Tasks {
 			const wokeFromIdle = delivery === 'wake' && (!this.isRunning(row.member_id) || this.isIdleCompacting(row.member_id));
 			if (!awaited && delivery !== 'none') {
 				this.timeline.appendTaskResult(row.member_id, {
-					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks,
+					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks, ...(terminals?.length && { terminals }),
 					...wokeFromIdle && { wokeFromIdle: true as const },
 					...task.cancelledBy && { stoppedOutput: stoppedOutput(output) },
 					...task.cancelledBy === 'member' && { cancelledByMember: true },

@@ -1,9 +1,10 @@
+import type { ITerminalObservation } from '../timeline/timeline.ts';
 import { runScript } from '../code/quickjs.ts';
 import { invalid } from '../common/errors.ts';
 import { imageResourceId, resourceImage } from '../resources/resources.ts';
 import { ExecutionClock } from './clock.ts';
 import { BACKGROUND_AFTER_MS, CodeScope, type ToolExecutor } from './executor.ts';
-import { MORE_TOOLS_NAME, type ITool, type IToolContext, type IToolText, type Tools } from './tools.ts';
+import { MORE_TOOLS_NAME, type ITool, type IToolListing, type IToolContext, type IToolText, type Tools } from './tools.ts';
 
 /*
 编写一段 JavaScript 脚本，在脚本中调用工具，中间结果保留在脚本中，只将最终需要的内容输出给你。适合两种情况：
@@ -64,9 +65,10 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 		defaultPolicy: 'allow',
 		approvable: false,
 		background: true,
+		describeListing: describeScript,
 		describe(memberId) {
 			const tools = dependencies().tools.available(memberId).filter(tool => tool.name !== NAME);
-			return `${DESCRIPTION}\n\nTools available in the script:\n\`\`\`ts\n${declareTools(tools)}\n\`\`\``;
+			return describeScript({ scripts: scriptDeclarations(tools), progressive: tools.filter(tool => tool.progressive).map(tool => [tool.name, '']) });
 		},
 		async execute(context, args) {
 			const script = args['script'];
@@ -93,9 +95,11 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 			const images = new ScriptImages();
 			/** 脚本里的工具调用产生的系统提示；脚本结束后交给外层，在结果之后注入，不写进脚本正文。 */
 			const notices: string[] = [];
+			const terminals: ITerminalObservation[] = [];
 			const functions = new Map(available.map(tool => [tool.name, async (toolArgs: Record<string, unknown>) => {
 				const result = await executor.callInCode(nested, scope, tool.name, toolArgs);
 				if (result.notices) notices.push(...result.notices);
+				if (result.terminals) terminals.push(...result.terminals);
 				if (result.isError) throw new Error(result.output);
 				const value = result.value ?? result.output;
 				images.collect(value);
@@ -109,7 +113,7 @@ export function createRunToolScriptTool(dependencies: () => IRunToolScriptDepend
 				});
 				if (!result.ok) throw invalid(result.output);
 				const content = images.attach(result.output);
-				return notices.length > 0 ? { ...content, notices } : content;
+				return { ...content, ...(notices.length > 0 && { notices }), ...(terminals.length > 0 && { terminals }) };
 			} finally {
 				stopTimer.abort();
 				context.signal.removeEventListener('abort', onAbort);
@@ -162,17 +166,16 @@ class ScriptImages {
 const TYPE_DECLARATION = "type InputImage = { type: 'input_image'; image_url: string; detail: 'auto'; source: string; path: string };";
 const INPUT_IMAGE_DECLARATION = ['/** An image returned by a tool. image_url is a reference to the image whose content the script cannot read; source says where it came from, such as a local file path or a PDF path with a page number; path is the local file path, to be used when the file is needed (as an attachment, for example). Images printed with return or console.log are attached after the result for you to look at. */', TYPE_DECLARATION].join('\n');
 /** 按工具的定义生成 TypeScript 风格的声明，让模型知道脚本里怎么调用、会返回什么。 */
-function declareTools(tools: readonly ITool[]): string {
-	const lines = [INPUT_IMAGE_DECLARATION, '', 'declare const tools: {'];
-	// 工具和参数的说明都在直接调用的定义里，这里只写参数和返回的类型。渐进式工具只列名字，参数和返回类型用 more_tools 查；
-	// 脚本里可以直接调用渐进式工具，不用写 more_tools。
-	for (const tool of tools.filter(item => !item.progressive && item.name !== MORE_TOOLS_NAME)) {
-		lines.push(`\t${tool.name}(args: ${declareType(tool.parameters, 1, false)}): Promise<${tool.returns ?? 'string'}>;`);
-	}
-	lines.push('};');
-	const progressive = tools.filter(item => item.progressive).map(item => item.name);
-	if (progressive.length > 0) lines.push(`// You can also call these tools; look up their parameters and return types with more_tools describe first: ${progressive.join(', ')}`);
-	return lines.join('\n');
+export function scriptDeclarations(tools: readonly ITool[]): IToolListing['scripts'] {
+	return tools.filter(tool => !tool.progressive && tool.name !== NAME && tool.name !== MORE_TOOLS_NAME).map(tool => [
+		tool.name, `\t${tool.name}(args: ${declareType(tool.parameters, 1, false)}): Promise<${tool.returns ?? 'string'}>;`,
+	]);
+}
+
+function describeScript({ scripts, progressive }: Pick<IToolListing, 'scripts' | 'progressive'>): string {
+	const lines = [INPUT_IMAGE_DECLARATION, '', 'declare const tools: {', ...scripts.map(([, declaration]) => declaration), '};'];
+	if (progressive.length > 0) lines.push(`// You can also call these tools; look up their parameters and return types with more_tools describe first: ${progressive.map(([name]) => name).join(', ')}`);
+	return `${DESCRIPTION}\n\nTools available in the script:\n\`\`\`ts\n${lines.join('\n')}\n\`\`\``;
 }
 
 /** JSON Schema 写成 TypeScript 类型；comments 为 true 时字段的 description 写成注释。 */

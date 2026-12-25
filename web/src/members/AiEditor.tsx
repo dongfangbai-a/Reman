@@ -209,12 +209,6 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 		setError(undefined);
 	};
 
-	// 自主协作开着、却缺 manage-members 技能或 manage_group 工具时，在开关下面警告（工具列表还没加载回来时先不判工具）。
-	const loadedTools = member ? tools.data : catalog.data;
-	const autonomyMissing = [
-		...(form.skills.includes('manage-members') ? [] : ['manage-members 技能']),
-		...(loadedTools !== undefined && form.tools['manage_group']?.enabled !== true ? ['manage_group 工具'] : []),
-	];
 
 	return (
 		<div>
@@ -260,6 +254,14 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 				{actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
 			</header>
 			{notices}
+			{folder?.status === 'warning' && folder.issues.some(issue => issue.startsWith('已忽略未知字段')) && (
+				<div role="status" className="mt-3 flex items-start gap-2 text-sm text-warning">
+					<TriangleAlert size={14} className="mt-0.5 shrink-0" />
+					<ul className="m-0 min-w-0 list-none p-0">
+						{folder.issues.filter(issue => issue.startsWith('已忽略未知字段')).map(issue => <li key={issue} className="break-all">{issue}</li>)}
+					</ul>
+				</div>
+			)}
 			{/* 两栏底部对齐：左栏的提示词往下撑满到右栏的高度。 */}
 			<div className={clsx('grid gap-4 lg:grid-cols-2', saveBarTarget === undefined ? 'mt-5' : 'mt-3')}>
 				<div className="flex min-w-0 flex-col gap-4">
@@ -295,17 +297,6 @@ export function AiEditor({ member, deleting = false, avatar, status, actions, no
 							<div className="pt-1.5">
 								<Switch checked={form.timeAwareness} label="时间感知" onChange={timeAwareness => update({ timeAwareness })} />
 							</div>
-						</Row>
-						<Row label="自主协作" help="开启后，会在提示词里告知成员：用户已授权它自主创建成员或群聊来协助工作；关闭只是撤回这段提示词，不做限制。">
-							<div className="pt-1.5">
-								<Switch checked={form.autonomy} label="自主协作" onChange={autonomy => update({ autonomy })} />
-							</div>
-							{form.autonomy && autonomyMissing.length > 0 && (
-								<div className="mt-1 flex items-center gap-1 text-xs text-warning">
-									<TriangleAlert size={12} className="shrink-0" />
-									<span>未启用 {autonomyMissing.join('、')}</span>
-								</div>
-							)}
 						</Row>
 						<Row label="终端上限" help="这个成员自己建的终端同时最多保留几个；没关闭的都算，接管不影响。默认 3，最多 16。">
 							<input

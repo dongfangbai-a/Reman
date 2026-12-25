@@ -1,14 +1,12 @@
-import { runtimeRules } from './rules.ts';
 import { USER_INPUT_SOURCE, type Describer } from './describe.ts';
 import type { Database } from '../database/database.ts';
 import type { IMember, Members } from '../members/members.ts';
-import type { Memories } from '../members/memory.ts';
 import type { IMessage, Messages } from '../messages/messages.ts';
 import type { IModelRef } from '../models/config.ts';
 import { planNoteText } from '../plans/plans.ts';
 import { resourceImage } from '../resources/resources.ts';
 import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
-import type { ContextSnapshots } from './snapshots.ts';
+import { memorySection, type ContextSnapshots, type IContextSnapshot } from './snapshots.ts';
 import { estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
 
 const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\n\nKeywords: ${keywords.join(', ')}` : '';
@@ -94,14 +92,13 @@ export class ContextBuilder {
 	private readonly messages: Messages;
 	private readonly timeline: Timeline;
 	private readonly describer: Describer;
-	private readonly memories: Memories;
 	private readonly snapshots: ContextSnapshots;
 	private readonly currentModel: (member: IMember) => IModelRef | undefined;
 	private readonly unitCaches = new Map<string, IUnitCache>();
 
 	/** currentModel：成员现在用的模型，配置有误时是 undefined。 */
 	constructor(
-		db: Database, members: Members, messages: Messages, timeline: Timeline, describer: Describer, memories: Memories, snapshots: ContextSnapshots,
+		db: Database, members: Members, messages: Messages, timeline: Timeline, describer: Describer, snapshots: ContextSnapshots,
 		currentModel: (member: IMember) => IModelRef | undefined,
 	) {
 		this.db = db;
@@ -109,34 +106,39 @@ export class ContextBuilder {
 		this.messages = messages;
 		this.timeline = timeline;
 		this.describer = describer;
-		this.memories = memories;
 		this.snapshots = snapshots;
 		this.currentModel = currentModel;
+	}
+
+	forget(memberId: string): void {
+		this.unitCaches.delete(memberId);
 	}
 
 	/**
 	 * 输入开头的固定内容。只有运行时定的规定（身份和运行规则）用开发者消息；成员设定、记忆、运行环境和通讯录是放进上下文的内容，
 	 * 合成一条用户消息，按变得多快排：设定是用户写的，记忆是成员自己写的，群名和成员名是别人起的，都不该带着开发者的权限。
 	 */
-	prefix(member: IMember): object[] {
-		const snapshot = this.snapshots.current(member);
-		const sections: string[] = [];
-		if (member.prompt.trim()) {
-			sections.push(['# Member profile', 'These are the settings the user configured for you; they shape your personality, expertise and way of working. Where they conflict with the runtime rules, the runtime rules win.', '', member.prompt.trim()].join('\n'));
-		}
-		const memory = this.memorySection(member.memberId);
-		if (memory) sections.push(memory);
-		sections.push(snapshot.setting);
-		return [
-			developerMessage(`# Identity\n- Name: ${member.name}\n- Member ID: ${member.memberId}\n\n${runtimeRules(snapshot.canWatch, snapshot.timeAware, snapshot.autonomy, snapshot.canCreateMembers)}`),
-			userMessage(sections.join('\n\n')),
-		];
+	prefix(member: IMember, snapshot = this.snapshots.current(member)): object[] {
+		return [...snapshot.prefix];
 	}
 
-	/** 开头的记忆一节，用快照；记忆为空时没有。 */
-	memorySection(memberId: string): string | undefined {
-		const memory = this.memories.snapshot(memberId);
-		return memory ? ['# Your memory', 'This is what you wrote down yourself.', '', memory].join('\n') : undefined;
+	memorySection(member: IMember, snapshot = this.snapshots.current(member)): string | undefined {
+		return memorySection(snapshot.memory);
+	}
+
+	/** 只读预览按正式追加的顺序模拟条目与成员内编号。 */
+	previewNotices(memberId: string, snapshot: IContextSnapshot): ContextUnit[] {
+		if (!snapshot.notices.length) return [];
+		const next = this.timeline.nextContentNumber(memberId);
+		return snapshot.notices.map((notice, index) => {
+			const number = next + index;
+			const item: IncomingItem = {
+				kind: 'change_notice', itemId: -(index + 1), contentNumber: number, wakes: false, contextState: 'visible',
+				createdAt: 0, summaryItemId: null, time: undefined, notice,
+			};
+			const input = [numberMessage(number), userMessage(notice.text)];
+			return { kind: 'incoming', items: [item], itemIds: [item.itemId], number, requestId: null, input, tokens: unitTokens('incoming', true, input) };
+		});
 	}
 
 	/**
@@ -230,6 +232,8 @@ export class ContextBuilder {
 		const member = this.members.get(memberId);
 		const model = member?.type === 'ai' ? this.currentModel(member) : undefined;
 		const basis = `${model?.provider ?? ''}/${model?.model ?? ''}`;
+		// 未提交条目可能回滚并重用 ID，不把这次的估算放进已提交的缓存。
+		if (this.db.inTransaction) return { basis, units: new Map(), usable: new Map() };
 		const stored = this.unitCaches.get(memberId);
 		if (stored?.basis === basis) return stored;
 		// 估算跟着模型和语言变，整体重算；usable 只看 payload，和它们无关，留着不用再解析一遍。

@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { EventHub } from '../common/events.ts';
+import { runtimeDirectories } from '../dataDirectory.ts';
+import type { IModelRequest } from '../models/client.ts';
+import { Runtime } from '../runtime.ts';
+import { testModels } from '../testing.ts';
 import { Attachments } from '../messages/attachments.ts';
 import { Resources } from '../resources/resources.ts';
 import { Timeline } from '../timeline/timeline.ts';
 import { Database } from './database.ts';
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
-/** 从当前 schema 里去掉 v39 新增的索引，得到 v38 的结构。 */
+function schemaBefore40(): string {
+	return SCHEMA_SQL.replace(SCHEMA_V40_ADDITIONS, '');
+}
+
+/** 从 v39 去掉 started_at 索引，得到 v38 的结构。 */
 function schemaBefore39(): string {
-	const schema = SCHEMA_SQL.replace('\nCREATE INDEX model_requests_started_idx ON model_requests (started_at);', '');
+	const schema = schemaBefore40().replace('\nCREATE INDEX model_requests_started_idx ON model_requests (started_at);', '');
 	assert.doesNotMatch(schema, /model_requests_started_idx/);
 	return schema;
 }
@@ -118,7 +126,7 @@ test('表结构升级：按成员回填内容编号，并把旧摘要/说明锚�
 	assert.equal(timeline.appendUserInput('M_B', { text: '迁移后写入' }).contentNumber, 4);
 });
 
-test('表结构升级 38→39：只补 model_requests.started_at 索引，数据保留且与新建库一致', t => {
+test('表结构升级 38→40：补请求索引和 v40 表，数据保留且与新建库一致', t => {
 	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
 	const path = join(directory, 'reman.db');
 	const old = databaseV38(path);
@@ -274,7 +282,7 @@ test('不支持的版本先报错，不覆盖已有备份', t => {
 	backupBefore.close();
 
 	const raw = new DatabaseSync(path);
-	raw.exec('PRAGMA user_version = 40');
+	raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
 	raw.close();
 	assert.throws(() => Database.open(path, new EventHub()), /更新版本的 Reman/);
 	const backup = new DatabaseSync(backupPath);
@@ -284,7 +292,7 @@ test('不支持的版本先报错，不覆盖已有备份', t => {
 });
 
 test('不支持的版本不会新建备份', t => {
-	for (const version of [36, 40]) {
+	for (const version of [36, SCHEMA_VERSION + 1]) {
 		const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
 		const path = join(directory, 'reman.db');
 		const old = oldDatabase(path);
@@ -307,4 +315,161 @@ test('版本已经相同不产生备份', t => {
 	opened.close();
 	assert.equal(existsSync(`${path}.bak`), false);
 	rmSync(directory, { recursive: true, force: true });
+});
+
+function startingDatabase(path: string, version: number): DatabaseSync {
+	if (version === 37) return oldDatabase(path);
+	const db = new DatabaseSync(path);
+	db.exec(version === 38 ? schemaBefore39() : schemaBefore40());
+	db.exec(`PRAGMA user_version = ${version}`);
+	db.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
+	return db;
+}
+
+test('v39 成员目录缺失，首次升级软删除并保留无快照的记忆备份', async t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-memory-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'runtime.sqlite');
+	const old = startingDatabase(path, 39);
+	try {
+		old.prepare('INSERT INTO member_states (member_id) VALUES (?)').run('M_A');
+		old.prepare('UPDATE members SET memory = ? WHERE member_id = ?').run('迁移前的记忆', 'M_A');
+	} finally {
+		old.close();
+	}
+	const options = { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null };
+	const requests: IModelRequest[] = [];
+	const runtime = new Runtime(path, { ...options, models: testModels(),
+		modelClient: { async respond(request) { requests.push(request); return { output: [], usage: undefined }; } },
+	});
+	try {
+		assert.equal(runtime.members.get('M_A')?.deleted, true);
+		assert.equal(runtime.memories.stored('M_A'), undefined);
+		assert.equal(runtime.members.backup('M_A').memory, '迁移前的记忆');
+		runtime.restoreMember('M_A');
+		runtime.runs.start();
+		runtime.timeline.appendUserInput('M_A', { text: '继续' });
+		await runtime.runs.idle();
+		assert.match(JSON.stringify(requests[0]!.input[1]), /迁移前的记忆/);
+		assert.equal(runtime.memories.stored('M_A')?.opening, '迁移前的记忆');
+	} finally {
+		await runtime.close();
+	}
+});
+
+test('v39 的单独与混合历史说明按原文回放，不恢复自主协作授权', async t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-history-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'runtime.sqlite');
+	const options = { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null };
+	const folder = join(options.membersDirectory, 'A');
+	mkdirSync(folder, { recursive: true });
+	writeFileSync(join(folder, 'member.json'), JSON.stringify({ autonomy: true, timeAwareness: false }));
+	const authorization = 'The user has authorized you to create AI members or group chats on your own to help with the work: decide for yourself, based on the task, whether they are really needed, how many, how to organize them, and when to communicate with them. Working with several members is meant to get the work done with higher quality and higher efficiency; do not do worthless things like creating AI members and never using them. The AI members and group chats you create are yours to direct; you remain the one ultimately responsible to the user. To create AI members, use the manage-members skill; to create and manage group chats, use the manage_group tool. When you deliver the final result, you do not need to clean up AI members or group chats unless the user explicitly asks. You do not have the manage-members skill right now, so you cannot create AI members; ask the user to enable it if you need to. You do not have the manage_group tool right now, so you cannot create group chats; ask the user to enable it if you need to.';
+	const original = [
+		{ text: `Runtime update | Autonomous collaboration\n${authorization}`, brief: '开启自主协作' },
+		{ text: `Runtime update\n\n## Environment\n- Working directory changed to the project directory.\n\n## Autonomous collaboration\n${authorization}`, brief: '工作目录变更；开启自主协作' },
+	];
+	const memberId = 'M_A';
+	const old = startingDatabase(path, 39);
+	try {
+		old.prepare('INSERT INTO member_states (member_id) VALUES (?)').run(memberId);
+		const insert = old.prepare(`INSERT INTO timeline_items (member_id, content_number, kind, payload_json, wakes, context_state, created_at)
+			VALUES (?, ?, 'change_notice', ?, 0, 'visible', 0)`);
+		for (const [index, notice] of original.entries()) insert.run(memberId, index + 1, JSON.stringify(notice));
+	} finally {
+		old.close();
+	}
+	const requests: IModelRequest[] = [];
+	for (let restart = 0; restart < 2; restart++) {
+		const runtime = new Runtime(path, { ...options, models: testModels(),
+			modelClient: { async respond(request) { requests.push(request); return { output: [], usage: undefined }; } },
+		});
+		try {
+			const read = () => runtime.db.all<{ payload_json: string }>('SELECT payload_json FROM timeline_items WHERE member_id = ? AND kind = \'change_notice\' ORDER BY item_id', memberId).map(row => row.payload_json);
+			assert.deepEqual(read(), original.map(notice => JSON.stringify(notice)));
+			assert.equal(runtime.tools.available(memberId).some(tool => tool.name === 'sub_members' || tool.name === 'manage_group'), false);
+			const result = await runtime.tools.call({ memberId, signal: new AbortController().signal, workingDirectory: directory },
+				'sub_members', '{"action":"create"}');
+			assert.equal(result.isError, true);
+			assert.equal(runtime.members.list().length, 1);
+			runtime.runs.start();
+			runtime.timeline.appendUserInput(memberId, { text: '继续' });
+			await runtime.runs.idle();
+			const request = requests[restart]!;
+			const text = (input: object) => (input as { content?: readonly { text?: string }[] }).content?.[0]?.text;
+			assert.deepEqual(request.input.map(text).filter(value => value?.includes(authorization)), original.map(notice => notice.text));
+			assert.doesNotMatch(JSON.stringify(request.input.slice(0, 2)), /Autonomous collaboration|The user has authorized you to create AI members/);
+			assert.deepEqual(read(), original.map(notice => JSON.stringify(notice)));
+			if (restart === 1) {
+				assert.deepEqual(request.tools, requests[0]!.tools);
+				assert.deepEqual(request.input.slice(0, requests[0]!.input.length), requests[0]!.input);
+			}
+		} finally {
+			await runtime.close();
+		}
+	}
+});
+
+function schemaOf(db: DatabaseSync) {
+	return db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+}
+
+for (const version of [37, 38, 39]) {
+	for (const step of [...version === 37 ? ['37→38'] : [], ...version <= 38 ? ['38→39'] : [], '39→40', '最终校验']) {
+		test(`从 ${version} 升级时 ${step} 失败，回滚整个迁移并允许重试`, t => {
+			const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
+			t.after(() => rmSync(directory, { recursive: true, force: true }));
+			const path = join(directory, 'runtime.sqlite');
+			const old = startingDatabase(path, version);
+			old.exec('PRAGMA journal_mode = WAL');
+			old.exec('PRAGMA wal_autocheckpoint = 0');
+			old.exec("UPDATE members SET description = 'written to WAL' WHERE member_id = 'M_A'");
+			const schema = schemaOf(old);
+			const original = DatabaseSync.prototype.exec;
+			const sql = {
+				'37→38': 'PRAGMA user_version = 38', '38→39': 'PRAGMA user_version = 39', '39→40': 'PRAGMA user_version = 40',
+				'最终校验': 'PRAGMA user_version = 40',
+			}[step];
+			const restore = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, command: string) {
+				if (command !== sql) return original.call(this, command);
+				if (step === '最终校验') return original.call(this, 'PRAGMA user_version = 39');
+				throw new Error('injected migration failure');
+			});
+			assert.throws(() => Database.open(path, new EventHub()), new RegExp(step));
+			restore.mock.restore();
+			assert.equal(old.prepare('PRAGMA user_version').get()?.['user_version'], version);
+			assert.deepEqual(schemaOf(old), schema);
+			const backup = new DatabaseSync(`${path}.bak`);
+			assert.equal(backup.prepare('PRAGMA user_version').get()?.['user_version'], version);
+			assert.equal(backup.prepare('SELECT description FROM members WHERE member_id = ?').get('M_A')?.['description'], 'written to WAL');
+			backup.close();
+			old.close();
+			assert.deepEqual(readdirSync(directory).filter(name => name.includes('.bak')), ['runtime.sqlite.bak']);
+			const upgraded = Database.open(path, new EventHub());
+			assert.equal(upgraded.get<{ foreign_keys: number }>('PRAGMA foreign_keys')?.foreign_keys, 1);
+			assert.equal(upgraded.get<{ user_version: number }>('PRAGMA user_version')?.user_version, SCHEMA_VERSION);
+			assert.equal(upgraded.get<{ created_by_member_id: string | null }>('SELECT created_by_member_id FROM members WHERE member_id = ?', 'M_A')?.created_by_member_id, null);
+			const fresh = Database.open(':memory:', new EventHub());
+			const index = (database: Database) => database.get<{ sql: string }>("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'timeline_items_optimization_idx'")?.sql;
+			assert.equal(index(fresh), "CREATE INDEX timeline_items_optimization_idx ON timeline_items (member_id, item_id) WHERE kind = 'optimization'");
+			assert.equal(index(upgraded), index(fresh));
+			fresh.close();
+			upgraded.close();
+		});
+	}
+}
+
+test('备份失败不迁移，也不覆盖已有备份目录', t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const path = join(directory, 'runtime.sqlite');
+	startingDatabase(path, 39).close();
+	mkdirSync(`${path}.bak`);
+	assert.throws(() => Database.open(path, new EventHub()), /备份起始库/);
+	const raw = new DatabaseSync(path);
+	assert.equal(raw.prepare('PRAGMA user_version').get()?.['user_version'], 39);
+	assert.equal(raw.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'context_snapshots'").get(), undefined);
+	raw.close();
+	assert.deepEqual(readdirSync(`${path}.bak`), []);
 });

@@ -207,8 +207,8 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 		}
 		case 'thinking': return `思考：${textOf(record)}`;
 		case 'output': return `输出：${textOf(record)}`;
-		case 'developer': return `开发者：${textOf(record)}`;
-		case 'context': return `上下文：${textOf(record)}`;
+		case 'developer': return `运行规则：${textOf(record)}`;
+		case 'context': return `成员设定：${textOf(record)}`;
 		case 'user_input':
 		case 'direct':
 		case 'group':

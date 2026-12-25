@@ -43,7 +43,7 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | `GET /v1/members` | 全部成员，包括已删除的（`deletedAt` 不为 `null`）和彻底删除的（`purged` 为 `true`，对话里显示发送者用）。已删除的 AI 成员带 `deletion`：删除时解散的群聊、退出的群聊、暂停的定时数 |
 | `GET /v1/members/:memberId` | 一个成员 |
 | `POST /v1/members` | 新建成员，见下 |
-| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
+| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 替换已知成员配置，已有未知字段及值原样保留。`prompt` 替换 `prompt.md`。只给 `prompt` 时不改写 `member.json`。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
 | `GET /v1/members/:memberId/memory` | AI 成员的记忆：`{ memory, limit }`，`memory` 是 `memory.md` 的内容（没有时是空字符串），`limit` 是上限字数 |
 | `PUT /v1/members/:memberId/memory` | `{ "memory": "..." }` 替换记忆，空字符串删掉 `memory.md`；会刷新成员上下文开头的记忆。返回和 GET 一样 |
 | `GET /v1/members/:memberId/plan` | AI 成员的计划：`{ items, updatedAt }`，`items` 每项 `{ text, status }`，按成员写的顺序，`status` 是 `pending`、`in_progress` 或 `completed`；`updatedAt` 是最近一次更新的时间。没有更新过时 `items` 是空列表、`updatedAt` 是 `null`；清空过、或全部完成后自动清空了时 `items` 是空列表，所以不会出现全部是 `completed` 的计划。计划只由成员用 `update_plan` 更新，用户只能清空（见下一行） |
@@ -63,6 +63,8 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 
 新建成员 `POST /v1/members`：
 
+AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。提交未知字段时，创建和文件更新响应包含 `warnings` 字段路径数组，例如 `["model.displayHint", "autonomy"]`。提交的未知值不写入文件。已有文件的未知值在写回和软删除恢复时保留。`GET /v1/member-folders` 在 `warning` 状态中列出成员文件里的未知路径。
+
 - 真人：`{ "type": "human", "name": "..." }`。
 - AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。`workingDirectory` 必须是绝对路径（Windows 上只认本地盘符路径，如 `C:\project`，不支持网络路径和设备前缀），也可以写在 `definition` 里；最外层写了时以最外层为准。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
 
@@ -70,7 +72,6 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
-- `autonomy`：AI 成员的自主协作开没开（提示词里有没有授权它自己创建成员/群聊）；`member.json` 没写时是 `false`。在 `definition` 里改。
 - `idleCompaction`：缓存过期前整理的设置 `{ enabled, tokens, idleMinutes }`；`member.json` 没写时是 `{ enabled: false, tokens: 200000, idleMinutes: 55 }`。在 `definition` 里改，或用 `PUT /v1/members/:memberId/idle-compaction`。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
 - `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。

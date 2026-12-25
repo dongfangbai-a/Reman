@@ -1,7 +1,8 @@
-import { copyFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import type { EventHub } from '../common/events.ts';
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -20,9 +21,10 @@ const TIMELINE_COLUMNS_V37 = [
 	'summary_item_id', 'seen_request_id', 'time_text', 'time_at', 'time_zone', 'time_full', 'created_at',
 ] as const;
 
-/** 这一步迁移的落点；不要写成 SCHEMA_VERSION，否则以后 40 的步骤会被跳过。 */
+/** 这一步迁移的落点；不要写成 SCHEMA_VERSION，否则后续迁移会被跳过。 */
 const MIGRATION_TARGET_V38 = 38;
 const MIGRATION_TARGET_V39 = 39;
+const MIGRATION_TARGET_V40 = 40;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -72,99 +74,139 @@ const TIMELINE_INDEXES_V38 = [
 
 function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from !== 37 && from !== 38) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from !== 37 && from !== 38 && from !== 39) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
-/** 迁移前把数据库复制成 .bak；WAL 先 checkpoint 到主文件，再关闭后复制。 */
-function backupBeforeMigration(db: DatabaseSync, path: string): DatabaseSync {
-	if (path === ':memory:') return db;
-	db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-	db.close();
-	copyFileSync(path, `${path}.bak`);
-	return new DatabaseSync(path);
+/** 先把 WAL 写回主文件，再原子替换起始库备份。 */
+function backupBeforeMigration(db: DatabaseSync, path: string): void {
+	if (path === ':memory:') return;
+	const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number; log: number; checkpointed: number };
+	if (checkpoint.busy !== 0 || checkpoint.log !== checkpoint.checkpointed) throw new Error('迁移前无法完成 WAL 检查点');
+	const backup = `${path}.bak`;
+	const staging = `${backup}.${randomUUID()}.tmp`;
+	try {
+		copyFileSync(path, staging);
+		renameSync(staging, backup);
+	} finally {
+		rmSync(staging, { force: true });
+	}
 }
 
-/** 把 37 的库升级到 38；迁移失败由调用方关闭数据库，原文件保留。 */
+/** 37→38：重建时间线并转换内容编号。 */
 function migrate37To38(db: DatabaseSync): void {
-	// 重建表时要先关外键，迁移末尾用 foreign_key_check 再统一检查。
-	db.exec('PRAGMA foreign_keys = OFF');
-	db.exec('BEGIN');
-	try {
-		// 重建时间线表，让 content_number 和新建库一样是 NOT NULL、位置在 item_id 后面。
-		db.exec(TIMELINE_TABLE_V38);
-		const columns = TIMELINE_COLUMNS_V37.filter(column => column !== 'item_id').join(', ');
-		db.exec(`
-			INSERT INTO timeline_items_new (item_id, content_number, ${columns})
-			SELECT item_id, ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY item_id), ${columns}
-			FROM timeline_items
-		`);
-		const missing = db.prepare('SELECT COUNT(*) AS count FROM timeline_items_new WHERE content_number IS NULL').get() as { count: number };
-		if (missing.count !== 0) throw new Error(`迁移后仍有 ${missing.count} 条时间线没有内容编号`);
-		db.exec('DROP TABLE timeline_items');
-		db.exec('ALTER TABLE timeline_items_new RENAME TO timeline_items');
-		for (const sql of TIMELINE_INDEXES_V38) db.exec(sql);
+	// 重建时间线表，让 content_number 和新建库一样是 NOT NULL、位置在 item_id 后面。
+	db.exec(TIMELINE_TABLE_V38);
+	const columns = TIMELINE_COLUMNS_V37.filter(column => column !== 'item_id').join(', ');
+	db.exec(`
+		INSERT INTO timeline_items_new (item_id, content_number, ${columns})
+		SELECT item_id, ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY item_id), ${columns}
+		FROM timeline_items
+	`);
+	const missing = db.prepare('SELECT COUNT(*) AS count FROM timeline_items_new WHERE content_number IS NULL').get() as { count: number };
+	if (missing.count !== 0) throw new Error(`迁移后仍有 ${missing.count} 条时间线没有内容编号`);
+	db.exec('DROP TABLE timeline_items');
+	db.exec('ALTER TABLE timeline_items_new RENAME TO timeline_items');
+	for (const sql of TIMELINE_INDEXES_V38) db.exec(sql);
 
-		// 旧摘要/说明的锚点从全局 item_id 换成成员内编号。摘要正文不改。
-		db.exec(`
-			UPDATE timeline_items
-			SET payload_json = json_set(
-				json_remove(payload_json, '$.anchorItemId'),
-				'$.anchorContentNumber',
-				(SELECT anchor.content_number FROM timeline_items anchor
-					WHERE anchor.item_id = json_extract(timeline_items.payload_json, '$.anchorItemId')
-						AND anchor.member_id = timeline_items.member_id)
+	// 旧摘要/说明的锚点从全局 item_id 换成成员内编号。摘要正文不改。
+	db.exec(`
+		UPDATE timeline_items
+		SET payload_json = json_set(
+			json_remove(payload_json, '$.anchorItemId'),
+			'$.anchorContentNumber',
+			(SELECT anchor.content_number FROM timeline_items anchor
+				WHERE anchor.item_id = json_extract(timeline_items.payload_json, '$.anchorItemId')
+					AND anchor.member_id = timeline_items.member_id)
+		)
+		WHERE kind IN ('summary', 'omission')
+			AND json_valid(payload_json)
+			AND json_extract(payload_json, '$.anchorItemId') IS NOT NULL
+			AND EXISTS (
+				SELECT 1 FROM timeline_items anchor
+				WHERE anchor.item_id = json_extract(timeline_items.payload_json, '$.anchorItemId')
+					AND anchor.member_id = timeline_items.member_id
 			)
-			WHERE kind IN ('summary', 'omission')
-				AND json_valid(payload_json)
-				AND json_extract(payload_json, '$.anchorItemId') IS NOT NULL
-				AND EXISTS (
-					SELECT 1 FROM timeline_items anchor
-					WHERE anchor.item_id = json_extract(timeline_items.payload_json, '$.anchorItemId')
-						AND anchor.member_id = timeline_items.member_id
-				)
-		`);
-		const invalid = db.prepare(`
-			SELECT COUNT(*) AS count FROM timeline_items
-			WHERE kind IN ('summary', 'omission') AND (payload_json IS NULL OR json_valid(payload_json) = 0)
-		`).get() as { count: number };
-		const unresolved = db.prepare(`
-			SELECT COUNT(*) AS count FROM timeline_items item
-			WHERE item.kind IN ('summary', 'omission')
-				AND json_valid(item.payload_json)
-				AND json_extract(item.payload_json, '$.anchorItemId') IS NOT NULL
-				AND NOT EXISTS (
-					SELECT 1 FROM timeline_items anchor
-					WHERE anchor.item_id = json_extract(item.payload_json, '$.anchorItemId')
-						AND anchor.member_id = item.member_id
-				)
-		`).get() as { count: number };
-		if (invalid.count !== 0 || unresolved.count !== 0) {
-			console.warn(`迁移保留了 ${invalid.count} 条无法解析的摘要/说明、${unresolved.count} 条锚点无法解析的摘要/说明，原值未改动`);
-		}
-		const broken = db.prepare('PRAGMA foreign_key_check').all();
-		if (broken.length !== 0) {
-			const first = broken[0] as { table?: string; rowid?: number; parent?: string };
-			throw new Error(`迁移后外键检查失败：${broken.length} 条（第一处：${first.table ?? '未知表'} rowid ${first.rowid ?? '?'} -> ${first.parent ?? '未知父表'}）`);
-		}
-		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V38}`);
-		db.exec('COMMIT');
-	} catch (error) {
-		db.exec('ROLLBACK');
-		throw error;
+	`);
+	const invalid = db.prepare(`
+		SELECT COUNT(*) AS count FROM timeline_items
+		WHERE kind IN ('summary', 'omission') AND (payload_json IS NULL OR json_valid(payload_json) = 0)
+	`).get() as { count: number };
+	const unresolved = db.prepare(`
+		SELECT COUNT(*) AS count FROM timeline_items item
+		WHERE item.kind IN ('summary', 'omission')
+			AND json_valid(item.payload_json)
+			AND json_extract(item.payload_json, '$.anchorItemId') IS NOT NULL
+			AND NOT EXISTS (
+				SELECT 1 FROM timeline_items anchor
+				WHERE anchor.item_id = json_extract(item.payload_json, '$.anchorItemId')
+					AND anchor.member_id = item.member_id
+			)
+	`).get() as { count: number };
+	if (invalid.count !== 0 || unresolved.count !== 0) {
+		console.warn(`迁移保留了 ${invalid.count} 条无法解析的摘要/说明、${unresolved.count} 条锚点无法解析的摘要/说明，原值未改动`);
+	}
+	db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V38}`);
+}
+
+/** 38→39：补 model_requests.started_at 索引。 */
+function migrate38To39(db: DatabaseSync): void {
+	db.exec('CREATE INDEX model_requests_started_idx ON model_requests (started_at)');
+	db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V39}`);
+}
+
+/** 39→40：保存前缀、记忆、终端状态和待完成的文件操作。 */
+function migrate39To40(db: DatabaseSync): void {
+	db.exec(SCHEMA_V40_ADDITIONS);
+	db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V40}`);
+}
+
+function schemaVersion(db: DatabaseSync): number {
+	return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+}
+
+function checkMigratedSchema(db: DatabaseSync): void {
+	const version = schemaVersion(db);
+	if (version !== SCHEMA_VERSION) throw new Error(`迁移后表结构版本是 ${version}，不是 ${SCHEMA_VERSION}`);
+	const broken = db.prepare('PRAGMA foreign_key_check').all();
+	if (broken.length !== 0) {
+		const first = broken[0] as { table?: string; rowid?: number; parent?: string };
+		throw new Error(`迁移后外键检查失败：${broken.length} 条（第一处：${first.table ?? '未知表'} rowid ${first.rowid ?? '?'} -> ${first.parent ?? '未知父表'}）`);
 	}
 }
 
-/** 把 38 的库升级到 39：只补 model_requests.started_at 索引。 */
-function migrate38To39(db: DatabaseSync): void {
-	db.exec('BEGIN');
+function migrate(db: DatabaseSync, path: string, from: number): void {
+	assertSupportedVersion(from);
+	let step = '备份起始库';
 	try {
-		db.exec('CREATE INDEX model_requests_started_idx ON model_requests (started_at)');
-		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V39}`);
+		backupBeforeMigration(db, path);
+		step = '开启事务';
+		if (from === 37) db.exec('PRAGMA foreign_keys = OFF');
+		db.exec('BEGIN IMMEDIATE');
+		if (from === 37) {
+			step = '37→38';
+			migrate37To38(db);
+		}
+		if (from <= 38) {
+			step = '38→39';
+			migrate38To39(db);
+		}
+		step = '39→40';
+		migrate39To40(db);
+		step = '最终校验';
+		checkMigratedSchema(db);
+		step = '提交';
 		db.exec('COMMIT');
 	} catch (error) {
-		db.exec('ROLLBACK');
-		throw error;
+		if (db.isTransaction) db.exec('ROLLBACK');
+		throw new Error(`数据库迁移失败（${step}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+	} finally {
+		enableForeignKeys(db);
 	}
+}
+
+function enableForeignKeys(db: DatabaseSync): void {
+	db.exec('PRAGMA foreign_keys = ON');
+	if (db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys'] !== 1) throw new Error('无法重新启用数据库外键约束');
 }
 
 /**
@@ -175,6 +217,7 @@ export class Database {
 	private readonly db: DatabaseSync;
 	private readonly events: EventHub;
 	private depth = 0;
+	private transactionEffects: { commit: (() => void)[]; rollback: (() => void)[] } | undefined;
 	private reading = false;
 	/** 按 SQL 记下准备好的语句，同一条不用每次重新编译（每次 3–20 微秒，成员页概览这样的一次要调几百条）。最近用过的排在最后。 */
 	private readonly statements = new Map<string, StatementSync>();
@@ -191,42 +234,29 @@ export class Database {
 
 	/** 打开数据库；旧表结构按版本升级，升级失败保留原库。传 ':memory:' 用于测试。 */
 	static open(path: string, events: EventHub): Database {
-		let db = new DatabaseSync(path);
-		const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-		const hasTables = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() !== undefined;
-		if (hasTables && version !== SCHEMA_VERSION) {
-			try {
-				assertSupportedVersion(version);
-			} catch (error) {
-				db.close();
-				throw error;
+		const db = new DatabaseSync(path);
+		try {
+			const version = schemaVersion(db);
+			const hasTables = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() !== undefined;
+			const isNew = !hasTables && version === 0;
+			if (!isNew && version !== SCHEMA_VERSION) migrate(db, path, version);
+			enableForeignKeys(db);
+			if (path !== ':memory:') {
+				db.exec('PRAGMA journal_mode = WAL');
+				// WAL 下 NORMAL 不在每次提交时同步写盘，避免阻塞运行时主线程。
+				db.exec('PRAGMA synchronous = NORMAL');
 			}
-			// 只在不支持的版本检查通过后备份；降级打开不能覆盖上一份可回退的快照。
-			db = backupBeforeMigration(db, path);
-			try {
-				if (version === 37) migrate37To38(db);
-				migrate38To39(db);
-				const migratedVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-				if (migratedVersion !== SCHEMA_VERSION) throw new Error(`迁移后表结构版本是 ${migratedVersion}，不是 ${SCHEMA_VERSION}`);
-			} catch (error) {
-				db.close();
-				throw error;
+			if (isNew) {
+				db.exec('BEGIN IMMEDIATE');
+				db.exec(SCHEMA_SQL);
+				db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+				db.exec('COMMIT');
 			}
+			return new Database(db, events);
+		} catch (error) {
+			db.close();
+			throw error;
 		}
-		db.exec('PRAGMA foreign_keys = ON');
-		if (path !== ':memory:') {
-			db.exec('PRAGMA journal_mode = WAL');
-			// 提交时不等写盘：默认的 FULL 每次提交约 2 毫秒，同步接口下主线程一直在等，脚本里同时调几百次工具时会卡住一秒多。
-			// WAL 下 NORMAL 库不会损坏；运行时崩溃不丢数据，只有系统崩溃、断电时可能丢最后几次提交。
-			db.exec('PRAGMA synchronous = NORMAL');
-		}
-		if (!hasTables) {
-			db.exec('BEGIN');
-			db.exec(SCHEMA_SQL);
-			db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-			db.exec('COMMIT');
-		}
-		return new Database(db, events);
 	}
 
 	get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
@@ -279,30 +309,61 @@ export class Database {
 		}
 	}
 
-	/** 在事务里执行 fn。可以嵌套，只有最外层真正提交；fn 抛错时整体回滚、事件丢弃。 */
+	get inTransaction(): boolean {
+		return this.depth > 0;
+	}
+
+	/** 在发布事务事件前更新进程内状态；回滚时只执行清理。 */
+	afterCommit(commit: () => void, rollback?: () => void): void {
+		if (!this.transactionEffects) {
+			commit();
+			return;
+		}
+		this.transactionEffects.commit.push(commit);
+		if (rollback) this.transactionEffects.rollback.push(rollback);
+	}
+
+	/** 嵌套写入共用最外层事务，事务成功后先完成提交回调，再发布事件。 */
 	transaction<T>(fn: () => T): T {
 		if (this.reading) throw new Error('只读快照里不能开启写事务');
-		if (this.depth > 0) {
-			this.depth++;
-			try {
-				return fn();
-			} finally {
-				this.depth--;
-			}
-		}
-		this.depth = 1;
-		this.events.beginBatch();
+		if (this.depth > 0) return fn();
 		this.db.exec('BEGIN IMMEDIATE');
+		this.depth = 1;
+		const effects = { commit: [] as (() => void)[], rollback: [] as (() => void)[] };
+		this.transactionEffects = effects;
+		this.events.beginBatch();
 		let committed = false;
+		let publish = false;
 		try {
-			const result = fn();
-			this.db.exec('COMMIT');
-			committed = true;
+			let result: T;
+			try {
+				result = fn();
+				this.db.exec('COMMIT');
+				committed = true;
+			} finally {
+				this.depth = 0;
+				this.transactionEffects = undefined;
+			}
+			const failures: unknown[] = [];
+			for (const commit of effects.commit) {
+				try {
+					commit();
+				} catch (error) {
+					failures.push(error);
+				}
+			}
+			if (failures.length > 0) throw failures[0];
+			publish = true;
 			return result;
 		} finally {
-			if (!committed) this.db.exec('ROLLBACK');
-			this.depth = 0;
-			this.events.endBatch(committed);
+			try {
+				if (!committed) {
+					if (this.db.isTransaction) this.db.exec('ROLLBACK');
+					for (const rollback of effects.rollback.reverse()) rollback();
+				}
+			} finally {
+				this.events.endBatch(publish);
+			}
 		}
 	}
 

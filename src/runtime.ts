@@ -1,4 +1,3 @@
-import { rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
@@ -13,6 +12,7 @@ import { BUILTIN_MEMBERS } from './members/builtinMembers.ts';
 import { MemberFolders } from './members/folders.ts';
 import { MemberPage } from './members/memberPage.ts';
 import { Members, type IMember } from './members/members.ts';
+import { MemberFileOperations } from './members/fileOperations.ts';
 import { Memories } from './members/memory.ts';
 import { Work } from './members/work.ts';
 import { Attachments } from './messages/attachments.ts';
@@ -42,6 +42,7 @@ import { BACKGROUND_AFTER_MS, EARLY_BACKGROUND_AFTER_MS, ToolExecutor } from './
 import { GitReader } from './git/git.ts';
 import { PortableGit } from './shells/portableGit.ts';
 import { Tunnel } from './tunnel/tunnel.ts';
+import { createSubMembersTool } from './tools/chat/subMembers.ts';
 import { createManageGroupTool } from './tools/chat/manageGroup.ts';
 import { createManageMemoryTool } from './tools/work/manageMemory.ts';
 import { createUpdatePlanTool } from './tools/work/updatePlan.ts';
@@ -145,6 +146,7 @@ export class Runtime {
 	readonly db: Database;
 	readonly members: Members;
 	readonly memberFolders: MemberFolders;
+	readonly memberFiles: MemberFileOperations;
 	readonly skills: Skills;
 	readonly mcp: McpServers;
 	readonly customTools: CustomTools;
@@ -211,7 +213,9 @@ export class Runtime {
 		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? Date.now);
 		this.groups = new Groups(this.db, this.events, this.members, this.timeline);
 		this.messages = new Messages(this.db, this.events, this.members, this.groups, this.timeline, this.attachments);
-		this.memories = new Memories(options.membersDirectory, this.members, this.events);
+		this.memberFiles = new MemberFileOperations(options.membersDirectory, this.db, this.events);
+		this.memberFiles.recover();
+		this.memories = new Memories(this.db, this.members, this.events, this.memberFiles);
 		this.plans = new Plans(this.db, this.events, this.timeline);
 		this.memberPage = new MemberPage(this.db, this.events, this.members, this.messages);
 		this.models = options.models ?? new ModelConfig(() => {
@@ -294,11 +298,11 @@ export class Runtime {
 		});
 		const commandParser = new CommandParser();
 		this.terminals = new Terminals(
-			this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath),
+			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath),
 		);
 		this.browserBlocklist = new BrowserBlocklist(options.browserBlocklistPath, () => this.serverPort, () => this.events.emit({ type: 'browserBlocklist.changed' }));
 		this.browsers = new Browsers(options.browsersDirectory, undefined, this.browserBlocklist);
-		const environment = new Environment(workspaces, this.shells, this.terminals);
+		const environment = new Environment(workspaces, this.shells, this.sandbox);
 		// 可设置的工具按这个顺序显示（有审批方式的在前）：常用的在前，内置默认不启用的放在一起。
 		const backgroundAfterMs = options.backgroundAfterMs ?? BACKGROUND_AFTER_MS;
 		this.tools = new Tools(this.db, this.events, this.members, [
@@ -314,6 +318,8 @@ export class Runtime {
 			createSearchHistoryTool(this.messages, this.timeline, describer),
 			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
+			createSubMembersTool({ db: this.db, members: this.members, folders: () => this.memberFolders,
+				fileOperations: this.memberFiles, workspaces, tools: () => this.tools, skills: this.skills }),
 			createManageRemindersTool(this.reminders),
 			createRunToolScriptTool(() => ({ tools: this.tools, executor })),
 			createMoreTools(() => this.tools),
@@ -335,14 +341,16 @@ export class Runtime {
 			}
 		};
 		const snapshots = new ContextSnapshots({
-			members: this.members, groups: this.groups, tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox, currentModel,
+			db: this.db, timeline: this.timeline, terminals: this.terminals, members: this.members, groups: this.groups,
+			tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox,
+			connectingTools: () => new Set(this.mcp.snapshot().servers.filter(server => server.status === 'connecting').map(server => `mcp:${server.name}`)),
 		});
-		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, this.memories, snapshots, currentModel);
+		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, snapshots, currentModel);
 		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, currentModel, options.recentRatio);
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
-			options.now ?? Date.now,
+			options.now ?? Date.now, this.memberFiles,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
@@ -353,8 +361,9 @@ export class Runtime {
 				void this.tasks.cancelMember(memberId);
 				this.browsers.suspend(memberId).catch(error => console.error('关闭成员的浏览器失败：', error));
 			},
-			() => this.memories.checkExternalChanges(),
+			() => this.memories.checkExternalChanges(), this.memberFiles,
 		);
+		this.memories.checkExternalChanges();
 		this.memberFolders.sync();
 		this.customTools.cleanTemporaryDirectories();
 		this.notifications = new NotificationCenter({
@@ -366,34 +375,28 @@ export class Runtime {
 
 	/**
 	 * 第一次启动时创建三个内置 AI 成员。只看 members 表的总行数：删除和彻底删除的成员也占着一行，
-	 * 所以用户之后删掉它们也不会再补。成员文件夹写到一半失败时，把这次新建的文件夹清理掉，下次启动可以重试。
+	 * 所以用户之后删掉它们也不会再补。提交前失败时清理暂存，提交后未完成的文件操作在下次启动时核对并恢复。
 	 */
 	seedBuiltinMembers(): void {
-		const created: IMember[] = [];
-		try {
-			this.db.transaction(() => {
-				if (this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM members')!.count > 0) return;
-				const defaultSkills = this.skills.defaults();
-				const defaultTools = this.tools.defaultEnabledNames();
-				for (const spec of BUILTIN_MEMBERS) {
-					created.push(this.memberFolders.create(spec.name, {
-						definition: {
-							description: spec.description,
-							directMessage: spec.directMessage,
-							skills: unique([...defaultSkills, ...spec.extraSkills]),
-							tools: unique([...defaultTools, ...spec.extraTools]),
-						},
-						prompt: spec.prompt,
-					}));
-				}
-				// 把创建时的默认审批方式记成它们自己的，以后改新成员默认设置不会影响内置成员。
-				this.pinToolSettings(created.map(member => member.memberId));
+		this.db.transaction(() => {
+			if (this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM members')!.count > 0) return;
+			const defaultSkills = this.skills.defaults();
+			const defaultTools = this.tools.defaultEnabledNames();
+			this.memberFolders.applyFiles('builtin_members', BUILTIN_MEMBERS.map(spec => ({
+				name: spec.name,
+				files: {
+					definition: {
+						description: spec.description,
+						directMessage: spec.directMessage,
+						skills: unique([...defaultSkills, ...spec.extraSkills]),
+						tools: unique([...defaultTools, ...spec.extraTools]),
+					},
+					prompt: spec.prompt,
+				},
+			})), members => {
+				this.tools.pinPolicies(members.map(member => member.memberId));
 			});
-		} catch (error) {
-			for (const member of created) rmSync(join(this.memberFolders.directory, member.name), { recursive: true, force: true });
-			this.memberFolders.sync();
-			throw error;
-		}
+		});
 	}
 
 	/** 恢复已删除的 AI 成员：生成成员文件夹、还原群聊；定时继续，删除期间错过的补触发一次；有要处理的内容就开始运行。 */
@@ -412,8 +415,13 @@ export class Runtime {
 		this.members.requireDeletedAi(memberId);
 		await this.runs.stop(memberId);
 		await this.tasks.cancelMember(memberId);
+		this.memberFiles.recover();
+		this.memberFiles.assertReady(memberId);
 		this.reminders.removeMember(memberId);
-		this.members.purge(memberId);
+		this.db.transaction(() => {
+			this.members.purge(memberId);
+			this.db.afterCommit(() => this.runs.forget(memberId));
+		});
 		await this.browsers.clear(memberId);
 		this.memberFolders.sync();
 	}
