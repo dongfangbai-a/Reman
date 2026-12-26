@@ -1,10 +1,9 @@
 import { useModels } from '../api/directory.ts';
 import type { IModelList, IModelRef } from '../api/types.ts';
-import { REASONING_OFF } from '../../../src/members/reasoning.ts';
 import { Select } from '../ui/Select.tsx';
 import { modelKey, REASONING_LABELS } from './aiForm.ts';
 
-/** 模型和思考强度两个下拉框。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示跟随默认思考强度（没设置时不发这个参数）。成员页和对话页的模型标签共用。 */
+/** 模型和思考强度两个下拉框。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示不指定：成员对话时跟随默认思考强度（没设置时不发这个参数），压缩思考强度时用供应商默认。成员页和对话页的模型标签共用。 */
 export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled, compaction = false }: {
 	model: string;
 	reasoning: string;
@@ -47,8 +46,7 @@ export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled,
 					options={[
 						{ value: '', label: compaction || !defaultReasoning ? '思考：不指定' : `思考：默认（${REASONING_LABELS[defaultReasoning] ?? defaultReasoning}）` },
 						...Object.entries(REASONING_LABELS).map(([effort, label]) => ({ value: effort, label: `思考：${label}` })),
-						...compaction ? [] : [{ value: REASONING_OFF, label: '思考：不发' }],
-						...reasoning && reasoning !== REASONING_OFF && !REASONING_LABELS[reasoning] ? [{ value: reasoning, label: `思考：${reasoning}` }] : [],
+						...reasoning && !REASONING_LABELS[reasoning] ? [{ value: reasoning, label: `思考：${reasoning}` }] : [],
 					]}
 				/>
 			</div>

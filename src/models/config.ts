@@ -2,8 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { errorMessage, invalid } from '../common/errors.ts';
 import { isRecord, parseJson } from '../common/json.ts';
 import { undecryptable, type Secrets } from '../common/secrets.ts';
-import { REASONING_LEVELS } from '../members/reasoning.ts';
-import { selectionProblem, type IGlobalCompactionModel, type MemberCompactionModel } from './compaction.ts';
+import { REASONING_LEVELS, selectionProblem, type IGlobalCompactionModel, type MemberCompactionModel } from './compaction.ts';
 import { ModelError } from './client.ts';
 import type { EndpointMode } from './endpoint.ts';
 

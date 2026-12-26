@@ -602,6 +602,21 @@ test('默认思考强度不作用于专用压缩模型，跟随对话时成员�
 	assert.equal(follow.reasoningEffort, 'low');
 });
 
+test('默认思考强度不作用于全局专用压缩模型', async t => {
+	const run = setup(t, { compactionModel: globalChoice });
+	run.config.defaultReasoning = 'medium';
+	const config: { compactionModel: { enabled: boolean; provider: string; model: string; reasoning?: string } } = run.config;
+	config.compactionModel = { enabled: true, ...cheap };
+	await run.send(40);
+	await run.optimize();
+	const compact = run.requests.at(-1)!;
+	assert.ok(compact.textFormat);
+	assert.equal(compact.reasoningEffort, null);
+	assert.equal(compact.connection.apiKey, 'cheap-key');
+	assert.equal(run.records()[0]?.compactionModel?.source, 'global');
+	assert.equal(run.requests[0]!.reasoningEffort, 'high');
+});
+
 test('跨窗口重问：压缩模型的 5% 限制决定是否回放，报告已占满压缩窗口时不再请求', async t => {
 	const run = setup(t, { compactionModel: custom }, 200_000, 64_000);
 	await run.send(44);

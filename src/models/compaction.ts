@@ -1,6 +1,7 @@
 import { isRecord } from '../common/json.ts';
-import { REASONING_LEVELS } from '../members/reasoning.ts';
 import type { IModelRef } from './config.ts';
+
+export const REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 /** 专用模型不指定思考强度时由供应商决定。全局关闭时仍可保留上次选择。 */
 interface ISelection extends IModelRef {

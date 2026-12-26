@@ -10,7 +10,6 @@ import { isRecord } from '../common/json.ts';
 import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
-import { REASONING_OFF } from '../members/reasoning.ts';
 import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type IModelUsage, type ModelOutputStart } from '../models/client.ts';
@@ -1962,9 +1961,8 @@ export class Runs {
 		};
 	}
 
-	/** 成员实际用的思考强度：成员自己设置的（none 表示不发）优先，没设置时用模型设置里的默认思考强度。 */
+	/** 成员实际用的思考强度：成员自己设置的优先，没设置时用模型设置里的默认思考强度。 */
 	private effectiveReasoning(member: IMember, defaultReasoning: string | undefined): string | null {
-		if (member.reasoningEffort === REASONING_OFF) return null;
 		return member.reasoningEffort ?? defaultReasoning ?? null;
 	}
 

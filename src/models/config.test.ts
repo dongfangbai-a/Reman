@@ -54,7 +54,7 @@ test('多个供应商：成员按供应商用对应的地址和 key；修改配�
 	await runtime.close();
 });
 
-test('默认思考强度：成员没指定时用 defaultReasoning，成员自己的优先，none 不发；预览参数里也是实际要发的强度', async t => {
+test('默认思考强度：成员没指定时用 defaultReasoning，成员自己的优先，预览参数里也是实际要发的强度', async t => {
 	let stored: unknown = {
 		defaultModel: { provider: 'only', model: 'a' },
 		defaultReasoning: 'medium',
@@ -66,18 +66,14 @@ test('默认思考强度：成员没指定时用 defaultReasoning，成员自己
 	const human = runtime.members.createHuman('张三');
 	const follower = addAi(runtime, '沈安');
 	const own = addAi(runtime, '陈屿', { reasoning: 'low' });
-	const off = addAi(runtime, '北辰', { reasoning: 'none' });
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: follower.memberId }, '你好');
 	await runtime.runs.idle();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: own.memberId }, '你好');
 	await runtime.runs.idle();
-	runtime.messages.send(human.memberId, { kind: 'direct', memberId: off.memberId }, '你好');
-	await runtime.runs.idle();
-	assert.deepEqual(model.requests.map(request => request.reasoningEffort), ['medium', 'low', null]);
+	assert.deepEqual(model.requests.map(request => request.reasoningEffort), ['medium', 'low']);
 	assert.deepEqual((await runtime.runs.contextPreview(follower.memberId)).params['reasoning'], { effort: 'medium', summary: 'concise' });
 	assert.deepEqual((await runtime.runs.contextPreview(own.memberId)).params['reasoning'], { effort: 'low', summary: 'concise' });
-	assert.equal('reasoning' in (await runtime.runs.contextPreview(off.memberId)).params, false);
 
 	const providers = [{ id: 'only', baseUrl: 'http://only.test', models: [{ model: 'a' }] }];
 	const base = { defaultModel: { provider: 'only', model: 'a' }, providers };
@@ -91,7 +87,7 @@ test('默认思考强度：成员没指定时用 defaultReasoning，成员自己
 	assert.equal(config.update({ ...base, defaultReasoning: 'high' }).defaultReasoning, 'high');
 	assert.equal(config.defaultReasoning(), 'high');
 	assert.equal(config.resolve(null).defaultReasoning, 'high');
-	for (const invalid of ['minimal', 'off', '', 1, true]) {
+	for (const invalid of ['minimal', 'none', 'off', '', 1, true]) {
 		assert.throws(() => config.update({ ...base, defaultReasoning: invalid }), /defaultReasoning 只能是/);
 	}
 	await runtime.close();

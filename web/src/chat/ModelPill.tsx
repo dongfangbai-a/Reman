@@ -11,7 +11,6 @@ import type { IMember } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { modelKey, REASONING_LABELS } from '../members/aiForm.ts';
 import { modelDisplay, ModelSelects } from '../members/ModelSelects.tsx';
-import { REASONING_OFF } from '../../../src/members/reasoning.ts';
 
 /** 私聊顶部的模型标签：写 AI 成员实际用的模型和思考强度，点开直接改，选了立刻保存。tall：放在输入框底部一行里，高一点；side：弹层往哪边开。 */
 export function ModelPill({ member, tall = false, side = 'bottom' }: { member: IMember; tall?: boolean; side?: 'top' | 'bottom' }) {
@@ -24,7 +23,7 @@ export function ModelPill({ member, tall = false, side = 'bottom' }: { member: I
 	if (!models.data) return null;
 
 	const display = modelDisplay(models.data, member.model);
-	const effortValue = member.reasoningEffort === REASONING_OFF ? null : member.reasoningEffort ?? models.data.defaultReasoning ?? null;
+	const effortValue = member.reasoningEffort ?? models.data.defaultReasoning ?? '';
 	const effort = effortValue ? REASONING_LABELS[effortValue] ?? effortValue : undefined;
 	// 成员没设自己的思考强度、用的是默认值时，悬停提示里说一声，和成员显式选的区分开。
 	const defaultEffort = !member.reasoningEffort && effort !== undefined;
