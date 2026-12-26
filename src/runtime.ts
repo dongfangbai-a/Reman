@@ -99,6 +99,7 @@ export interface IRuntimeOptions {
 	readonly builtinCustomToolsDirectory?: string;
 	/** 加密配置里密钥的钥匙；不给时用只在内存里的，测试用。 */
 	readonly secrets?: Secrets;
+	readonly timelineNow?: () => number;
 	/** 外部事件的路由，一个 .js 文件一条。 */
 	readonly eventRoutesDirectory: string;
 	/** 外部事件的日志，按天一个文件。 */
@@ -214,7 +215,7 @@ export class Runtime {
 		});
 		const resources = this.resources = new Resources(options.resourcesDirectory);
 		this.attachments = new Attachments(this.db, resources);
-		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? Date.now);
+		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? options.timelineNow ?? Date.now);
 		this.groups = new Groups(this.db, this.events, this.members, this.timeline);
 		this.messages = new Messages(this.db, this.events, this.members, this.groups, this.timeline, this.attachments);
 		this.memberFiles = new MemberFileOperations(options.membersDirectory, this.db, this.events, this.log);
@@ -354,7 +355,7 @@ export class Runtime {
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
-			options.now ?? Date.now, this.memberFiles, this.log,
+			options.now ?? (() => Date.now()), this.memberFiles, this.log, options.secrets,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
@@ -475,6 +476,7 @@ export class Runtime {
 
 	/** 断开 MCP 服务器、处理完已收到的外部事件，中止所有运行和后台任务，然后关闭数据库。 */
 	async close(): Promise<void> {
+		this.runs.stopDispatch();
 		this.work.close();
 		this.memberFolders.close();
 		this.skills.close();

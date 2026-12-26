@@ -46,7 +46,7 @@ const TEST_NOW = Date.UTC(2026, 10, 5, 20, 0);
 export function testRuntime(t: TestContext, options: Partial<IRuntimeOptions> = {}): Runtime {
 	const directory = temporaryDirectory(t);
 	return new Runtime(':memory:', {
-		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => TEST_NOW, ...options,
+		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, timelineNow: () => TEST_NOW, ...options,
 	});
 }
 

@@ -14,7 +14,7 @@ import { addCounts, countContent, type IContentCounts } from '../timeline/counts
 import { hasRefusal } from '../models/messageContent.ts';
 import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReduction, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
-import { compactionInput, developerMessage, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
+import { compactionInput, developerMessage, foreignOutput, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
 import type { IFunctionTool } from '../models/client.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
@@ -53,6 +53,7 @@ export interface IOptimizationRequest {
 	readonly textFormat: Record<string, unknown>;
 	/** 这次可以处理的编号，和每个编号管着的内容，按先后排。 */
 	readonly groups: ReadonlyMap<number, readonly ContextUnit[]>;
+	readonly carriedNumbers: readonly number[];
 	/** 上下文里全部的编号，包括不能处理的。 */
 	readonly numbers: ReadonlySet<number>;
 	/** 分段压缩：放不下全部内容，这次按先后只带了最早的一段，这是其中能处理的内容的估算。不分段时是 undefined。 */
@@ -307,7 +308,7 @@ export class Optimizer {
 			return null;
 		}
 		// 合法 JSON 但形状不对的记录（旧数据、手改过）同样不能用：下面每一处读取都按「可能是别的形状」处理。
-		return parsed && typeof parsed === 'object' ? parsed as { conversationCalibration?: IOptimization['conversationCalibration']; estimate?: unknown; requests?: unknown; partialTokens?: unknown; appliedRequestId?: unknown; lowReduction?: Partial<ILowReduction> } : undefined;
+		return parsed && typeof parsed === 'object' ? parsed as { conversationCalibration?: IOptimization['conversationCalibration']; compactionRatio?: unknown; estimate?: unknown; requests?: unknown; partialTokens?: unknown; appliedRequestId?: unknown; lowReduction?: Partial<ILowReduction> } : undefined;
 	}
 
 	/**
@@ -338,6 +339,7 @@ export class Optimizer {
 			: undefined;
 		const key = modelKey(current);
 		if (!key || !made || `${made.provider}/${made.model}` !== key) return null;
+		if (validRatio(record?.compactionRatio)) return record.compactionRatio;
 		// 分母要和压缩请求报告的实际输入是同一份输入：不分段时是整份上下文的估算（before），
 		// 分段时请求只带了最早一段，用记录里存的那一份（partialTokens）。
 		// 旧的分段记录没有这一项，只能拿 before 当分母：分子分母不是同一份输入，会低估一次，下次压缩或回复请求后恢复。
@@ -412,8 +414,12 @@ export class Optimizer {
 	request(
 		member: IMember, prefix: readonly object[], contextWindow: number, units: readonly ContextUnit[] = this.context.units(member.memberId),
 		inputTokens = this.inputTokens(member, prefix, units), target?: ICompactionTarget, snapshot: IContextSnapshot = this.snapshots.current(member),
+		original?: { readonly groups: ReadonlySet<number>; readonly carried: ReadonlySet<number>; readonly partial: boolean },
 	): IOptimizationRequest | undefined {
 		const groups = this.groups(member.memberId, units, contextWindow);
+		if (original) {
+			for (const group of groups) group.protected = !original.groups.has(group.number);
+		}
 		const open = groups.filter(group => !group.protected);
 		if (open.length === 0) return undefined;
 		const compactionWindow = target?.window ?? contextWindow;
@@ -449,7 +455,7 @@ export class Optimizer {
 		const targetTokens = separate || history?.rejected ? Math.ceil(scale * targetEstimate) : inputTokens;
 		// 整份历史已经校准，只换算新增的说明。分段时按实际带上的前缀和说明一起换算。
 		const measure = (included: typeof groups, carried: number) => {
-			const partial = included.length < groups.length;
+			const partial = original?.partial ?? included.length < groups.length;
 			const processable = partial ? included.filter(group => !group.protected) : open;
 			const share = summaryShare(processable, contextWindow);
 			const boundary = included.find(group => group.protected)?.number;
@@ -459,9 +465,9 @@ export class Optimizer {
 			const measured = partial ? Math.ceil(scale * firstEstimate) : targetTokens + Math.ceil(scale * instruction);
 			return { partial, processable, share, task, firstEstimate, measured };
 		};
-		let included = groups;
-		let plan = measure(included, targetEstimate);
-		if (plan.measured > limit && groups.length > 1) {
+		let included = original ? groups.filter(group => original.carried.has(group.number)) : groups;
+		let plan = measure(included, original ? included.reduce((sum, group) => sum + groupCost(group), fixed) : targetEstimate);
+		if (!original && plan.measured > limit && groups.length > 1) {
 			// 先按分段说明的最小长度选最长前缀，至少留一组。界线和摘要占比取决于最后带了哪些组。
 			const minTask = estimateTokens([developerMessage(this.taskText(memory, feedback, { partial: true }))]);
 			let carried = fixed;
@@ -487,7 +493,7 @@ export class Optimizer {
 		let sharedUnits = 0;
 		if (!target?.crossModel) {
 			for (const unit of carriedUnits) {
-				if (unit !== units[sharedUnits]) break;
+				if (unit !== units[sharedUnits] || converted.has(unit)) break;
 				sharedUnits++;
 			}
 		}
@@ -497,6 +503,7 @@ export class Optimizer {
 			overBudget: measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
 			textFormat: OUTPUT_FORMAT,
 			groups: new Map(processable.map(group => [group.number, group.units])),
+			carriedNumbers: included.map(group => group.number),
 			numbers: new Set(groups.map(group => group.number)),
 			chunkTokens: partial ? processable.reduce((sum, group) => sum + tokensOf(group), 0) : undefined,
 			// 分段时记下这次实际带上来的输入的估算：折算时的分母要和请求报告的实际是同一份输入。
@@ -506,7 +513,7 @@ export class Optimizer {
 	}
 
 	/** 先检查压缩，再试算长期记忆。即使服务仅保证 JSON，也不接受缺少任一数组的旧方案。 */
-	check(memberId: string, request: IOptimizationRequest, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
+	check(memberId: string, request: Pick<IOptimizationRequest, 'groups' | 'numbers' | 'summaryShare' | 'chunkTokens' | 'before' | 'inputTokens' | 'contextWindow'>, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
 		const pr = compactionPrompt.problems;
 		const reject = (message: string): ICheckedProposal => ({ context: [], memory: [], contextInvalid: true, problems: [message] });
 		const calls = output.filter(item => item.type === 'function_call');
@@ -625,6 +632,7 @@ export class Optimizer {
 	retryInput(
 		request: IOptimizationRequest, output: readonly IModelOutputItem[],
 		proposal: Pick<ICheckedProposal, 'problems' | 'memoryOnly' | 'omitReplay' | 'problemLines' | 'memorySkipped'>, retryReason?: string, reportedInput?: number,
+		mode?: NonNullable<IOptimizationRequestRecord['retryMode']>, crossModel = false,
 	): { input: object[]; mode: NonNullable<IOptimizationRequestRecord['retryMode']> } | undefined {
 		const t = compactionPrompt;
 		// 普通重问仍允许记忆修改。先为每类问题和结尾留空间，必要时仅缩短编号列表。
@@ -647,15 +655,20 @@ export class Optimizer {
 		const scale = Math.max(request.compactionScale, budgetScale(reported, request.firstEstimate));
 		// 有效的低压缩方案沿用原有重问预算。若原文含无效记忆，异常回放仍受大小限制。
 		const validBackup = !!retryReason && !proposal.memorySkipped;
-		if (!proposal.omitReplay && !proposal.memoryOnly) {
+		if ((mode === undefined && !proposal.omitReplay && !proposal.memoryOnly) || mode === 'full') {
 			// 思考和文字一起带回，工具调用配齐未执行结果。放不下时整体省略，避免留下孤立调用。
 			const replayed = output.filter(item => item.type === 'reasoning' || item.type === 'message');
 			const calls = output.filter(item => item.type === 'function_call');
 			const replay = [
-				...hasVisibleOutput(replayed) ? replayed.map(replayOutput) : [],
+				...hasVisibleOutput(replayed) ? replayed.flatMap(item => {
+					const value = crossModel ? foreignOutput(item) : replayOutput(item);
+					return value ? [value] : [];
+				}) : [],
 				...calls.map(replayOutput),
 				...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: t.toolNotRun })),
 			];
+			// 已提交的重问沿用原方式，预算只用于决定新的重问。
+			if (mode === 'full') return { input: [...request.input, ...replay, feedback(false)], mode };
 			const tokens = estimateTokens(replay);
 			const withinLimit = validBackup || Math.ceil(scale * tokens) <= Math.min(MAX_REPLAY_TOKENS, request.compactionWindow * 0.05);
 			if (replay.length && withinLimit) {
@@ -665,17 +678,17 @@ export class Optimizer {
 				}
 			}
 		}
-		if (validBackup) return undefined;
+		if (validBackup && mode === undefined) return undefined;
 		const message = feedback(true);
-		if (Math.ceil(scale * estimateTokens([message])) >= budget) return undefined;
-		return { input: [...request.input, message], mode: proposal.memoryOnly ? 'context_only' : 'feedback_only' };
+		if (mode === undefined && Math.ceil(scale * estimateTokens([message])) >= budget) return undefined;
+		return { input: [...request.input, message], mode: mode ?? (proposal.memoryOnly ? 'context_only' : 'feedback_only') };
 	}
 
 	/**
 	 * 执行检查过的方案里合规的操作，之后刷新记忆的快照，工具列表、运行环境和通讯录的快照下次请求重新生成。
 	 * 最后看要不要放回计划：计划没做完、最近一份计划原文又被这次处理掉了时，在时间线末尾放回一条计划说明。
 	 */
-	apply(memberId: string, request: IOptimizationRequest, proposal: ICheckedProposal): string[] {
+	apply(memberId: string, request: Pick<IOptimizationRequest, 'groups' | 'memoryBefore'>, proposal: ICheckedProposal): string[] {
 		const order = new Map([...request.groups.keys()].map((number, index) => [number, index]));
 		return this.db.transaction(() => {
 			// 核对关键词或等待第二次请求期间用户可能改过记忆。写入前按最新内容重新试算整组。
@@ -720,7 +733,7 @@ export class Optimizer {
 	 * 核对方案里每条摘要的关键词，只留在被代替的内容里查得到的（运行时设计第 5 部分「压缩」）。在执行方案之前、事务之外做：
 	 * 旧摘要代替的原文可能很多，分批取，批与批之间让出主线程，运行时照常响应别的请求。
 	 */
-	async verifyKeywords(memberId: string, request: IOptimizationRequest, proposal: ICheckedProposal, signal: AbortSignal): Promise<ICheckedProposal> {
+	async verifyKeywords(memberId: string, request: Pick<IOptimizationRequest, 'groups'>, proposal: ICheckedProposal, signal: AbortSignal): Promise<ICheckedProposal> {
 		const context: ContextOperation[] = [];
 		for (const operation of proposal.context) {
 			if (operation.op === 'summarize' && operation.keywords.length > 0) {
@@ -798,7 +811,7 @@ export class Optimizer {
  */
 function groupUnits<T extends IUnitShape>(units: readonly T[], seenThrough: number, lastRequestId: number, recentTokens: number): IGroup<T>[] {
 	const unseen = (unit: IUnitShape) => (unit.kind === 'request' && unit.requestId === lastRequestId && unit.number !== null)
-		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && unit.itemIds[0]! > seenThrough);
+		|| ((unit.kind === 'incoming' || unit.kind === 'omission') && (unit.throughItemId ?? unit.itemIds[0]!) > seenThrough);
 	const groups: IGroup<T>[] = [];
 	let leading: T[] = [];
 	let closed = false;

@@ -13,10 +13,10 @@ import { Attachments } from '../messages/attachments.ts';
 import { Resources } from '../resources/resources.ts';
 import { Timeline } from '../timeline/timeline.ts';
 import { Database } from './database.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 function schemaBefore40(): string {
-	return SCHEMA_SQL.replace(SCHEMA_V41_ADDITIONS, '').replace(SCHEMA_V40_ADDITIONS, '');
+	return SCHEMA_SQL.replace(SCHEMA_V42_ADDITIONS, '').replace(SCHEMA_V41_ADDITIONS, '').replace(SCHEMA_V40_ADDITIONS, '');
 }
 
 /** 从 v39 去掉 started_at 索引，得到 v38 的结构。 */
@@ -320,7 +320,7 @@ test('版本已经相同不产生备份', t => {
 function startingDatabase(path: string, version: number): DatabaseSync {
 	if (version === 37) return oldDatabase(path);
 	const db = new DatabaseSync(path);
-	db.exec(version === 38 ? schemaBefore39() : version === 39 ? schemaBefore40() : SCHEMA_SQL.replace(SCHEMA_V41_ADDITIONS, ''));
+	db.exec(version === 38 ? schemaBefore39() : version === 39 ? schemaBefore40() : SCHEMA_SQL.replace(SCHEMA_V42_ADDITIONS, '').replace(version <= 40 ? SCHEMA_V41_ADDITIONS : '', ''));
 	db.exec(`PRAGMA user_version = ${version}`);
 	db.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
 	return db;
@@ -411,12 +411,79 @@ test('v39 的单独与混合历史说明按原文回放，不恢复自主协作�
 	}
 });
 
+test('v41 的明确失败、边界缺失和未领取输入分别恢复', async t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-migration-wake-'));
+	const path = join(directory, 'runtime.sqlite');
+	const options = { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null };
+	const old = startingDatabase(path, 41);
+	const insertInput = old.prepare(`INSERT INTO timeline_items (item_id, content_number, member_id, kind, payload_json, wakes, context_state, created_at)
+		VALUES (?, ?, ?, 'user_input', ?, 1, 'visible', 0)`);
+	try {
+		for (const [index, name] of ['A', 'B', 'C', 'D', 'E', 'F', 'G'].entries()) {
+			const id = `M_${name}`;
+			if (name !== 'A') old.prepare("INSERT INTO members (member_id, name, type, created_at) VALUES (?, ?, 'ai', 0)").run(id, name);
+			old.prepare('INSERT INTO member_states (member_id) VALUES (?)').run(id);
+			const folder = join(options.membersDirectory, name);
+			mkdirSync(folder, { recursive: true });
+			writeFileSync(join(folder, 'member.json'), '{}');
+			const original = index * 10 + 1;
+			insertInput.run(original, 1, id, JSON.stringify({ text: `旧输入${name}` }));
+			if (name === 'D') continue;
+			const running = name === 'E';
+			const stopped = name === 'F' || name === 'G';
+			const status = running ? 'running' : stopped ? 'stopped' : 'failed';
+			const run = old.prepare(`INSERT INTO runs (member_id, kind, status, error, started_at, ended_at)
+				VALUES (?, 'response', ?, ?, 0, ?)`).run(id, status, running ? null : stopped ? '旧版退出' : '旧失败', running ? null : 4).lastInsertRowid;
+			if (name === 'B' || name === 'G') continue;
+			const request = old.prepare(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status,
+				started_at, ended_at, attempt_count, attempt_started_at, input_tokens) VALUES (?, 'response', 'test', 'fake', ?, ?, 0, ?, 1, 1, 11)`)
+				.run(run, original, status, running ? null : 4).lastInsertRowid;
+			if (name === 'C') insertInput.run(original + 1, 2, id, JSON.stringify({ text: '失败后新的输入' }));
+			if (running) old.prepare(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, decision_json)
+				VALUES (?, 1, 1, 2, 'failed', ?)`).run(request, JSON.stringify({ reason: 'retry', nextAt: Date.now() - 1, maxRetries: 4 }));
+		}
+	} finally { old.close(); }
+	const calls: IModelRequest[] = [];
+	const runtime = new Runtime(path, { ...options, models: testModels(), modelClient: { async respond(request) {
+		calls.push(request);
+		return { output: [], usage: { inputTokens: 12, outputTokens: 2 } };
+	} } });
+	t.after(async () => { await runtime.close(); rmSync(directory, { recursive: true, force: true }); });
+	runtime.runs.start();
+	await runtime.runs.idle();
+	assert.equal(calls.length, 2);
+	const sent = calls.map(call => JSON.stringify(call.input));
+	assert.ok(sent.some(input => input.includes('旧输入C') && input.includes('失败后新的输入')));
+	assert.ok(sent.some(input => input.includes('旧输入D')));
+	assert.equal(runtime.runs.stopReason('M_A')?.status, 'failed');
+	assert.match(runtime.runs.stopReason('M_B')?.error ?? '', /旧版未记录处理位置/);
+	assert.equal(runtime.runs.stopReason('M_E')?.status, 'interrupted');
+	assert.equal(runtime.runs.usage().inputTokens, 24);
+	assert.equal(runtime.db.get<{ user_version: number }>('PRAGMA user_version')?.user_version, 42);
+	assert.deepEqual(runtime.db.all('PRAGMA foreign_key_check'), []);
+	const backup = new DatabaseSync(`${path}.bak`, { readOnly: true });
+	try {
+		assert.equal(backup.prepare('PRAGMA user_version').get()?.['user_version'], 41);
+		assert.equal(backup.prepare('SELECT COUNT(*) AS total FROM runs').get()?.['total'], 6);
+	} finally { backup.close(); }
+	for (const id of ['M_F', 'M_G']) {
+		const stop = runtime.runs.stopReason(id)!;
+		assert.equal(stop.status, 'interrupted');
+		assert.equal(runtime.runs.retryEligibility(id).canSchedule, true);
+		if (id === 'M_G') assert.match(stop.error, /旧版未记录处理位置/);
+		runtime.runs.retry(id, stop.runId);
+		await runtime.runs.idle();
+		assert.ok(JSON.stringify(calls.at(-1)?.input).includes(`旧输入${id.slice(-1)}`));
+	}
+	assert.equal(calls.length, 4);
+});
+
 function schemaOf(db: DatabaseSync) {
 	return db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
 }
 
-for (const version of [37, 38, 39, 40]) {
-	for (const step of [...version === 37 ? ['37→38'] : [], ...version <= 38 ? ['38→39'] : [], ...version <= 39 ? ['39→40'] : [], '40→41', '最终校验']) {
+for (const version of [37, 38, 39, 40, 41]) {
+	for (const step of [...version === 37 ? ['37→38'] : [], ...version <= 38 ? ['38→39'] : [], ...version <= 39 ? ['39→40'] : [], ...version <= 40 ? ['40→41'] : [], '41→42', '最终校验']) {
 		test(`从 ${version} 升级时 ${step} 失败，回滚整个迁移并允许重试`, t => {
 			const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
 			t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -429,7 +496,7 @@ for (const version of [37, 38, 39, 40]) {
 			const original = DatabaseSync.prototype.exec;
 			const sql = {
 				'37→38': 'PRAGMA user_version = 38', '38→39': 'PRAGMA user_version = 39', '39→40': 'PRAGMA user_version = 40',
-				'40→41': 'PRAGMA user_version = 41', '最终校验': 'PRAGMA user_version = 41',
+				'40→41': 'PRAGMA user_version = 41', '41→42': 'PRAGMA user_version = 42', '最终校验': 'PRAGMA user_version = 42',
 			}[step];
 			const restore = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, command: string) {
 				if (command !== sql) return original.call(this, command);

@@ -97,8 +97,7 @@ async function main(): Promise<void> {
 	runtime.mcp.watch();
 	runtime.customTools.watch();
 	runtime.external.watch();
-	runtime.runs.start();
-	runtime.reminders.start();
+	runtime.runs.start(() => runtime.reminders.start());
 	void runtime.tunnel.sync();
 	console.log(`Reman Runtime 已启动，数据目录 ${dataDirectory}`);
 	if ((process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1') console.log('REMAN_AUTO_APPROVE=1：所有工具调用自动通过审批（无人值守）');
@@ -112,6 +111,7 @@ async function main(): Promise<void> {
 	const stop = async () => {
 		if (stopping) return;
 		stopping = true;
+		runtime.runs.stopDispatch();
 		rmSync(connectionFile, { force: true });
 		lock.markStopping();
 		await server.close();

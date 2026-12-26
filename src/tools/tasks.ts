@@ -99,9 +99,11 @@ export class Tasks {
 		this.db.transaction(() => {
 			for (const row of this.db.all<ITaskRow>(`SELECT * FROM tasks WHERE status = 'running'`)) {
 				this.db.run(`UPDATE tasks SET status = 'interrupted', ended_at = COALESCE(ended_at, ?) WHERE task_id = ?`, Date.now(), row.task_id);
+				const latest = this.db.get<{ status: string }>("SELECT status FROM runs WHERE member_id = ? AND kind = 'response' ORDER BY run_id DESC LIMIT 1", row.member_id);
+				const wake = !latest || latest.status === 'completed';
 				this.timeline.appendTaskResult(row.member_id, {
-					taskId: row.task_id, toolName: row.tool_name, status: 'interrupted', output: row.output ?? '', stoppedOutput: stoppedOutput(row.output),
-				}, true);
+					taskId: row.task_id, toolName: row.tool_name, status: 'interrupted', output: row.output ?? '', stoppedOutput: stoppedOutput(row.output), recoveredOnStartup: true,
+				}, wake);
 				this.events.emit({ type: 'task.changed', memberId: row.member_id, taskId: row.task_id });
 			}
 		});

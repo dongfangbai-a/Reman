@@ -822,13 +822,16 @@ test('失败重试沿用已提交说明，成功前不推进已读位置', async
 	model.script = () => [say('已重试')];
 	runtime.runs.start();
 	await runtime.runs.idle();
+	assert.equal(model.requests.length, 2);
+	runtime.runs.retry(memberId);
+	await runtime.runs.idle();
 	assert.equal(notices(runtime, memberId).length, 1);
 	assert.deepEqual(model.requests[2]?.input, model.requests[1]?.input);
 	assert.deepEqual(model.requests[2]?.tools, model.requests[1]?.tools);
 	assert.ok(runtime.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', memberId)!.seen_through_item_id > before);
 });
 
-test('准备后进程被强制结束，重启沿用说明并区分新旧终端', async t => {
+test('调用后进程被强制结束，主动重试沿用说明并区分新旧终端', async t => {
 	const directory = temporaryDirectory(t);
 	const path = join(directory, 'runtime.sqlite');
 	const oldTerminal = 'T_7KQ2M';
@@ -875,6 +878,10 @@ test('准备后进程被强制结束，重启沿用说明并区分新旧终端',
 		assert.deepEqual(runtime.terminals.states(memberId).map(row => ({ ...row })), [{ terminal_id: oldTerminal, state: 'restarted' }]);
 		t.mock.method(runtime.terminals, 'list', () => [{ terminalId: newTerminal, createdBy: memberId, status: 'running', title: '测试终端' }]);
 		runtime.runs.start();
+		await runtime.runs.idle();
+		assert.equal(model.requests.length, 0);
+		assert.match(runtime.runs.stopReason(memberId)?.error ?? '', /未确认上游结果/);
+		runtime.runs.retry(memberId);
 		await runtime.runs.idle();
 		assert.deepEqual(model.requests[0]?.tools, sent.tools);
 		assert.deepEqual(model.requests[0]?.input.slice(0, sent.input.length), sent.input);

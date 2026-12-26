@@ -1,9 +1,12 @@
+import { CONTINUATION_FIELDS, ScheduledRetries, type IRetryWait, type IRunContinuation, type IScheduledRetry, type RunStartReason, type RunStopReason } from './scheduling.ts';
+import { Secrets } from '../common/secrets.ts';
 import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { compactionInput } from './context.ts';
 import { PendingFileOperationError, type MemberFileOperations } from '../members/fileOperations.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
 import type { EventHub } from '../common/events.ts';
-import { errorMessage, invalid } from '../common/errors.ts';
+import { errorMessage, invalid, notFound, RuntimeError } from '../common/errors.ts';
+import { isRecord } from '../common/json.ts';
 import { clipEnd } from '../common/text.ts';
 import type { Database } from '../database/database.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCompaction.ts';
@@ -12,7 +15,7 @@ import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type IModelUsage, type ModelOutputStart } from '../models/client.ts';
 import type { IModelRef, IResolvedModel, ModelConfig } from '../models/config.ts';
-import { decideRetry, diagnosticEvidence, failureSummary, type FailureCategory, type RetryReason } from '../models/failures.ts';
+import { decideRetry, diagnosticEvidence, failureSummary, MAX_AUTOMATIC_RETRIES, type FailureCategory, type RetryReason } from '../models/failures.ts';
 import { RECOVERED_OPTIMIZATION, recoverRequestAttempts, runRetryAfter, type IRequestActivity } from './requestDiagnostics.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
@@ -30,6 +33,8 @@ export type { IUsageBucket, IUsageKindGroup, IUsageOverview, IUsageSeriesPoint, 
 
 export type RunKind = 'response' | 'optimization';
 export type RunStatus = 'running' | 'completed' | 'failed' | 'stopped';
+
+const UNKNOWN_UPSTREAM = '运行中断，未确认上游结果';
 
 const SDK_STOPPED = '模型服务中止了请求';
 
@@ -136,15 +141,17 @@ export interface IMemberActivity {
 }
 
 interface IActiveRun {
+	readonly runId: number;
+	readonly startedAt: number;
+	readonly waitedMs: number;
+	stopCode?: RunStopReason;
+	shuttingDown?: true;
 	readonly kind: RunKind;
 	readonly controller: AbortController;
 	readonly approvalWaits: ApprovalWaits;
 	done: Promise<void>;
 	/** 中止的原因，记进运行。 */
 	stopReason?: string;
-	sdkStopped?: true;
-	/** 只在本次回复确实被整理拦截时，检查整理请求期间新到的唤醒。 */
-	blockedThrough?: number;
 	/** 是不是缓存过期前整理触发的运行。 */
 	readonly fromIdle: boolean;
 }
@@ -167,10 +174,64 @@ export interface IIdleCompactionStatus extends IIdleCompaction {
 	readonly outcome: IIdleCompactionOutcome | null;
 }
 
-/**
- * 一个成员的整理机会：成员运行（空闲整理除外）之后有一次。最后一次运行结束满 K 分钟时要么整理一次、要么作废，
- * 之后要再运行才有。只在内存里：运行时重启后清空。
- */
+class RunWriteError extends Error {
+	constructor(cause: unknown) { super('运行状态写入失败', { cause }); }
+}
+
+class RecoveryProofError extends Error {
+	constructor() { super('运行中断，无法恢复处理阶段'); }
+}
+
+interface IRequestCheckpoint {
+	readonly id: number;
+	readonly status: RunStatus;
+	readonly attempts: number | null;
+	readonly through: number;
+	readonly kind: RunKind;
+	readonly started: number | null;
+	readonly provider: string;
+	readonly model: string;
+}
+
+class RequestPreparationError extends Error {
+	constructor(cause: unknown) { super(errorText(cause), { cause }); }
+}
+
+interface IOptimizationContext {
+	readonly prefix: readonly object[];
+	readonly units: readonly ContextUnit[];
+	readonly inputTokens: number;
+	readonly snapshot: IContextSnapshot;
+}
+
+type ICompactionModel = NonNullable<IOptimization['compactionModel']>;
+type ICompactionTarget = ReturnType<ModelConfig['resolveCompaction']>;
+type IOptimizationMetrics = Pick<IOptimizationRequest, 'sharedUnits' | 'before' | 'inputTokens' | 'contextWindow' | 'compactionWindow'
+	| 'firstEstimate' | 'separateCalibration' | 'conversationRatio' | 'chunkTokens' | 'partialTokens' | 'summaryShare'>;
+
+interface IOptimizationAttempt {
+	readonly target: ICompactionModel;
+	readonly conversation: IModelRef;
+	readonly metrics: IOptimizationMetrics;
+}
+
+interface IOptimizationProgress {
+	readonly startedAt: number;
+	readonly trigger: IOptimization['trigger'];
+	readonly rounds: IRounds;
+	readonly groups: readonly (readonly [number, readonly number[]])[];
+	readonly carriedNumbers: readonly number[];
+	readonly partial: boolean;
+	readonly memoryBefore: string;
+	readonly requests: IOptimizationRequestRecord[];
+	readonly proposalNumber: 1 | 2;
+	readonly objectOnly: boolean;
+	readonly first?: { readonly requestId: number; readonly response: IModelResponse; readonly estimated: number; readonly sent: IOptimizationAttempt };
+	readonly sent?: IOptimizationAttempt;
+	readonly returned?: IModelResponse;
+}
+
+/** 一次空闲整理机会随运行登记和结束写入，重启沿用原来的空闲起点。 */
 interface IIdleState {
 	chance: boolean;
 	/** 计时用的设置；设置变了（开关、K、M）时和成员现在的对一下。 */
@@ -251,10 +312,13 @@ export class Runs {
 	/** 每个成员没看过的内容估算的 token，以及算到了哪一条。看到的位置变了就重算。 */
 	private readonly backlogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
 	private started = false;
+	private readonly storageFaults = new Map<string, number>();
+	private readonly scheduled: ScheduledRetries;
+	private readonly wakeBacklogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
 	private unsubscribe: (() => void) | undefined;
 	/** 更新重启确认期间暂停开始新的运行；已经开始的运行和后台任务继续跑完。 */
 	private restartBarrier: { readonly snapshotId: string; readonly expiresAt: number; readonly timer: NodeJS.Timeout } | undefined;
-	/** 缓存过期前整理：每个成员的整理机会。只在内存里，运行时重启后清空：重启后成员要先运行一次才有机会。 */
+	/** 缓存过期前整理：成员持久化机会的进程内副本。 */
 	private readonly idleStates = new Map<string, IIdleState>();
 	private idleTimer: NodeJS.Timeout | undefined;
 	/** 整理和冷却计时共用一个时钟，测试里可以拨。 */
@@ -262,11 +326,12 @@ export class Runs {
 
 	private readonly memberFiles: MemberFileOperations | undefined;
 	private readonly log: RuntimeLog | undefined;
+	private readonly secrets: Secrets;
 
 	constructor(
 		db: Database, events: EventHub, members: Members, timeline: Timeline, context: ContextBuilder, optimizer: Optimizer,
 		executor: ToolExecutor, snapshots: ContextSnapshots, models: ModelConfig, client: IModelClient, resources: Resources, cacheSalt: string,
-		now: () => number = Date.now, memberFiles?: MemberFileOperations, log?: RuntimeLog,
+		now: () => number = Date.now, memberFiles?: MemberFileOperations, log?: RuntimeLog, secrets = Secrets.temporary(),
 	) {
 		this.db = db;
 		this.events = events;
@@ -283,31 +348,38 @@ export class Runs {
 		this.now = now;
 		this.memberFiles = memberFiles;
 		this.log = log;
-		this.compaction = new CompactionSchedule(db, events, now, memberId => this.reminder(memberId));
+		this.secrets = secrets;
+		this.compaction = new CompactionSchedule(db, events, now, memberId => this.scheduled.checkMember(memberId));
+		this.scheduled = new ScheduledRetries(db, events, now, () => this.started && !this.restartBarrier,
+			(memberId, now, appointment) => this.reminder(memberId, undefined, now, appointment));
 	}
 
 	/** 开始调度：先处理启动前留下的唤醒，之后每当时间线有新内容就检查是否要开始运行。 */
-	start(): void {
+	start(beforeDispatch?: () => void): void {
 		if (this.started) return;
-		const now = Date.now();
-		const recovered = this.db.transaction(() => {
-			recoverRequestAttempts(this.db);
-			const requests = this.db.run(`UPDATE model_requests SET status = 'stopped', retry_reason = 'runtime_interrupted', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now).changes;
-			const runs = this.db.run(`UPDATE runs SET status = 'stopped', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now).changes;
-			return { runs, requests };
-		});
-		if (recovered.runs || recovered.requests) this.log?.write('database.recovered', recovered);
-		this.executor.recover();
-		// 上次运行的进程被强杀时，可能只写下了工具调用、没来得及写结果。补齐之后才唤醒成员，保证调用和结果一一对应。
-		this.timeline.repairUnseenToolResults();
-		this.timeline.wakeCompleteToolRounds();
 		const members = this.members.list();
-		for (const member of members) if (member.type === 'ai' && !member.deleted) this.compaction.restore(member.memberId);
+		this.storageFaults.clear();
+		// 中断的任务与缺失的工具结果在放开调度前写入。
+		const resumable = this.recoverRuns();
+		this.executor.recover();
+		this.timeline.repairUnseenToolResults();
+		for (const member of members) {
+			if (member.type !== 'ai' || member.deleted) continue;
+			this.compaction.restore(member.memberId);
+			const idle = this.db.get<{ value: string | null }>('SELECT idle_compaction_json AS value FROM member_states WHERE member_id = ?', member.memberId)?.value;
+			if (idle) this.idleStates.set(member.memberId, JSON.parse(idle));
+		}
+		beforeDispatch?.();
 		this.started = true;
+		for (const row of resumable) {
+			if (row.phase === 'tools') this.timeline.ensureToolResults(row.memberId, row.requestId!);
+			this.activate(row.memberId, row.kind, row.runId, row.startedAt, row.waitedMs, this.runBody(row.memberId, row.kind, row.reason), row.reason === 'idle');
+		}
 		this.unsubscribe = this.events.subscribe(item => {
-			if (item.event.type === 'timeline.appended') this.reminder(item.event.memberId);
+			if (item.event.type === 'timeline.appended') this.recordWake(item.event.memberId, item.event.itemIds);
 			// 开关、K、M 改了：计时已经超过新的 K 的，机会作废。
 			else if (item.event.type === 'member.changed') this.noteSettings(item.event.memberId);
+			else if (item.event.type === 'scheduledRetry.changed') this.scheduled.arm();
 		});
 		// 后台自动跑的检查不能因为一次出错就让整个运行时退出：记下来，下次检查照常。
 		this.idleTimer = setInterval(() => {
@@ -318,7 +390,12 @@ export class Runs {
 			}
 		}, IDLE_CHECK_INTERVAL_MS);
 		this.idleTimer.unref();
-		for (const member of members) this.reminder(member.memberId);
+		for (const member of members) {
+			this.noteSettings(member.memberId);
+			this.recordWake(member.memberId);
+		}
+		this.scheduled.checkDue();
+		this.checkIdleCompaction();
 	}
 
 	/** 彻底删除成员时释放上下文和调度状态。 */
@@ -327,21 +404,32 @@ export class Runs {
 		this.context.forget(memberId);
 		this.optimizer.forget(memberId);
 		this.backlogs.delete(memberId);
+		this.wakeBacklogs.delete(memberId);
+		this.storageFaults.delete(memberId);
 		this.idleStates.delete(memberId);
 		this.compaction.remove(memberId);
 	}
 
-	/** 中止所有运行并等它们结束。 */
-	async shutdown(): Promise<void> {
+	/** 先关闭调度入口，进程清理期间仍允许当前步骤提交。 */
+	stopDispatch(): void {
 		this.started = false;
 		this.clearRestartBarrier();
+		this.scheduled.close();
 		this.unsubscribe?.();
 		clearInterval(this.idleTimer);
 		this.idleTimer = undefined;
-		this.idleStates.clear();
+	}
+
+	/** 中止活动，保留退出前已提交的阶段。 */
+	async shutdown(): Promise<void> {
+		this.stopDispatch();
 		this.compaction.close();
-		for (const run of this.active.values()) this.abort(run, '运行时退出');
+		for (const run of this.active.values()) {
+			if (!run.stopCode) run.shuttingDown = true;
+			this.abort(run, '运行时退出');
+		}
 		await this.idle();
+		this.idleStates.clear();
 		// 正常退出前也补一次：不把缺结果留给下次启动。
 		this.timeline.repairUnseenToolResults();
 	}
@@ -352,7 +440,7 @@ export class Runs {
 	 */
 	beginRestartBarrier(snapshotId: string, ttlMs = RESTART_BARRIER_MS): number {
 		this.clearRestartBarrier();
-		const expiresAt = Date.now() + ttlMs;
+		const expiresAt = this.now() + ttlMs;
 		const timer = setTimeout(() => {
 			if (this.restartBarrier?.snapshotId !== snapshotId) return;
 			this.restartBarrier = undefined;
@@ -360,6 +448,7 @@ export class Runs {
 		}, ttlMs);
 		timer.unref();
 		this.restartBarrier = { snapshotId, expiresAt, timer };
+		this.scheduled.close();
 		return expiresAt;
 	}
 
@@ -374,7 +463,7 @@ export class Runs {
 	confirmRestartBarrier(snapshotId: string): boolean {
 		const barrier = this.restartBarrier;
 		if (!barrier || barrier.snapshotId !== snapshotId) return false;
-		if (barrier.expiresAt <= Date.now()) {
+		if (barrier.expiresAt <= this.now()) {
 			this.cancelRestartBarrier();
 			return false;
 		}
@@ -389,8 +478,9 @@ export class Runs {
 
 	private resumeAfterRestartBarrier(): void {
 		for (const member of this.members.list()) {
-			if (member.type === 'ai' && !member.deleted && !member.paused) this.reminder(member.memberId);
+			if (member.type === 'ai' && !member.deleted) this.scheduled.checkMember(member.memberId);
 		}
+		this.scheduled.checkDue();
 	}
 
 	/** 等到没有正在进行的运行（包括结束后接着开始的运行）。 */
@@ -419,18 +509,32 @@ export class Runs {
 
 	/** 暂停：中止正在进行的运行，之后照常收消息但不开始运行。 */
 	pause(memberId: string): IMember {
-		const member = this.members.setPaused(memberId, true);
-		const run = this.active.get(memberId);
-		if (run) this.abort(run, '已暂停');
-		return member;
+		return this.db.transaction(() => {
+			const member = this.members.setPaused(memberId, true);
+			this.db.run('UPDATE member_states SET pending_resume = 0 WHERE member_id = ?', memberId);
+			this.stopActive(memberId, 'paused', '已暂停');
+			return member;
+		});
 	}
 
-	/** 中止成员正在进行的运行（成员被删除时），等它结束。 */
+	/** 中止已删除成员的运行并等待收尾。 */
 	async stop(memberId: string): Promise<void> {
 		const run = this.active.get(memberId);
-		if (!run) return;
-		this.abort(run, '成员被删除');
-		await run.done.catch(() => undefined);
+		this.db.transaction(() => {
+			this.scheduled.remove(memberId);
+			this.db.run('UPDATE member_states SET pending_resume = 0, idle_compaction_json = NULL WHERE member_id = ?', memberId);
+			this.stopActive(memberId, 'deleted', '成员被删除');
+		});
+		await run?.done;
+	}
+
+	private stopActive(memberId: string, code: RunStopReason, message: string): void {
+		this.db.run(`UPDATE runs SET stop_reason = ?, error = ? WHERE member_id = ? AND status = 'running' AND stop_reason IS NULL`, code, message, memberId);
+		const run = this.active.get(memberId);
+		if (run) this.db.afterCommit(() => {
+			run.stopCode ??= code;
+			this.abort(run, message);
+		});
 	}
 
 	/** 中止时带上原因：工具把中止写进结果时（如脚本、MCP 工具），写的是这句话。 */
@@ -448,24 +552,68 @@ export class Runs {
 
 	/** 成员恢复后：有要处理的内容就开始运行。 */
 	wake(memberId: string): void {
-		if (this.started) this.compaction.restore(memberId);
-		this.reminder(memberId);
+		if (!this.started) return;
+		this.compaction.restore(memberId);
+		this.recordWake(memberId);
 	}
 
 	/** 恢复暂停：有要处理的内容，或者暂停时停在了工具结果上，就开始运行。 */
 	resume(memberId: string): IMember {
-		const member = this.members.setPaused(memberId, false);
-		this.reminder(memberId, true);
-		return member;
+		return this.db.transaction(() => {
+			const previous = this.members.requireAi(memberId);
+			const member = this.members.setPaused(memberId, false);
+			if (previous.paused) this.db.run('UPDATE member_states SET pending_resume = 1 WHERE member_id = ?', memberId);
+			if (previous.paused) this.db.afterCommit(() => this.reminder(memberId));
+			return member;
+		});
 	}
 
-	/** 出错停止后重新处理：有要处理的内容，或者停在了工具结果上，就开始运行。出错的运行不会自动重来。 */
-	retry(memberId: string): void {
-		this.memberFiles?.assertReady(memberId);
+	retry(memberId: string, expectedRunId?: number): void {
 		this.members.requireAi(memberId);
-		if (!this.started) throw invalid('运行时尚未开始调度');
-		if (this.cooldown(memberId)?.blocksReplies) throw invalid('上下文整理冷却中，请等待冷却结束或手动整理上下文');
-		this.reminder(memberId, true);
+		if (!this.reminder(memberId, expectedRunId ?? null)) throw invalid(this.retryEligibility(memberId).problem ?? '当前无法立即重试');
+	}
+
+	scheduledRetry(memberId: string): IScheduledRetry | null {
+		return this.scheduled.get(memberId);
+	}
+
+	setScheduledRetry(memberId: string, minutes: number, revision: string | null) {
+		if (this.members.requireAi(memberId).deleted) throw notFound('成员已删除');
+		return this.scheduled.set(memberId, minutes, revision, () => {
+			if (!this.retryEligibility(memberId).canSchedule) throw invalid('成员当前没有可定时重试的工作');
+		});
+	}
+
+	cancelScheduledRetry(memberId: string, revision: string): void {
+		this.members.requireAi(memberId);
+		this.scheduled.cancel(memberId, revision);
+	}
+
+	checkScheduledRetries(): void {
+		this.scheduled.checkDue();
+	}
+
+	retryEligibility(memberId: string) {
+		const member = this.members.get(memberId);
+		const stopped = this.stopReason(memberId);
+		const canSchedule = !!member && member.type === 'ai' && !member.deleted && !member.paused && !this.active.has(memberId)
+			&& !!stopped && this.hasRetryWork(memberId, stopped.runId);
+		const problem = !this.started ? '运行时尚未开始调度' : this.restartBarrier ? '正在确认更新'
+			: this.storageFaults.has(memberId) ? '运行状态写入失败，请在存储恢复后重启运行时'
+			: !canSchedule ? '成员当前没有可重试的工作'
+			: this.memberFiles?.isBlocked(memberId) ? '成员文件操作尚未完成'
+			: this.cooldown(memberId)?.blocksReplies ? '上下文整理冷却中，请等待冷却结束或手动整理上下文' : null;
+		return { runId: stopped?.runId ?? null, canRetry: problem === null, canSchedule, problem };
+	}
+
+	private latestResponseId(memberId: string): number | undefined {
+		return this.db.get<{ id: number }>("SELECT run_id AS id FROM runs WHERE member_id = ? AND kind = 'response' ORDER BY run_id DESC LIMIT 1", memberId)?.id;
+	}
+
+	private hasRetryWork(memberId: string, runId?: number): boolean {
+		if (this.hasPendingWake(memberId) || this.stoppedOnToolResults(memberId)) return true;
+		return !!this.db.get(`SELECT 1 FROM runs run JOIN member_states state ON state.member_id = run.member_id
+			WHERE run.run_id = ? AND run.member_id = ? AND run.input_through_item_id > state.seen_through_item_id`, runId ?? 0, memberId);
 	}
 
 	/** 最近一次整理进入的冷却，独立于成员的工作状态。 */
@@ -478,18 +626,27 @@ export class Runs {
 	 * 最近一次回复运行没正常结束、要用户处理时的状态和原因，点重试接着运行：failed 是出错停止；interrupted 是停在了工具结果上
 	 * （如运行时退出时中断）。没有（或之后又成功运行过）时为 undefined。
 	 */
-	stopReason(memberId: string): { readonly status: 'failed' | 'interrupted'; readonly error: string; readonly retryAfterAt?: number | null } | undefined {
-		const last = this.db.get<{ status: RunStatus; error: string | null; legacy: number; runId: number }>(`
-			SELECT status, error, run.run_id AS runId, EXISTS (SELECT 1 FROM model_requests request WHERE request.run_id = run.run_id
+	stopReason(memberId: string): { readonly runId: number; readonly status: 'failed' | 'interrupted'; readonly error: string; readonly retryAfterAt?: number | null } | undefined {
+		const fault = this.storageFaults.get(memberId);
+		if (fault !== undefined) return { runId: fault, status: 'interrupted', error: '运行状态写入失败，请在存储恢复后重启运行时' };
+		const last = this.db.get<{ status: RunStatus; error: string | null; legacy: number; runId: number; stopCode: RunStopReason | null; legacyWake: number | null }>(`
+			SELECT status, error, run.run_id AS runId, stop_reason AS stopCode,
+				(SELECT legacy_wake_boundary FROM member_states WHERE member_id = run.member_id) AS legacyWake, EXISTS (SELECT 1 FROM model_requests request WHERE request.run_id = run.run_id
 				AND request.status = 'failed' AND request.attempt_count IS NULL) AS legacy
 			FROM runs run WHERE member_id = ? AND kind = 'response' AND status <> 'running' ORDER BY run_id DESC LIMIT 1
 		`, memberId);
 		if (last?.status === 'failed') {
 			const retryAfterAt = runRetryAfter(this.db, last.runId);
-			return { status: 'failed', error: last.legacy ? '旧版本记录的模型请求失败' : last.error ?? '运行出错',
+			return { runId: last.runId, status: 'failed', error: last.legacyWake !== null ? '旧版未记录处理位置，请确认后重试' : last.legacy ? '旧版本记录的模型请求失败' : last.error ?? '运行出错',
 				...(retryAfterAt !== undefined && { retryAfterAt }) };
 		}
-		return last?.status === 'stopped' && (last.error === SDK_STOPPED || this.stoppedOnToolResults(memberId)) ? { status: 'interrupted', error: last.error ?? '运行已停止' } : undefined;
+		if (last?.status !== 'stopped') return undefined;
+		const interrupted = last.stopCode === 'result_unknown' || last.stopCode === 'recovery_incomplete' || last.stopCode === 'sdk_stopped'
+			|| last.stopCode === 'deleted' && this.hasRetryWork(memberId, last.runId) || this.stoppedOnToolResults(memberId);
+		if (!interrupted) return undefined;
+		const error = last.legacyWake !== null ? '旧版未记录处理位置，请确认后重试'
+			: last.stopCode === 'deleted' ? '上次运行因成员删除而中断' : last.error ?? '运行已停止';
+		return { runId: last.runId, status: 'interrupted', error };
 	}
 
 	/**
@@ -552,8 +709,11 @@ export class Runs {
 				this.spend(memberId, { kind: 'skipped', reason });
 			} else {
 				// 先把机会用掉再开始：整理成功、出错、被停止，或者运行时中途退出，都不会再试。
-				this.spend(memberId, { kind: 'compacted', status: null, error: null });
-				this.launch(memberId, 'optimization', (runId, signal) => this.optimizeWhenIdle(memberId, runId, signal), true);
+				if (this.scheduled.checkMember(memberId) !== false) continue;
+				this.db.transaction(() => {
+					this.spend(memberId, { kind: 'compacted', status: null, error: null });
+					this.launch(memberId, 'optimization', 'idle');
+				});
 			}
 		}
 	}
@@ -573,12 +733,6 @@ export class Runs {
 		return true;
 	}
 
-	/** 运行结束时调用：有机会的成员重新记下开始计时的时间。 */
-	private noteIdle(memberId: string): void {
-		const state = this.idleStates.get(memberId);
-		if (state?.chance) this.refreshIdle(memberId, state, this.now());
-	}
-
 	/**
 	 * 成员的缓存过期前整理设置变了：记下新的。计时已经达到新的 K 时这次机会作废，不再整理：
 	 * 超过 K 分钟后才打开开关、调阈值或调小 K，都不会触发整理；把 K 调大则按新的 K 接着等。
@@ -587,6 +741,7 @@ export class Runs {
 		const state = this.idleStates.get(memberId);
 		const member = this.members.get(memberId);
 		if (!member || member.deleted) {
+			this.idleStates.delete(memberId);
 			this.compaction.remove(memberId);
 			return;
 		}
@@ -596,7 +751,7 @@ export class Runs {
 		const previous = state.settings;
 		const settings = member.idleCompaction;
 		if (settings.enabled === previous.enabled && settings.tokens === previous.tokens && settings.idleMinutes === previous.idleMinutes) return;
-		state.settings = settings;
+		this.saveIdle(memberId, { ...state, settings });
 		if (!state.chance || state.idleSince === undefined || this.now() - state.idleSince < settings.idleMinutes * 60_000) return;
 		// 打开开关、调小 K 才作废的记「已超过 K 分钟」；只改了别的（关掉开关、调阈值）按当时的原因记，它们本来也不整理。
 		const opened = settings.enabled && !previous.enabled;
@@ -608,8 +763,13 @@ export class Runs {
 	private spend(memberId: string, outcome: IIdleCompactionOutcome): void {
 		const state = this.idleStates.get(memberId);
 		if (!state) return;
-		this.idleStates.set(memberId, { ...state, chance: false, idleSince: undefined, outcome });
+		this.saveIdle(memberId, { ...state, chance: false, idleSince: undefined, outcome });
 		this.events.emit({ type: 'idleCompaction.changed', memberId });
+	}
+
+	private saveIdle(memberId: string, state: IIdleState): void {
+		this.db.run('UPDATE member_states SET idle_compaction_json = ? WHERE member_id = ?', JSON.stringify(state), memberId);
+		this.db.afterCommit(() => this.idleStates.set(memberId, state));
 	}
 
 	/** 计时满 K 分钟时为什么不整理；可以整理时是 undefined。 */
@@ -636,7 +796,9 @@ export class Runs {
 		const problem = this.contextUsage(memberId).optimizeProblem;
 		if (problem) throw invalid(problem);
 		if (!this.started) throw invalid('运行时尚未开始调度');
-		this.launch(memberId, 'optimization', (runId, signal) => this.optimizeManually(memberId, runId, signal));
+		if (this.restartBarrier) throw invalid('正在确认更新，暂时无法整理上下文');
+		if (this.storageFaults.has(memberId)) throw invalid('运行状态写入失败，请在存储恢复后重启运行时');
+		this.launch(memberId, 'optimization', 'manual');
 	}
 
 	/**
@@ -720,76 +882,225 @@ export class Runs {
 		}));
 	}
 
-	/** continueStopped：用户恢复、重试时，停在了工具结果上也开始运行，不需要新内容。 */
-	private reminder(memberId: string, continueStopped = false): void {
-		if (!this.started || this.restartBarrier || this.active.has(memberId) || this.memberFiles?.isBlocked(memberId)) return;
-		const member = this.members.get(memberId);
-		if (!member || member.type !== 'ai' || member.deleted || member.paused) return;
-		const state = this.compaction.get(memberId);
-		const cooling = this.compaction.until(memberId);
-		if (cooling && state.blocksReplies) return;
-		if (!this.hasPendingWake(memberId) && !(continueStopped && this.stoppedOnToolResults(memberId))) return;
-		// 低占用时失败的手动/空闲整理只冷却自动整理，输入后来涨到七成也要等到期。
-		if (cooling && this.optimizer.inputTokens(member, this.context.prefix(member)) >= this.contextWindow(member) * OPTIMIZE_RATIO) {
-			this.compaction.defer(memberId);
-			return;
-		}
-		const blocked = state.blockedThrough && state.blockedThrough > this.seenThrough(memberId) ? state.blockedThrough : undefined;
-		// 独立整理触发冷却时可能没有被拦的回复，冷却期间新积压的工作同样只有一次恢复机会。
-		const expired = state.until && !cooling && !state.recovered && (blocked || this.timeline.hasWakeBefore(memberId, state.until));
-		// 旧唤醒在模型看到之前一直存在，不能让一条计划说明、静默消息或重启重放出错的运行。
-		if (blocked && !continueStopped && !expired && !this.timeline.hasPendingWake(memberId, blocked)) return;
-		if (expired) this.compaction.claim(memberId, this.timeline.latestItemId(memberId));
-		this.launch(memberId, 'response', (runId, signal) => this.respond(memberId, runId, signal));
+	private continuation(runId: number): IRunContinuation | undefined {
+		return this.db.get<IRunContinuation>(`SELECT ${CONTINUATION_FIELDS} FROM run_continuations WHERE run_id = ?`, runId);
 	}
 
-	/**
-	 * 开始一次运行。结束后：正常结束的回复运行，如果又来了会唤醒的内容就接着运行，否则输入到了七成就马上压缩，
-	 * 下次被唤醒时不用先等；失败的回复运行不自动重来；压缩运行结束后检查有没有要处理的唤醒。
-	 */
-	private launch(memberId: string, kind: RunKind, body: (runId: number, signal: AbortSignal) => Promise<void>, fromIdle = false): void {
-		if (this.restartBarrier) return;
-		const run: IActiveRun = { kind, controller: new AbortController(), approvalWaits: new ApprovalWaits(), done: Promise.resolve(), fromIdle };
-		this.active.set(memberId, run);
-		// 空闲整理以外的运行都给成员一次新的整理机会；它自己不给，否则没压到阈值以下时会每 K 分钟整理一次。
-		if (!fromIdle) this.idleStates.set(memberId, { chance: true, settings: this.members.get(memberId)?.idleCompaction ?? DEFAULT_IDLE_COMPACTION, idleSince: undefined, outcome: undefined });
-		run.done = this.execute(memberId, kind, run, body).then(({ status, error }) => {
-			this.active.delete(memberId);
-			this.noteIdle(memberId);
-			// 空闲整理结束时把结果记进机会里：成功、出错、被停止都不再整理。
-			const state = this.idleStates.get(memberId);
-			if (fromIdle && state?.outcome?.kind === 'compacted') {
-				this.idleStates.set(memberId, { ...state, outcome: { ...state.outcome, status, error } });
-				this.events.emit({ type: 'idleCompaction.changed', memberId });
-			}
-			if (!this.started) return;
-			if (kind === 'optimization') {
-				if (!run.sdkStopped) this.reminder(memberId);
-			} else if (status === 'stopped' && !run.sdkStopped) {
-				// 暂停后收尾期间就恢复了：恢复时它还在运行，没接着运行，这里再看一次。仍在暂停、被删除时 reminder 不运行。
-				this.reminder(memberId, true);
-			} else if (status === 'failed') {
-				// 整理过程中又有新唤醒，旧的待办由 reminder 里记下的位置挡住。
-				if (run.blockedThrough && this.timeline.hasPendingWake(memberId, run.blockedThrough)) this.reminder(memberId);
-			} else if (status === 'completed') {
-				if (this.hasPendingWake(memberId)) {
-					this.reminder(memberId);
-				} else if (this.shouldOptimizeAfterRun(memberId)) {
-					this.launch(memberId, 'optimization', async (runId, signal) => { await this.optimizeRounds(runId, memberId, signal, 'after_run'); });
+	private validCheckpoint(kind: RunKind, state: IRunContinuation, request?: IRequestCheckpoint): boolean {
+		const { phase, requestId, progress } = state;
+		if (requestId !== null && (requestId !== request?.id || state.through !== request.through || kind === 'optimization' && request.kind !== kind)) return false;
+		if (phase === 'completed') return kind === 'response'
+			? requestId !== null && request?.kind === 'response' && request.status === 'completed' && !progress
+			: requestId === null && request?.kind === 'optimization' && request.status === 'completed' && !progress;
+		if (phase === 'failed') return request?.status !== 'running';
+		if (phase === 'tools') return requestId !== null && request?.kind === 'response' && request.status === 'completed' && !progress
+			&& this.timeline.forRequest(state.memberId, requestId).some(item => item.kind === 'model_output' && item.output.type === 'function_call');
+		if (phase === 'calling') return false; // 已经进入调用，不重发。
+		const saved = this.readOptimization(state);
+		if (progress && !saved) return false;
+		if (saved?.first && !this.db.get(`SELECT 1 FROM model_requests WHERE request_id = ? AND run_id = ? AND kind = 'optimization'
+			AND status = 'completed' AND seen_through_item_id = ? AND provider = ? AND model = ?`,
+			saved.first.requestId, state.runId, state.through, saved.first.sent.target.provider, saved.first.sent.target.model)) return false;
+		if (phase === 'prepare') return requestId === null && !saved?.groups && request?.status !== 'running' && request?.status !== 'failed';
+		if (phase === 'optimization_prepare') return requestId === null && !!saved && !saved.returned && request?.kind === 'optimization'
+			&& (saved.groups ? request.status === 'failed' || request.status === 'completed' && saved.first?.requestId === request.id
+				: request.status === 'completed');
+		if (!request || requestId === null) return false;
+		if (request.kind === 'optimization') {
+			if (!saved?.groups || saved.requests[saved.proposalNumber - 1]?.requestId !== requestId) return false;
+		} else if (saved) return false;
+		const attempts = request.attempts;
+		if (attempts === null || !Number.isSafeInteger(attempts) || attempts < 0 || attempts > MAX_AUTOMATIC_RETRIES + 1) return false;
+		if (phase === 'optimization_returned') return request.kind === 'optimization' && request.status === 'completed' && attempts > 0
+			&& !!saved?.returned && !!saved.sent && sameModel(saved.sent.target, request);
+		if (request.status !== 'running' || saved?.returned) return false;
+		if (phase === 'request') return attempts === 0 && request.started === null;
+		const wait = this.readWait(state);
+		return phase === 'waiting' && !!wait && wait.attempt === attempts && Number.isSafeInteger(request.started);
+	}
+
+	private recoverRuns() {
+		return this.db.transaction(() => {
+			const rows = this.db.all<{ runId: number; memberId: string; kind: RunKind; reason: RunStartReason | null; startedAt: number; waitedMs: number; stopCode: RunStopReason | null; error: string | null; paused: number; deleted: number | null }>(`
+				SELECT run.run_id AS runId, run.member_id AS memberId, run.kind, run.start_reason AS reason, run.started_at AS startedAt,
+					run.waited_ms AS waitedMs, run.stop_reason AS stopCode, run.error, state.paused, member.deleted_at AS deleted
+				FROM runs run JOIN members member ON member.member_id = run.member_id
+				JOIN member_states state ON state.member_id = run.member_id WHERE run.status = 'running' ORDER BY run.run_id DESC`);
+			const resumable: (typeof rows[number] & { phase: IRunContinuation['phase']; requestId: number | null })[] = [];
+			for (const row of rows) {
+				let continuation = this.continuation(row.runId);
+				const request = this.db.get<IRequestCheckpoint & { error: string | null; reason: string | null }>(`
+					SELECT request_id AS id, status, error, retry_reason AS reason, attempt_count AS attempts, attempt_started_at AS started,
+						seen_through_item_id AS through, kind, provider, model FROM model_requests WHERE run_id = ? ORDER BY request_id DESC LIMIT 1`, row.runId);
+				const requestMatches = continuation?.memberId === row.memberId && (continuation.requestId === null
+					|| continuation.requestId === request?.id && continuation.through === request.through);
+				const phase = requestMatches ? continuation?.phase : undefined;
+				const stop = row.stopCode ?? (row.deleted !== null ? 'deleted' : row.paused && row.reason !== 'manual' ? 'paused' : null);
+				const good = phase && continuation && this.validCheckpoint(row.kind, continuation, request);
+				const legacyTools = !continuation && row.reason === null && row.kind === 'response' && request?.kind === 'response' && request.status === 'completed'
+					&& this.timeline.forRequest(row.memberId, request.id).some(item => item.kind === 'model_output' && item.output.type === 'function_call');
+				if (!stop && legacyTools && !this.db.get('SELECT 1 FROM run_continuations WHERE member_id = ?', row.memberId)) {
+					this.db.run(`INSERT INTO run_continuations (member_id, run_id, request_id, phase, through_item_id)
+						VALUES (?, ?, ?, 'tools', ?)`, row.memberId, row.runId, request.id, request.through);
+					continuation = this.continuation(row.runId);
 				}
+				if (!stop && continuation && continuation.memberId === row.memberId && (legacyTools || good && phase !== 'completed' && phase !== 'failed' && phase !== 'calling')) {
+					resumable.push({ ...row, phase: continuation.phase, requestId: continuation.requestId });
+					continue;
+				}
+				const failed = !stop && (good && phase === 'failed' || !continuation && request?.status === 'failed');
+				const completed = !stop && (good && phase === 'completed' || (!continuation && row.reason === null && request?.kind === 'response' && request.status === 'completed' && !legacyTools));
+				const unknown = phase === 'calling' || (!phase && request?.status === 'running' && request.attempts !== 0);
+				const code = stop ?? (failed ? 'failed' : completed ? null : request?.reason === 'stopped' ? 'sdk_stopped' : unknown ? 'result_unknown' : 'recovery_incomplete');
+				const error = completed ? null : row.error ?? (failed ? request?.error ?? '运行出错' : code === 'sdk_stopped' ? SDK_STOPPED
+					: code === 'paused' ? '已暂停' : code === 'deleted' ? '成员被删除'
+					: unknown ? UNKNOWN_UPSTREAM : '运行中断，无法恢复处理阶段');
+				this.db.run('UPDATE runs SET status = ?, stop_reason = ?, error = ?, ended_at = ? WHERE run_id = ?',
+					completed ? 'completed' : failed ? 'failed' : 'stopped', code, error, this.now(), row.runId);
+				this.db.run('DELETE FROM run_continuations WHERE run_id = ?', row.runId);
+				if (row.kind === 'response' && completed) this.timeline.wakeRecoveredTasks(row.memberId);
+				if (row.kind === 'response') {
+					const through = requestMatches ? continuation?.through ?? request?.through : request?.through;
+					if (request?.kind === 'response' && through !== undefined) this.db.run(`UPDATE member_states SET
+						wake_consumed_through_item_id = MAX(wake_consumed_through_item_id, ?) WHERE member_id = ?`, through, row.memberId);
+				}
+				this.db.run(`UPDATE member_states SET idle_compaction_json = CASE
+					WHEN ? = 'idle' THEN json_set(idle_compaction_json, '$.outcome.status', ?, '$.outcome.error', ?)
+					WHEN json_extract(idle_compaction_json, '$.chance') = 1 THEN json_set(idle_compaction_json, '$.idleSince', ?)
+					ELSE idle_compaction_json END WHERE member_id = ? AND json_valid(idle_compaction_json)`,
+					row.reason, completed ? 'completed' : failed ? 'failed' : 'stopped', error, this.now(), row.memberId);
+				this.events.emit({ type: 'run.changed', memberId: row.memberId, runId: row.runId });
 			}
+			recoverRequestAttempts(this.db, write => this.writeAttempt(undefined, write));
+			const requests = this.db.run(`UPDATE model_requests SET status = 'stopped', retry_reason = 'runtime_interrupted', error = '运行时退出时中断', ended_at = ?
+				WHERE status = 'running' AND NOT EXISTS (SELECT 1 FROM run_continuations WHERE request_id = model_requests.request_id)`, this.now()).changes;
+			const runs = rows.length - resumable.length;
+			if (runs || requests) this.db.afterCommit(() => this.log?.write('database.recovered', { runs, requests }));
+			return resumable;
 		});
 	}
 
-	private async execute(memberId: string, kind: RunKind, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<{ status: Exclude<RunStatus, 'running'>; error: string | null }> {
-		await Promise.resolve();
-		// 运行和活动写的是同一个开始时间：运行中那一行算出来的用时，和结束后那一行对得上。
-		const startedAt = Date.now();
-		const runId = this.db.transaction(() => {
-			const id = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, 'running', ?)`, memberId, kind, startedAt).lastId;
-			this.events.emit({ type: 'run.changed', memberId, runId: id });
-			return id;
+	/** 到达事件能登记积压机会。设置变化与启动时生成的说明没有事件边界。 */
+	private recordWake(memberId: string, itemIds?: readonly number[]): void {
+		const state = this.db.get<{ checked: number; consumed: number; pending: number | null }>(`SELECT backlog_checked_through_item_id AS checked,
+			MAX(seen_through_item_id, wake_consumed_through_item_id) AS consumed, pending_backlog_through_item_id AS pending
+			FROM member_states WHERE member_id = ?`, memberId);
+		const member = this.members.get(memberId);
+		if (!state || !member || member.type !== 'ai' || member.deleted) return;
+		const candidates = itemIds ? [...this.timeline.getMany(memberId, itemIds).values()] : undefined;
+		const eligible = (item: TimelineItem) => item.kind !== 'change_notice' && item.kind !== 'plan' && item.kind !== 'tool_result'
+			&& !(item.kind === 'task_result' && item.task.recoveredOnStartup) && this.context.incomingTokens(memberId, item) > 0;
+		let latest = 0;
+		if (candidates) {
+			for (const item of candidates) if (eligible(item)) latest = Math.max(latest, item.itemId);
+		} else {
+			const last = this.db.get<{ id: number | null }>(`SELECT MAX(item_id) AS id FROM timeline_items WHERE member_id = ? AND item_id > ?
+				AND context_state = 'visible' AND kind IN ('message', 'group_event', 'task_result', 'terminal_event', 'external_event', 'user_input', 'reminder')
+				AND NOT (kind = 'task_result' AND json_valid(payload_json) AND json_extract(payload_json, '$.status') = 'interrupted')`, memberId, Math.max(state.checked, state.consumed));
+			latest = last?.id ?? 0;
+		}
+		if (latest > Math.max(state.checked, state.consumed)) {
+			const tokens = state.pending ? 0 : this.unseenTokens(memberId, state.consumed, true);
+			this.db.run(`UPDATE member_states SET backlog_checked_through_item_id = ?, pending_backlog_through_item_id =
+				COALESCE(pending_backlog_through_item_id, ?) WHERE member_id = ?`, latest,
+				tokens >= this.contextWindow(member) * BACKLOG_RATIO ? latest : null, memberId);
+		}
+		this.scheduled.checkMember(memberId);
+	}
+
+	private reminder(memberId: string, expectedRunId?: number | null, now = this.now(), appointment = this.scheduled.get(memberId)): boolean {
+		if (!this.started || this.restartBarrier) return false;
+		const due = appointment?.dueAt;
+		if (expectedRunId === undefined && this.active.has(memberId) && (due === undefined || due > now)) return false;
+		return this.db.transaction(() => {
+			const member = this.members.get(memberId);
+			if (!member || member.type !== 'ai' || member.deleted) return false;
+			const scheduled = this.scheduled.consume(memberId, now, appointment);
+			if (this.active.has(memberId) || this.storageFaults.has(memberId) || member.paused || this.memberFiles?.isBlocked(memberId)) return false;
+			const eligibility = expectedRunId !== undefined || scheduled ? this.retryEligibility(memberId) : undefined;
+			if (expectedRunId != null && eligibility?.runId !== expectedRunId) {
+				throw new RuntimeError('retry_conflict', '停止的运行已变更，请刷新后再试', 409);
+			}
+			if (expectedRunId !== undefined && !eligibility?.canRetry) return false;
+			const state = this.compaction.get(memberId);
+			const cooling = this.compaction.until(memberId);
+			if (cooling && state.blocksReplies) return false;
+			const wake = this.db.get<{ consumed: number; pending: number | null; resume: number }>(`
+				SELECT MAX(seen_through_item_id, wake_consumed_through_item_id) AS consumed, pending_backlog_through_item_id AS pending, pending_resume AS resume
+				FROM member_states WHERE member_id = ?`, memberId)!;
+			const normal = this.timeline.hasUnconsumedWake(memberId) || (wake.pending ?? 0) > wake.consumed;
+			const resume = wake.resume && this.hasRetryWork(memberId, this.latestResponseId(memberId));
+			const blocked = state.blockedThrough && state.blockedThrough > this.seenThrough(memberId) ? state.blockedThrough : undefined;
+			const stop = blocked && state.blockedRunId ? this.stopReason(memberId) : undefined;
+			const blockStillCurrent = blocked && (state.blockedRunId === undefined || state.blockedRunId === stop?.runId);
+			const released = state.ready && blockStillCurrent;
+			const expired = !cooling && !state.recovered && (released || state.until && (blockStillCurrent || this.timeline.hasWakeBefore(memberId, state.until, wake.consumed)));
+			const reason = expectedRunId !== undefined ? 'retry' : resume ? 'resume' : scheduled && eligibility?.canRetry ? 'scheduled_retry'
+				: normal ? 'wake' : expired ? 'compaction_recovery' : undefined;
+			if (!reason) {
+				if (wake.resume) this.db.run('UPDATE member_states SET pending_resume = 0 WHERE member_id = ?', memberId);
+				return false;
+			}
+			if (cooling && this.optimizer.inputTokens(member, this.context.prefix(member)) >= this.contextWindow(member) * OPTIMIZE_RATIO) {
+				this.compaction.defer(memberId);
+				return false;
+			}
+			const through = this.timeline.latestItemId(memberId);
+			if (expired) this.compaction.claim(memberId, through);
+			this.launch(memberId, 'response', reason, through);
+			return true;
 		});
+	}
+
+	private runBody(memberId: string, kind: RunKind, reason: RunStartReason | null) {
+		if (kind === 'response') return (runId: number, signal: AbortSignal) => this.respond(memberId, runId, signal);
+		if (reason === 'idle') return (runId: number, signal: AbortSignal) => this.optimizeWhenIdle(memberId, runId, signal);
+		if (reason === 'after_run') return async (runId: number, signal: AbortSignal) => { await this.optimizeRounds(runId, memberId, signal, 'after_run'); };
+		return (runId: number, signal: AbortSignal) => this.optimizeManually(memberId, runId, signal);
+	}
+
+	private launch(memberId: string, kind: RunKind, reason: RunStartReason, through = this.timeline.latestItemId(memberId)): void {
+		if (this.restartBarrier || this.active.has(memberId) || this.storageFaults.has(memberId)) return;
+		const startedAt = this.now();
+		this.db.transaction(() => {
+			if (kind === 'optimization') this.scheduled.consume(memberId, startedAt);
+			const runId = this.db.run(`INSERT INTO runs (member_id, kind, status, started_at, start_reason, input_through_item_id) VALUES (?, ?, 'running', ?, ?, ?)`,
+				memberId, kind, startedAt, reason, through).lastId;
+			this.db.run(`INSERT INTO run_continuations (member_id, run_id, phase, through_item_id) VALUES (?, ?, 'prepare', ?)`, memberId, runId, through);
+			if (kind === 'response') this.claimWake(memberId, through);
+			if (reason !== 'idle') this.saveIdle(memberId, { chance: true, settings: this.members.get(memberId)?.idleCompaction ?? DEFAULT_IDLE_COMPACTION, idleSince: undefined, outcome: undefined });
+			this.db.afterCommit(() => this.activate(memberId, kind, runId, startedAt, 0, this.runBody(memberId, kind, reason), reason === 'idle'));
+			this.events.emit({ type: 'run.changed', memberId, runId });
+		});
+	}
+
+	private claimWake(memberId: string, through: number): void {
+		this.db.run(`UPDATE member_states SET wake_consumed_through_item_id = MAX(wake_consumed_through_item_id, ?), pending_resume = 0,
+			pending_backlog_through_item_id = CASE WHEN pending_backlog_through_item_id > ? THEN pending_backlog_through_item_id END
+			WHERE member_id = ?`, through, through, memberId);
+	}
+
+	private activate(memberId: string, kind: RunKind, runId: number, startedAt: number, waitedMs: number,
+		body: (runId: number, signal: AbortSignal) => Promise<void>, fromIdle: boolean): void {
+		const run: IActiveRun = { runId, startedAt, waitedMs, kind, controller: new AbortController(), approvalWaits: new ApprovalWaits(this.now), done: Promise.resolve(), fromIdle };
+		this.active.set(memberId, run);
+		run.done = this.execute(memberId, run, body).then(({ status }) => {
+			this.active.delete(memberId);
+			if (run.shuttingDown) return;
+			if (!this.started || this.scheduled.checkMember(memberId) !== false) return;
+			if (kind === 'response' && status === 'completed' && this.shouldOptimizeAfterRun(memberId)) this.launch(memberId, 'optimization', 'after_run');
+		}).catch(() => {
+			this.active.delete(memberId);
+			this.storageFaults.set(memberId, runId);
+			this.log?.write('database.run_write_failed', { memberId, runId });
+			console.error('保存运行状态失败，运行编号', runId);
+			this.events.emit({ type: 'run.changed', memberId, runId });
+		});
+	}
+
+	private async execute(memberId: string, run: IActiveRun, body: (runId: number, signal: AbortSignal) => Promise<void>): Promise<{ status: Exclude<RunStatus, 'running'>; error: string | null }> {
+		await Promise.resolve();
+		const { runId, kind, startedAt } = run;
 		this.setActivity(memberId, {
 			runStartedAt: startedAt, phase: kind === 'optimization' ? 'optimizing' : 'model', calls: [], output: null, optimizationRequest: null, optimizationRequests: [],
 			run: this.runStats(runId, kind, startedAt), since: startedAt,
@@ -797,20 +1108,62 @@ export class Runs {
 		let status: Exclude<RunStatus, 'running'> = 'completed';
 		let error: string | null = null;
 		try {
+			const state = this.continuation(runId);
+			if (!state || state.memberId !== memberId || !this.validCheckpoint(kind, state, this.lastCheckpoint(runId))) throw new RecoveryProofError();
+			const wait = state.progress ? this.readWait(state) : undefined;
+			if (wait && state?.requestId != null) {
+				const requestId = state.requestId;
+				const attempt = this.requestRetryCount(requestId) + 1;
+				this.changeActivity(memberId, { phase: 'optimizing', calls: [] });
+				this.requestActivity(memberId, { requestId, attempt, retry: { at: wait.decision.nextAt, maxRetries: wait.decision.maxRetries, category: wait.category } });
+				await waitForRetry(wait.decision.nextAt, run.controller.signal, this.now);
+			}
 			await body(runId, run.controller.signal);
 		} catch (caught) {
-			if (run.controller.signal.aborted) {
+			if (caught instanceof RunWriteError) {
+				this.setActivity(memberId, undefined);
+				throw caught;
+			}
+			if (caught instanceof RecoveryProofError) {
+				status = 'stopped';
+				run.stopCode = 'recovery_incomplete';
+				error = caught.message;
+			} else if (run.controller.signal.aborted) {
 				status = 'stopped';
 				error = run.stopReason ?? '已暂停';
 			} else {
 				status = 'failed';
-				if (!(caught instanceof ModelError)) console.error(caught);
+				if (!(caught instanceof ModelError || caught instanceof RequestPreparationError)) console.error(caught);
 				error = errorText(caught);
 			}
 		}
 		this.setActivity(memberId, undefined);
+		const waited = run.waitedMs + run.approvalWaits.waitedMs();
 		this.db.transaction(() => {
-			this.db.run('UPDATE runs SET status = ?, error = ?, waited_ms = ?, ended_at = ? WHERE run_id = ?', status, error, run.approvalWaits.waitedMs(), Date.now(), runId);
+			const state = this.continuation(runId);
+			if (this.started && !this.restartBarrier) this.scheduled.consume(memberId, this.now());
+			if (run.shuttingDown && state && state.phase !== 'completed' && state.phase !== 'failed') {
+				this.db.run('UPDATE runs SET waited_ms = ? WHERE run_id = ?', waited, runId);
+				return;
+			}
+			if (state?.requestId != null) {
+				const unfinished = this.db.get("SELECT 1 FROM model_requests WHERE request_id = ? AND run_id = ? AND status = 'running'", state.requestId, runId);
+				if (unfinished && state.phase !== 'calling') this.finishFailedRequest(state.requestId, status === 'stopped', error ?? '模型请求未完成', undefined, undefined, undefined, this.readWait(state)?.usage);
+				if (unfinished && state.phase === 'calling') throw new Error('未能持久化模型调用的结果');
+			}
+			this.db.run('UPDATE runs SET status = ?, error = ?, stop_reason = ?, waited_ms = ?, ended_at = ? WHERE run_id = ?',
+				status, error, run.stopCode ?? (status === 'failed' ? 'failed' : null), waited, this.now(), runId);
+			if (kind === 'response') {
+				this.db.run('UPDATE member_states SET legacy_wake_boundary = NULL WHERE member_id = ?', memberId);
+				if (status === 'completed') this.timeline.wakeRecoveredTasks(memberId);
+			}
+			this.db.run('DELETE FROM run_continuations WHERE run_id = ?', runId);
+			const idle = this.idleStates.get(memberId);
+			if (idle?.chance) this.saveIdle(memberId, { ...idle, idleSince: this.now() });
+			else if (run.fromIdle && idle?.outcome?.kind === 'compacted') {
+				this.saveIdle(memberId, { ...idle, outcome: { ...idle.outcome, status, error } });
+				this.events.emit({ type: 'idleCompaction.changed', memberId });
+			}
 			this.events.emit({ type: 'run.changed', memberId, runId });
 		});
 		return { status, error };
@@ -822,35 +1175,52 @@ export class Runs {
 		// 用户审批时选了「本次运行中允许此工具」的工具，这次运行里不再审批。
 		const runAllowed = new Set<string>();
 		while (true) {
-			// 每次请求重新读成员：改了模型从下一次请求开始用新的，运行中途也一样。
-			const { member, model, built, prefix, tools } = await this.optimizeRounds(runId, memberId, signal, 'before_request');
-			signal.throwIfAborted();
-			const { seenThroughItemId } = built;
-			const input = this.context.input(prefix, built);
-			const estimated = this.optimizer.estimate(member, prefix, built.units, tools);
+			const existing = this.continuation(runId);
+			if (!existing || existing.memberId !== memberId || !this.validCheckpoint('response', existing, this.lastCheckpoint(runId))) throw new RecoveryProofError();
+			let seenThroughItemId = existing.through;
+			let requestId = existing.requestId;
+			let first: Awaited<ReturnType<Runs['optimizeRounds']>> | undefined;
+			if (existing.phase === 'prepare' || existing.phase === 'optimization_prepare' || existing.phase === 'tools' || this.isOptimizationPhase(existing)) {
+				if (existing.phase === 'tools') {
+					seenThroughItemId = this.timeline.latestItemId(memberId);
+					this.requestTransaction(() => {
+						this.setPhase(runId, 'prepare', null, seenThroughItemId);
+						this.claimWake(memberId, seenThroughItemId);
+						this.db.run('UPDATE runs SET input_through_item_id = ? WHERE run_id = ?', seenThroughItemId, runId);
+					});
+				}
+				first = await this.optimizeRounds(runId, memberId, signal, 'before_request', seenThroughItemId);
+				signal.throwIfAborted();
+				const estimated = this.optimizer.estimate(first.member, first.prefix, first.built.units, first.tools);
+				requestId = this.insertRequest(runId, 'response', first.model, seenThroughItemId, estimated);
+			}
+			if (requestId === null) throw new Error('缺少回复请求记录');
+			const id = requestId;
 			const images = { count: 0, base64Bytes: 0 };
-			// 记下这次输入的估算，请求结束后和模型报告的实际输入一起作为校准的锚点（见 Optimizer.noteRequestStart）。
-			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, estimated);
 			this.changeActivity(memberId, { phase: 'model', calls: [] });
-			// 这次请求看到的收到的内容在上下文里排在它前面（运行时设计第 5 部分「上下文里的先后」）。拼完以后才到的留到下一次请求。
-			const requestId = this.insertRequest(runId, 'response', model, seenThroughItemId, estimated);
-			const response = await this.request(memberId, runId, requestId, signal, () => ({
-				...this.requestBase(member, model),
-				input: this.resources.materialize(input, model.entry.vision, images),
-				tools,
-			}), images, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
+			let includedItems: number[] = [];
+			const response = await this.request(memberId, runId, id, 'response', signal, async () => {
+				const { member, model, built, prefix, tools } = first ?? await this.responseInput(memberId, seenThroughItemId, signal);
+				first = undefined;
+				const estimated = this.optimizer.estimate(member, prefix, built.units, tools);
+				includedItems = built.units.flatMap(unit => unit.itemIds).filter(itemId => itemId > seenThroughItemId);
+				images.count = images.base64Bytes = 0;
+				const input = this.resources.materialize(this.context.input(prefix, built), model.entry.vision, images, this.continuation(runId)?.phase === 'waiting');
+				this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, estimated);
+				return { model, estimated, request: { ...this.requestBase(member, model), input, tools } };
+			}, images, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt, kind, delta }), output => this.changeOutput(memberId, output))
 				.catch(error => {
-					// 出错、停止：这次没有可用的锚点，丢掉，仍用上一次的。
 					this.optimizer.noteRequestEnd(memberId, undefined);
 					throw error;
 				});
 			this.optimizer.noteRequestEnd(memberId, response.usage?.inputTokens);
-			const itemIds = this.db.transaction(() => {
+			const itemIds = this.requestTransaction(() => {
 				this.completeRequest(requestId, response);
-				this.timeline.markRequested(memberId, requestId, seenThroughItemId);
+				this.timeline.markRequested(memberId, requestId, seenThroughItemId, includedItems);
 				// 没有实际产出的一轮也记下，给使用者看，记成没带回，组装上下文时不读。什么都没返回时记一条空文字，网页端才显示得出「空回复」。
 				const ids = this.timeline.appendModelOutputs(memberId, requestId, response.output.length > 0 ? response.output : [EMPTY_REPLY]);
 				this.timeline.markSeen(memberId, seenThroughItemId);
+				this.setPhase(runId, response.output.some(output => output.type === 'function_call') ? 'tools' : 'completed', requestId, seenThroughItemId, null);
 				return ids;
 			});
 			this.publishRunStats(memberId, runId);
@@ -873,6 +1243,8 @@ export class Runs {
 						.finally(tracked.end);
 					this.db.transaction(() => {
 						this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result });
+						const run = this.active.get(memberId)!;
+						this.db.run('UPDATE runs SET waited_ms = ? WHERE run_id = ?', run.waitedMs + approvalWaits.waitedMs(), runId);
 						// 工具结果之后单独注入系统提示；notices 只是内部元数据，不写进工具结果。
 						for (const text of notices ?? []) this.timeline.appendChangeNotice(memberId, systemNotice(text));
 					});
@@ -882,7 +1254,7 @@ export class Runs {
 				// 无论正常、报错还是被中止，都让这一轮的调用和结果一一对应。
 				// 正常接着往下跑时不需要 wake；只有这次运行被中止、下次启动要接着处理时才放。
 				this.timeline.ensureToolResults(memberId, requestId);
-				if (signal.aborted) this.timeline.wakeToolRoundIfComplete(memberId, requestId);
+				if (signal.aborted && !this.active.get(memberId)?.shuttingDown) this.timeline.wakeToolRoundIfComplete(memberId, requestId);
 			}
 			signal.throwIfAborted();
 		}
@@ -893,7 +1265,7 @@ export class Runs {
 	 * 会唤醒的本身就超过时也从最早的拿。最新的一条会唤醒的内容总是留着，只要它加上固定内容放得下。
 	 * 拿掉的原文还在，在第一条被拿掉的位置放一条说明。
 	 */
-	private omitOverflow(member: IMember, contextWindow: number): void {
+	private omitOverflow(member: IMember, contextWindow: number, through?: number): void {
 		const memberId = member.memberId;
 		const limit = contextWindow * OMIT_RATIO;
 		if (this.unseenTokens(memberId) <= limit) return;
@@ -902,11 +1274,13 @@ export class Runs {
 			const items = this.timeline.list(memberId, { afterItemId, limit: 500 });
 			if (items.length === 0) break;
 			for (const item of items) {
+				if (through !== undefined && item.itemId > through) break;
 				const tokens = this.context.incomingTokens(memberId, item);
 				// 变动说明和计划说明不拿：它们很短，拿掉了成员就不知道有变动、还有哪些事没做。
 				if (tokens > 0 && item.kind !== 'change_notice' && item.kind !== 'plan') unseen.push({ item, tokens });
 			}
 			afterItemId = items.at(-1)!.itemId;
+			if (through !== undefined && afterItemId >= through) break;
 		}
 		// 最新的一条会唤醒的内容总是留着：拿掉它，成员就看不到要处理的事。
 		const newest = unseen.findLast(entry => entry.item.wakes);
@@ -928,9 +1302,10 @@ export class Runs {
 
 	/** 每轮重建后再用相同的上下文和前缀判断、发请求。重建不重置连压上限。 */
 	private async optimizeRounds(
-		runId: number, memberId: string, signal: AbortSignal, trigger: 'before_request' | 'after_run',
+		runId: number, memberId: string, signal: AbortSignal, trigger: 'before_request' | 'after_run', through = this.continuation(runId)?.through,
 	): Promise<{ member: IMember; model: IResolvedModel; built: IBuiltContext; prefix: object[]; tools: IModelRequest['tools'] }> {
-		const rounds = { full: 0, stalled: 0 };
+		const saved = this.continuation(runId);
+		const rounds = (saved && this.readOptimization(saved)?.rounds) ?? { full: 0, stalled: 0 };
 		let previousWindow: number | undefined;
 		for (;;) {
 			await this.snapshots.waitForSandbox();
@@ -939,19 +1314,20 @@ export class Runs {
 			const member = this.members.requireAi(memberId);
 			const model = this.models.resolve(member.model);
 			const max = windowOf(model);
-			if (trigger === 'before_request' && previousWindow !== max) this.omitOverflow(member, max);
+			if (trigger === 'before_request' && previousWindow !== max && !this.isOptimizationPhase(this.continuation(runId))) this.omitOverflow(member, max, through);
 			previousWindow = max;
 			const snapshot = this.snapshots.prepare(member);
-			const built = this.context.build(memberId);
+			const built = this.context.build(memberId, through);
 			const prefix = this.context.prefix(member, snapshot);
 			const inputTokens = this.optimizer.inputTokens(member, prefix, built.units, snapshot.tools);
 			const room = { member, model, built, prefix, tools: snapshot.tools };
-			if (inputTokens < max * OPTIMIZE_RATIO) return room;
-			if (!this.optimizer.canOptimize(memberId, max, built.units)) {
+			const resuming = this.isOptimizationPhase(this.continuation(runId));
+			if (!resuming && inputTokens < max * OPTIMIZE_RATIO) return room;
+			if (!resuming && !this.optimizer.canOptimize(memberId, max, built.units)) {
 				if (inputTokens > max) throw new ModelError('context', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
 				return room;
 			}
-			if (this.compaction.until(memberId)) {
+			if (!resuming && this.compaction.until(memberId)) {
 				if (trigger === 'before_request') {
 					this.wakeBlockedTools(memberId);
 					this.compaction.defer(memberId);
@@ -961,7 +1337,6 @@ export class Runs {
 			const result = await this.optimizeOnce(runId, member, model, { prefix, units: built.units, inputTokens, snapshot }, signal, trigger, rounds,
 				trigger === 'before_request' ? built.seenThroughItemId : undefined);
 			if (result.stopReason) {
-				if (trigger === 'before_request') this.active.get(memberId)!.blockedThrough = built.seenThroughItemId;
 				throw new ModelError('context', result.stopReason, false);
 			}
 		}
@@ -976,8 +1351,8 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.units(memberId);
-		if (!this.optimizer.canOptimize(memberId, windowOf(model), units)) return;
+		const units = this.context.build(memberId, this.continuation(runId)?.through).units;
+		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) return;
 		await this.optimizeOnce(runId, member, model, { prefix, units, inputTokens: this.optimizer.inputTokens(member, prefix, units, snapshot.tools), snapshot }, signal, 'manual');
 	}
 
@@ -991,12 +1366,12 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.units(memberId);
+		const units = this.context.build(memberId, this.continuation(runId)?.through).units;
 		// 判断之后到开始之前成员又收到了内容，能处理的没有了：这次机会作废。
-		if (!this.optimizer.canOptimize(memberId, windowOf(model), units)) {
+		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) {
 			const state = this.idleStates.get(memberId);
 			if (state) {
-				this.idleStates.set(memberId, { ...state, outcome: { kind: 'skipped', reason: 'nothing' } });
+				this.saveIdle(memberId, { ...state, outcome: { kind: 'skipped', reason: 'nothing' } });
 				this.events.emit({ type: 'idleCompaction.changed', memberId });
 			}
 			return;
@@ -1004,94 +1379,223 @@ export class Runs {
 		await this.optimizeOnce(runId, member, model, { prefix, units, inputTokens: this.optimizer.inputTokens(member, prefix, units, snapshot.tools), snapshot }, signal, 'idle');
 	}
 
-	/** 一轮最多征求两份方案。首份合规但压得少时保留备选，第二次上游出错也能用。 */
+	private readOptimization(state: IRunContinuation): IOptimizationProgress | undefined {
+		if (!state.progress) return undefined;
+		try {
+			const value: unknown = JSON.parse(this.secrets.decrypt(state.progress) ?? 'null');
+			if (!isRecord(value) || !isRecord(value.rounds) || ![value.rounds.full, value.rounds.stalled].every(count => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)) return undefined;
+			if (Object.keys(value).length === 1) return value as unknown as IOptimizationProgress;
+			if (!Array.isArray(value.groups) || !value.groups.length || !value.groups.every(group => Array.isArray(group) && group.length === 2
+				&& Number.isSafeInteger(group[0]) && Array.isArray(group[1]) && group[1].length && group[1].every(Number.isSafeInteger))
+				|| !Array.isArray(value.carriedNumbers) || !value.carriedNumbers.every(Number.isSafeInteger) || !Array.isArray(value.requests)
+				|| typeof value.memoryBefore !== 'string' || typeof value.partial !== 'boolean' || typeof value.objectOnly !== 'boolean'
+				|| value.proposalNumber !== 1 && value.proposalNumber !== 2
+				|| value.requests.some(request => !isRecord(request) || !Number.isSafeInteger(request.requestId))
+				|| value.proposalNumber === 2 && (!isRecord(value.requests[0]) || !['full', 'feedback_only', 'context_only'].includes(String(value.requests[0].retryMode))
+					|| !isRecord(value.first) || !Number.isSafeInteger(value.first.requestId) || !Number.isFinite(value.first.estimated)
+					|| !isRecord(value.first.response) || !Array.isArray(value.first.response.output) || !validOptimizationAttempt(value.first.sent))
+				|| value.returned !== undefined && (!isRecord(value.returned) || !Array.isArray(value.returned.output) || !validOptimizationAttempt(value.sent))) return undefined;
+			return value as unknown as IOptimizationProgress;
+		} catch { return undefined; }
+	}
+
+	private saveOptimization(runId: number, progress: IOptimizationProgress): void {
+		this.db.run('UPDATE run_continuations SET progress = ? WHERE run_id = ?', this.secrets.encrypt(JSON.stringify(progress)), runId);
+	}
+
+	/** 方案与重问进度随请求阶段保存。重建时只读取原范围，按现有规则重新准备。 */
 	private async chooseProposal(
-		runId: number, member: IMember, target: ReturnType<ModelConfig['resolveCompaction']>, built: IOptimizationRequest,
-		signal: AbortSignal, requests: IOptimizationRequestRecord[], tools: IModelRequest['tools'],
-	): Promise<{ proposal: ICheckedProposal; requestId: number; inputEstimate: number; fallbackReason?: string }> {
+		runId: number, member: IMember, initialTarget: ICompactionTarget | undefined, built: IOptimizationRequest,
+		conversation: IResolvedModel, context: IOptimizationContext, signal: AbortSignal, initial: IOptimizationProgress, rebuild: boolean,
+		onAttempt: (sent: IOptimizationAttempt) => void,
+	): Promise<{ proposal: ICheckedProposal; requestId: number; inputEstimate: number; fallbackReason?: string; sent: IOptimizationAttempt }> {
 		const memberId = member.memberId;
-		const { model, reasoningEffort } = target;
-		const modelKey = `${model.provider.id}\n${model.entry.model}`;
-		let input = built.input;
-		let backup: { proposal: ICheckedProposal; requestId: number; inputEstimate: number } | undefined;
-		let inputEstimate = built.firstEstimate;
-		for (const attempt of [1, 2] as const) {
+		const requests = initial.requests;
+		let progress = initial;
+		let target = initialTarget;
+		let packet = built;
+		let owner = member;
+		let tools = context.snapshot.tools;
+		let sent = initial.sent ?? (target && optimizationAttempt(target, conversation, built));
+		let refresh = rebuild && !initial.returned;
+		const refreshPacket = () => {
+			owner = this.members.requireAi(memberId);
+			const conversation = this.models.resolve(owner.model);
+			target = this.models.resolveCompaction(owner.compactionModel, conversation, this.effectiveReasoning(owner, conversation.defaultReasoning));
+			const snapshot = this.snapshots.prepare(owner, undefined, true);
+			const { units } = this.context.build(memberId, this.continuation(runId)!.through);
+			const prefix = this.context.prefix(owner, snapshot);
+			packet = this.optimizationInput(owner, conversation, { prefix, units, inputTokens: this.optimizer.inputTokens(owner, prefix, units, snapshot.tools), snapshot }, target, progress);
+			sent = optimizationAttempt(target, conversation, packet);
+			tools = snapshot.tools;
+			refresh = false;
+			onAttempt(sent);
+			// 本轮的范围和请求步骤已提交，重建只更新输入和估算。
+		};
+		let requestId = this.continuation(runId)!.requestId;
+		const firstProposal = () => {
+			const first = progress.first;
+			return first && this.optimizer.check(memberId, { ...built, ...first.sent?.metrics }, first.response.output);
+		};
+		const backup = (reason: string) => {
+			const proposal = firstProposal();
+			const applied = progress.first?.sent;
+			return proposal?.lowReduction && progress.first && applied
+				? { proposal, requestId: progress.first.requestId, inputEstimate: progress.first.estimated, fallbackReason: reason, sent: applied }
+				: undefined;
+		};
+		const buildRetry = (base: IOptimizationRequest) => {
+			const first = progress.first;
+			if (!first) throw new Error('缺少首份整理方案');
+			const proposal = firstProposal()!;
+			const low = proposal.lowReduction;
+			const reason = low && compactionPrompt.lowReduction(low.freedPercent, low.afterPercent);
+			const mode = requests[0]?.retryMode;
+			if (!mode) throw new RecoveryProofError();
+			const crossModel = !sent || !sameModel(first.sent.target, sent.target);
+			return this.optimizer.retryInput(base, first.response.output, proposal, reason, undefined, mode, crossModel);
+		};
+		for (;;) {
 			signal.throwIfAborted();
-			this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
-			const index = requests.length;
-			const retries: string[] = [];
-			const formatFallbackRequestIds: number[] = [];
-			const formatFallbackUsage: IModelUsage[] = [];
-			let previousRetries = 0;
-			let requestId = 0;
-			let response: IModelResponse | undefined;
-			const images = { count: 0, base64Bytes: 0 };
-			let materialized: object[] | undefined;
-			while (!response) {
-				const objectOnly = this.jsonSchemaRejected.has(modelKey);
-				const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId), inputEstimate);
-				requests[index] = { requestId, reasoning: '', output: null, problems: [], retries, inputTokens: null, cachedTokens: null, outputTokens: null };
+			const attempt = progress.proposalNumber;
+			const index = attempt - 1;
+			this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice(0, index) });
+			let id = requestId;
+			let response = progress.returned;
+			if (!response) {
+				const existing = requests[index];
+				const retries = [...existing?.retries ?? []];
+				const fallbackIds = [...existing?.formatFallbackRequestIds ?? []];
+				const fallbackUsage = [...existing?.formatFallbackUsage ?? []];
+				const estimate = (base: IOptimizationRequest, input: readonly object[]) => base.firstEstimate + estimateTokens(input.slice(base.input.length));
+				const images = { count: 0, base64Bytes: 0 };
+				const state = this.continuation(runId)!;
+				if (id === null) {
+					if (refresh || !target) refreshPacket();
+					const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
+					if (!input) throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
+					id = this.requestTransaction(() => {
+						const next = this.insertRequest(runId, 'optimization', target!.model, state.through, estimate(packet, input));
+						requests[index] = { requestId: next, reasoning: '', output: null, problems: [], retries, formatFallbackRequestIds: fallbackIds,
+							...(fallbackUsage.length && { formatFallbackUsage: fallbackUsage }), inputTokens: null, cachedTokens: null, outputTokens: null };
+						this.saveOptimization(runId, progress);
+						return next;
+					});
+				}
+				requestId = id;
+				const activeId = id;
+				refresh ||= state.phase === 'waiting';
+				let rebuildInputs = refresh;
 				try {
-					// 工具列表保持一致以命中缓存，不实际执行工具。服务不支持 schema 时降级计入本次重试。
-					response = await this.request(memberId, runId, id, signal, () => ({ ...this.requestBase(member, model), reasoningEffort,
-						input: materialized ??= this.resources.materialize(input, model.entry.vision, images), tools,
-						textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat,
-					}), images, (kind, delta, tryNumber) => {
-						if (kind !== 'reasoning') return;
-						this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt: tryNumber, kind, delta });
+					response = await this.request(memberId, runId, id, 'optimization', signal, async () => {
+						await this.snapshots.waitForSandbox();
+						signal.throwIfAborted();
+						this.memberFiles?.assertReady(memberId);
+						const rebuilding = rebuildInputs;
+						if (rebuilding || !target) refreshPacket();
+						rebuildInputs = true;
+						const actual = target!;
+						const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
+						if (!input) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
+						images.count = images.base64Bytes = 0;
+						onAttempt(sent!);
+						return { model: actual.model, estimated: estimate(packet, input), request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
+							input: this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild), tools,
+							textFormat: progress.objectOnly ? JSON_OBJECT_FORMAT : packet.textFormat,
+						} };
+					}, images, (kind, delta, tryNumber) => {
+						if (kind === 'reasoning') this.events.delta({ type: 'run.delta', memberId, runId, requestId: activeId, attempt: tryNumber, kind, delta });
 					}, () => undefined);
 				} catch (error) {
+					if (signal.aborted || error instanceof RunWriteError || error instanceof RecoveryProofError) throw error;
 					const usage = error instanceof ModelError ? error.usage : undefined;
-					requests[index] = { ...requests[index]!, reasoning: '', error: errorText(error), automaticRetries: previousRetries + this.requestRetryCount(id), formatFallbackRequestIds, ...(formatFallbackUsage.length > 0 && { formatFallbackUsage }),
+					const automaticRetries = [...fallbackIds, id].reduce((count, request) => count + this.requestRetryCount(request), 0);
+					requests[index] = { ...requests[index]!, reasoning: '', error: errorText(error), automaticRetries,
 						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null };
-					if (signal.aborted) throw error;
-					if (!objectOnly && schemaRejected(error)) {
-						this.jsonSchemaRejected.add(modelKey);
-						retries.push(error.message);
-						formatFallbackRequestIds.push(id);
-						formatFallbackUsage.push(usage ?? {});
-						previousRetries += this.requestRetryCount(id);
+					if (!progress.objectOnly && schemaRejected(error)) {
+						const actual = this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', id)!;
+						this.jsonSchemaRejected.add(`${actual.provider}\n${actual.model}`);
+						requests[index] = { ...requests[index]!, retries: [...retries, error.message], formatFallbackRequestIds: [...fallbackIds, id], formatFallbackUsage: [...fallbackUsage, usage ?? {}] };
+						progress = { ...progress, objectOnly: true };
+						this.requestTransaction(() => {
+							this.setPhase(runId, 'optimization_prepare', null, state.through);
+							this.saveOptimization(runId, progress);
+						});
+						requestId = null;
 						continue;
 					}
-					if (backup && error instanceof ModelError) return { ...backup, fallbackReason: '第二次请求出错，已采用第一次方案' };
+					const fallback = error instanceof ModelError && backup('第二次请求出错，已采用第一次方案');
+					if (fallback) return fallback;
 					throw error;
 				}
+				const returned = { output: response.output, usage: response.usage };
+				const covered = { ...progress, returned, sent };
+				this.requestTransaction(() => {
+					this.completeRequest(activeId, response!);
+					this.setPhase(runId, 'optimization_returned', activeId, state.through);
+					this.saveOptimization(runId, covered);
+				});
+				progress = covered;
 			}
-			// 上游请求已经完成。之后核对关键词或应用时即使被中止，也不能留下 running 请求。
-			this.completeRequest(requestId, response);
-			const proposal = this.optimizer.check(memberId, built, response.output, requests[0]?.retryMode !== 'context_only');
+			if (id === null || !sent) throw new RecoveryProofError();
+			onAttempt(sent);
+			const estimate = this.db.get<{ estimate: number }>('SELECT estimated_input_tokens AS estimate FROM model_requests WHERE request_id = ?', id)?.estimate ?? sent.metrics.firstEstimate;
+			const proposal = this.optimizer.check(memberId, { ...built, ...sent.metrics }, response.output, requests[0]?.retryMode !== 'context_only');
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
-			requests[index] = {
-				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries, automaticRetries: previousRetries + this.requestRetryCount(requestId), formatFallbackRequestIds, ...(formatFallbackUsage.length > 0 && { formatFallbackUsage }),
+			const existing = requests[index]!;
+			requests[index] = { ...existing, error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
+				automaticRetries: [...existing.formatFallbackRequestIds ?? [], id].reduce((count, request) => count + this.requestRetryCount(request), 0),
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
-				...(retryReason ? { retryReason } : {}),
-				...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}),
-				...(proposal.memorySkipped ? { memorySkipped: true } : {}),
+				...(retryReason ? { retryReason } : {}), ...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}), ...(proposal.memorySkipped ? { memorySkipped: true } : {}),
 			};
 			if (attempt === 1 && (proposal.contextInvalid || low)) {
-				if (low) backup = { proposal, requestId, inputEstimate };
-				const retry = this.optimizer.retryInput(built, response.output, proposal, retryReason, response.usage?.inputTokens);
+				const previous = sent;
+				if (!target) refreshPacket();
+				const crossModel = !sameModel(previous.target, sent!.target);
+				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, crossModel ? undefined : response.usage?.inputTokens, undefined, crossModel);
 				if (!retry) {
-					if (backup) return { ...backup, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案' };
+					if (low) return { proposal, requestId: id, inputEstimate: estimate, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案', sent: previous };
 					throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
 				}
 				requests[index] = { ...requests[index]!, retryMode: retry.mode };
+				progress = { ...progress, proposalNumber: 2, first: { requestId: id, response: { output: response.output, usage: response.usage }, estimated: estimate, sent: previous },
+					returned: undefined, sent: undefined, objectOnly: this.jsonSchemaRejected.has(`${sent!.target.provider}\n${sent!.target.model}`) || progress.objectOnly };
+				const state = this.continuation(runId)!;
+				this.requestTransaction(() => {
+					this.setPhase(runId, 'optimization_prepare', null, state.through);
+					this.saveOptimization(runId, progress);
+				});
+				requestId = null;
 				this.publishRunStats(memberId, runId);
-				inputEstimate = built.firstEstimate + estimateTokens(retry.input.slice(built.input.length));
-				input = retry.input;
 				continue;
 			}
-			if (backup && (proposal.contextInvalid || !proposal.context.length)) return { ...backup, fallbackReason: '第二次方案不合规，已采用第一次方案' };
+			if (proposal.contextInvalid || !proposal.context.length) {
+				const fallback = backup('第二次方案不合规，已采用第一次方案');
+				if (fallback) return fallback;
+			}
 			if (!proposal.context.length) {
 				const reason = requests[0]?.retryMode === 'context_only' && proposal.memoryOnly
 					? '两次方案均只有长期记忆修改，缺少可用的摘要或删除操作。上下文和长期记忆均未修改。'
 					: proposal.problems.slice(0, 3).join('；');
 				throw new ModelError('optimization', reason, false);
 			}
-			return { proposal, requestId, inputEstimate };
+			return { proposal, requestId: id, inputEstimate: estimate, sent };
 		}
-		throw new Error('缺少整理方案');
+	}
+
+	private optimizationInput(member: IMember, conversation: IResolvedModel, context: IOptimizationContext,
+		target: ICompactionTarget | undefined, progress?: IOptimizationProgress): IOptimizationRequest {
+		const built = this.optimizer.request(member, context.prefix, windowOf(conversation), context.units, context.inputTokens, target && {
+			ref: modelRef(target.model), window: windowOf(target.model), crossModel: !sameModel(modelRef(target.model), modelRef(conversation)), dedicated: target.source !== 'conversation',
+			omitImages: target.model.entry.vision ? undefined : input => this.resources.materialize(input, false),
+		}, context.snapshot, progress && { groups: new Set(progress.groups.map(([number]) => number)), carried: new Set(progress.carriedNumbers), partial: progress.partial });
+		if (!built) throw new ModelError('context', '没有可整理的旧内容', false);
+		if (progress && !progress.groups.every(([number, ids]) => {
+			const actual = built.groups.get(number)?.flatMap(unit => unit.itemIds);
+			return actual?.length === ids.length && ids.every((id, index) => actual[index] === id);
+		})) throw new ModelError('optimization', '原整理内容已变更，请重新整理', false);
+		return progress ? { ...built, memoryBefore: progress.memoryBefore } : built;
 	}
 
 	private reuseBasis(memberId: string, context: readonly ContextUnit[], conversation: IResolvedModel, shared: number) {
@@ -1155,17 +1659,23 @@ export class Runs {
 	/** 只核对、应用最终采用的一份。整理记录和生效的结果放在同一个事务里，记录排在结果前面。 */
 	private async optimizeOnce(
 		runId: number, member: IMember, conversation: IResolvedModel,
-		context: { prefix: readonly object[]; units: readonly ContextUnit[]; inputTokens: number; snapshot: IContextSnapshot }, signal: AbortSignal, trigger: IOptimization['trigger'],
-		rounds: IRounds = { full: 0, stalled: 0 }, through?: number,
+		context: IOptimizationContext, signal: AbortSignal, trigger: IOptimization['trigger'],
+		roundBudget?: IRounds, through?: number,
 	): Promise<IOptimization> {
 		const memberId = member.memberId;
-		const startedAt = this.now();
+		const state = this.continuation(runId);
+		const active = this.active.get(memberId);
+		if (!state || !active || state.memberId !== memberId || !this.validCheckpoint(active.kind, state, this.lastCheckpoint(runId))) throw new RecoveryProofError();
+		const stored = this.readOptimization(state);
+		const prior = stored?.groups ? stored : undefined;
+		const startedAt = prior?.startedAt ?? this.now();
+		const rounds = roundBudget ?? prior?.rounds ?? { full: 0, stalled: 0 };
 		const max = windowOf(conversation);
-		const before = this.optimizer.estimate(member, context.prefix, context.units, context.snapshot.tools);
+		let before = this.optimizer.estimate(member, context.prefix, context.units, context.snapshot.tools);
 		let compactionModel: IOptimization['compactionModel'];
 		let partialTokens: number | undefined;
 		let budget: IOptimization['compactionOverflow'];
-		const requests: IOptimizationRequestRecord[] = [];
+		const requests = prior?.requests ?? [];
 		const record = (status: IOptimization['status'], error: string | null): IOptimization => ({
 			runId, trigger, status, error, startedAt, endedAt: this.now(), estimate: { before, after: null }, requests,
 			...(compactionModel ? { compactionModel } : {}),
@@ -1173,39 +1683,53 @@ export class Runs {
 		});
 		let saved: { itemId: number; final: IOptimization & { schedule: NonNullable<IOptimization['schedule']> } };
 		try {
-			// 确认有可整理内容以后才取设置。每轮重新读取，格式降级、重试和重问都使用同一份选择。
-			const target = this.models.resolveCompaction(member.compactionModel, conversation, this.effectiveReasoning(member, conversation.defaultReasoning));
-			const { model, source, reasoningEffort } = target;
-			const ref = { provider: model.provider.id, model: model.entry.model };
-			compactionModel = { ...ref, source, reasoning: reasoningEffort };
-			const crossModel = ref.provider !== conversation.provider.id || ref.model !== conversation.entry.model;
-			const built = this.optimizer.request(member, context.prefix, max, context.units, context.inputTokens, {
-				ref, window: windowOf(model), crossModel, dedicated: source !== 'conversation',
-				omitImages: model.entry.vision ? undefined : input => this.resources.materialize(input, false),
-			}, context.snapshot);
-			if (!built) throw new ModelError('context', '没有可整理的旧内容', false);
-			const ratio = built.conversationRatio;
-			partialTokens = built.partialTokens;
-			if (built.overBudget) throw new ModelError('context', `最早一组内容和整理说明超出整理预算（压缩模型上限 ${built.compactionWindow} 的 80%），请更换窗口更大的压缩模型`, false);
-			budget = { window: built.compactionWindow, firstEstimate: built.firstEstimate };
-			const { proposal, requestId, inputEstimate, fallbackReason } = await this.chooseProposal(runId, member, target, built, signal, requests, context.snapshot.tools);
+			// 确认有可整理内容以后才取设置。
+			const target = prior?.returned && prior.sent ? undefined
+				: this.models.resolveCompaction(member.compactionModel, conversation, this.effectiveReasoning(member, conversation.defaultReasoning));
+			compactionModel = prior?.returned ? prior.sent?.target : target && compactionRef(target);
+			const built = this.optimizationInput(member, conversation, context, target, prior);
+			const progress: IOptimizationProgress = prior ?? {
+				startedAt, trigger, rounds, groups: [...built.groups].map(([number, units]) => [number, units.flatMap(unit => unit.itemIds)]),
+				carriedNumbers: built.carriedNumbers, partial: built.chunkTokens !== undefined,
+				memoryBefore: built.memoryBefore, requests, proposalNumber: 1, objectOnly: this.jsonSchemaRejected.has(`${compactionModel!.provider}\n${compactionModel!.model}`),
+			};
+			const noteAttempt = ({ target, metrics }: IOptimizationAttempt) => {
+				compactionModel = target;
+				partialTokens = metrics.partialTokens;
+				before = metrics.before;
+				budget = { window: metrics.compactionWindow, firstEstimate: metrics.firstEstimate };
+			};
+			if (target) noteAttempt(optimizationAttempt(target, conversation, built));
+			if (built.overBudget && !prior) throw new ModelError('context', `最早一组内容和整理说明超出整理预算（压缩模型上限 ${built.compactionWindow} 的 80%），请更换窗口更大的压缩模型`, false);
+			const { proposal, requestId, inputEstimate, fallbackReason, sent } = await this.chooseProposal(runId, member, target, built, conversation, context, signal, progress, !!prior, noteAttempt);
+			noteAttempt(sent);
 			this.publishOptimizationRequests(memberId, requests.slice());
 			signal.throwIfAborted();
 			const verified = await this.optimizer.verifyKeywords(memberId, built, proposal, signal);
 			signal.throwIfAborted();
 			this.memberFiles?.assertReady(memberId);
+			const next = this.members.requireAi(memberId);
+			const currentModel = this.models.resolve(next.model);
+			const currentRef = modelRef(currentModel);
+			const currentWindow = windowOf(currentModel);
+			const sameConversation = sameModel(sent.conversation, currentRef);
+			const separate = sent.metrics.separateCalibration || !sameConversation;
+			const ratio = sameConversation ? sent.metrics.conversationRatio : undefined;
 			const beforeUnits = this.context.units(memberId);
-			const reuse = this.reuseBasis(memberId, beforeUnits, conversation, crossModel ? 0 : built.sharedUnits);
+			const reuse = this.reuseBasis(memberId, beforeUnits, currentModel, sameConversation && sameModel(sent.target, currentRef) ? sent.metrics.sharedUnits : 0);
 			let shared = 0;
 			while (shared < reuse.shared && sameUnit(beforeUnits[shared], context.units[shared])) shared++;
-			const sent = Math.max(reuse.sent, shared);
+			const sentUnits = Math.max(reuse.sent, shared);
 			const sentRequestId = shared > reuse.sent || (!reuse.comparable && shared > 0) ? requestId : reuse.requestId;
-			saved = this.db.transaction(() => {
+			saved = this.requestTransaction(() => {
 				const appliedRequest = requests.find(request => request.requestId === requestId)!;
+				const firstRequest = requests[0];
+				const firstModel = firstRequest && firstRequest.requestId !== requestId
+					? this.db.get<IModelRef>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequest.requestId) : undefined;
 				const result: IOptimization = {
 					...record('completed', null),
 					compactionRatio: calibrationRatio(appliedRequest.inputTokens, inputEstimate),
-					...(requests[0]?.retryReason ? { appliedRequestId: requestId } : {}),
+					...(firstRequest?.retryReason || firstModel && !sameModel(sent.target, firstModel) ? { appliedRequestId: requestId } : {}),
 					...(proposal.lowReduction ? { lowReduction: proposal.lowReduction } : {}),
 					...(fallbackReason ? { fallbackReason } : {}),
 				};
@@ -1221,11 +1745,10 @@ export class Runs {
 					};
 				}
 				// 应用后和下一次检查使用相同的用量口径。只取形状，沿用已有 token 缓存。
-				const next = this.members.requireAi(memberId);
-				const afterUnits = this.context.units(memberId);
+				const afterUnits = this.context.build(memberId, state.through).units;
 				let kept = 0;
 				let tokens = 0;
-				while (kept < sent && sameUnit(beforeUnits[kept], afterUnits[kept])) {
+				while (kept < sentUnits && sameUnit(beforeUnits[kept], afterUnits[kept])) {
 					const unit = beforeUnits[kept++]!;
 					tokens += unit.tokens.other + unit.tokens.thinking;
 				}
@@ -1233,33 +1756,35 @@ export class Runs {
 				const boundary = reliable && sentRequestId !== undefined ? { responseRequestId: reuse.responseRequestId, requestId: sentRequestId, units: kept } : undefined;
 				const snapshot = this.snapshots.prepare(next, { reusableTokens: reliable ? tokens : undefined });
 				const prefix = this.context.prefix(next, snapshot);
-				const units = this.context.unitInfos(memberId);
-				const after = this.optimizer.estimate(next, prefix, units, snapshot.tools);
+				const after = this.optimizer.estimate(next, prefix, afterUnits, snapshot.tools);
 				// 压缩请求的计数方式和对话不同时，保留整理前有效的对话侧校准，绝不拿压缩模型用量折算。
-				const input = built.separateCalibration
-					? ratio === undefined ? after : this.optimizer.calibratedTokens(next, prefix, units, ratio, snapshot.tools)
-					: this.optimizer.inputTokens(next, prefix, units, snapshot.tools);
-				const conversationCalibration = built.separateCalibration ? {
-					provider: conversation.provider.id, model: conversation.entry.model,
-					throughItemId: this.timeline.latestItemId(memberId), ratio, tokens: input,
+				const input = separate
+					? ratio === undefined ? after : this.optimizer.calibratedTokens(next, prefix, afterUnits, ratio, snapshot.tools)
+					: this.optimizer.inputTokens(next, prefix, afterUnits, snapshot.tools);
+				const conversationCalibration = separate ? {
+					...currentRef, throughItemId: state.through, ratio, tokens: input,
 				} : undefined;
-				const high = input >= max * OPTIMIZE_RATIO;
-				const needsMore = input > max || (high && this.optimizer.canOptimize(memberId, max, units));
-				const freed = built.before - after;
-				const outcome = compactionProgress(rounds, built.chunkTokens, freed, !!proposal.lowReduction, needsMore);
-				const limit = input > max ? `超过对话模型上限 ${max}` : `未降至对话模型上限 ${max} 的 70% 以下`;
+				const high = input >= currentWindow * OPTIMIZE_RATIO;
+				const needsMore = input > currentWindow || (high && this.optimizer.canOptimize(memberId, currentWindow, afterUnits));
+				const freed = before - after;
+				const outcome = compactionProgress(rounds, sent.metrics.chunkTokens, freed, !!proposal.lowReduction, needsMore);
+				const limit = input > currentWindow ? `超过对话模型上限 ${currentWindow}` : `未降至对话模型上限 ${currentWindow} 的 70% 以下`;
 				const stopReason = outcome.reason ? `${outcome.reason}，上下文仍约 ${input} token，${limit}` : undefined;
 				const endedAt = this.now();
 				const schedule = this.compaction.next(memberId, { ...result, endedAt }, {
-					...outcome, high, needsMore, freed, blockedThrough: stopReason ? through : undefined,
+					...outcome, high, needsMore, freed, blockedThrough: stopReason ? through : undefined, blockedRunId: stopReason && through !== undefined ? runId : undefined,
 				});
 				if (stopReason && through) this.wakeBlockedTools(memberId);
 				const final = { ...result, endedAt, schedule, stopReason, conversationCalibration, reuse: boundary, estimate: { before, after } };
 				this.timeline.updateOptimization(memberId, itemId, final);
+				const nextPhase = stopReason ? 'failed' : trigger === 'manual' || trigger === 'idle' || !needsMore && trigger === 'after_run' ? 'completed'
+					: needsMore ? 'optimization_prepare' : 'prepare';
+				this.setPhase(runId, nextPhase, null, state.through, nextPhase === 'optimization_prepare' ? this.secrets.encrypt(JSON.stringify({ rounds })) : null);
+				if (stopReason) this.db.run('UPDATE runs SET error = ? WHERE run_id = ?', stopReason, runId);
 				return { itemId, final };
 			});
 		} catch (error) {
-			if (error instanceof PendingFileOperationError) throw error;
+			if (error instanceof RunWriteError || error instanceof RecoveryProofError || error instanceof PendingFileOperationError || this.active.get(memberId)?.shuttingDown) throw error;
 			const stopped = signal.aborted;
 			const reason = stopped ? this.active.get(memberId)?.stopReason ?? '已暂停' : errorText(error);
 			const failed: IOptimization = {
@@ -1269,15 +1794,21 @@ export class Runs {
 				...(!stopped && budget && error instanceof ModelError && error.inputTooLong ? { compactionOverflow: budget } : {}),
 			};
 			const schedule = stopped ? undefined : this.compaction.next(memberId, failed, {
-				high: context.inputTokens >= max * OPTIMIZE_RATIO, blockedThrough: through,
+				high: context.inputTokens >= max * OPTIMIZE_RATIO, blockedThrough: through, blockedRunId: through === undefined ? undefined : runId,
 			});
 			const itemId = this.db.transaction(() => {
 				if (through && !stopped) this.wakeBlockedTools(memberId);
-				return this.timeline.appendOptimization(memberId, { ...failed, schedule });
+				const id = this.timeline.appendOptimization(memberId, { ...failed, schedule });
+				const previous = this.continuation(runId)!;
+				if (previous.requestId !== null && (previous.phase === 'waiting' || previous.phase === 'request')) {
+					this.finishFailedRequest(previous.requestId, stopped, reason, undefined, undefined, undefined, this.readWait(previous)?.usage);
+				}
+				this.setPhase(runId, 'failed', previous.requestId, state.through, null);
+				this.db.run('UPDATE runs SET error = ? WHERE run_id = ?', through && !stopped ? `上下文整理失败：${reason}` : reason, runId);
+				return id;
 			});
 			if (schedule && this.started && !this.members.get(memberId)?.deleted) this.compaction.set(memberId, itemId, schedule);
 			if (through && !stopped) {
-				this.active.get(memberId)!.blockedThrough = through;
 				throw new ModelError('optimization', `上下文整理失败：${reason}`, false);
 			}
 			throw error;
@@ -1321,7 +1852,8 @@ export class Runs {
 			WHERE run.member_id = ? AND request.kind = 'response' AND request.status = 'completed' ORDER BY run.run_id DESC, request.request_id DESC LIMIT 1
 		`, memberId);
 		if (!last) return false;
-		return this.timeline.forRequest(memberId, last.request_id).some(item => item.contextState === 'visible'
+		const seen = this.seenThrough(memberId);
+		return this.timeline.forRequest(memberId, last.request_id).some(item => item.itemId > seen && item.contextState === 'visible'
 			&& (item.kind === 'tool_result' || (item.kind === 'model_output' && item.output.type === 'function_call')));
 	}
 
@@ -1395,19 +1927,23 @@ export class Runs {
 	}
 
 	/** 没看过的内容估算多少 token：接着上次算到的那一条往后加，每次只算新来的。 */
-	private unseenTokens(memberId: string): number {
-		const seenThrough = this.seenThrough(memberId);
-		let backlog = this.backlogs.get(memberId);
+	private unseenTokens(memberId: string, seenThrough = this.seenThrough(memberId), scheduling = false): number {
+		const caches = scheduling ? this.wakeBacklogs : this.backlogs;
+		let backlog = caches.get(memberId);
 		if (!backlog || backlog.seenThrough !== seenThrough) {
 			backlog = { seenThrough, throughItemId: seenThrough, tokens: 0 };
-			if (!this.db.inTransaction) this.backlogs.set(memberId, backlog);
+			if (!this.db.inTransaction) caches.set(memberId, backlog);
 		} else if (this.db.inTransaction) {
 			backlog = { ...backlog };
 		}
 		for (;;) {
 			const items = this.timeline.list(memberId, { afterItemId: backlog.throughItemId, limit: 500 });
 			if (items.length === 0) return backlog.tokens;
-			for (const item of items) backlog.tokens += this.context.incomingTokens(memberId, item);
+			for (const item of items) {
+				if (scheduling && (item.kind === 'change_notice' || item.kind === 'plan' || item.kind === 'tool_result'
+					|| item.kind === 'task_result' && item.task.recoveredOnStartup)) continue;
+				backlog.tokens += this.context.incomingTokens(memberId, item);
+			}
 			backlog.throughItemId = items.at(-1)!.itemId;
 		}
 	}
@@ -1432,14 +1968,40 @@ export class Runs {
 		return member.reasoningEffort ?? defaultReasoning ?? null;
 	}
 
-	private insertRequest(runId: number, kind: RunKind, model: IResolvedModel, seenThroughItemId: number, estimated: number): number {
-		return this.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at,
-			context_window, estimated_input_tokens, attempt_count) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, 0)`,
-			runId, kind, model.provider.id, model.entry.model, seenThroughItemId, Date.now(), windowOf(model), estimated).lastId;
+	private async responseInput(memberId: string, through: number, signal: AbortSignal) {
+		await this.snapshots.waitForSandbox();
+		signal.throwIfAborted();
+		this.memberFiles?.assertReady(memberId);
+		const member = this.members.requireAi(memberId);
+		const model = this.models.resolve(member.model);
+		const snapshot = this.snapshots.prepare(member, undefined, true);
+		return { member, model, built: this.context.build(memberId, through), prefix: this.context.prefix(member, snapshot), tools: snapshot.tools };
+	}
+
+	private isOptimizationPhase(state: IRunContinuation | undefined): boolean {
+		return !!state?.progress && state.phase !== 'completed' && state.phase !== 'failed' && !!this.readOptimization(state)?.groups;
+	}
+
+	private setPhase(runId: number, phase: IRunContinuation['phase'], requestId: number | null, through: number, progress?: string | null): void {
+		const changed = this.db.run(`UPDATE run_continuations SET phase = ?, request_id = ?, through_item_id = ?, next_at = NULL, retry_json = NULL,
+			progress = CASE WHEN ? = 1 THEN ? ELSE progress END WHERE run_id = ?
+			AND (? IS NULL OR EXISTS (SELECT 1 FROM model_requests WHERE run_id = ? AND request_id = ?))`,
+			phase, requestId, through, Number(progress !== undefined), progress ?? null, runId, requestId, runId, requestId).changes;
+		if (changed !== 1) throw new Error('没有可更新的运行阶段');
+	}
+
+	private insertRequest(runId: number, kind: RunKind, model: IResolvedModel, seenThroughItemId: number, estimated: number, progress: string | null = null): number {
+		return this.requestTransaction(() => {
+			const id = this.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at,
+				context_window, estimated_input_tokens, attempt_count) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, 0)`,
+				runId, kind, model.provider.id, model.entry.model, seenThroughItemId, this.now(), windowOf(model), estimated).lastId;
+			this.setPhase(runId, 'request', id, seenThroughItemId, progress);
+			return id;
+		});
 	}
 
 	private completeRequest(requestId: number, response: IModelResponse): void {
-		const ended = Date.now();
+		const ended = this.now();
 		this.db.transaction(() => {
 			this.db.run(`UPDATE model_requests SET status = 'completed', input_tokens = ?, cached_tokens = ?, output_tokens = ?, ended_at = ? WHERE request_id = ?`,
 				response.usage?.inputTokens ?? null, response.usage?.cachedTokens ?? null, response.usage?.outputTokens ?? null, ended, requestId);
@@ -1454,30 +2016,67 @@ export class Runs {
 		this.setActivity(memberId, { ...current, request, output: null, run: started ? this.runStats(run.runId, run.kind, run.startedAt) : run });
 	}
 
+	private lastCheckpoint(runId: number): IRequestCheckpoint | undefined {
+		return this.db.get<IRequestCheckpoint>(`SELECT request_id AS id, status, attempt_count AS attempts,
+			seen_through_item_id AS through, kind, attempt_started_at AS started, provider, model FROM model_requests WHERE run_id = ? ORDER BY request_id DESC LIMIT 1`, runId);
+	}
+
 	private async request(
-		memberId: string, runId: number, requestId: number, signal: AbortSignal, prepare: () => IModelRequest,
+		memberId: string, runId: number, requestId: number, kind: RunKind, signal: AbortSignal, prepare: () => Promise<{ model: IResolvedModel; estimated: number; request: IModelRequest }> | { model: IResolvedModel; estimated: number; request: IModelRequest },
 		images: { count: number; base64Bytes: number },
 		onDelta: (kind: 'text' | 'reasoning', delta: string, attempt: number) => void, onOutput: (output: ModelOutputStart | null) => void,
 	): Promise<IModelResponse> {
-		let request: IModelRequest;
-		try {
-			signal.throwIfAborted();
-			request = prepare();
-		} catch (error) {
-			this.finishFailedRequest(requestId, signal.aborted, '模型请求准备阶段未完成');
-			throw error;
-		}
-		for (let attempt = 1; ; attempt++) {
-			if (signal.aborted) {
-				this.finishFailedRequest(requestId, true, '模型请求已停止');
-				throw signal.reason;
+		for (;;) {
+			const state = this.continuation(runId);
+			const previous = this.lastCheckpoint(runId);
+			const run = this.active.get(memberId);
+			if (!run || run.runId !== runId || !state || state.memberId !== memberId || state.requestId !== requestId || previous?.kind !== kind
+				|| previous.attempts === null || (state.phase !== 'request' && state.phase !== 'waiting') || !this.validCheckpoint(run.kind, state, previous)) throw new RecoveryProofError();
+			const waiting = this.readWait(state);
+			const attempts = previous.attempts;
+			let prepared: Awaited<ReturnType<typeof prepare>>;
+			try {
+				if (waiting) {
+					this.requestActivity(memberId, { requestId, attempt: attempts, retry: { at: waiting.decision.nextAt, maxRetries: waiting.decision.maxRetries, category: waiting.category } });
+					await waitForRetry(waiting.decision.nextAt, signal, this.now);
+				}
+				signal.throwIfAborted();
+				prepared = await prepare();
+				signal.throwIfAborted();
+			} catch (error) {
+				if (!this.active.get(memberId)?.shuttingDown) {
+					this.requestTransaction(() => {
+						this.finishFailedRequest(requestId, signal.aborted, signal.aborted ? '模型请求已停止' : errorText(error), undefined, undefined, undefined, waiting?.usage);
+						this.setPhase(runId, 'failed', requestId, state.through);
+					});
+				}
+				throw signal.aborted ? error : new RequestPreparationError(error);
 			}
-			const started = Date.now();
-			this.db.transaction(() => {
-				this.db.run(`UPDATE model_requests SET attempt_count = ?, attempt_started_at = ?, image_count = ?, image_base64_bytes = ? WHERE request_id = ?`,
-					attempt, started, images.count, images.base64Bytes, requestId);
-				if (attempt > 1) this.writeAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, status) VALUES (?, ?, ?, 'running')`, requestId, attempt, started));
+			const started = this.now();
+			if (waiting && waiting.decision.nextAt > started) continue;
+			const { request, model, estimated } = prepared;
+			const provider = model.provider.id;
+			const modelName = model.entry.model;
+			const attempt = attempts + 1;
+			const claimed = this.requestTransaction(() => {
+				const current = this.continuation(runId);
+				const available = this.db.get(`SELECT 1 FROM model_requests request JOIN runs run ON run.run_id = request.run_id
+					JOIN members member ON member.member_id = run.member_id JOIN member_states state ON state.member_id = member.member_id
+					WHERE request.request_id = ? AND request.run_id = ? AND request.kind = ? AND request.status = 'running'
+					AND request.attempt_count = ? AND request.seen_through_item_id = ? AND request.attempt_started_at IS ? AND run.status = 'running' AND run.stop_reason IS NULL
+					AND (state.paused = 0 OR run.start_reason = 'manual') AND member.deleted_at IS NULL`, requestId, runId, kind, attempts, state.through, previous.started);
+				if (!available || !current || current.memberId !== memberId || current.requestId !== requestId || current.phase !== state.phase
+					|| current.through !== state.through || current.nextAt !== state.nextAt || current.retryJson !== state.retryJson || current.progress !== state.progress
+					|| current.nextAt !== null && current.nextAt > started) return false;
+				this.setPhase(runId, 'calling', requestId, state.through);
+				this.db.run(`UPDATE model_requests SET attempt_count = ?, attempt_started_at = ?, provider = ?, model = ?,
+					context_window = ?, estimated_input_tokens = ?, image_count = ?, image_base64_bytes = ? WHERE request_id = ?`,
+					attempt, started, provider, modelName, windowOf(model), estimated, images.count, images.base64Bytes, requestId);
+				if (attempt > 1) this.writeAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts
+					(request_id, attempt, started_at, status, provider, model) VALUES (?, ?, ?, 'running', ?, ?)`, requestId, attempt, started, provider, modelName));
+				return true;
 			});
+			if (!claimed) throw new RecoveryProofError();
 			this.requestActivity(memberId, { requestId, attempt }, true);
 			let response: IModelResponse;
 			try {
@@ -1497,9 +2096,10 @@ export class Runs {
 				});
 				signal.throwIfAborted();
 			} catch (caught) {
+				if (signal.aborted && this.active.get(memberId)?.shuttingDown) throw signal.reason;
 				const error = caught instanceof ModelError ? caught : new ModelError('unknown', '调用模型出错');
 				const stopped = signal.aborted || error.code === 'stopped';
-				const ended = Date.now();
+				const ended = this.now();
 				const decision = decideRetry(error.evidence, attempt, stopped, ended, Math.random);
 				const category = stopped ? 'stopped' : error.category;
 				const summary = failureSummary(error.evidence, category);
@@ -1507,13 +2107,20 @@ export class Runs {
 				const final = decision.nextAt === undefined;
 				const detail = decision.reason === 'wait_too_long' ? `${summary}，已停止自动等待`
 					: decision.reason === 'input_limit' || decision.reason === 'quota' ? `${summary}，已停止自动重发` : summary;
-				this.db.transaction(() => {
-					this.finishAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, category, basis, evidence_json, decision_json, summary)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, attempt) DO UPDATE SET ended_at = excluded.ended_at,
+				this.requestTransaction(() => {
+					this.finishAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, provider, model, category, basis, evidence_json, decision_json, summary)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, attempt) DO UPDATE SET ended_at = excluded.ended_at,
 						status = excluded.status, category = excluded.category, basis = excluded.basis, evidence_json = excluded.evidence_json,
 						decision_json = excluded.decision_json, summary = excluded.summary`, requestId, attempt, started, ended, stopped ? 'stopped' : 'failed',
-						category, error.basis, JSON.stringify(evidence), JSON.stringify(decision), summary));
-					if (final) this.finishFailedRequest(requestId, stopped, detail, category, decision.reason, decision.retryAfterAt, error.usage);
+						provider, modelName, category, error.basis, JSON.stringify(evidence), JSON.stringify(decision), summary));
+					if (final) {
+						this.finishFailedRequest(requestId, stopped, detail, category, decision.reason, decision.retryAfterAt, error.usage);
+						this.setPhase(runId, 'failed', requestId, state.through);
+						if (stopped && !signal.aborted) this.db.run("UPDATE runs SET stop_reason = 'sdk_stopped', error = ? WHERE run_id = ?", SDK_STOPPED, runId);
+					} else {
+						const wait = { attempt, decision: { ...decision, nextAt: decision.nextAt! }, category, usage: error.usage } satisfies IRetryWait;
+						this.db.run(`UPDATE run_continuations SET phase = 'waiting', next_at = ?, retry_json = ? WHERE run_id = ?`, decision.nextAt!, JSON.stringify(wait), runId);
+					}
 				});
 				this.log?.write(stopped ? 'model.request.stopped' : final ? 'model.request.failed' : 'model.request.retry', {
 					memberId, runId, requestId, attempt, category, code: evidence.code, status: evidence.httpStatus, upstreamStatus: evidence.upstreamStatus,
@@ -1524,20 +2131,12 @@ export class Runs {
 					if (stopped) {
 						const active = this.active.get(memberId);
 						if (active && !signal.aborted) {
-							active.sdkStopped = true;
+							active.stopCode = 'sdk_stopped';
 							this.abort(active, SDK_STOPPED);
 						}
 						throw signal.reason ?? error;
 					}
 					throw new ModelError(error.code, detail, error.evidence, error.usage, decision);
-				}
-				this.requestActivity(memberId, { requestId, attempt, retry: { at: decision.nextAt!, maxRetries: decision.maxRetries, category } });
-				try { await waitForRetry(decision.nextAt!, signal); }
-				catch {
-					this.finishFailedRequest(requestId, true, '模型请求已停止', 'stopped', 'stopped', undefined, error.usage);
-					this.log?.write('model.request.stopped', { memberId, runId, requestId, attempt, category: 'stopped', decision: 'stopped' });
-					this.requestActivity(memberId, undefined);
-					throw signal.reason;
 				}
 				continue;
 			}
@@ -1549,12 +2148,27 @@ export class Runs {
 		}
 	}
 
+	private requestTransaction<T>(write: () => T): T {
+		try { return this.db.transaction(write); }
+		catch (error) { throw new RunWriteError(error); }
+	}
+
+	private readWait(state: IRunContinuation): IRetryWait | undefined {
+		if (state.phase !== 'waiting' || !Number.isSafeInteger(state.nextAt) || !state.retryJson) return undefined;
+		try {
+			const wait = JSON.parse(state.retryJson) as IRetryWait;
+			return wait.decision?.reason === 'retry' && wait.decision.nextAt === state.nextAt && typeof wait.category === 'string'
+				&& Number.isSafeInteger(wait.decision.maxRetries) && wait.decision.maxRetries <= MAX_AUTOMATIC_RETRIES
+				&& Number.isSafeInteger(wait.attempt) && wait.attempt >= 1 && wait.attempt <= wait.decision.maxRetries ? wait : undefined;
+		} catch { return undefined; }
+	}
+
 	private requestRetryCount(requestId: number): number {
 		return this.db.get<{ count: number }>('SELECT MAX(0, attempt_count - 1) AS count FROM model_requests WHERE request_id = ?', requestId)?.count ?? 0;
 	}
 
 	/** 可选明细约束失败时保留主记录。其他 SQLite 错误由主事务处理。 */
-	private writeAttempt(requestId: number, write: () => void): boolean {
+	private writeAttempt(requestId: number | undefined, write: () => void): boolean {
 		try { write(); return true; }
 		catch (error) {
 			const sqlite = error as { code?: string; errcode?: number };
@@ -1576,23 +2190,29 @@ export class Runs {
 	): void {
 		this.db.run(`UPDATE model_requests SET status = ?, error = ?, ended_at = ?, failure_category = ?, retry_reason = ?, retry_after_at = ?,
 			input_tokens = ?, cached_tokens = ?, output_tokens = ? WHERE request_id = ?`,
-			stopped ? 'stopped' : 'failed', summary, Date.now(), category, reason, retryAfterAt ?? null,
+			stopped ? 'stopped' : 'failed', summary, this.now(), category, reason, retryAfterAt ?? null,
 			usage?.inputTokens ?? null, usage?.cachedTokens ?? null, usage?.outputTokens ?? null, requestId);
 	}
 }
 
-function waitForRetry(at: number, signal: AbortSignal): Promise<void> {
+function waitForRetry(at: number, signal: AbortSignal, now: () => number): Promise<void> {
 	return new Promise((resolve, reject) => {
 		signal.throwIfAborted();
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const abort = () => {
 			clearTimeout(timer);
 			reject(signal.reason);
 		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener('abort', abort);
-			resolve();
-		}, Math.max(0, at - Date.now()));
+		const check = () => {
+			const delay = at - now();
+			if (delay > 0) timer = setTimeout(check, Math.min(delay, 60_000));
+			else {
+				signal.removeEventListener('abort', abort);
+				resolve();
+			}
+		};
 		signal.addEventListener('abort', abort, { once: true });
+		check();
 	});
 }
 
@@ -1607,7 +2227,7 @@ function schemaRejected(error: unknown): error is ModelError {
 
 /** 运行、压缩出错时记下的原因：模型的错误原样写，别的是运行时内部错误。 */
 function errorText(error: unknown): string {
-	return error instanceof ModelError ? error.message : `运行时内部错误：${errorMessage(error)}`;
+	return error instanceof ModelError || error instanceof RequestPreparationError ? error.message : `运行时内部错误：${errorMessage(error)}`;
 }
 
 /**
@@ -1646,6 +2266,35 @@ function shorten(value: unknown, depth: number): unknown {
 	if (depth >= 3) return undefined;
 	if (Array.isArray(value)) return value.slice(0, 10).map(item => shorten(item, depth + 1));
 	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shorten(item, depth + 1)]));
+}
+
+function modelRef(model: IResolvedModel): IModelRef {
+	return { provider: model.provider.id, model: model.entry.model };
+}
+
+function sameModel(left: IModelRef, right: IModelRef): boolean {
+	return left.provider === right.provider && left.model === right.model;
+}
+
+function compactionRef(target: ICompactionTarget): ICompactionModel {
+	return { ...modelRef(target.model), source: target.source, reasoning: target.reasoningEffort };
+}
+
+function validOptimizationAttempt(value: unknown): value is IOptimizationAttempt {
+	if (!isRecord(value) || !isRecord(value.target) || !isRecord(value.conversation) || !isRecord(value.metrics)) return false;
+	const { target, conversation, metrics } = value;
+	return typeof target.provider === 'string' && typeof target.model === 'string' && typeof conversation.provider === 'string' && typeof conversation.model === 'string'
+		&& (target.source === 'conversation' || target.source === 'global' || target.source === 'custom') && (target.reasoning === null || typeof target.reasoning === 'string')
+		&& typeof metrics.separateCalibration === 'boolean' && [metrics.sharedUnits, metrics.before, metrics.inputTokens, metrics.contextWindow, metrics.compactionWindow, metrics.firstEstimate]
+			.every(number => typeof number === 'number' && Number.isFinite(number) && number >= 0)
+		&& [metrics.conversationRatio, metrics.chunkTokens, metrics.partialTokens, metrics.summaryShare]
+			.every(number => number === undefined || typeof number === 'number' && Number.isFinite(number) && number >= 0);
+}
+
+function optimizationAttempt(target: ICompactionTarget, conversation: IResolvedModel, request: IOptimizationRequest): IOptimizationAttempt {
+	const { sharedUnits, before, inputTokens, contextWindow, compactionWindow, firstEstimate, separateCalibration, conversationRatio, chunkTokens, partialTokens, summaryShare } = request;
+	return { target: compactionRef(target), conversation: modelRef(conversation), metrics: { sharedUnits, before, inputTokens, contextWindow,
+		compactionWindow, firstEstimate, separateCalibration, conversationRatio, chunkTokens, partialTokens, summaryShare } };
 }
 
 /** 模型的上下文长度，models.json 没写时按默认长度算。 */

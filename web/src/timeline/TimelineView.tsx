@@ -42,6 +42,7 @@ import { buildRows, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
 import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
 import { withRetryAfterHint } from './RunDiagnostics.tsx';
+import { ScheduledRetryButton, ScheduledRetryDialog } from './ScheduledRetry.tsx';
 import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRow, MessageRow, OmissionRow, OutputRow, PlanNoteRow, PruningRow, ReminderRow, RunRow, SummaryRow, UserInputRow } from './TimelineRows.tsx';
 
 /** 往下滚到离底部这么近时接着跟着新内容滚到底。 */
@@ -111,7 +112,7 @@ function FolderNotice({ folder }: { folder: IMemberFolderState }) {
 
 function retryProblem(state: IMemberState | undefined) {
 	const cooldown = state?.compactionCooldown;
-	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : undefined;
+	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : state?.retry.problem ?? undefined;
 }
 
 /**
@@ -126,6 +127,7 @@ const RING_SLACK = 4;
 function Header({ member, state, mode }: { member: IMember; state: IMemberState | undefined; mode: 'center' | 'column' }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
+	const [scheduleOpen, setScheduleOpen] = useState(false);
 	const status = state?.status ?? 'idle';
 	const usage = useContextUsage(member.memberId, !member.deleted);
 	const optimizeProblem = usage.data?.optimizeProblem ?? null;
@@ -156,21 +158,22 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 	const act = async (path: string) => {
 		setError(undefined);
 		try {
-			await api('POST', `/v1/members/${member.memberId}/${path}`);
+			await api('POST', `/v1/members/${member.memberId}/${path}`, path === 'retry' ? { runId: state?.retry.runId } : undefined);
 			if (path === 'restore') await queryClient.invalidateQueries({ queryKey: queryKeys.members });
 		} catch (caught) {
 			setError(errorMessage(caught));
+			if (path === 'retry') void queryClient.invalidateQueries({ queryKey: queryKeys.memberStates });
 		}
 	};
 	return (
 		<header className="shrink-0 border-b border-line">
-			<div className={clsx('@container flex h-12 items-center gap-2 pl-4', HEADER_RIGHT)}>
+			<div className={clsx('@container flex h-12 items-center gap-1 pl-3 md:gap-2 md:pl-4', HEADER_RIGHT)}>
 				{mode === 'center' && <BackButton to="/" />}
 				<div className="relative shrink-0">
 					<Avatar member={member} size={24} />
 					{!member.deleted && <StatusDot status={status} className="absolute -bottom-0.5 -right-0.5 size-2 ring-2 ring-page" />}
 				</div>
-				<span ref={nameRef} className="min-w-0 truncate font-semibold">{member.name}</span>
+				<span ref={nameRef} className="min-w-8 truncate font-semibold">{member.name}</span>
 				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。手机上模型标签移到了输入框底部一行，状态也只留头像上的圆点。 */}
 				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden max-md:hidden">
 					<span className={status === 'failed' && !member.deleted ? 'text-danger' : 'text-fg-3'}>{member.deleted ? '已删除' : STATUS_LABELS[status]}</span>
@@ -189,6 +192,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 				<div ref={spacerRef} className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}
 				<div className="flex shrink-0 items-center gap-0.5">
+					{!member.deleted && state?.scheduledRetry && <ScheduledRetryButton plan={state.scheduledRetry} onClick={() => setScheduleOpen(true)} />}
 					{!member.deleted && (member.paused
 						? <IconButton label="恢复" onClick={() => void act('resume')}><Play size={16} /></IconButton>
 						: <IconButton label="暂停" onClick={() => void act('pause')}><Pause size={16} /></IconButton>)}
@@ -215,7 +219,10 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
 					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{withRetryAfterHint(state.error, state.retryAfterAt)}</span>
-					<TextButton tone="danger" problem={retryProblem(state)} className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+					<div className="flex shrink-0 flex-wrap justify-end gap-x-2">
+						{(state.retry.canSchedule || state.scheduledRetry) && <TextButton tone="danger" onClick={() => setScheduleOpen(true)}>{state.scheduledRetry ? '查看定时' : '定时重试'}</TextButton>}
+						<TextButton tone="danger" problem={retryProblem(state)} onClick={() => void act('retry')}>立即重试</TextButton>
+					</div>
 				</div>
 			)}
 			{state?.compactionCooldown && !member.deleted && (
@@ -224,6 +231,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}
+			{scheduleOpen && !member.deleted && <ScheduledRetryDialog key={member.memberId} memberId={member.memberId} plan={state?.scheduledRetry ?? null} onClose={() => setScheduleOpen(false)} />}
 		</header>
 	);
 }
@@ -360,7 +368,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const runningRunId = currentRun?.runId;
 	/** 进行中的回复运行：时间线最后一行写「运行中」和统计，结束时原地换成运行结束的分隔线。 */
 	const liveRun = member.deleted || hasNewer || currentRun?.kind !== 'response' ? undefined : currentRun;
-	const latestFailed = state?.status === 'failed' || state?.status === 'interrupted' ? runs.data?.find(run => run.kind === 'response' && run.status !== 'running')?.runId : undefined;
+	const latestFailed = state?.status === 'failed' || state?.status === 'interrupted' ? state.retry.runId : undefined;
 	// 压缩请求的思考在压缩记录里，不算在过程里。
 	const visibleStream = stream && !hasNewer && stream.optimizingSince === null && !entries.some(entry => 'requestId' in entry && entry.requestId === stream.requestId) ? stream : undefined;
 	const optimizing = state?.activity?.phase === 'optimizing' && !hasNewer ? state.activity : undefined;

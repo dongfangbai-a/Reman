@@ -77,6 +77,7 @@ export interface ITaskResult {
 	readonly wokeFromIdle?: true;
 	/** 成员被删除时取消的，不是用户取消的。 */
 	readonly cancelledOnDelete?: true;
+	readonly recoveredOnStartup?: true;
 }
 
 /**
@@ -131,6 +132,7 @@ export interface ISummary {
  */
 export interface IOmission {
 	readonly anchorContentNumber: number;
+	readonly throughItemId?: number;
 	readonly startTime: number;
 	readonly endTime: number;
 	readonly rangeText: string;
@@ -184,7 +186,9 @@ export interface ICompactionState {
 	readonly until?: number;
 	readonly blocksReplies?: boolean;
 	readonly blockedThrough?: number;
+	readonly blockedRunId?: number;
 	readonly recovered?: boolean;
+	readonly ready?: boolean;
 }
 
 /**
@@ -193,7 +197,7 @@ export interface ICompactionState {
  */
 export interface IOptimization {
 	readonly runId?: number;
-	/** 整轮固定使用的模型和强度，旧记录省略。 */
+	/** 采用方案的模型和强度，失败时取最后一次准备的模型，旧记录省略。 */
 	readonly compactionModel?: {
 		readonly source: 'conversation' | 'global' | 'custom';
 		readonly provider: string;
@@ -526,6 +530,16 @@ export class Timeline {
 		this.append(memberId, [{ kind: 'task_result', payload: task, wakes }]);
 	}
 
+	/** 原回复成功结束后，补记的后台任务结果可以唤醒下一轮。 */
+	wakeRecoveredTasks(memberId: string): void {
+		const rows = this.db.all<{ item_id: number }>(`UPDATE timeline_items SET wakes = 1
+			WHERE member_id = ? AND kind = 'task_result' AND context_state = 'visible' AND wakes = 0
+			AND item_id > (SELECT seen_through_item_id FROM member_states WHERE member_id = ?)
+			AND json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.recoveredOnStartup') = 1
+			RETURNING item_id`, memberId, memberId);
+		if (rows.length) this.events.emit({ type: 'timeline.updated', memberId, itemIds: rows.map(row => row.item_id) });
+	}
+
 	/** 定时到了：唤醒成员。 */
 	appendReminder(memberId: string, fired: IReminderFired): void {
 		this.append(memberId, [{ kind: 'reminder', payload: fired, wakes: true }]);
@@ -578,7 +592,7 @@ export class Timeline {
 			: first.kind === 'omission' ? first.omission.anchorContentNumber : first.contentNumber;
 		const startTime = first.createdAt;
 		const endTime = items.at(-1)!.createdAt;
-		const omission: IOmission = { anchorContentNumber, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
+		const omission: IOmission = { anchorContentNumber, throughItemId: items.at(-1)!.itemId, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
 		const itemId = this.append(memberId, [{ kind: 'omission', payload: omission }])[0]!;
 		this.setContextState(memberId, items.map(item => item.itemId), 'omitted', null);
 		return itemId;
@@ -716,14 +730,19 @@ export class Timeline {
 	 * 在上下文里的条目，按写进来的先后，带着在上下文里的位置：只读编号、种类和位置，摘要、说明另带 payload 取锚点，不读其余内容。
 	 * 耗时和时间线多长无关。算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
 	 */
-	inContextShape(memberId: string): IContextShapeRow[] {
+	inContextShape(memberId: string, through?: number): IContextShapeRow[] {
 		return this.db.all<IContextShapeRow>(`
 			SELECT item.item_id, item.content_number, item.kind, item.request_id, item.seen_request_id,
 				CASE WHEN item.kind IN ('summary', 'omission') THEN item.payload_json END AS payload_json
 			FROM timeline_items item
 			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL})
+			${through === undefined ? '' : `AND (item.item_id <= ?
+				OR (item.kind IN ('summary', 'omission') AND json_valid(item.payload_json) AND EXISTS (
+					SELECT 1 FROM timeline_items anchor WHERE anchor.member_id = item.member_id
+					AND anchor.content_number = json_extract(item.payload_json, '$.anchorContentNumber') AND anchor.item_id <= ?))
+				OR (item.kind = 'change_notice' AND json_valid(item.payload_json) AND json_type(item.payload_json, '$.parts') = 'array'))`}
 			ORDER BY item.item_id
-		`, memberId);
+		`, memberId, ...(through === undefined ? [] : [through, through]));
 	}
 
 	/**
@@ -762,11 +781,13 @@ export class Timeline {
 	 * 一次回复请求发出时，它看到的收到的内容里还没有位置的，记上这次请求：在上下文里排在这次请求前面。
 	 * 条件里有 timeline_items_unplaced_idx 的条件，只扫还没有位置的。
 	 */
-	markRequested(memberId: string, requestId: number, throughItemId: number): void {
+	markRequested(memberId: string, requestId: number, throughItemId: number, includedItems: readonly number[] = []): void {
 		this.db.run(
 			`UPDATE timeline_items SET seen_request_id = ? WHERE member_id = ? AND item_id <= ? AND seen_request_id IS NULL AND request_id IS NULL AND kind IN (${INCOMING_SQL})`,
 			requestId, memberId, throughItemId,
 		);
+		if (includedItems.length) this.db.run(`UPDATE timeline_items SET seen_request_id = ? WHERE member_id = ? AND seen_request_id IS NULL
+			AND request_id IS NULL AND item_id IN (SELECT value FROM json_each(?))`, requestId, memberId, JSON.stringify(includedItems));
 	}
 
 	/** 按先后取 afterItemId 之后的最多 limit 条：查历史分批扫整条时间线，每批读的行数有上限。 */
@@ -809,7 +830,8 @@ export class Timeline {
 
 	/** 模型已经看到哪一条为止。只会往后移。 */
 	markSeen(memberId: string, throughItemId: number): void {
-		this.db.run('UPDATE member_states SET seen_through_item_id = ? WHERE member_id = ? AND seen_through_item_id < ?', throughItemId, memberId, throughItemId);
+		this.db.run(`UPDATE member_states SET seen_through_item_id = ?, wake_consumed_through_item_id = MAX(wake_consumed_through_item_id, ?)
+			WHERE member_id = ? AND seen_through_item_id < ?`, throughItemId, throughItemId, memberId, throughItemId);
 	}
 
 	/** 模型还没看过的内容里，有没有会唤醒成员的。 */
@@ -822,12 +844,20 @@ export class Timeline {
 		`, memberId, after) !== undefined;
 	}
 
+	/** 只调度尚未领取的唤醒。工具结果按原请求阶段续读。 */
+	hasUnconsumedWake(memberId: string): boolean {
+		return !!this.db.get(`SELECT 1 FROM timeline_items item JOIN member_states state ON state.member_id = item.member_id
+			WHERE item.member_id = ? AND item.wakes = 1 AND item.kind <> 'tool_result'
+			AND item.item_id > MAX(state.wake_consumed_through_item_id, state.seen_through_item_id) LIMIT 1`, memberId);
+	}
+
 	/** 冷却期间积压的唤醒。排除过期后才新到的内容和整理本身的记录。 */
-	hasWakeBefore(memberId: string, until: number): boolean {
+	hasWakeBefore(memberId: string, until: number, after: number): boolean {
 		return this.db.get(`
 			SELECT 1 FROM timeline_items item JOIN member_states state ON state.member_id = item.member_id
-			WHERE item.member_id = ? AND item.item_id > state.seen_through_item_id AND item.created_at <= ? AND item.wakes = 1
-			LIMIT 1`, memberId, until) !== undefined;
+			WHERE item.member_id = ? AND item.item_id > MAX(state.seen_through_item_id, ?) AND item.created_at <= ?
+				AND item.wakes = 1 AND item.kind <> 'tool_result'
+			LIMIT 1`, memberId, after, until) !== undefined;
 	}
 
 	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。坏 payload 用占位，不让整个时间线打不开。 */
@@ -922,6 +952,7 @@ function summaryOf(payload: unknown, row: ITimelineRow): ISummary {
 function omissionOf(payload: unknown, row: ITimelineRow): IOmission {
 	const value = payload && typeof payload === 'object' ? payload as Partial<IOmission> : undefined;
 	return {
+		...(Number.isSafeInteger(value?.throughItemId) && { throughItemId: value!.throughItemId }),
 		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
 		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
 		endTime: typeof value?.endTime === 'number' ? value.endTime : row.created_at,

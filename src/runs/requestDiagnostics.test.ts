@@ -397,7 +397,7 @@ for (const phase of ['first_failure', 'retry_success'] as const) {
 	});
 }
 
-test('SDK 独立中止保留未读，用户主动恢复才建立新运行', async t => {
+test('SDK 独立中止保留未读，用户主动重试才建立新运行', async t => {
 	let calls = 0;
 	const models = new ModelConfig(() => ({ defaultModel: { provider: 'test', model: 'fake' },
 		providers: [{ id: 'test', baseUrl: 'http://localhost', apiKey: 'fixture', models: [{ model: 'fake' }] }],
@@ -415,6 +415,9 @@ test('SDK 独立中止保留未读，用户主动恢复才建立新运行', asyn
 	assert.ok(runtime.timeline.hasPendingWake(memberId));
 	assert.equal(runtime.runs.list(memberId)[0]?.status, 'stopped');
 	runtime.runs.resume(memberId);
+	await runtime.runs.idle();
+	assert.equal(calls, 1);
+	runtime.runs.retry(memberId, runtime.runs.stopReason(memberId)?.runId);
 	await runtime.runs.idle();
 	assert.equal(calls, 2);
 	assert.equal(runtime.runs.list(memberId)[0]?.status, 'completed');

@@ -2,6 +2,7 @@
 import type { IMessage } from '../messages/messages.ts';
 import type { WorkState } from '../members/work.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
+import type { IScheduledRetry } from '../runs/scheduling.ts';
 import type { TimelineItem } from '../timeline/timeline.ts';
 
 /** 时间线条目；消息条目带上消息内容。 */
@@ -14,6 +15,8 @@ export type MemberStatus = 'idle' | 'running' | 'waiting_approval' | 'paused' | 
  * 两种都可以重试；正在运行时 activity 是在做什么。
  */
 export interface IMemberState {
+	readonly scheduledRetry: IScheduledRetry | null;
+	readonly retry: { readonly runId: number | null; readonly canRetry: boolean; readonly canSchedule: boolean; readonly problem: string | null };
 	/** 整理冷却期间才有，时间为毫秒时间戳。低占用失败仅冷却自动整理。 */
 	readonly compactionCooldown?: { readonly until: number; readonly blocksReplies: boolean };
 	readonly memberId: string;

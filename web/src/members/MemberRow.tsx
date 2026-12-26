@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { CircleAlert } from 'lucide-react';
+import { CircleAlert, Clock3 } from 'lucide-react';
 import type { DragEvent, MouseEvent, ReactNode } from 'react';
 import { Link } from 'react-router';
 import type { IGroup, IMemberFolderState, IMemberState, IMember, MemberOverview, MemberResult } from '../api/types.ts';
@@ -50,11 +50,12 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 	if (overview?.type === 'ai') {
 		time = overview.lastActivityAt;
 		if (step) preview = <span className={clsx(step.waiting && 'text-attention')}><StepText step={step} /></span>;
-		else if (state?.status === 'failed') preview = <span className="text-danger">{firstLine(state.error ?? '因出错停止')}</span>;
+		else if (state?.status === 'failed' || state?.status === 'interrupted') preview = <span className="text-danger">{firstLine(state.error ?? '因出错停止')}</span>;
 		else if (overview.lastResult) preview = resultText(overview.lastResult, memberById, groupById);
 		badges = (
 			<>
 				{pending > 0 && <span className="shrink-0 rounded-full bg-attention px-1.5 text-[11px] font-medium leading-[18px] text-white dark:text-black" title="待处理">{pending > 99 ? '99+' : pending}</span>}
+				{state?.scheduledRetry && <Clock3 size={13} className="shrink-0 text-accent" role="img" aria-label="已定时重试" />}
 				{overview.hasNewResult && <span className="size-2 shrink-0 rounded-full bg-accent" title="有新的结果" />}
 			</>
 		);

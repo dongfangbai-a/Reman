@@ -62,7 +62,7 @@ export class NotificationCenter {
 	private readonly subscribers = new Set<(notification: IDesktopNotification) => void>();
 	private readonly recent: IDesktopNotification[] = [];
 	private seenInbox: Set<string>;
-	private failedMembers: Set<string>;
+	private readonly seenFailures = new Map<string, number>();
 	private nextId = 1;
 
 	constructor(options: INotificationCenterOptions) {
@@ -77,7 +77,11 @@ export class NotificationCenter {
 		this.tools = options.tools;
 		// 先记下现在已经在等的和已经出错的，第一次变化之前的不补发。
 		this.seenInbox = new Set(this.inboxEntries().map(entry => entry.key));
-		this.failedMembers = this.failedMembersNow();
+		for (const member of this.members.list()) {
+			if (member.type !== 'ai') continue;
+			const stop = this.runs.stopReason(member.memberId);
+			if (stop?.status === 'failed') this.seenFailures.set(member.memberId, stop.runId);
+		}
 		this.events.subscribe(({ event }) => {
 			try {
 				this.handleEvent(event);
@@ -116,9 +120,11 @@ export class NotificationCenter {
 				this.checkMessage(event.messageId, event.memberIds);
 				break;
 			case 'run.changed':
+				this.checkFailures(event.memberId, event.runId);
+				break;
 			case 'member.changed':
 			case 'work.changed':
-				this.checkFailures();
+				this.checkFailures(event.memberId);
 				break;
 			default:
 				break;
@@ -202,39 +208,21 @@ export class NotificationCenter {
 		});
 	}
 
-	private currentMemberStates(): Map<string, string> {
-		const states = new Map<string, string>();
-		for (const member of this.members.list()) {
-			if (member.type !== 'ai' || member.deleted) continue;
-			let status: string;
-			if (this.runs.isRunning(member.memberId)) status = this.approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running';
-			else if (member.paused) status = 'paused';
-			else status = this.runs.stopReason(member.memberId)?.status ?? 'idle';
-			states.set(member.memberId, status);
-		}
-		return states;
-	}
-
-	private failedMembersNow(): Set<string> {
-		return new Set([...this.currentMemberStates().entries()].filter(([, status]) => status === 'failed').map(([memberId]) => memberId));
-	}
-
-	private checkFailures(): void {
-		const failed = this.failedMembersNow();
-		const fresh = [...failed].filter(memberId => !this.failedMembers.has(memberId));
-		this.failedMembers = failed;
+	private checkFailures(memberId: string, changedRunId?: number): void {
+		const member = this.members.get(memberId);
+		if (!member || member.type !== 'ai' || member.deleted || member.paused) return;
+		const stop = this.runs.stopReason(memberId);
+		if (stop?.status !== 'failed' || stop.runId === this.seenFailures.get(memberId)) return;
+		if (this.runs.isRunning(memberId) && stop.runId !== changedRunId) return;
+		this.seenFailures.set(memberId, stop.runId);
 		if (!this.store.snapshot().settings.failureNotifications) return;
-		for (const memberId of fresh) {
-			const name = this.members.get(memberId)?.name ?? '成员';
-			const error = this.runs.stopReason(memberId)?.error ?? '';
-			this.publish({
-				kind: 'failure',
-				title: `${name} 因出错停止`,
-				body: error,
-				tag: `failed-${memberId}`,
-				path: `/members/${encodeURIComponent(memberId)}`,
-			});
-		}
+		this.publish({
+			kind: 'failure',
+			title: `${member.name} 因出错停止`,
+			body: stop.error,
+			tag: `failed-${memberId}`,
+			path: `/members/${encodeURIComponent(memberId)}`,
+		});
 	}
 
 	private publish(input: Omit<IDesktopNotification, 'id'>): void {

@@ -13,6 +13,7 @@ const EVENTS = {
 	'database.migration.completed': ['info', ['from', 'to']],
 	'database.migration.failed': ['error', ['from', 'to']],
 	'database.recovered': ['info', ['runs', 'requests']],
+	'database.run_write_failed': ['error', ['memberId', 'runId']],
 	'model.request.retry': ['warn', MODEL_FAILURE],
 	'model.request.failed': ['warn', MODEL_FAILURE],
 	'model.request.stopped': ['info', MODEL_FAILURE],

@@ -118,8 +118,10 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `GET /v1/members/:memberId/work?quietMs=` | 这个成员现在在干什么、是不是彻底空闲。`state`：`running`（有回复运行）、`optimizing`（有整理上下文的运行：手动、跑完自动、缓存过期前整理）、`waiting_tasks`（没有运行，但有后台任务在跑）、`pending`（有会唤醒它的内容还没处理：暂停中、重启屏障里）、`quiescent`（彻底空闲）；`phase`：运行到哪一步（`model`、`tools`、`waiting_approval`、`optimizing`），不在运行时是 `null`；`quiescent`：`state` 是 `quiescent`；`stopReason`：停着但不是正常做完（`paused`、`failed`、`interrupted`），没有时 `null`；运行进行中是 `null`（暂停中除外，暂停优先）——「做完了」是 `quiescent` 且没有 `stopReason`；还有 `status`（`idle`/`running`/`paused`/`failed`/`interrupted`）、`busy`、`run`（运行中，含等待审批、整理上下文）、`pendingWake`、`runningTasks`、`version`（`(state, stopReason)` 每变一次加一，只在内存里，重启后从 0 重新起）、`since`（进入当前 `(state, stopReason)` 的时间；运行时第一次算到某个成员时不知道是什么时候进入的，按成员创建时间算）、`quietMs`（距 `since` 的毫秒数）、`settled`（`quiescent` 且进入以来已过 `quietMs`，默认 0，最多 60000）。`quiescent` 是派生出来的、不等静默窗口：运行一结束就成立；定时提醒、缓存过期前整理的定时器不算工作，外部事件从收下到投进时间线之前也不算 |
 | `GET /v1/members/:memberId/work/wait?quietMs=&timeoutMs=&sinceVersion=` | 同上，但一直等到成员停下来才返回（长轮询）：停下来 = `settled`（`quiescent`），或者没在运行且有 `stopReason`（`paused` / `failed` / `interrupted`，不会再自己跑；这种不用等 `quietMs` 或 `timeoutMs`，返回的快照里 `settled` 可能仍是 `false`——比如失败后还有没看过的内容、或还有后台任务——要同时看 `stopReason`）；到 `timeoutMs`（默认 60000，最多 240000 毫秒）返回那一刻的快照。给了 `sinceVersion` 时只等 `version` 比它大的那次停下（负数按 0，不是整数报 400）：先拿一次停下的快照、把它的 `version` 记下来 → 追加输入 → 再等；超时的快照里 `quiescent` 仍为 `true` 但 `version` 没变，说明什么都没发生。`version` 只在内存里、重启后从 0 重新起，`sinceVersion` 不能跨运行时重启用。等成员停下来（脚本、基准测试）用它，不要自己拼状态和全局 `revision`；`state` 变了会发 `work.changed` 事件 |
 | `POST /v1/members/:memberId/pause` | 暂停 |
-| `POST /v1/members/:memberId/resume` | 恢复 |
-| `POST /v1/members/:memberId/retry` | 出错停止、运行中断后接着运行：重新处理没看过的内容，停在工具结果上的接着请求模型。整理冷却阻止运行时返回 400，手动整理仍可用 |
+| `POST /v1/members/:memberId/resume` | 解除暂停。只有从已暂停转为未暂停才登记一次主动恢复 |
+| `POST /v1/members/:memberId/retry` | 立即新开一次回复运行，处理最近的失败或中断。网页传 `{ runId }`，当前停止记录已变更时返回 409 `retry_conflict`。旧客户端可省略该字段。暂停、正在运行、文件操作未完成、整理冷却阻止回复或无待处理内容时返回 400 |
+| `PUT /v1/members/:memberId/scheduled-retry` | `{ minutes, expectedRevision }` 创建或改期。`minutes` 为正整数，创建传 `null`，改期传现有版本。返回 `{ scheduledRetry: { createdAt, dueAt, revision }, now }`，时间均为 UTC 毫秒。创建限未暂停且有待处理的失败或中断成员，可在整理冷却期间创建。已有计划可在运行、空闲或暂停时修改 |
+| `DELETE /v1/members/:memberId/scheduled-retry` | `{ expectedRevision }` 取消当前版本，返回 `{}`。计划已无时重复取消成功。改期或取消遇到不同版本时返回 409 `scheduled_retry_conflict` |
 | `GET /v1/members/:memberId/runs?limit=&endedAfter=` | 最近的运行：状态、原因、开始和结束时间、请求次数和 token 合计；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」。给了 `endedAfter`（毫秒，含）时只返回在这之后结束的，进行中的不返回：网页端按时间线已加载的第一条内容取，进行中的那次运行的统计在 `member.activity` 的 `run` 里 |
 | `GET /v1/members/:memberId/runs/:runId/diagnostics?after=&limit=&kind=&requestId=&recovered=` | 返回 `{ requests, nextAfter }`。只列本次运行的异常请求和发生过自动重试的请求。按请求 ID 升序，使用上一页 `nextAfter` 继续读，末页为 `null`。默认 20 项，最多 100。可按 `response` 或 `optimization` 过滤，可重复传 `requestId` 选择整理卡片对应的请求。沿用鉴权，只读该成员所属运行，软删可读。`recovered=1` 只取异常重启时被中断的整理请求 |
 | `GET /v1/members/:memberId/timeline` | 时间线，按先后排：默认从头取；`after=<条目 ID>` 取这条之后的，`before=<条目 ID>` 取这条之前最近的一页；`limit` 每页条数，默认 100，最多 500。消息条目带上消息内容，模型输出和工具结果带上所属运行。摘要（`summary`）的 `summary.counts` 是它代替了哪些内容，压缩时的删除记录（`kind` 是 `pruning`）的 `pruning.counts` 是这次删掉了哪些内容，都按种类数：`summaries`、`messages`、`thinking`、`outputs`、`calls`、`events`（种类见运行时设计第 5 部分「压缩」）。摘要的 `summary.rangeText`、没放进上下文的内容的说明（`kind` 是 `omission`）的 `omission.rangeText` 是上下文里写的时间范围，如 `2026-11-01 10:02 到 2026-11-01 11:40（America/Chicago，UTC-06:00）`，写下时按当时的时区定下，之后不改；`startTime`、`endTime` 是两端的时刻。压缩后放回的计划说明（`kind` 是 `plan`）的 `plan.items` 是当时的计划，写法和 `GET /v1/members/:memberId/plan` 的 `items` 一样。压缩记录（`kind` 是 `optimization`）见下。每个条目有全局唯一的 `itemId`，还有按成员从 1 开始递增的 `contentNumber`；上下文里的内容编号、摘要锚点和压缩方案用 `contentNumber`，分页仍用 `itemId`。每个条目的 `contextState` 是它在不在上下文里：`visible` 在上下文里，`summarized` 被摘要代替，`pruned` 被删掉，`omitted` 没看过的内容太多时拿出了上下文，`unreturned` 是没有实际产出、没带回上下文的一轮（见运行时设计第 5 部分「上下文里的先后」）。收到的内容带着时间时有 `time`：`{ text, at, timeZone, full }`，`text` 是上下文里内容编号后面的那段（如 `时间：2026-11-05 14:23`），`at` 是写下的时刻，`full` 是不是完整的时间（带星期、时区和偏移）；不带时没有这一项，见运行时设计第 5 部分「时间」 |
@@ -141,11 +143,13 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 `/v1/usage` 和用量看板的合计、分组与趋势点都返回三个报告数。用量合计只加成功请求的已报告数字，失败和停止各按一条逻辑请求计。成功总数大于零、报告数为零表示该项未知。输入及缓存报告覆盖完整且输入大于零时才可比较命中率。
 
-诊断详情还给出请求的供应商、模型、起止时间、`attemptCount`、配置窗口 `contextWindow`、`estimatedInputTokens` 和已实际发送的 `bodyBytes`、`imageCount`、`imageBase64Bytes`。JSON 字节用 UTF-8 计算，不含 HTTP 头。Base64 按实际输入中的图片重复次数累计。逻辑请求的 `inputTokens`、`cachedTokens`、`outputTokens` 分别记录最终响应实际报告的字段，失败终态也保留，缺失为 `null`。`attemptCount: null` 表示旧记录未知，`0` 表示准备阶段已结束而未调用客户端。尝试行包含起止时间、状态、结构化分类及来源、脱敏摘要和保存的重试决定。`interrupted` 表示运行时重启时发现尝试尚无终态，结束时间保持未知。恢复收尾的逻辑请求以 `retryReason: "runtime_interrupted"` 标记。
+诊断详情还给出请求的供应商、模型、起止时间、`attemptCount`、配置窗口 `contextWindow`、`estimatedInputTokens` 和已实际发送的 `bodyBytes`、`imageCount`、`imageBase64Bytes`。JSON 字节用 UTF-8 计算，不含 HTTP 头。Base64 按实际输入中的图片重复次数累计。逻辑请求的 `inputTokens`、`cachedTokens`、`outputTokens` 分别记录最终响应实际报告的字段，失败终态也保留，缺失为 `null`。`attemptCount: null` 表示旧记录未知，`0` 表示准备阶段已结束而未调用客户端。尝试行包含起止时间、状态、结构化分类及来源、脱敏摘要和保存的重试决定。`interrupted` 表示运行时重启时发现尝试尚无终态，结束时间保持未知。恢复收尾的逻辑请求以 `retryReason: "runtime_interrupted"` 标记。尝试各自返回实际调用的 `provider` 和 `model`，旧记录未知时为 `null`。请求主表的归属取最后一次实际调用，成功用量只计入成功尝试的模型。
 
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
-- `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，冷却允许时可以重试。
+- `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（包括尝试尚未确认上游结果）；后两种 `error` 写原因，冷却允许时可以重试。
+- `scheduledRetry` 在所有状态下都返回。无计划时为 `null`。计划跟随成员，保留到改期、取消、软删除或一次到期检查。检查使用当时的立即重试资格。离线或更新确认期间，恢复调度后检查。计划本身不生成时间线条目。
+- `retry` 提供 `runId`（当前可处理的停止记录，没有时为 `null`）、`canRetry`、`canSchedule` 以及阻止立即重试的 `problem`。上游建议时间仅供显示。
 - `compactionCooldown` 仅冷却期间返回。`until` 是到期的毫秒时间戳，`blocksReplies` 为真时暂停自动运行及运行重试。为假时仍允许七成以下的回复。两种情况下均暂停自动整理，手动整理仍按原有条件判断。
 - `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
 - `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；可选 `request` 带 `requestId` 和已开始的 `attempt`。`streaming` 表示本次尝试已经开始输出。重试等待时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`。失败时 `discard` 提示丢弃该尝试的增量；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
@@ -163,7 +167,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `status`：`completed` 完成、`failed` 出错、`stopped` 停止；`error` 是出错、停止的原因，完成时是 `null`。
 - `startedAt`、`endedAt`：开始和结束的时间。
 - `estimate`：整理前后的估算，`before` 和 `after`（token），前后都按全部内容估算；出错、停止时 `after` 是 `null`。
-- `compactionModel` 可选，记录实际解析的 `provider`、`model`、`reasoning`（不指定时为 `null`）和 `source`（`conversation`、`global`、`custom`）。引用无法解析时，错误写入 `error`，不向其他模型发起整理请求。
+- `compactionModel` 可选，记录所采用方案的 `provider`、`model`、`reasoning`（不指定时为 `null`）和 `source`（`conversation`、`global`、`custom`）。失败记录使用最后一次准备的整理模型。自动重试可以按当前配置换模型，各次尝试的供应商和模型可从请求诊断查询。引用无法解析时，错误写入 `error`。
 - `compactionRatio` 是采用的压缩请求报告输入与对应估算的比值。使用专用模型或按图片占位重新估算时，`conversationCalibration` 保存对话侧的 `provider`、`model`、整理后位置 `throughItemId`、校准后输入 `tokens` 和有效时的 `ratio`，整理后原始估算为 `estimate.after`。重启后只用当前对话模型匹配的对话侧比值和最新可见内容估算，缺少可靠依据时使用原始估算。
 - `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一供应商、模型和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
 - `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
@@ -446,6 +450,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `timeline.appended`、`timeline.updated` | 时间线新增或更新了条目（`memberId`、`itemIds`） |
 | `run.changed` | 运行开始或结束（`memberId`、`runId`） |
 | `work.changed` | 成员的工作状态变了：`state` 在 `running`、`optimizing`、`waiting_tasks`、`pending`、`quiescent` 之间切换，或者 `stopReason` 变了（`version` 加一）；带 `memberId` 和完整快照 `work`（同 `GET /v1/members/:memberId/work` 的返回）。`phase`、后台任务个数这些变化不发 |
+| `scheduledRetry.changed` | 成员的定时重试创建、改期、取消或到期消费（`memberId`），重新查询 `GET /v1/member-states` |
 | `compactionCooldown.changed` | 成员整理冷却开始、延长、解除或到期（`memberId`），重新查询 `GET /v1/member-states` |
 | `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |

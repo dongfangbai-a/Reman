@@ -185,6 +185,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		// 运行的行要跟着变：键里带着时间线窗口（见 queryKeys.runs），不带第三项时这个成员所有窗口的运行列表都重新取。
 		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId), queryKeys.idleCompaction(event.memberId));
 	},
+	'scheduledRetry.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
 	'compactionCooldown.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),

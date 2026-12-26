@@ -305,6 +305,11 @@ export class Members {
 				'UPDATE members SET deleted_at = ?, deletion_json = ?, avatar_hash = NULL WHERE member_id = ? AND deleted_at IS NULL',
 				Date.now(), JSON.stringify(record), memberId,
 			);
+			if (this.db.run('DELETE FROM scheduled_retries WHERE member_id = ?', memberId).changes) {
+				this.events.emit({ type: 'scheduledRetry.changed', memberId });
+			}
+			this.db.run("UPDATE runs SET stop_reason = 'deleted', error = '成员被删除' WHERE member_id = ? AND status = 'running' AND stop_reason IS NULL", memberId);
+			this.db.run('UPDATE member_states SET pending_resume = 0, idle_compaction_json = NULL WHERE member_id = ?', memberId);
 			this.events.emit({ type: 'member.changed', memberId });
 		});
 	}
@@ -336,7 +341,7 @@ export class Members {
 			// 它发出的消息留着，指向它时间线的调用条目要先清掉。
 			this.db.run('UPDATE messages SET sender_item_id = NULL WHERE sender_member_id = ? AND sender_item_id IS NOT NULL', memberId);
 			// 计划指着时间线里的条目，先删。
-			for (const table of ['approvals', 'code_calls', 'tasks', 'plans', 'timeline_items']) this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);
+			for (const table of ['run_continuations', 'scheduled_retries', 'approvals', 'code_calls', 'tasks', 'plans', 'timeline_items']) this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);
 			this.db.run('DELETE FROM model_requests WHERE run_id IN (SELECT run_id FROM runs WHERE member_id = ?)', memberId);
 			for (const table of ['runs', 'member_states', 'tool_policies', 'reminders', 'conversation_reads', 'timeline_views', 'context_snapshots', 'memory_snapshots', 'terminal_states']) {
 				this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);

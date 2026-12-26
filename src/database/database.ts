@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import type { EventHub } from '../common/events.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -27,6 +27,7 @@ const MIGRATION_TARGET_V38 = 38;
 const MIGRATION_TARGET_V39 = 39;
 const MIGRATION_TARGET_V40 = 40;
 const MIGRATION_TARGET_V41 = 41;
+const MIGRATION_TARGET_V42 = 42;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -76,7 +77,7 @@ const TIMELINE_INDEXES_V38 = [
 
 function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from < 37 || from > 40) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from < 37 || from > 41) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
 /** 先把 WAL 写回主文件，再原子替换起始库备份。 */
@@ -162,6 +163,48 @@ function migrate39To40(db: DatabaseSync): void {
 	db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V40}`);
 }
 
+function migrate41To42(db: DatabaseSync): void {
+	db.exec(SCHEMA_V42_ADDITIONS);
+	db.exec(`
+		UPDATE member_states SET wake_consumed_through_item_id = seen_through_item_id;
+		WITH latest AS (
+			SELECT state.member_id, run.run_id, run.status,
+				(SELECT MAX(seen_through_item_id) FROM model_requests WHERE run_id = run.run_id AND kind = 'response') AS requested,
+				(SELECT MAX(json_extract(payload_json, '$.schedule.blockedThrough')) FROM timeline_items
+					WHERE member_id = state.member_id AND kind = 'optimization' AND json_valid(payload_json)
+					AND json_extract(payload_json, '$.runId') = run.run_id) AS blocked,
+				(SELECT MAX(item_id) FROM timeline_items WHERE member_id = state.member_id) AS latest_item
+			FROM member_states state JOIN members member ON member.member_id = state.member_id
+			JOIN runs run ON run.run_id = (SELECT run_id FROM runs WHERE member_id = state.member_id AND kind = 'response' ORDER BY run_id DESC LIMIT 1)
+			WHERE member.type = 'ai' AND member.purged_at IS NULL AND run.status <> 'completed'
+		)
+		UPDATE member_states AS state SET
+			wake_consumed_through_item_id = MAX(seen_through_item_id, COALESCE(latest.requested, latest.blocked, latest.latest_item, 0), COALESCE(latest.blocked, 0)),
+			legacy_wake_boundary = CASE WHEN latest.requested IS NULL AND latest.blocked IS NULL THEN COALESCE(latest.latest_item, 0) END
+		FROM latest WHERE state.member_id = latest.member_id;
+		UPDATE member_states SET backlog_checked_through_item_id = wake_consumed_through_item_id;
+		UPDATE runs AS run SET input_through_item_id = state.wake_consumed_through_item_id
+		FROM member_states AS state
+		WHERE run.member_id = state.member_id AND run.kind = 'response' AND run.status <> 'completed'
+			AND run.run_id = (SELECT run_id FROM runs WHERE member_id = state.member_id AND kind = 'response' ORDER BY run_id DESC LIMIT 1);
+		-- 旧版正常退出和主动停止共用 stopped。保留待处理工作，交给用户确认。
+		UPDATE runs AS run SET stop_reason = 'recovery_incomplete'
+		FROM member_states AS state
+		WHERE run.member_id = state.member_id AND run.kind = 'response' AND run.status = 'stopped'
+			AND run.run_id = (SELECT run_id FROM runs WHERE member_id = state.member_id AND kind = 'response' ORDER BY run_id DESC LIMIT 1)
+			AND (state.wake_consumed_through_item_id > state.seen_through_item_id OR EXISTS (
+				SELECT 1 FROM model_requests AS request WHERE request.run_id = run.run_id AND request.status = 'stopped'
+			) OR EXISTS (
+				SELECT 1 FROM timeline_items AS item JOIN model_requests AS request ON request.request_id = item.request_id
+				WHERE item.member_id = state.member_id AND item.item_id > state.seen_through_item_id
+					AND item.context_state = 'visible' AND request.run_id = run.run_id
+					AND (item.kind = 'tool_result' OR (item.kind = 'model_output'
+						AND json_extract(CASE WHEN json_valid(item.payload_json) THEN item.payload_json END, '$.type') = 'function_call'))
+			));
+	`);
+	db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V42}`);
+}
+
 function schemaVersion(db: DatabaseSync): number {
 	return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
 }
@@ -198,9 +241,13 @@ function migrate(db: DatabaseSync, path: string, from: number, log?: RuntimeLog)
 			step = '39→40';
 			migrate39To40(db);
 		}
-		step = '40→41';
-		db.exec(SCHEMA_V41_ADDITIONS);
-		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V41}`);
+		if (from <= 40) {
+			step = '40→41';
+			db.exec(SCHEMA_V41_ADDITIONS);
+			db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V41}`);
+		}
+		step = '41→42';
+		migrate41To42(db);
 		step = '最终校验';
 		checkMigratedSchema(db);
 		step = '提交';

@@ -35,6 +35,7 @@ const DETERMINISTIC = ['invalid_api_key', 'authentication_error', 'permission_de
 	'empty_image_file', 'image_file_not_found', 'unsupported_response_format', 'invalid_json_schema'];
 const RATE_LIMIT = ['rate_limit_exceeded'];
 const BACKOFF = [4000, 8000, 16000, 32000];
+export const MAX_AUTOMATIC_RETRIES = BACKOFF.length;
 
 export function classifyFailure(evidence: FailureEvidence): { category: FailureCategory; basis: string; maxRetries: number } {
 	const { source, httpStatus, upstreamStatus, code, type, codeSource, typeSource, retryAllowed } = evidence;

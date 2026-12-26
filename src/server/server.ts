@@ -473,25 +473,34 @@ export class RuntimeServer {
 		this.route('PUT', '/v1/terminals/limits', (_, body) => ({ limits: terminals.setMaxAiTerminals(body['maxAiTerminals']) }));
 		this.route('POST', '/v1/members/:memberId/pause', ({ memberId }) => ({ member: runs.pause(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/resume', ({ memberId }) => ({ member: runs.resume(memberId!) }));
-		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }) => (runs.retry(memberId!), {}));
+		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }, body) => (runs.retry(memberId!, body['runId'] === undefined ? undefined : number(body, 'runId')), {}));
+		this.route('PUT', '/v1/members/:memberId/scheduled-retry', ({ memberId }, body) => {
+			const revision = nullable(body, 'expectedRevision');
+			if (revision === undefined) throw invalid('缺少 expectedRevision');
+			return runs.setScheduledRetry(memberId!, number(body, 'minutes'), revision);
+		});
+		this.route('DELETE', '/v1/members/:memberId/scheduled-retry', ({ memberId }, body) => {
+			runs.cancelScheduledRetry(memberId!, string(body, 'expectedRevision'));
+			return {};
+		});
 		// 全部 AI 成员的状态，前端显示状态圆点用。暂停的成员手动压缩时也在运行：先看有没有运行，运行中按运行报，结束后再回到已暂停。
 		// state 是运行时算的工作状态（含「彻底空闲」quiescent：没在运行、没在整理、没后台任务、没有待处理的内容），见 /v1/members/:id/work。
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
 				const state = work.snapshot(member.memberId).state;
-				const compactionCooldown = runs.cooldown(member.memberId);
+				const info = { memberId: member.memberId, state, compactionCooldown: runs.cooldown(member.memberId),
+					scheduledRetry: runs.scheduledRetry(member.memberId), retry: runs.retryEligibility(member.memberId) };
 				if (runs.isRunning(member.memberId)) {
 					return {
-						memberId: member.memberId,
-						state, compactionCooldown,
+						...info,
 						status: approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running',
 						error: null,
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
-				if (member.paused) return { memberId: member.memberId, state, compactionCooldown, status: 'paused', error: null, activity: null };
+				if (member.paused) return { ...info, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, retryAfterAt: stop?.retryAfterAt, activity: null };
+				return { ...info, status: stop?.status ?? 'idle', error: stop?.error ?? null, retryAfterAt: stop?.retryAfterAt, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。

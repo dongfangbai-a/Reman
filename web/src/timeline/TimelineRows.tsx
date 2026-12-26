@@ -356,7 +356,7 @@ export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: b
 	const retry = async () => {
 		setError(undefined);
 		try {
-			await api('POST', `/v1/members/${run.memberId}/retry`);
+			await api('POST', `/v1/members/${run.memberId}/retry`, { runId: run.runId });
 		} catch (caught) {
 			setError(errorMessage(caught));
 		}
@@ -379,7 +379,7 @@ export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: b
 				<div className="group/copy mt-1 flex flex-wrap items-center justify-center gap-2 text-xs">
 					{failed && <span className="min-w-0 break-words">{reason}</span>}
 					{failed && reason && <CopyButton text={reason} className="-mx-1" />}
-					{canRetry && <TextButton problem={retryProblem} onClick={() => void retry()}>重试</TextButton>}
+					{canRetry && <TextButton problem={retryProblem} onClick={() => void retry()}>立即重试</TextButton>}
 					{error && <span>重试失败：{error}</span>}
 				</div>
 			)}

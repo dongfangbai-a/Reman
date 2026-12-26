@@ -222,7 +222,7 @@ test('时间线接口往前翻页，消息条目带内容；成员状态一次�
 	assert.equal(older.items[0].time.full, true);
 	assert.deepEqual(latest.items.map((item: object) => 'time' in item), [false, false]);
 	// 运行时还没开始调度（未 runs.start）：三条消息还没人处理 → state 是 pending（有会唤醒它的内容），但没在运行。
-	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, state: 'pending', status: 'idle', error: null, activity: null }]);
+	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, state: 'pending', status: 'idle', error: null, activity: null, scheduledRetry: null, retry: { runId: null, canRetry: false, canSchedule: false, problem: '运行时尚未开始调度' } }]);
 });
 
 test('暂停的成员手动压缩时，成员状态按运行中报并带着整理上下文的活动，结束后回到已暂停', async t => {

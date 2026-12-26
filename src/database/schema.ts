@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 41;
+export const SCHEMA_VERSION = 42;
 
 /** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
 export const SCHEMA_V40_ADDITIONS = `
@@ -62,6 +62,43 @@ CREATE TABLE model_request_attempts (
 	summary TEXT,
 	PRIMARY KEY (request_id, attempt)
 ) WITHOUT ROWID;
+`;
+
+/** v42：与可选请求诊断分开保存唤醒、运行阶段和定时检查。 */
+export const SCHEMA_V42_ADDITIONS = `
+ALTER TABLE member_states ADD COLUMN wake_consumed_through_item_id INTEGER NOT NULL DEFAULT 0 CHECK (wake_consumed_through_item_id >= 0);
+ALTER TABLE member_states ADD COLUMN backlog_checked_through_item_id INTEGER NOT NULL DEFAULT 0 CHECK (backlog_checked_through_item_id >= 0);
+ALTER TABLE member_states ADD COLUMN pending_backlog_through_item_id INTEGER CHECK (pending_backlog_through_item_id > 0);
+ALTER TABLE member_states ADD COLUMN pending_resume INTEGER NOT NULL DEFAULT 0 CHECK (pending_resume IN (0, 1));
+ALTER TABLE member_states ADD COLUMN legacy_wake_boundary INTEGER CHECK (legacy_wake_boundary >= 0);
+ALTER TABLE member_states ADD COLUMN idle_compaction_json TEXT;
+ALTER TABLE runs ADD COLUMN start_reason TEXT;
+ALTER TABLE runs ADD COLUMN stop_reason TEXT;
+ALTER TABLE runs ADD COLUMN input_through_item_id INTEGER CHECK (input_through_item_id >= 0);
+ALTER TABLE model_request_attempts ADD COLUMN provider TEXT;
+ALTER TABLE model_request_attempts ADD COLUMN model TEXT;
+
+CREATE TABLE run_continuations (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES member_states(member_id) ON DELETE CASCADE,
+	run_id INTEGER NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE,
+	request_id INTEGER REFERENCES model_requests(request_id) ON DELETE CASCADE,
+	phase TEXT NOT NULL CHECK (phase IN ('prepare', 'request', 'calling', 'waiting', 'tools', 'completed', 'failed', 'optimization_prepare', 'optimization_returned')),
+	through_item_id INTEGER NOT NULL CHECK (through_item_id >= 0),
+	next_at INTEGER,
+	retry_json TEXT,
+	progress TEXT,
+	CHECK ((phase = 'waiting') = (next_at IS NOT NULL AND retry_json IS NOT NULL)),
+	CHECK (phase NOT IN ('request', 'calling', 'waiting', 'tools', 'optimization_returned') OR request_id IS NOT NULL)
+);
+CREATE INDEX run_continuations_request_idx ON run_continuations (request_id);
+
+CREATE TABLE scheduled_retries (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES member_states(member_id) ON DELETE CASCADE,
+	created_at INTEGER NOT NULL,
+	due_at INTEGER NOT NULL CHECK (due_at > created_at AND due_at <= 8640000000000000),
+	revision TEXT NOT NULL UNIQUE
+);
+CREATE INDEX scheduled_retries_due_idx ON scheduled_retries (due_at, member_id);
 `;
 
 export const SCHEMA_SQL = `
@@ -375,4 +412,5 @@ CREATE TABLE timeline_views (
 );
 ${SCHEMA_V40_ADDITIONS}
 ${SCHEMA_V41_ADDITIONS}
+${SCHEMA_V42_ADDITIONS}
 `;

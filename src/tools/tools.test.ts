@@ -344,7 +344,7 @@ test('运行停止时每个调用都记下停在哪一步：等审批的没有�
 	].sort());
 	const stopped = runtime.timeline.list(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [`${item.result.name}/${item.result.stopped}`] : []);
 	assert.deepEqual(stopped.sort(), ['guarded/before', 'slow/during', 'wrapped/during']);
-	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.error}`), ['completed/null', 'stopped/已暂停']);
+	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.error}`), ['completed/null', 'completed/null', 'stopped/已暂停']);
 	await runtime.close();
 });
 
@@ -1772,9 +1772,9 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	const { runtime, ai } = setup(t, model, { models: config });
 	const image = runtime.attachments.save('a.png', PNG);
 	const file = runtime.attachments.save('doc.pdf', pdf(['Hello']));
-	runtime.runs.start();
 	runtime.timeline.appendUserInput(ai.memberId, { text: '看看这两个', attachmentIds: [image.attachmentId, file.attachmentId] });
 	runtime.timeline.appendUserInput(ai.memberId, { text: '', attachmentIds: [file.attachmentId] });
+	runtime.runs.start();
 	await runtime.runs.idle();
 
 	const timeline = timelineOf(model.requests[0]!.input) as Record<string, any>[];

@@ -104,7 +104,7 @@ export class Resources {
 	 * 发请求前把输入里引用资源的图片换成图片内容；模型不能看图时换成一句说明。
 	 * 找不到的资源也换成说明，不让请求失败。
 	 */
-	materialize(input: readonly object[], vision: boolean, images?: { count: number; base64Bytes: number }): object[] {
+	materialize(input: readonly object[], vision: boolean, images?: { count: number; base64Bytes: number }, requireImages = false): object[] {
 		const visit = (value: unknown): unknown => {
 			if (Array.isArray(value)) return value.map(visit);
 			if (!value || typeof value !== 'object') return value;
@@ -115,7 +115,10 @@ export class Resources {
 				if (url.startsWith(RESOURCE_URL_PREFIX)) {
 					if (!vision) return { type: 'input_text', text: IMAGE_OMITTED };
 					const dataUrl = this.dataUrl(url.slice(RESOURCE_URL_PREFIX.length));
-					if (!dataUrl) return { type: 'input_text', text: IMAGE_MISSING };
+					if (!dataUrl) {
+						if (requireImages) throw new Error('无法读取重试所需的图片资源');
+						return { type: 'input_text', text: IMAGE_MISSING };
+					}
 					imageUrl = dataUrl;
 				}
 				if (images) {

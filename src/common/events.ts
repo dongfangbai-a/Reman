@@ -21,6 +21,7 @@ export type RuntimeEvent =
 	| { readonly type: 'timeline.viewed'; readonly memberId: string }
 	| { readonly type: 'plan.changed'; readonly memberId: string }
 	| { readonly type: 'run.changed'; readonly memberId: string; readonly runId: number }
+	| { readonly type: 'scheduledRetry.changed'; readonly memberId: string }
 	/** 缓存过期前整理的机会用掉了：整理了一次，或者到时间时没有整理。 */
 	| { readonly type: 'idleCompaction.changed'; readonly memberId: string }
 	| { readonly type: 'compactionCooldown.changed'; readonly memberId: string }

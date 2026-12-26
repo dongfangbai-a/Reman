@@ -125,7 +125,7 @@ function RequestDetails({ request, recovered }: { request: IRequestDiagnostic; r
 		const decision = attempt.decision;
 		const next = request.attempts[index + 1];
 		return [
-			`第 ${attempt.attempt} 次 · ${STATUS[attempt.status]} · ${fullTime(attempt.startedAt)} · 耗时 ${attempt.endedAt === null ? '未知' : elapsedText(attempt.endedAt - attempt.startedAt)}`,
+			`第 ${attempt.attempt} 次 · ${STATUS[attempt.status]} · ${attempt.provider && attempt.model ? `${attempt.provider} / ${attempt.model}` : '模型未知'} · ${fullTime(attempt.startedAt)} · 耗时 ${attempt.endedAt === null ? '未知' : elapsedText(attempt.endedAt - attempt.startedAt)}`,
 			attempt.summary,
 			evidence?.httpStatus !== undefined && `连接 HTTP ${evidence.httpStatus}`,
 			evidence?.upstreamStatus !== undefined && `上游报告 HTTP ${evidence.upstreamStatus}`,

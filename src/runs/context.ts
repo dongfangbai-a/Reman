@@ -27,7 +27,7 @@ export type ContextUnit =
 	| { readonly kind: 'incoming'; readonly number: number; readonly requestId: null; readonly items: readonly [IncomingItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly origin?: IModelRef; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'summary'; readonly number: number; readonly requestId: null; readonly items: readonly [SummaryItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
-	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens };
+	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly throughItemId?: number; readonly input: readonly object[]; readonly tokens: IUnitTokens };
 
 /**
  * 一个单元的形状和估算：算用量、判断能不能压缩只要这些，不读内容。
@@ -39,12 +39,13 @@ export interface IUnitShape {
 	readonly requestId: number | null;
 	readonly itemIds: readonly number[];
 	readonly tokens: IUnitTokens;
+	readonly throughItemId?: number;
 }
 
 /** 一个成员的单元估算缓存：units 按单元记估算；usable 记请求类的条目能不能按种类用（查过就在里面，值是结果）。 */
 interface IUnitCache {
 	readonly basis: string;
-	readonly units: Map<string, { readonly number: number | null; readonly tokens: IUnitTokens }>;
+	readonly units: Map<string, { readonly number: number | null; readonly tokens: IUnitTokens; readonly throughItemId?: number }>;
 	readonly usable: Map<number, boolean>;
 }
 
@@ -145,12 +146,12 @@ export class ContextBuilder {
 	 * 拼一次上下文，同时记下拼到了哪一条。
 	 * 每个单元的估算也在这里算好存进缓存：之后按形状取用量（unitInfos）不用再读内容。
 	 */
-	build(memberId: string): IBuiltContext {
-		const { units, messages } = this.unitsWithMessages(memberId);
+	build(memberId: string, through?: number): IBuiltContext {
+		const { units, messages } = this.unitsWithMessages(memberId, through);
 		const cache = this.unitCache(memberId);
 		cache.units.clear();
-		for (const unit of units) cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens });
-		return { units, messages, seenThroughItemId: this.timeline.latestItemId(memberId) };
+		for (const unit of units) cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens, throughItemId: unit.kind === 'omission' ? unit.throughItemId : undefined });
+		return { units, messages, seenThroughItemId: through ?? this.timeline.latestItemId(memberId) };
 	}
 
 	/**
@@ -210,14 +211,14 @@ export class ContextBuilder {
 		const missing = entries.filter((_, index) => !cache.units.has(keys[index]!));
 		if (missing.length > 0) {
 			const units = this.readUnits(memberId, missing).units;
-			units.forEach((unit, index) => cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens }));
+			units.forEach((unit, index) => cache.units.set(unitKey(unit.kind, unit.requestId, unit.itemIds), { number: unit.number, tokens: unit.tokens, throughItemId: unit.kind === 'omission' ? unit.throughItemId : undefined }));
 		}
 		// 已经不在上下文里的单元不留着：压缩、拿出上下文后缓存和上下文一样大。
 		const current = new Set(keys);
 		for (const key of cache.units.keys()) if (!current.has(key)) cache.units.delete(key);
 		return entries.map((entry, index) => {
 			const cached = cache.units.get(keys[index]!)!;
-			return { kind: entry.kind, number: cached.number, requestId: entry.requestId, itemIds: entry.itemIds, tokens: cached.tokens };
+			return { kind: entry.kind, number: cached.number, requestId: entry.requestId, itemIds: entry.itemIds, tokens: cached.tokens, throughItemId: cached.throughItemId };
 		});
 	}
 
@@ -243,8 +244,8 @@ export class ContextBuilder {
 	}
 
 	/** 拼上下文时一次取完收到的消息；build 和预览判来源类型共用这一份。 */
-	private unitsWithMessages(memberId: string): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
-		return this.readUnits(memberId, this.placedUnits(memberId));
+	private unitsWithMessages(memberId: string, through?: number): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
+		return this.readUnits(memberId, this.placedUnits(memberId, through));
 	}
 
 	/**
@@ -261,8 +262,8 @@ export class ContextBuilder {
 	 * 在上下文里的单元的位置和形状，按模型看到的先后排：收到的内容按「模型什么时候看到」排，一次请求发出后才到的消息排在这次请求的输出后面；
 	 * 摘要排在它覆盖的最早那条内容的位置，没放进上下文的内容的说明排在第一条被拿掉的内容的位置。只读条目的形状，不读内容。
 	 */
-	private placedUnits(memberId: string): IPlacedUnit[] {
-		const rows = this.timeline.inContextShape(memberId);
+	private placedUnits(memberId: string, through?: number): IPlacedUnit[] {
+		const rows = this.timeline.inContextShape(memberId, through);
 		const requestInfo = new Map(this.db.all<{ request_id: number; run_id: number; provider: string; model: string }>(`
 			SELECT request_id, run_id, provider, model FROM model_requests WHERE request_id IN (
 				SELECT request_id FROM timeline_items WHERE member_id = ? AND context_state = 'visible' AND request_id IS NOT NULL)
@@ -341,7 +342,7 @@ export class ContextBuilder {
 		const single = [item as SummaryItem | OmissionItem] as readonly [SummaryItem] | readonly [OmissionItem];
 		return entry.kind === 'summary'
 			? { kind: 'summary', number, requestId: null, items: single as readonly [SummaryItem], itemIds: entry.itemIds, input, tokens: unitTokens('summary', true, input) }
-			: { kind: 'omission', number, requestId: null, items: single as readonly [OmissionItem], itemIds: entry.itemIds, input, tokens: unitTokens('omission', true, input) };
+			: { kind: 'omission', number, requestId: null, items: single as readonly [OmissionItem], itemIds: entry.itemIds, throughItemId: (item as OmissionItem).omission.throughItemId, input, tokens: unitTokens('omission', true, input) };
 	}
 
 	/** 收到的一条内容在上下文里估算多少 token；不是收到的内容、或已经不在上下文里时是 0。 */
@@ -500,7 +501,7 @@ function omissionInput(omission: IOmission, contentNumber: number): object[] {
 const FOREIGN_REASONING = 'This step was produced by another model, which left no reasoning to carry over.';
 
 /** 别的模型产生的输出：思考的加密部分只有产生它的模型能解开，只带明文；没有明文时把摘要当作明文，都没有就不带。 */
-function foreignOutput(output: IModelOutputItem): object | undefined {
+export function foreignOutput(output: IModelOutputItem): object | undefined {
 	if (output.type !== 'reasoning') return output;
 	const text = joinTexts(output['content']) || joinTexts(output['summary']);
 	return text ? plainReasoning(text) : undefined;

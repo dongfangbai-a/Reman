@@ -114,11 +114,11 @@ export class ContextSnapshots {
 	}
 
 	/** T 的已发范围由整理路径提供。普通准备不会传入这个选项。 */
-	prepare(member: IMember, compaction?: { readonly reusableTokens: number | undefined }): IContextSnapshot {
+	prepare(member: IMember, compaction?: { readonly reusableTokens: number | undefined }, currentTools = false): IContextSnapshot {
 		const { db, timeline, memories, members, terminals } = this.dependencies;
 		const memberId = member.memberId;
 		return db.transaction(() => {
-			const decision = this.resolve(member, compaction);
+			const decision = this.resolve(member, compaction, currentTools);
 			const active = new Map(decision.stored.active);
 			const terminalState = new Map(decision.stored.terminals);
 			for (const [index, notice] of decision.notices.entries()) {
@@ -156,7 +156,7 @@ export class ContextSnapshots {
 		this.parsed.delete(memberId);
 	}
 
-	private resolve(member: IMember, compaction?: { readonly reusableTokens: number | undefined }): IDecision {
+	private resolve(member: IMember, compaction?: { readonly reusableTokens: number | undefined }, currentTools = false): IDecision {
 		const { tools, memories, environment } = this.dependencies;
 		const { snapshot: memory, fileValue } = memories.observe(member.memberId);
 		const previous = this.load(member.memberId);
@@ -190,6 +190,11 @@ export class ContextSnapshots {
 				const costs = [estimateTokens(old.tools), estimateTokens([developerMessage(old.a)]), estimateTokens([userMessage(old.b)])];
 				position = choosePosition(position, pending, costs, compaction.reusableTokens);
 			}
+		}
+		// 等待后的实际调用使用当前工具声明，工具和权限变化不改变已经提交的调度决定。
+		if (currentTools) {
+			const current = tools.definitions(member.memberId, available, state.listing);
+			if (!old || !equal(old.tools, current)) position = TOOLS;
 		}
 		const opening: IOpening = {
 			tools: position === TOOLS ? tools.definitions(member.memberId, available, state.listing) : old!.tools,

@@ -1885,7 +1885,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	await fromHuman('你好'.repeat(14_000));
 	await fromHuman(LONG_ORDER);
 	assert.deepEqual(statuses(), ['completed', 'failed']);
-	assert.deepEqual(runtime.runs.stopReason(host.memberId), { status: 'failed', error: '上下文整理失败：No summarize or prune operation can be applied；Nonexistent content numbers in summarize or prune operations (1): 9999' });
+	assert.deepEqual(runtime.runs.stopReason(host.memberId), { runId: 2, status: 'failed', error: '上下文整理失败：No summarize or prune operation can be applied；Nonexistent content numbers in summarize or prune operations (1): 9999' });
 
 	// 不是用户恢复、重试时，不因此运行。
 	runtime.runs.wake(host.memberId);
@@ -1914,8 +1914,8 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	assert.equal(failed.optimization.error, 'No summarize or prune operation can be applied；Nonexistent content numbers in summarize or prune operations (1): 9999');
 	assert.equal(failed.optimization.estimate.after, null);
 	assert.deepEqual(failed.optimization.requests.map(request => request.problems), [['No summarize or prune operation can be applied', 'Nonexistent content numbers in summarize or prune operations (1): 9999'], ['No summarize or prune operation can be applied', 'Nonexistent content numbers in summarize or prune operations (1): 9999']]);
-	// 已经接着做完了，再点重试不运行。
-	runtime.runs.retry(host.memberId);
+	// 已经接着做完了，再点重试拒绝过期操作。
+	assert.throws(() => runtime.runs.retry(host.memberId, 2), /已变更/);
 	await runtime.runs.idle();
 	assert.equal(statuses().length, 3);
 
@@ -1932,7 +1932,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	await runtime.close();
 });
 
-test('运行时退出时停在工具结果上：重启后自动接着运行，工具不重复执行', async t => {
+test('读取工具结果的请求已开始：重启标记结果未知，用户重试也不重复执行工具', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
 	const human = runtime.members.createHuman('张三');
@@ -1950,11 +1950,15 @@ test('运行时退出时停在工具结果上：重启后自动接着运行，�
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
 	await runtime.runs.idle();
-	assert.deepEqual(statuses(), ['stopped(运行时退出)']);
+	assert.deepEqual(statuses(), ['running']);
 
 	runtime.runs.start();
 	await runtime.runs.idle();
-	assert.deepEqual(statuses(), ['stopped(运行时退出)', 'completed']);
+	assert.deepEqual(statuses(), ['stopped(运行中断，未确认上游结果)']);
+	assert.equal(model.requests.length, 2);
+	runtime.runs.retry(host.memberId, runtime.runs.stopReason(host.memberId)?.runId);
+	await runtime.runs.idle();
+	assert.deepEqual(statuses(), ['stopped(运行中断，未确认上游结果)', 'completed']);
 	assert.equal(runtime.runs.stopReason(host.memberId), undefined);
 	assert.equal(model.requests.length, 3);
 	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.kind === 'tool_result' && item.result.callId === 'c1').length, 1);
@@ -1980,7 +1984,7 @@ test('多个工具的结果全部到齐后才继续，正常运行时不会多�
 	await runtime.close();
 });
 
-test('缺少工具结果时补齐，补齐之后这一轮才完整并可唤醒', async t => {
+test('补齐缺失的工具结果时，已读结果并失败的请求保持停止', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
 	const human = runtime.members.createHuman('张三');
@@ -2008,7 +2012,8 @@ test('缺少工具结果时补齐，补齐之后这一轮才完整并可唤醒',
 	assert.equal(results().find(item => item.result.callId === missing.result.callId)?.result.isError, true);
 	assert.equal(results().length, 2);
 	await runtime.runs.idle();
-	assert.deepEqual(runtime.runs.list(host.memberId).map(run => run.status).reverse(), ['failed', 'completed']);
+	assert.deepEqual(runtime.runs.list(host.memberId).map(run => run.status).reverse(), ['failed']);
+	assert.equal(model.requests.length, 2);
 	await runtime.close();
 });
 
@@ -2041,7 +2046,7 @@ test('上下文用量：各部分加起来等于已用；运行中、历史不�
 	assert.equal(total(large), large.usedTokens);
 	assert.ok(large.historyTokens >= 48_000);
 	assert.equal(large.optimizeProblem, null);
-	assert.deepEqual(problems, ['正在运行，请在运行结束后再压缩', '正在运行，请在运行结束后再压缩']);
+	assert.deepEqual(problems, Array(3).fill('正在运行，请在运行结束后再压缩'));
 	await runtime.close();
 });
 
@@ -3401,8 +3406,9 @@ test('重启校准选回退的第一份请求，下一轮任务收到提示，�
 	const { context, optimizer } = runtime.runs as unknown as { context: ContextBuilder; optimizer: Optimizer };
 	const member = runtime.members.requireAi(memberId);
 	const prefix = () => context.prefix(member);
-	const { before, after } = records()[0]!.estimate;
-	assert.equal(runtime.runs.contextUsage(memberId).usedTokens, Math.round(79_000 * after! / before));
+	const record = records()[0]!;
+	const applied = runtime.db.get<{ estimate: number }>('SELECT estimated_input_tokens AS estimate FROM model_requests WHERE request_id = ?', record.appliedRequestId!)!;
+	assert.equal(runtime.runs.contextUsage(memberId).usedTokens, Math.round(79_000 * record.estimate.after! / applied.estimate));
 	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req).slice(0, 10) }]) : [];
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();
