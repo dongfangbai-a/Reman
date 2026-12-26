@@ -1,8 +1,9 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import type { EventHub } from '../common/events.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -25,6 +26,7 @@ const TIMELINE_COLUMNS_V37 = [
 const MIGRATION_TARGET_V38 = 38;
 const MIGRATION_TARGET_V39 = 39;
 const MIGRATION_TARGET_V40 = 40;
+const MIGRATION_TARGET_V41 = 41;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -74,7 +76,7 @@ const TIMELINE_INDEXES_V38 = [
 
 function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from !== 37 && from !== 38 && from !== 39) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from < 37 || from > 40) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
 /** 先把 WAL 写回主文件，再原子替换起始库备份。 */
@@ -174,9 +176,11 @@ function checkMigratedSchema(db: DatabaseSync): void {
 	}
 }
 
-function migrate(db: DatabaseSync, path: string, from: number): void {
+function migrate(db: DatabaseSync, path: string, from: number, log?: RuntimeLog): void {
 	assertSupportedVersion(from);
 	let step = '备份起始库';
+	const version = { from, to: SCHEMA_VERSION };
+	log?.write('database.migration.started', version);
 	try {
 		backupBeforeMigration(db, path);
 		step = '开启事务';
@@ -190,13 +194,20 @@ function migrate(db: DatabaseSync, path: string, from: number): void {
 			step = '38→39';
 			migrate38To39(db);
 		}
-		step = '39→40';
-		migrate39To40(db);
+		if (from <= 39) {
+			step = '39→40';
+			migrate39To40(db);
+		}
+		step = '40→41';
+		db.exec(SCHEMA_V41_ADDITIONS);
+		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V41}`);
 		step = '最终校验';
 		checkMigratedSchema(db);
 		step = '提交';
 		db.exec('COMMIT');
+		log?.write('database.migration.completed', version);
 	} catch (error) {
+		log?.write('database.migration.failed', version);
 		if (db.isTransaction) db.exec('ROLLBACK');
 		throw new Error(`数据库迁移失败（${step}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
 	} finally {
@@ -233,13 +244,13 @@ export class Database {
 	}
 
 	/** 打开数据库；旧表结构按版本升级，升级失败保留原库。传 ':memory:' 用于测试。 */
-	static open(path: string, events: EventHub): Database {
+	static open(path: string, events: EventHub, log?: RuntimeLog): Database {
 		const db = new DatabaseSync(path);
 		try {
 			const version = schemaVersion(db);
 			const hasTables = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() !== undefined;
 			const isNew = !hasTables && version === 0;
-			if (!isNew && version !== SCHEMA_VERSION) migrate(db, path, version);
+			if (!isNew && version !== SCHEMA_VERSION) migrate(db, path, version, log);
 			enableForeignKeys(db);
 			if (path !== ':memory:') {
 				db.exec('PRAGMA journal_mode = WAL');
@@ -311,6 +322,10 @@ export class Database {
 
 	get inTransaction(): boolean {
 		return this.depth > 0;
+	}
+
+	get hasWriteTransaction(): boolean {
+		return this.depth > 0 && this.db.isTransaction;
 	}
 
 	/** 在发布事务事件前更新进程内状态；回滚时只执行清理。 */

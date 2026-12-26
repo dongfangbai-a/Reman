@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
 	averageTokens, bucketClock, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, outputShare, percentDelta, pointsDelta,
-	successRate, tokenShare, totalTokens, uncachedInput, weekdayNameOf,
+	successRate, tokenShare, totalTokens, totalUsageValue, uncachedInput, weekdayNameOf,
 } from './helpers.ts';
 
 test('用量文案计算：合计、命中率、成功率、占比和平均，分母为 0 返回 null', () => {
-	const totals = { requests: 3, failedRequests: 1, inputTokens: 1000, cachedTokens: 250, outputTokens: 100 };
+	const totals = { requests: 3, failedRequests: 1, inputTokens: 1000, cachedTokens: 250, outputTokens: 100, inputReports: 3, cachedReports: 3, outputReports: 3 };
 	assert.equal(totalTokens(totals), 1100);
+	assert.equal(totalUsageValue(totals), '1.1k');
+	assert.equal(totalUsageValue({ ...totals, inputReports: 0, inputTokens: 0 }), '100（部分）');
+	assert.equal(totalUsageValue({ ...totals, inputReports: 0, outputReports: 0, inputTokens: 0, outputTokens: 0 }), '未知');
+	assert.equal(totalUsageValue({ ...totals, inputTokens: 0, outputTokens: 0 }), '0');
 	assert.equal(uncachedInput(totals), 750);
 	assert.equal(hitRate(totals), 0.25);
 	assert.equal(successRate(totals), 0.75);
@@ -15,6 +19,7 @@ test('用量文案计算：合计、命中率、成功率、占比和平均，�
 	assert.equal(outputShare(totals), 100 / 1100);
 	assert.equal(tokenShare({ inputTokens: 50, outputTokens: 50 }, totals), 100 / 1100);
 	assert.equal(hitRate({ inputTokens: 0, cachedTokens: 0 }), null);
+	assert.equal(hitRate({ ...totals, cachedReports: 2 }), null);
 	assert.equal(successRate({ requests: 0, failedRequests: 0 }), null);
 	assert.equal(averageTokens(0, 0), null);
 	assert.equal(outputShare({ inputTokens: 0, outputTokens: 0 }), null);

@@ -24,7 +24,9 @@ npm test
 
 普通回复在响应收完整后按工具调用决定是否继续。没有调用时，空正文、只有思考、明确完成的空输出数组和模型拒绝均正常结束。空轮按 `unreturned` 留在时间线中，拒绝说明按原消息展示和回放。整理请求仍要校验完整方案，拒绝内容不能作为方案应用。
 
-`src/models/client.test.ts` 用本地流式服务覆盖逐项事件、最终响应和中断。`src/runs/modelResponses.test.ts` 通过 SDK 验证私聊发出后静默结束、后续唤醒、用量和拒绝回放。检查静默结束、拒绝或逐项与最终列表数量不符的请求时，可在运行时日志查找 `[model.response]`，按 `requestId` 对照 `model_requests`。日志只包含计数、完成事件标记、重试次数和用量，不记录正文、思考内容或工具参数。
+`src/models/client.test.ts` 用本地流式服务覆盖逐项事件、最终响应和中断。`src/runs/modelResponses.test.ts` 通过 SDK 验证私聊发出后静默结束、后续唤醒、用量和拒绝回放。`src/runs/requestDiagnostics.test.ts` 使用本地模拟服务和可控时钟验证状态、错误码来源、重试和诊断接口。`src/models/failures.test.ts` 分别验证等待边界和正向抖动。
+
+检查静默结束、拒绝或逐项与最终列表数量不符的请求时，在实例的 `logs/runtime.log` 查找 `model.response`。模型失败及重试记录为 `model.request.failed`、`model.request.retry`，可用 `requestId` 同 `model_requests` 对照。只有异常或发生过重试的请求保存 `model_request_attempts`。比较统计时用独立数据目录和模拟端点。单独运行时可用 `npm --prefix desktop run stage -- <新的输出目录>` 将 Windows 运行时组装到忽略的目录。`--shutdown-on-stdin` 是桌面壳使用的退出约定，关闭管道后等待退出再检查文件句柄、日志及数据目录锁。`src/common/runtimeLog.test.ts` 用较小阈值验证同一实例停顿后的轮转及跨重启保留，并注入文件错误验证降级。`model.diagnostics.write_failed` 表示可选尝试明细的 SQLite 约束失败。主请求、正式输出和已读仍按主事务提交。
 
 ## 上下文和文件恢复验证
 

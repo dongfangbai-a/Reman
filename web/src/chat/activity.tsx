@@ -26,7 +26,7 @@ export interface IRunningMember {
 }
 
 export const RUNNING: IStep = { verb: '正在运行' };
-export const OPTIMIZING: IStep = { verb: '正在整理上下文' };
+export const OPTIMIZING: IStep = { verb: '整理中' };
 const WAITING: IStep = { verb: '等待你审批', waiting: true };
 
 /** 写着的内容，和开始写的时间。 */

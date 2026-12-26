@@ -1,3 +1,4 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -49,6 +50,7 @@ export interface ISandboxData {
 }
 
 export interface ISandboxOptions {
+	readonly log?: RuntimeLog;
 	/** 开关和网络设置存在这里；不给时只在内存里。默认关，网络全部允许。 */
 	readonly settingsPath?: string;
 	readonly data?: ISandboxData;
@@ -265,6 +267,7 @@ export class Sandbox {
 	}
 
 	private setState(state: SandboxState): void {
+		if (state.kind === 'failed' && this.current.kind !== 'failed') this.options.log?.write('sandbox.failed');
 		this.current = state;
 		if (state.kind !== 'checking' && state.kind !== 'installing' && state.kind !== 'uninstalling') this.stable = state;
 		this.options.onChange?.();

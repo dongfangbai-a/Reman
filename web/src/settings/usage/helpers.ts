@@ -17,8 +17,27 @@ export function uncachedInput(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedT
 	return Math.max(usage.inputTokens - usage.cachedTokens, 0);
 }
 
-export function hitRate(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedTokens'>): number | null {
-	return usage.inputTokens > 0 ? usage.cachedTokens / usage.inputTokens : null;
+export function completeCacheCoverage(usage: Pick<IUsageTotals, 'requests' | 'inputReports' | 'cachedReports'>): boolean {
+	return usage.inputReports === usage.requests && usage.cachedReports === usage.requests;
+}
+
+export function hitRate(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedTokens'> & Partial<Pick<IUsageTotals, 'requests' | 'inputReports' | 'cachedReports'>>): number | null {
+	const complete = usage.requests === undefined || usage.inputReports === usage.requests && usage.cachedReports === usage.requests;
+	return complete && usage.inputTokens > 0 ? usage.cachedTokens / usage.inputTokens : null;
+}
+
+export function usageValue(value: number, reports: number, requests: number, exact = false): string {
+	if (requests && !reports) return '未知';
+	return `${exact ? `${value.toLocaleString()} token` : formatUsageTokens(value)}${reports < requests ? '（部分）' : ''}`;
+}
+
+export function completeTokenCoverage(usage: IUsageTotals): boolean {
+	return usage.inputReports === usage.requests && usage.outputReports === usage.requests;
+}
+
+export function totalUsageValue(usage: IUsageTotals): string {
+	if (usage.requests && !usage.inputReports && !usage.outputReports) return '未知';
+	return `${formatUsageTokens(totalTokens(usage))}${completeTokenCoverage(usage) ? '' : '（部分）'}`;
 }
 
 export function successRate(usage: Pick<IUsageSummary, 'requests' | 'failedRequests'>): number | null {

@@ -41,6 +41,7 @@ import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.ts
 import { buildRows, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
 import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
+import { withRetryAfterHint } from './RunDiagnostics.tsx';
 import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRow, MessageRow, OmissionRow, OutputRow, PlanNoteRow, PruningRow, ReminderRow, RunRow, SummaryRow, UserInputRow } from './TimelineRows.tsx';
 
 /** 往下滚到离底部这么近时接着跟着新内容滚到底。 */
@@ -213,7 +214,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 			</div>
 			{(status === 'failed' || status === 'interrupted') && state?.error && (
 				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
-					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
+					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{withRetryAfterHint(state.error, state.retryAfterAt)}</span>
 					<TextButton tone="danger" problem={retryProblem(state)} className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
 				</div>
 			)}
@@ -375,9 +376,9 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const blockContext = useMemo<IBlockContext>(() => ({ memberId, approvals: pending, taskByCall, runningRunId, openedThinking }), [memberId, pending, taskByCall, runningRunId, openedThinking]);
 
 	// 运行中，最后一段过程后面写成员正在做什么；最后一行不是过程时（运行刚开始）另起一段。整理上下文时不写在这里，末尾是进行中的压缩记录；
-	// 压缩完换成下一步之前，写的内容还停在「正在整理上下文」，这时接下来就是请求模型。
+	// 压缩完换成下一步之前，写的内容还停在「整理中」，这时接下来就是请求模型。
 	const step = useStep(memberId, state);
-	const live = optimizing || hasNewer ? undefined : step?.verb === OPTIMIZING.verb ? THINKING : step ?? (visibleStream ? THINKING : undefined);
+	const live = optimizing || hasNewer || state?.activity?.request?.retry ? undefined : step?.verb === OPTIMIZING.verb ? THINKING : step ?? (visibleStream ? THINKING : undefined);
 	const lastRow = rows.at(-1);
 	const liveKey = live ? lastRow?.kind === 'process' ? lastRow.key : LIVE_KEY : undefined;
 	// 每段过程默认跟着「展开全部过程」，单独点过的记下来；改「展开全部过程」时都重新跟着它。
@@ -655,7 +656,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 					{timeline.data?.hasOlder && (
 						<div className="mb-3 flex justify-center text-fg-3">{loadingOlder ? <LoaderCircle size={16} className="animate-spin" /> : <span className="text-xs">向上滚动加载更早的内容</span>}</div>
 					)}
-					{timeline.data && entries.length === 0 && !visibleStream && <div className="py-8 text-center text-[13px] text-fg-3">暂无内容</div>}
+					{timeline.data && rows.length === 0 && !visibleStream && <div className="py-8 text-center text-[13px] text-fg-3">暂无内容</div>}
 					{rows.map((row, index) => (
 						<TimelineRow
 							key={row.key}
@@ -682,6 +683,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={LIVE_OPTIMIZATION_KEY} className={lastRow?.kind === 'optimization' ? 'mt-1.5' : gapAbove('optimization', lastRow?.kind)}>
 							<LiveOptimizationRow
 								request={optimizing.optimizationRequest}
+								activity={optimizing.request}
 								requests={optimizing.optimizationRequests}
 								memberId={memberId}
 								streamRequestId={optimizationStream?.hasReasoning ? optimizationStream.requestId : undefined}
@@ -700,6 +702,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={`live-run:${liveRun.runId}`} className={gapAbove('run', visibleStream?.hasText ? 'output' : optimizing ? 'optimization' : liveKey === LIVE_KEY ? 'process' : lastRow?.kind)}>
 							<LiveRunRow
 								run={liveRun}
+								request={state?.activity?.phase === 'model' ? state.activity.request : undefined}
 								waiting={state?.status === 'waiting_approval'}
 								waitStart={pending.length > 0 ? Math.min(...pending.map(approval => approval.createdAt)) : undefined}
 							/>
@@ -766,7 +769,7 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 			case 'output':
 				return <OutputRow entry={row.entry} />;
 			case 'optimization':
-				return <OptimizationRow row={row} open={open} onToggle={() => onToggle(row.key)} openedThinking={context.openedThinking} retry={retry} />;
+				return <OptimizationRow row={row} memberId={context.memberId} open={open} onToggle={() => onToggle(row.key)} openedThinking={context.openedThinking} retry={retry} />;
 			case 'entry':
 				return <EntryRow entry={row.entry} member={member} memberById={memberById} />;
 		}

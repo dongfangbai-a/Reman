@@ -568,18 +568,19 @@ test('运行中每次回复请求完成后推送这次运行的统计；进行�
 	// 进行中：按结束时间取不到；不带这个条件时在列表里，状态是 running。
 	const [running] = runtime.runs.list(host.memberId);
 	assert.deepEqual(runtime.runs.list(host.memberId, 50, 0), []);
-	// 列表数的是这次运行的全部请求（正在进行的那一次也数），推送的是上一次请求完成时的合计：这一刻差一次请求。
+	// 列表和活动都数已经发起的两次请求，只有已经结束的请求贡献统计用量。
 	assert.deepEqual([running!.status, running!.requestCount, running!.inputTokens], ['running', 2, 1000]);
 	// 活动里的统计和列表里这次运行的合计算法一样，开始时间也一样。
 	assert.deepEqual(latest!.run, {
-		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 1, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
+		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 2, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
+		endedRequests: 1, inputReports: 1, cachedReports: 1, outputReports: 1, automaticRetries: 0, responseRetries: 0, hasResponseDiagnostics: false,
 	});
-	// 运行开始（还没有请求）、第一次请求完成；第二次请求完成后、运行结束时各一次。
-	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30']);
+	// 运行开始、两次请求各自开始及结束、运行结束。
+	assert.deepEqual(stats, ['0/0/null/0', '1/0/null/0', '1/1000/400/30', '2/1000/400/30']);
 
 	release();
 	await runtime.runs.idle();
-	assert.deepEqual(stats, ['0/0/null/0', '1/1000/400/30', '2/2100/1400/35', null]);
+	assert.deepEqual(stats, ['0/0/null/0', '1/0/null/0', '1/1000/400/30', '2/1000/400/30', '2/2100/1400/35', null]);
 	await runtime.close();
 });
 
@@ -676,7 +677,7 @@ test('运行中推送正在做什么：请求模型、执行工具（参数截�
 	await runtime.runs.idle();
 
 	// 每次请求完成后多推一条（统计变了）：第一次请求完成在换到执行工具之前，第二次完成在运行结束之前。
-	assert.deepEqual(steps, ['model:', 'model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'model:', 'null']);
+	assert.deepEqual(steps, ['model:', 'model:', 'model:', 'model:', 'tools:send_message/202', 'tools:', 'model:', 'model:', 'model:', 'null']);
 	assert.equal(runtime.runs.activity(host.memberId), undefined);
 	await runtime.close();
 });
@@ -690,7 +691,7 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 			attempts++;
 			onOutput({ type: 'reasoning' });
 			// 第一次请求输出到一半断了，重试一次。
-			if (attempts === 1) throw new ModelError('stream_error', '模型服务报错：断了', true);
+			if (attempts === 1) throw new ModelError('stream_error', '模型服务报错：断了', { source: 'event.error' });
 			if (attempts > 2) return { output: [], usage: undefined };
 			onOutput({ type: 'text' });
 			onOutput({ type: 'call', name: 'send_message' });
@@ -715,9 +716,9 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 	await runtime.runs.idle();
 
 	// 每次请求完成后多推一条（统计变了）：output 和 since 都和上一条一样。
-	assert.deepEqual(steps, ['model:', 'model:', 'model:reasoning', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:reasoning', 'model:reasoning', 'null']);
+	assert.deepEqual(steps, ['model:', 'model:', 'model:', 'model:reasoning', 'model:', 'model:', 'model:reasoning', 'model:text', 'model:call/send_message', 'model:call/send_message', 'tools:', 'tools:', 'tools:', 'model:', 'model:', 'model:reasoning', 'model:reasoning', 'null']);
 	// 第一次请求里开始输出的每一项（请求完成后推的那条也算），这一步开始的时间都和这次请求开始时一样。
-	assert.equal(new Set(since.slice(1, 8)).size, 1);
+	assert.equal(new Set(since.slice(1, 10)).size, 1);
 	await runtime.close();
 });
 
@@ -917,14 +918,14 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	assert.ok(record?.kind === 'optimization');
 	const { requests, estimate, ...rest } = record.optimization;
 	assert.deepEqual({ ...rest, startedAt: 0, endedAt: 0 }, {
-		trigger: 'before_request', status: 'completed', error: null, startedAt: 0, endedAt: 0, schedule: {},
+		runId: 2, trigger: 'before_request', status: 'completed', error: null, startedAt: 0, endedAt: 0, schedule: {},
 		compactionModel: { source: 'conversation', provider: 'test', model: 'fake', reasoning: null },
 		reuse: { responseRequestId: 2, requestId: 4, units: 0 },
 	});
 	assert.deepEqual(requests.map(request => ({ ...request, requestId: 0 })), [1, 2].map(attempt => ({
 		...(attempt === 1 ? { retryMode: 'full' } : {}),
 		requestId: 0, reasoning: '', output: JSON.stringify({ ops: [{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }], memory: [] }),
-		problems: ['Ineligible content numbers in summarize or prune operations (1): 3'], retries: [], inputTokens: null, cachedTokens: null, outputTokens: null,
+		problems: ['Ineligible content numbers in summarize or prune operations (1): 3'], retries: [], automaticRetries: 0, formatFallbackRequestIds: [], inputTokens: null, cachedTokens: null, outputTokens: null,
 	})));
 	assert.ok(estimate.after !== null && estimate.after < estimate.before);
 	await runtime.close();
@@ -1540,7 +1541,7 @@ for (const mode of ['invalid', 'upstream', 'large', 'enough'] as const) {
 		assert.equal(model.requests.filter(req => !req.textFormat).length, mode === 'enough' ? 2 : 1);
 		assert.equal(runtime.db.get(`SELECT 1 FROM model_requests WHERE status='running'`), undefined);
 		if (mode === 'upstream') {
-			assert.equal(record!.requests[1]!.error, '模拟服务失败');
+			assert.equal(record!.requests[1]!.error, '调用模型出错');
 			assert.equal(runtime.runs.usage({ memberId }).failedRequests, 1);
 		}
 	});
@@ -1619,7 +1620,7 @@ test('服务不支持 json_schema：这次请求改用 json_object 马上重新�
 	const rejected = '模型响应失败：<400> InternalError.Algo.InvalidParameter: This text.format type is unavailable now';
 	model.script = (_, _index, request) => {
 		if (!request.textFormat) return [];
-		if (request.textFormat['type'] === 'json_schema') throw new ModelError('response_failed', rejected, false);
+		if (request.textFormat['type'] === 'json_schema') throw new ModelError('response_failed', rejected, { source: 'response.failed', upstreamStatus: 400, parameter: 'text.format' });
 		return proposal([{ op: 'prune', ids: processable(request).slice(0, 5) }]);
 	};
 	runtime.runs.start();
@@ -1636,7 +1637,7 @@ test('服务不支持 json_schema：这次请求改用 json_object 马上重新�
 	assert.deepEqual(optimizations.map(request => request.textFormat!['type']), ['json_schema', 'json_object', 'json_object']);
 	assert.match(taskOf(optimizations[0]!), /Output one JSON object/);
 	const records = runtime.timeline.all(host.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
-	assert.deepEqual(records.map(record => [record.status, record.requests.length, record.requests[0]!.retries]), [['completed', 1, [rejected]], ['completed', 1, []]]);
+	assert.deepEqual(records.map(record => [record.status, record.requests.length, record.requests[0]!.retries]), [['completed', 1, ['上游拒绝请求（HTTP 400）']], ['completed', 1, []]]);
 	await runtime.close();
 });
 
@@ -1658,7 +1659,7 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 			onDelta('reasoning', '先看');
 			onDelta('text', '{');
 			// 第二次压缩：第一次请求断了，重试拿到的方案指向不存在的内容，带着不合规的地方再请求一次。
-			if (compactions === 2) throw new ModelError('http_503', '模型服务返回 503', true);
+			if (compactions === 2) throw new ModelError('http_503', '模型服务返回 503', { source: 'sdk.http', httpStatus: 503 });
 			if (compactions === 3) {
 				const reasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: '先看旧内容' }], encrypted_content: '加密' };
 				return { output: [reasoning, ...proposal([{ op: 'prune', ids: [9999] }])], usage: { inputTokens: 900, cachedTokens: 800, outputTokens: 30 } };
@@ -1696,12 +1697,12 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	assert.deepEqual(requestNumbers, [null, 1, null, 1, 2]);
 	const records = runtime.timeline.all(host.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
 	assert.deepEqual(records.map(record => `${record.trigger}/${record.status}/${record.error}`), ['manual/stopped/已暂停', 'manual/completed/null']);
-	assert.deepEqual(records[0]!.requests.map(request => [request.reasoning, request.output]), [['想到一半', null]]);
+	assert.deepEqual(records[0]!.requests.map(request => [request.reasoning, request.output]), [['', null]]);
 	assert.equal(records[0]!.estimate.after, null);
 	const [first, second] = records[1]!.requests;
 	assert.deepEqual({ ...first!, requestId: 0 }, {
 		requestId: 0, retryMode: 'full', reasoning: '先看旧内容', output: JSON.stringify({ ops: [{ op: 'prune', ids: [9999] }], memory: [] }), problemCount: 1, problems: ['No summarize or prune operation can be applied', 'Nonexistent content numbers in summarize or prune operations (1): 9999'],
-		retries: ['模型服务返回 503'], inputTokens: 900, cachedTokens: 800, outputTokens: 30,
+		retries: [], automaticRetries: 1, formatFallbackRequestIds: [], inputTokens: 900, cachedTokens: 800, outputTokens: 30,
 	});
 	assert.deepEqual([second!.problems, second!.retries], [[], []]);
 	await runtime.close();
@@ -1760,7 +1761,8 @@ test('压缩进行中把已完成的请求推给网页端：第二次请求还�
 	assert.deepEqual([first!.inputTokens, first!.cachedTokens, first!.outputTokens], [900, 800, 30]);
 	// 这一轮到现在的活动：开始（还没发请求）、第 1 次请求、第 2 次请求。
 	const round = () => activities.slice(before).filter(activity => activity.phase === 'optimizing');
-	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2]);
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 1, 2, 2, 2]);
+	assert.equal(round().at(-1)?.request?.streaming, true);
 	// 「第 2 次请求」和第 1 次已完成的经过在同一条活动里，不分两条发：页面不会有一帧显示「第 2 次请求」却没有第 1 次。
 	const second = round().at(-1)!;
 	assert.equal(second.optimizationRequests.length, 1);
@@ -1771,7 +1773,7 @@ test('压缩进行中把已完成的请求推给网页端：第二次请求还�
 	await runtime.runs.idle();
 	assert.equal(runtime.runs.activity(host.memberId), undefined);
 	// 第 2 次响应回来后又推了一次（带着两次已完成的请求）：还是同一步，since 不变，网页端正在显示的流式思考不会断。
-	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 2, 2]);
+	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 1, 2, 2, 2, 2]);
 	assert.equal(round().at(-1)!.since, round().at(-2)!.since);
 	assert.equal(round().at(-1)!.optimizationRequests.length, 2);
 	// 结束后照旧写进压缩记录，两次请求都在。
@@ -3423,7 +3425,7 @@ test('整理失败后换大窗口收到新内容，普通模型失败只试一�
 	send('新唤醒');
 	await runtime.runs.idle();
 	assert.equal(attempts, 1);
-	assert.equal(runtime.runs.stopReason(memberId)?.error, '普通请求失败');
+	assert.equal(runtime.runs.stopReason(memberId)?.error, '调用模型出错');
 });
 
 test('到七成只有最近内容允许读取，超过窗口拒绝；变动说明计入实际发出前的判断', async t => {
@@ -3747,7 +3749,7 @@ for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记
 		const firstPlan = JSON.stringify({ ops: memoryEdits(589) });
 		const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => {
 			if (!req.textFormat) return [];
-			if (mode === '仅支持 JSON 对象' && req.textFormat['type'] === 'json_schema') throw new ModelError('http_400', 'json_schema unsupported', false);
+			if (mode === '仅支持 JSON 对象' && req.textFormat['type'] === 'json_schema') throw new ModelError('http_400', 'json_schema unsupported', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
 			if (++attempts === 1) return [think('rs_memory_only'), say(firstPlan)];
 			if (mode === '继续纯记忆') return proposal([], memoryEdits(660));
 			return proposal([{ op: 'summarize', ids: processable(req).slice(0, 12), summary: '此前讨论已经结束。', keywords: ['讨论'] }],

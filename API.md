@@ -121,6 +121,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `POST /v1/members/:memberId/resume` | 恢复 |
 | `POST /v1/members/:memberId/retry` | 出错停止、运行中断后接着运行：重新处理没看过的内容，停在工具结果上的接着请求模型。整理冷却阻止运行时返回 400，手动整理仍可用 |
 | `GET /v1/members/:memberId/runs?limit=&endedAfter=` | 最近的运行：状态、原因、开始和结束时间、请求次数和 token 合计；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」。给了 `endedAfter`（毫秒，含）时只返回在这之后结束的，进行中的不返回：网页端按时间线已加载的第一条内容取，进行中的那次运行的统计在 `member.activity` 的 `run` 里 |
+| `GET /v1/members/:memberId/runs/:runId/diagnostics?after=&limit=&kind=&requestId=&recovered=` | 返回 `{ requests, nextAfter }`。只列本次运行的异常请求和发生过自动重试的请求。按请求 ID 升序，使用上一页 `nextAfter` 继续读，末页为 `null`。默认 20 项，最多 100。可按 `response` 或 `optimization` 过滤，可重复传 `requestId` 选择整理卡片对应的请求。沿用鉴权，只读该成员所属运行，软删可读。`recovered=1` 只取异常重启时被中断的整理请求 |
 | `GET /v1/members/:memberId/timeline` | 时间线，按先后排：默认从头取；`after=<条目 ID>` 取这条之后的，`before=<条目 ID>` 取这条之前最近的一页；`limit` 每页条数，默认 100，最多 500。消息条目带上消息内容，模型输出和工具结果带上所属运行。摘要（`summary`）的 `summary.counts` 是它代替了哪些内容，压缩时的删除记录（`kind` 是 `pruning`）的 `pruning.counts` 是这次删掉了哪些内容，都按种类数：`summaries`、`messages`、`thinking`、`outputs`、`calls`、`events`（种类见运行时设计第 5 部分「压缩」）。摘要的 `summary.rangeText`、没放进上下文的内容的说明（`kind` 是 `omission`）的 `omission.rangeText` 是上下文里写的时间范围，如 `2026-11-01 10:02 到 2026-11-01 11:40（America/Chicago，UTC-06:00）`，写下时按当时的时区定下，之后不改；`startTime`、`endTime` 是两端的时刻。压缩后放回的计划说明（`kind` 是 `plan`）的 `plan.items` 是当时的计划，写法和 `GET /v1/members/:memberId/plan` 的 `items` 一样。压缩记录（`kind` 是 `optimization`）见下。每个条目有全局唯一的 `itemId`，还有按成员从 1 开始递增的 `contentNumber`；上下文里的内容编号、摘要锚点和压缩方案用 `contentNumber`，分页仍用 `itemId`。每个条目的 `contextState` 是它在不在上下文里：`visible` 在上下文里，`summarized` 被摘要代替，`pruned` 被删掉，`omitted` 没看过的内容太多时拿出了上下文，`unreturned` 是没有实际产出、没带回上下文的一轮（见运行时设计第 5 部分「上下文里的先后」）。收到的内容带着时间时有 `time`：`{ text, at, timeZone, full }`，`text` 是上下文里内容编号后面的那段（如 `时间：2026-11-05 14:23`），`at` 是写下的时刻，`full` 是不是完整的时间（带星期、时区和偏移）；不带时没有这一项，见运行时设计第 5 部分「时间」 |
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
 | `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件；附件内容已丢失（资源文件读不到）时返回 404 |
@@ -136,12 +137,18 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `PUT /v1/members/:memberId/idle-compaction` | 改缓存过期前整理的设置，写回 `member.json`：`{ "enabled": true, "tokens": 200000, "idleMinutes": 55 }`；`tokens`、`idleMinutes` 可以不写（用默认值）；写了必须是整数，`tokens` 8 万到 100 万，`idleMinutes` 3 到 1440。返回 `{ member }`。写错时返回 400，什么都不改 |
 | `GET /v1/resources?id=<资源 ID>` | 取资源文件，比如工具结果里的图片 |
 
+运行列表与 `activity.run` 的 `endedRequests` 统计所有已结束逻辑请求。`inputReports`、`cachedReports`、`outputReports` 分别统计该项有报告的请求数，明确报告的零也计入覆盖。`automaticRetries` 统计本运行已经开始的自动重试，`responseRetries` 只统计回复请求。`hasResponseDiagnostics` 表示有回复请求可展开。`recoveredOptimization` 表示异常重启时恢复了此前没有整理卡片的请求，`recoveredOptimizationRetries` 只数这些请求的重试。等待超过上限且终止运行时，`retryAfterAt` 给出上游建议的最早重试时间，`null` 表示超出可显示范围。成员状态也返回该字段。整理重问和 `json_schema` 降级各计一个逻辑请求。旧请求的尝试次数未知，不计入已知重试数。
+
+`/v1/usage` 和用量看板的合计、分组与趋势点都返回三个报告数。用量合计只加成功请求的已报告数字，失败和停止各按一条逻辑请求计。成功总数大于零、报告数为零表示该项未知。输入及缓存报告覆盖完整且输入大于零时才可比较命中率。
+
+诊断详情还给出请求的供应商、模型、起止时间、`attemptCount`、配置窗口 `contextWindow`、`estimatedInputTokens` 和已实际发送的 `bodyBytes`、`imageCount`、`imageBase64Bytes`。JSON 字节用 UTF-8 计算，不含 HTTP 头。Base64 按实际输入中的图片重复次数累计。逻辑请求的 `inputTokens`、`cachedTokens`、`outputTokens` 分别记录最终响应实际报告的字段，失败终态也保留，缺失为 `null`。`attemptCount: null` 表示旧记录未知，`0` 表示准备阶段已结束而未调用客户端。尝试行包含起止时间、状态、结构化分类及来源、脱敏摘要和保存的重试决定。`interrupted` 表示运行时重启时发现尝试尚无终态，结束时间保持未知。恢复收尾的逻辑请求以 `retryReason: "runtime_interrupted"` 标记。
+
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
 - `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，冷却允许时可以重试。
 - `compactionCooldown` 仅冷却期间返回。`until` 是到期的毫秒时间戳，`blocksReplies` 为真时暂停自动运行及运行重试。为假时仍允许七成以下的回复。两种情况下均暂停自动整理，手动整理仍按原有条件判断。
 - `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
-- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
+- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；可选 `request` 带 `requestId` 和已开始的 `attempt`。`streaming` 表示本次尝试已经开始输出。重试等待时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`。失败时 `discard` 提示丢弃该尝试的增量；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
 
@@ -160,7 +167,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `compactionRatio` 是采用的压缩请求报告输入与对应估算的比值。使用专用模型或按图片占位重新估算时，`conversationCalibration` 保存对话侧的 `provider`、`model`、整理后位置 `throughItemId`、校准后输入 `tokens` 和有效时的 `ratio`，整理后原始估算为 `estimate.after`。重启后只用当前对话模型匹配的对话侧比值和最新可见内容估算，缺少可靠依据时使用原始估算。
 - `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一供应商、模型和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
 - `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
-- `requests`：每次请求一项，按先后，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；请求中途出错、停止的是已经推送出来的部分）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`retries` 自动重试过的错误，按先后（服务不支持 `json_schema`、改用 `json_object` 重新请求的也在里面）；`inputTokens`、`cachedTokens`、`outputTokens`，没报告时是 `null`。
+- `requests`：每次请求一项，按先后，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 是格式降级前失败的请求 ID，`retries` 保留旧记录及格式降级说明。新的尝试明细从关联 `runId` 查询；`inputTokens`、`cachedTokens`、`outputTokens`，没报告时是 `null`。
 
 - 新的整理方案要求 `ops` 和 `memory` 两个数组。`ops` 至少有一项 `summarize` 或 `prune`，每项指定非空 `ids`。`memory` 默认填 `[]`，最多 4 项 `memory_add` 或 `memory_replace`。任一记忆操作无效或整组超限时，跳过整组记忆修改，用可选的 `memorySkipped` 标明。记忆问题不单独触发重问，也不影响压缩方案的采用和回退。没有可用压缩操作时两组都不执行。`output` 始终保留收到的原文，包括不合规输出。历史记录可能只有一个混合的 `ops`，只用于查看。
 - 第一次请求记录的可选 `retryMode` 表示重问时追加的内容。`full` 带回输出和纠正提示，`feedback_only` 只追加提示，`context_only` 用于纯记忆错误，只追加压缩指令并禁止第二份方案修改记忆。普通纠错仍允许提出最多 4 项记忆修改，最终只采用同一份方案。`problems` 按类型汇总，编号问题每类按首次出现顺序去重，最多列出 30 个，并标明总数和未列出的数量。可选的 `problemCount` 给出实际问题数，整体诊断不另计。

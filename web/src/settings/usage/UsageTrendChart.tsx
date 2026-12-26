@@ -5,10 +5,10 @@ import {
 import clsx from 'clsx';
 import type { IUsageSeriesPoint, UsageGranularity } from '../../api/types.ts';
 import { formatPercent } from '../../lib/format.ts';
-import { bucketClock, bucketLabel, bucketRangeLabel, formatUsageTokens, hitRate, uncachedInput, weekdayNameOf } from './helpers.ts';
+import { bucketClock, bucketLabel, bucketRangeLabel, completeCacheCoverage, formatUsageTokens, hitRate, totalUsageValue, uncachedInput, usageValue, weekdayNameOf } from './helpers.ts';
 
 type Metric = 'total' | 'input' | 'output' | 'requests';
-type SegmentKey = 'cached' | 'uncached' | 'output' | 'requests';
+type SegmentKey = 'cached' | 'uncached' | 'input' | 'output' | 'requests';
 
 interface ISegment {
 	readonly key: SegmentKey;
@@ -18,6 +18,7 @@ interface ISegment {
 
 const CACHED: ISegment = { key: 'cached', label: '缓存命中输入', color: 'var(--c-usage-cached)' };
 const UNCACHED: ISegment = { key: 'uncached', label: '未命中输入', color: 'var(--c-usage-uncached)' };
+const INPUT: ISegment = { key: 'input', label: '输入（缓存构成未知）', color: 'var(--c-line-strong)' };
 const OUTPUT: ISegment = { key: 'output', label: '输出', color: 'var(--c-usage-output)' };
 const REQUESTS: ISegment = { key: 'requests', label: '成功请求', color: 'var(--c-usage-response)' };
 
@@ -30,8 +31,8 @@ const METRICS: readonly { readonly key: Metric; readonly label: string; readonly
 
 /** 每个指标由哪几段堆成；图例、柱子和提示框都从这里来。 */
 const SEGMENTS: Record<Metric, readonly ISegment[]> = {
-	total: [CACHED, UNCACHED, OUTPUT],
-	input: [CACHED, UNCACHED],
+	total: [CACHED, UNCACHED, INPUT, OUTPUT],
+	input: [CACHED, UNCACHED, INPUT],
 	output: [OUTPUT],
 	requests: [REQUESTS],
 };
@@ -45,10 +46,24 @@ const TOOLTIP_WIDTH = 208;
 const HOUR_TOOLTIP_WIDTH = 288;
 
 function segmentValue(point: IUsageSeriesPoint, key: SegmentKey): number {
+	if (key === 'input') return point.inputTokens;
 	if (key === 'cached') return Math.min(point.cachedTokens, point.inputTokens);
 	if (key === 'uncached') return uncachedInput(point);
 	if (key === 'output') return point.outputTokens;
 	return point.requests;
+}
+
+function pointSegments(point: IUsageSeriesPoint, metric: Metric): readonly ISegment[] {
+	const complete = completeCacheCoverage(point);
+	return SEGMENTS[metric].filter(({ key }) => key === 'input' ? !complete : key !== 'cached' && key !== 'uncached' || complete);
+}
+
+function pointMetricLabel(point: IUsageSeriesPoint, metric: Metric, value: number): string {
+	const { requests, inputReports, outputReports } = point;
+	if (metric === 'requests') return formatMetric(value, 'count');
+	if (metric === 'input') return usageValue(value, inputReports, requests);
+	if (metric === 'output') return usageValue(value, outputReports, requests);
+	return totalUsageValue(point);
 }
 
 function formatMetric(value: number, unit: 'token' | 'count'): string {
@@ -65,6 +80,7 @@ function niceMax(value: number): number {
 
 interface IBarSegment extends ISegment {
 	readonly value: number;
+	readonly labelValue: string;
 	/** 占这根柱子的百分比。 */
 	readonly height: number;
 }
@@ -80,7 +96,8 @@ interface IBar {
 	readonly range: string;
 	readonly weekday: string | null;
 	readonly rate: number | null;
-	readonly inputTokens: number;
+	readonly inputLabel: string;
+	readonly valueLabel: string;
 	readonly requests: number;
 	readonly failedRequests: number;
 	readonly label: string;
@@ -162,26 +179,33 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 	const count = series.length;
 	const metricInfo = METRICS.find(item => item.key === metric)!;
 
-	const values = useMemo(() => series.map(point => SEGMENTS[metric].reduce((sum, segment) => sum + segmentValue(point, segment.key), 0)), [series, metric]);
+	const values = useMemo(() => series.map(point => pointSegments(point, metric).reduce((sum, segment) => sum + segmentValue(point, segment.key), 0)), [series, metric]);
 	const max = useMemo(() => niceMax(Math.max(0, ...values)), [values]);
 	const bars = useMemo<IBar[]>(() => series.map((point, index) => {
 		const value = values[index]!;
-		const segments = SEGMENTS[metric].map(segment => ({ ...segment, value: segmentValue(point, segment.key) }));
+		const segments = pointSegments(point, metric).map(segment => ({ ...segment, value: segmentValue(point, segment.key) }));
 		const rate = hitRate(point);
+		const inputLabel = usageValue(point.inputTokens, point.inputReports, point.requests);
+		const cachedLabel = usageValue(point.cachedTokens, point.cachedReports, point.requests);
+		const outputLabel = usageValue(point.outputTokens, point.outputReports, point.requests);
 		const range = bucketRangeLabel(point.start, point.end, granularity, timeZone);
 		return {
 			start: point.start, end: point.end, value,
 			height: max > 0 ? value / max * 100 : 0,
-			segments: segments.map(segment => ({ ...segment, height: value > 0 ? segment.value / value * 100 : 0 })),
+			segments: segments.map(segment => ({
+				...segment, height: value > 0 ? segment.value / value * 100 : 0,
+				labelValue: segment.key === 'input' ? inputLabel : segment.key === 'output' ? outputLabel : formatMetric(segment.value, metricInfo.unit),
+			})),
 			range,
 			weekday: granularity === 'day' || granularity === 'hour' ? weekdayNameOf(point.start, timeZone) : null,
 			rate,
-			inputTokens: point.inputTokens, requests: point.requests, failedRequests: point.failedRequests,
-			label: `${range}：成功请求 ${point.requests} 次，失败 ${point.failedRequests} 次，输入 ${formatUsageTokens(point.inputTokens)}，缓存命中 ${formatUsageTokens(point.cachedTokens)}，输出 ${formatUsageTokens(point.outputTokens)}，缓存命中率 ${rate === null ? '—' : formatPercent(rate)}`,
+			inputLabel, valueLabel: pointMetricLabel(point, metric, value), requests: point.requests, failedRequests: point.failedRequests,
+			label: `${range}：成功请求 ${point.requests} 次，失败 ${point.failedRequests} 次，输入 ${inputLabel}，缓存命中 ${cachedLabel}，输出 ${outputLabel}，缓存命中率 ${rate === null ? '—' : formatPercent(rate)}`,
 		};
-	}), [series, values, max, metric, granularity, timeZone]);
+	}), [series, values, max, metric, metricInfo.unit, granularity, timeZone]);
 
-	const hasData = count > 0 && max > 0;
+	const hasData = count > 0 && (max > 0 || metric !== 'requests' && series.some(point => point.requests > 0));
+	const legend = SEGMENTS[metric].filter(segment => bars.some(bar => bar.segments.some(item => item.key === segment.key)));
 	useLayoutEffect(() => {
 		const element = chartRef.current;
 		if (!element) return;
@@ -315,7 +339,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 			) : (
 				<>
 					<div className="mt-3.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-usage-aux">
-						{SEGMENTS[metric].map(segment => (
+						{legend.map(segment => (
 							<span key={segment.key} className="flex items-center gap-1.5">
 								<span aria-hidden className="size-[9px] shrink-0 rounded-[3px]" style={{ backgroundColor: segment.color }} />
 								{segment.label}
@@ -375,7 +399,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 										</div>
 										<div className="mt-2 flex items-baseline justify-between gap-3">
 											<span className="text-usage-aux">{metricInfo.label}</span>
-											<strong className="text-[15px] font-semibold tabular-nums text-fg">{formatMetric(activeBar.value, metricInfo.unit)}</strong>
+											<strong className="text-[15px] font-semibold tabular-nums text-fg">{activeBar.valueLabel}</strong>
 										</div>
 										{activeBar.segments.length > 1 && (
 											<div className="mt-1.5 space-y-1">
@@ -385,13 +409,13 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 															<span aria-hidden className="size-[9px] shrink-0 rounded-[3px]" style={{ backgroundColor: segment.color }} />
 															<span className="truncate">{segment.label}</span>
 														</span>
-														<span className="shrink-0 tabular-nums text-fg">{formatMetric(segment.value, metricInfo.unit)}</span>
+														<span className="shrink-0 tabular-nums text-fg">{segment.labelValue}</span>
 													</div>
 												))}
 											</div>
 										)}
 										<div className="mt-2 space-y-0.5 border-t border-line pt-1.5 text-[11px] text-usage-aux">
-											<div className="flex justify-between gap-3"><span>输入 {formatUsageTokens(activeBar.inputTokens)}</span><span>命中率 {activeBar.rate === null ? '—' : formatPercent(activeBar.rate)}</span></div>
+											<div className="flex justify-between gap-3"><span>输入 {activeBar.inputLabel}</span><span>命中率 {activeBar.rate === null ? '—' : formatPercent(activeBar.rate)}</span></div>
 											<div className="flex justify-between gap-3"><span>成功 {activeBar.requests.toLocaleString()} 次</span><span>失败 {activeBar.failedRequests.toLocaleString()} 次</span></div>
 										</div>
 									</div>

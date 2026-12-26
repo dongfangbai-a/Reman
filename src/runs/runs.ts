@@ -1,7 +1,7 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { compactionInput } from './context.ts';
 import { PendingFileOperationError, type MemberFileOperations } from '../members/fileOperations.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid } from '../common/errors.ts';
 import { clipEnd } from '../common/text.ts';
@@ -10,8 +10,10 @@ import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from '../members/idleCo
 import { REASONING_OFF } from '../members/reasoning.ts';
 import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
-import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type ModelOutputStart } from '../models/client.ts';
+import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type IModelUsage, type ModelOutputStart } from '../models/client.ts';
 import type { IModelRef, IResolvedModel, ModelConfig } from '../models/config.ts';
+import { decideRetry, diagnosticEvidence, failureSummary, type FailureCategory, type RetryReason } from '../models/failures.ts';
+import { RECOVERED_OPTIMIZATION, recoverRequestAttempts, runRetryAfter, type IRequestActivity } from './requestDiagnostics.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
@@ -29,21 +31,19 @@ export type { IUsageBucket, IUsageKindGroup, IUsageOverview, IUsageSeriesPoint, 
 export type RunKind = 'response' | 'optimization';
 export type RunStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
-export interface IRun {
-	readonly runId: number;
+const SDK_STOPPED = '模型服务中止了请求';
+
+export interface IRun extends IRunStats {
 	readonly memberId: string;
-	readonly kind: RunKind;
 	readonly status: RunStatus;
 	readonly error: string | null;
-	readonly startedAt: number;
 	readonly endedAt: number | null;
+	readonly recoveredOptimization?: true;
+	readonly recoveredOptimizationRetries?: number;
+	/** 上游要求等候超过上限。null 表示时刻超出可显示范围。 */
+	readonly retryAfterAt?: number | null;
 	/** 只在等审批的毫秒数，用时是结束减开始再减掉它。见设计文档「运行用时」。 */
 	readonly waitedMs: number;
-	readonly requestCount: number;
-	readonly inputTokens: number;
-	/** 输入里命中缓存的部分；没有一次请求报告过时是 null。 */
-	readonly cachedTokens: number | null;
-	readonly outputTokens: number;
 }
 
 /**
@@ -51,7 +51,17 @@ export interface IRun {
  * 每完成一次请求随活动推给网页端（见 IMemberActivity.run），时间线最后那行「运行中」用它；已结束的运行在运行列表里。
  * 纯压缩运行不推：它没有「运行中」那一行，每次请求的用量在压缩记录里。
  */
-export interface IRunStats {
+export interface IUsageCoverage {
+	readonly inputReports: number;
+	readonly cachedReports: number;
+	readonly outputReports: number;
+}
+
+export interface IRunStats extends IUsageCoverage {
+	readonly endedRequests: number;
+	readonly automaticRetries: number;
+	readonly responseRetries: number;
+	readonly hasResponseDiagnostics: boolean;
 	readonly runId: number;
 	readonly kind: RunKind;
 	readonly startedAt: number;
@@ -71,7 +81,7 @@ export interface IContextUsageInfo extends IContextUsage {
 }
 
 /** 模型用量合计。token 都是上游返回的真实数字；cachedTokens 是其中命中缓存的那部分输入，没有请求报过缓存时是 0。 */
-export interface IUsageTotals {
+export interface IUsageTotals extends IUsageCoverage {
 	readonly requests: number;
 	readonly inputTokens: number;
 	readonly cachedTokens: number;
@@ -118,6 +128,7 @@ export interface IMemberActivity {
 	readonly phase: 'model' | 'tools' | 'optimizing';
 	readonly calls: readonly IActivityCall[];
 	readonly output: ModelOutputStart | null;
+	readonly request?: IRequestActivity;
 	readonly optimizationRequest: 1 | 2 | null;
 	readonly optimizationRequests: readonly IOptimizationRequestRecord[];
 	readonly run: IRunStats;
@@ -131,6 +142,7 @@ interface IActiveRun {
 	done: Promise<void>;
 	/** 中止的原因，记进运行。 */
 	stopReason?: string;
+	sdkStopped?: true;
 	/** 只在本次回复确实被整理拦截时，检查整理请求期间新到的唤醒。 */
 	blockedThrough?: number;
 	/** 是不是缓存过期前整理触发的运行。 */
@@ -168,8 +180,20 @@ interface IIdleState {
 	outcome: IIdleCompactionOutcome | undefined;
 }
 
-/** 模型请求失败后每次重试前等多久（毫秒）：等 4、8、16、32 秒，加上第一次共最多请求 5 次，等的时间合计 1 分钟。 */
-const RETRY_DELAYS_MS = [4000, 8000, 16000, 32000];
+const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request.ended_at) AS endedRequests,
+	COALESCE(SUM(request.input_tokens), 0) AS inputTokens, SUM(request.cached_tokens) AS cachedTokens,
+	COALESCE(SUM(request.output_tokens), 0) AS outputTokens,
+	COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports,
+	COALESCE(SUM(MAX(0, request.attempt_count - 1)), 0) AS automaticRetries,
+	COALESCE(SUM(MAX(0, request.attempt_count - 1)) FILTER (WHERE request.kind = 'response'), 0) AS responseRetries,
+	COUNT(*) FILTER (WHERE request.kind = 'response' AND (request.status IN ('failed', 'stopped') OR request.attempt_count > 1)) AS responseDiagnostics,
+	COUNT(*) FILTER (WHERE request.status IN ('failed', 'stopped') AND request.attempt_count IS NULL) AS legacyFailures`;
+type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics'> & { responseDiagnostics: number; legacyFailures: number };
+
+function runTotals<T extends RunAggregates>({ responseDiagnostics, legacyFailures: _, ...totals }: T) {
+	return { ...totals, hasResponseDiagnostics: responseDiagnostics > 0 };
+}
+
 /** 模型什么都没返回时代它记下的一条空文字。 */
 const EMPTY_REPLY: IModelOutputItem = { type: 'message', role: 'assistant', content: [] };
 /** 一轮里的工具调用同时执行，最多这么多个。 */
@@ -237,11 +261,12 @@ export class Runs {
 	private readonly now: () => number;
 
 	private readonly memberFiles: MemberFileOperations | undefined;
+	private readonly log: RuntimeLog | undefined;
 
 	constructor(
 		db: Database, events: EventHub, members: Members, timeline: Timeline, context: ContextBuilder, optimizer: Optimizer,
 		executor: ToolExecutor, snapshots: ContextSnapshots, models: ModelConfig, client: IModelClient, resources: Resources, cacheSalt: string,
-		now: () => number = Date.now, memberFiles?: MemberFileOperations,
+		now: () => number = Date.now, memberFiles?: MemberFileOperations, log?: RuntimeLog,
 	) {
 		this.db = db;
 		this.events = events;
@@ -257,6 +282,7 @@ export class Runs {
 		this.cacheSalt = cacheSalt;
 		this.now = now;
 		this.memberFiles = memberFiles;
+		this.log = log;
 		this.compaction = new CompactionSchedule(db, events, now, memberId => this.reminder(memberId));
 	}
 
@@ -264,10 +290,13 @@ export class Runs {
 	start(): void {
 		if (this.started) return;
 		const now = Date.now();
-		this.db.transaction(() => {
-			this.db.run(`UPDATE model_requests SET status = 'stopped', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now);
-			this.db.run(`UPDATE runs SET status = 'stopped', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now);
+		const recovered = this.db.transaction(() => {
+			recoverRequestAttempts(this.db);
+			const requests = this.db.run(`UPDATE model_requests SET status = 'stopped', retry_reason = 'runtime_interrupted', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now).changes;
+			const runs = this.db.run(`UPDATE runs SET status = 'stopped', error = '运行时退出时中断', ended_at = ? WHERE status = 'running'`, now).changes;
+			return { runs, requests };
 		});
+		if (recovered.runs || recovered.requests) this.log?.write('database.recovered', recovered);
 		this.executor.recover();
 		// 上次运行的进程被强杀时，可能只写下了工具调用、没来得及写结果。补齐之后才唤醒成员，保证调用和结果一一对应。
 		this.timeline.repairUnseenToolResults();
@@ -449,12 +478,18 @@ export class Runs {
 	 * 最近一次回复运行没正常结束、要用户处理时的状态和原因，点重试接着运行：failed 是出错停止；interrupted 是停在了工具结果上
 	 * （如运行时退出时中断）。没有（或之后又成功运行过）时为 undefined。
 	 */
-	stopReason(memberId: string): { readonly status: 'failed' | 'interrupted'; readonly error: string } | undefined {
-		const last = this.db.get<{ status: RunStatus; error: string | null }>(
-			`SELECT status, error FROM runs WHERE member_id = ? AND kind = 'response' AND status <> 'running' ORDER BY run_id DESC LIMIT 1`, memberId,
-		);
-		if (last?.status === 'failed') return { status: 'failed', error: last.error ?? '运行出错' };
-		return last?.status === 'stopped' && this.stoppedOnToolResults(memberId) ? { status: 'interrupted', error: last.error ?? '运行已停止' } : undefined;
+	stopReason(memberId: string): { readonly status: 'failed' | 'interrupted'; readonly error: string; readonly retryAfterAt?: number | null } | undefined {
+		const last = this.db.get<{ status: RunStatus; error: string | null; legacy: number; runId: number }>(`
+			SELECT status, error, run.run_id AS runId, EXISTS (SELECT 1 FROM model_requests request WHERE request.run_id = run.run_id
+				AND request.status = 'failed' AND request.attempt_count IS NULL) AS legacy
+			FROM runs run WHERE member_id = ? AND kind = 'response' AND status <> 'running' ORDER BY run_id DESC LIMIT 1
+		`, memberId);
+		if (last?.status === 'failed') {
+			const retryAfterAt = runRetryAfter(this.db, last.runId);
+			return { status: 'failed', error: last.legacy ? '旧版本记录的模型请求失败' : last.error ?? '运行出错',
+				...(retryAfterAt !== undefined && { retryAfterAt }) };
+		}
+		return last?.status === 'stopped' && (last.error === SDK_STOPPED || this.stoppedOnToolResults(memberId)) ? { status: 'interrupted', error: last.error ?? '运行已停止' } : undefined;
 	}
 
 	/**
@@ -468,8 +503,9 @@ export class Runs {
 			(sum, item) => ({
 				requests: sum.requests + item.requests, inputTokens: sum.inputTokens + item.inputTokens,
 				cachedTokens: sum.cachedTokens + item.cachedTokens, outputTokens: sum.outputTokens + item.outputTokens,
+				inputReports: sum.inputReports + item.inputReports, cachedReports: sum.cachedReports + item.cachedReports, outputReports: sum.outputReports + item.outputReports,
 			}),
-			{ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
+			{ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 },
 		);
 		return {
 			...totals, failedRequests: usageFailedCount(this.db, query.memberId, query.since, query.until),
@@ -663,19 +699,24 @@ export class Runs {
 	 */
 	list(memberId: string, limit = 50, endedAfter?: number): IRun[] {
 		const ended = endedAfter === undefined ? '' : ' AND run.ended_at IS NOT NULL AND run.ended_at >= ?';
-		return this.db.all<{
-			run_id: number; member_id: string; kind: RunKind; status: RunStatus; error: string | null; started_at: number; ended_at: number | null; waited_ms: number;
-			request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number;
+		return this.db.all<RunAggregates & {
+			runId: number; memberId: string; kind: RunKind; status: RunStatus; error: string | null; recoveredOptimizationCount: number; recoveredOptimizationRetries: number; lastWaitTooLong: number; retryAfterAt: number | null;
+			startedAt: number; endedAt: number | null; waitedMs: number;
 		}>(`
-			SELECT run.*, COUNT(request.request_id) AS request_count,
-				COALESCE(SUM(request.input_tokens), 0) AS input_tokens, SUM(request.cached_tokens) AS cached_tokens,
-				COALESCE(SUM(request.output_tokens), 0) AS output_tokens
-			FROM runs run LEFT JOIN model_requests request ON request.run_id = run.run_id
-			WHERE run.member_id = ?${ended} GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
-		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(row => ({
-			runId: row.run_id, memberId: row.member_id, kind: row.kind, status: row.status, error: row.error,
-			startedAt: row.started_at, endedAt: row.ended_at, waitedMs: row.waited_ms,
-			requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
+			SELECT run.run_id AS runId, run.member_id AS memberId, run.kind, run.status, run.error,
+				run.started_at AS startedAt, run.ended_at AS endedAt, run.waited_ms AS waitedMs, ${RUN_AGGREGATES},
+				COUNT(*) FILTER (WHERE ${RECOVERED_OPTIMIZATION}) AS recoveredOptimizationCount,
+				COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE ${RECOVERED_OPTIMIZATION}), 0) AS recoveredOptimizationRetries,
+				COALESCE((SELECT retry_reason = 'wait_too_long' FROM model_requests WHERE run_id = run.run_id ORDER BY request_id DESC LIMIT 1), 0) AS lastWaitTooLong,
+				(SELECT retry_after_at FROM model_requests WHERE run_id = run.run_id ORDER BY request_id DESC LIMIT 1) AS retryAfterAt
+			FROM (SELECT * FROM runs run WHERE run.member_id = ?${ended} ORDER BY run.run_id DESC LIMIT ?) run
+			LEFT JOIN model_requests request ON request.run_id = run.run_id
+			GROUP BY run.run_id ORDER BY run.run_id DESC
+		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(({ recoveredOptimizationCount, recoveredOptimizationRetries, lastWaitTooLong, retryAfterAt, ...row }) => ({
+			...runTotals(row),
+			...(recoveredOptimizationCount > 0 && { recoveredOptimization: true as const, recoveredOptimizationRetries }),
+			...(lastWaitTooLong && row.status === 'failed' && { retryAfterAt }),
+			...(row.legacyFailures && row.status === 'failed' && { error: '旧版本记录的模型请求失败' }),
 		}));
 	}
 
@@ -723,8 +764,8 @@ export class Runs {
 			}
 			if (!this.started) return;
 			if (kind === 'optimization') {
-				this.reminder(memberId);
-			} else if (status === 'stopped') {
+				if (!run.sdkStopped) this.reminder(memberId);
+			} else if (status === 'stopped' && !run.sdkStopped) {
 				// 暂停后收尾期间就恢复了：恢复时它还在运行，没接着运行，这里再看一次。仍在暂停、被删除时 reminder 不运行。
 				this.reminder(memberId, true);
 			} else if (status === 'failed') {
@@ -786,19 +827,18 @@ export class Runs {
 			signal.throwIfAborted();
 			const { seenThroughItemId } = built;
 			const input = this.context.input(prefix, built);
+			const estimated = this.optimizer.estimate(member, prefix, built.units, tools);
+			const images = { count: 0, base64Bytes: 0 };
 			// 记下这次输入的估算，请求结束后和模型报告的实际输入一起作为校准的锚点（见 Optimizer.noteRequestStart）。
-			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, this.optimizer.estimate(member, prefix, built.units, tools));
+			this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, estimated);
 			this.changeActivity(memberId, { phase: 'model', calls: [] });
 			// 这次请求看到的收到的内容在上下文里排在它前面（运行时设计第 5 部分「上下文里的先后」）。拼完以后才到的留到下一次请求。
-			const requestId = this.db.transaction(() => {
-				const id = this.insertRequest(runId, 'response', model, seenThroughItemId);
-				return id;
-			});
-			const response = await this.request(requestId, signal, {
+			const requestId = this.insertRequest(runId, 'response', model, seenThroughItemId, estimated);
+			const response = await this.request(memberId, runId, requestId, signal, () => ({
 				...this.requestBase(member, model),
-				input: this.resources.materialize(input, model.entry.vision),
+				input: this.resources.materialize(input, model.entry.vision, images),
 				tools,
-			}, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
+			}), images, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind, delta }), output => this.changeOutput(memberId, output))
 				.catch(error => {
 					// 出错、停止：这次没有可用的锚点，丢掉，仍用上一次的。
 					this.optimizer.noteRequestEnd(memberId, undefined);
@@ -980,31 +1020,37 @@ export class Runs {
 			this.changeActivity(memberId, { phase: 'optimizing', calls: [], optimizationRequest: attempt, optimizationRequests: requests.slice() });
 			const index = requests.length;
 			const retries: string[] = [];
+			const formatFallbackRequestIds: number[] = [];
+			const formatFallbackUsage: IModelUsage[] = [];
+			let previousRetries = 0;
 			let requestId = 0;
 			let response: IModelResponse | undefined;
-			// 先准备好本地输入才建请求行。本地错误、校验错误和中止不能回退。
-			const base = { ...this.requestBase(member, model), reasoningEffort, input: this.resources.materialize(input, model.entry.vision), tools };
+			const images = { count: 0, base64Bytes: 0 };
+			let materialized: object[] | undefined;
 			while (!response) {
 				const objectOnly = this.jsonSchemaRejected.has(modelKey);
-				const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId));
+				const id = requestId = this.insertRequest(runId, 'optimization', model, this.timeline.latestItemId(memberId), inputEstimate);
 				requests[index] = { requestId, reasoning: '', output: null, problems: [], retries, inputTokens: null, cachedTokens: null, outputTokens: null };
-				let streamed = '';
 				try {
 					// 工具列表保持一致以命中缓存，不实际执行工具。服务不支持 schema 时降级计入本次重试。
-					response = await this.request(id, signal, { ...base, textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat }, (kind, delta, tryNumber) => {
+					response = await this.request(memberId, runId, id, signal, () => ({ ...this.requestBase(member, model), reasoningEffort,
+						input: materialized ??= this.resources.materialize(input, model.entry.vision, images), tools,
+						textFormat: objectOnly ? JSON_OBJECT_FORMAT : built.textFormat,
+					}), images, (kind, delta, tryNumber) => {
 						if (kind !== 'reasoning') return;
-						streamed += delta;
 						this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt: tryNumber, kind, delta });
-					}, () => undefined, error => {
-						retries.push(error);
-						streamed = '';
-					});
+					}, () => undefined);
 				} catch (error) {
-					requests[index] = { ...requests[index]!, reasoning: streamed, error: errorText(error) };
+					const usage = error instanceof ModelError ? error.usage : undefined;
+					requests[index] = { ...requests[index]!, reasoning: '', error: errorText(error), automaticRetries: previousRetries + this.requestRetryCount(id), formatFallbackRequestIds, ...(formatFallbackUsage.length > 0 && { formatFallbackUsage }),
+						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null };
 					if (signal.aborted) throw error;
 					if (!objectOnly && schemaRejected(error)) {
 						this.jsonSchemaRejected.add(modelKey);
 						retries.push(error.message);
+						formatFallbackRequestIds.push(id);
+						formatFallbackUsage.push(usage ?? {});
+						previousRetries += this.requestRetryCount(id);
 						continue;
 					}
 					if (backup && error instanceof ModelError) return { ...backup, fallbackReason: '第二次请求出错，已采用第一次方案' };
@@ -1017,7 +1063,7 @@ export class Runs {
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			requests[index] = {
-				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries,
+				requestId, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems, retries, automaticRetries: previousRetries + this.requestRetryCount(requestId), formatFallbackRequestIds, ...(formatFallbackUsage.length > 0 && { formatFallbackUsage }),
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
 				...(retryReason ? { retryReason } : {}),
 				...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}),
@@ -1121,7 +1167,7 @@ export class Runs {
 		let budget: IOptimization['compactionOverflow'];
 		const requests: IOptimizationRequestRecord[] = [];
 		const record = (status: IOptimization['status'], error: string | null): IOptimization => ({
-			trigger, status, error, startedAt, endedAt: this.now(), estimate: { before, after: null }, requests,
+			runId, trigger, status, error, startedAt, endedAt: this.now(), estimate: { before, after: null }, requests,
 			...(compactionModel ? { compactionModel } : {}),
 			...(partialTokens !== undefined ? { partialTokens } : {}),
 		});
@@ -1218,6 +1264,8 @@ export class Runs {
 			const reason = stopped ? this.active.get(memberId)?.stopReason ?? '已暂停' : errorText(error);
 			const failed: IOptimization = {
 				...record(stopped ? 'stopped' : 'failed', reason),
+				...(!stopped && error instanceof ModelError && error.retryDecision?.reason === 'wait_too_long'
+					&& { retryAfterAt: error.retryDecision.retryAfterAt ?? null }),
 				...(!stopped && budget && error instanceof ModelError && error.inputTooLong ? { compactionOverflow: budget } : {}),
 			};
 			const schedule = stopped ? undefined : this.compaction.next(memberId, failed, {
@@ -1291,7 +1339,7 @@ export class Runs {
 		const current = this.activities.get(memberId);
 		// 整理上下文时留着已完成的请求（重新请求时接着显示）；换到别的一步就清空。
 		if (current) this.setActivity(memberId, {
-			...current, ...change, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now(),
+			...current, ...change, request: undefined, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now(),
 			optimizationRequests: change.phase === 'optimizing' ? change.optimizationRequests ?? current.optimizationRequests : [],
 		});
 	}
@@ -1302,18 +1350,13 @@ export class Runs {
 	 */
 	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
 		const current = this.activities.get(memberId);
-		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, optimizationRequests: requests });
+		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, request: undefined, optimizationRequests: requests });
 	}
 
 	/** 一次运行到现在为止的统计：请求次数和 token 合计，和运行列表里的算法一样。 */
 	private runStats(runId: number, kind: RunKind, startedAt: number): IRunStats {
-		const row = this.db.get<{ request_count: number; input_tokens: number; cached_tokens: number | null; output_tokens: number }>(`
-			SELECT COUNT(*) AS request_count, COALESCE(SUM(input_tokens), 0) AS input_tokens, SUM(cached_tokens) AS cached_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens
-			FROM model_requests WHERE run_id = ?
-		`, runId)!;
-		return {
-			runId, kind, startedAt, requestCount: row.request_count, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
-		};
+		const totals = this.db.get<RunAggregates>(`SELECT ${RUN_AGGREGATES} FROM model_requests request WHERE request.run_id = ?`, runId)!;
+		return { runId, kind, startedAt, ...runTotals(totals) };
 	}
 
 	/**
@@ -1333,7 +1376,7 @@ export class Runs {
 	private changeOutput(memberId: string, output: ModelOutputStart | null): void {
 		const current = this.activities.get(memberId);
 		if (current?.phase !== 'model' || JSON.stringify(current.output) === JSON.stringify(output)) return;
-		this.setActivity(memberId, { ...current, output });
+		this.setActivity(memberId, { ...current, output, request: output && current.request ? { ...current.request, streaming: true } : current.request });
 	}
 
 	/** 一个工具调用执行完了：从正在执行的里去掉，这一步开始的时间不变。 */
@@ -1389,66 +1432,177 @@ export class Runs {
 		return member.reasoningEffort ?? defaultReasoning ?? null;
 	}
 
-	private insertRequest(runId: number, kind: RunKind, model: IResolvedModel, seenThroughItemId: number): number {
-		return this.db.run(
-			`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, ?, ?, ?, ?, 'running', ?)`,
-			runId, kind, model.provider.id, model.entry.model, seenThroughItemId, Date.now(),
-		).lastId;
+	private insertRequest(runId: number, kind: RunKind, model: IResolvedModel, seenThroughItemId: number, estimated: number): number {
+		return this.db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at,
+			context_window, estimated_input_tokens, attempt_count) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, 0)`,
+			runId, kind, model.provider.id, model.entry.model, seenThroughItemId, Date.now(), windowOf(model), estimated).lastId;
 	}
 
 	private completeRequest(requestId: number, response: IModelResponse): void {
-		this.db.run(
-			`UPDATE model_requests SET status = 'completed', input_tokens = ?, cached_tokens = ?, output_tokens = ?, ended_at = ? WHERE request_id = ?`,
-			response.usage?.inputTokens ?? null, response.usage?.cachedTokens ?? null, response.usage?.outputTokens ?? null, Date.now(), requestId,
-		);
+		const ended = Date.now();
+		this.db.transaction(() => {
+			this.db.run(`UPDATE model_requests SET status = 'completed', input_tokens = ?, cached_tokens = ?, output_tokens = ?, ended_at = ? WHERE request_id = ?`,
+				response.usage?.inputTokens ?? null, response.usage?.cachedTokens ?? null, response.usage?.outputTokens ?? null, ended, requestId);
+			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ? WHERE request_id = ? AND status = 'running'`, ended, requestId));
+		});
 	}
 
-	/**
-	 * 请求一次模型，按重试规则重试，每次重试前用 onRetry 交出这次的错误。失败时把这次请求标成失败或停止，再把错误抛出去。
-	 * onDelta 带着第几次尝试：重试时模型从头输出。
-	 */
+	private requestActivity(memberId: string, request: IRequestActivity | undefined, started = false): void {
+		const current = this.activities.get(memberId);
+		if (!current) return;
+		const { run } = current;
+		this.setActivity(memberId, { ...current, request, output: null, run: started ? this.runStats(run.runId, run.kind, run.startedAt) : run });
+	}
+
 	private async request(
-		requestId: number, signal: AbortSignal, request: IModelRequest,
+		memberId: string, runId: number, requestId: number, signal: AbortSignal, prepare: () => IModelRequest,
+		images: { count: number; base64Bytes: number },
 		onDelta: (kind: 'text' | 'reasoning', delta: string, attempt: number) => void, onOutput: (output: ModelOutputStart | null) => void,
-		onRetry: (error: string) => void = () => undefined,
 	): Promise<IModelResponse> {
-		for (let attempt = 1; ; attempt++) {
-			// 重试时从头输出，上一次输出到哪一项不算数。
-			if (attempt > 1) onOutput(null);
-			try {
-				const response = await this.client.respond(request, signal, (kind, delta) => onDelta(kind, delta, attempt), onOutput);
-				// 静默结束、拒绝或两个来源不一致时保留结构诊断。只写计数，不写响应内容和调用参数。
-				const info = response.diagnostics;
-				if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
-					console.info('[model.response]', JSON.stringify({ requestId, retries: attempt - 1, ...info, usage: response.usage ?? null }));
-				}
-				return response;
-			} catch (error) {
-				// 明确超窗的整理请求要在下轮重新分段，原样重发无法恢复。普通回复沿用原有重试规则。
-				const retry = !signal.aborted && error instanceof ModelError && error.retryable
-					&& !(request.textFormat && error.inputTooLong) && attempt <= RETRY_DELAYS_MS.length;
-				if (retry) {
-					onRetry(error.message);
-					try {
-						await sleep(RETRY_DELAYS_MS[attempt - 1]!, undefined, { signal });
-						continue;
-					} catch {
-						// 等待重试时被中止，按中止处理。
-					}
-				}
-				this.db.run(
-					'UPDATE model_requests SET status = ?, error = ?, ended_at = ? WHERE request_id = ?',
-					signal.aborted ? 'stopped' : 'failed', errorMessage(error), Date.now(), requestId,
-				);
-				throw error;
-			}
+		let request: IModelRequest;
+		try {
+			signal.throwIfAborted();
+			request = prepare();
+		} catch (error) {
+			this.finishFailedRequest(requestId, signal.aborted, '模型请求准备阶段未完成');
+			throw error;
 		}
+		for (let attempt = 1; ; attempt++) {
+			if (signal.aborted) {
+				this.finishFailedRequest(requestId, true, '模型请求已停止');
+				throw signal.reason;
+			}
+			const started = Date.now();
+			this.db.transaction(() => {
+				this.db.run(`UPDATE model_requests SET attempt_count = ?, attempt_started_at = ?, image_count = ?, image_base64_bytes = ? WHERE request_id = ?`,
+					attempt, started, images.count, images.base64Bytes, requestId);
+				if (attempt > 1) this.writeAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, status) VALUES (?, ?, ?, 'running')`, requestId, attempt, started));
+			});
+			this.requestActivity(memberId, { requestId, attempt }, true);
+			let response: IModelResponse;
+			try {
+				const markStreaming = () => {
+					const current = this.activities.get(memberId);
+					if (current?.request && !current.request.streaming) this.setActivity(memberId, { ...current, request: { ...current.request, streaming: true } });
+				};
+				response = await this.client.respond(request, signal, (kind, delta) => {
+					markStreaming();
+					onDelta(kind, delta, attempt);
+				}, output => {
+					if (this.activities.get(memberId)?.phase === 'optimizing') markStreaming();
+					onOutput(output);
+				}, bytes => {
+					try { this.db.run('UPDATE model_requests SET body_bytes = ? WHERE request_id = ?', bytes, requestId); }
+					catch { /* 诊断采集失败不影响模型调用。 */ }
+				});
+				signal.throwIfAborted();
+			} catch (caught) {
+				const error = caught instanceof ModelError ? caught : new ModelError('unknown', '调用模型出错');
+				const stopped = signal.aborted || error.code === 'stopped';
+				const ended = Date.now();
+				const decision = decideRetry(error.evidence, attempt, stopped, ended, Math.random);
+				const category = stopped ? 'stopped' : error.category;
+				const summary = failureSummary(error.evidence, category);
+				const evidence = diagnosticEvidence(error.evidence, request.connection.apiKey);
+				const final = decision.nextAt === undefined;
+				const detail = decision.reason === 'wait_too_long' ? `${summary}，已停止自动等待`
+					: decision.reason === 'input_limit' || decision.reason === 'quota' ? `${summary}，已停止自动重发` : summary;
+				this.db.transaction(() => {
+					this.finishAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, category, basis, evidence_json, decision_json, summary)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, attempt) DO UPDATE SET ended_at = excluded.ended_at,
+						status = excluded.status, category = excluded.category, basis = excluded.basis, evidence_json = excluded.evidence_json,
+						decision_json = excluded.decision_json, summary = excluded.summary`, requestId, attempt, started, ended, stopped ? 'stopped' : 'failed',
+						category, error.basis, JSON.stringify(evidence), JSON.stringify(decision), summary));
+					if (final) this.finishFailedRequest(requestId, stopped, detail, category, decision.reason, decision.retryAfterAt, error.usage);
+				});
+				this.log?.write(stopped ? 'model.request.stopped' : final ? 'model.request.failed' : 'model.request.retry', {
+					memberId, runId, requestId, attempt, category, code: evidence.code, status: evidence.httpStatus, upstreamStatus: evidence.upstreamStatus,
+					decision: decision.reason, waitMs: decision.waitMs, elapsedMs: ended - started,
+				});
+				if (final) {
+					this.requestActivity(memberId, { requestId, attempt, discard: true });
+					if (stopped) {
+						const active = this.active.get(memberId);
+						if (active && !signal.aborted) {
+							active.sdkStopped = true;
+							this.abort(active, SDK_STOPPED);
+						}
+						throw signal.reason ?? error;
+					}
+					throw new ModelError(error.code, detail, error.evidence, error.usage, decision);
+				}
+				this.requestActivity(memberId, { requestId, attempt, retry: { at: decision.nextAt!, maxRetries: decision.maxRetries, category } });
+				try { await waitForRetry(decision.nextAt!, signal); }
+				catch {
+					this.finishFailedRequest(requestId, true, '模型请求已停止', 'stopped', 'stopped', undefined, error.usage);
+					this.log?.write('model.request.stopped', { memberId, runId, requestId, attempt, category: 'stopped', decision: 'stopped' });
+					this.requestActivity(memberId, undefined);
+					throw signal.reason;
+				}
+				continue;
+			}
+			const info = response.diagnostics;
+			if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
+				this.log?.write('model.response', { memberId, runId, requestId, attempt, ...info, ...response.usage });
+			}
+			return response;
+		}
+	}
+
+	private requestRetryCount(requestId: number): number {
+		return this.db.get<{ count: number }>('SELECT MAX(0, attempt_count - 1) AS count FROM model_requests WHERE request_id = ?', requestId)?.count ?? 0;
+	}
+
+	/** 可选明细约束失败时保留主记录。其他 SQLite 错误由主事务处理。 */
+	private writeAttempt(requestId: number, write: () => void): boolean {
+		try { write(); return true; }
+		catch (error) {
+			const sqlite = error as { code?: string; errcode?: number };
+			// ABORT 类约束只取消当前 SQL。ROLLBACK 类触发器已经结束整个事务。
+			if (sqlite.code !== 'ERR_SQLITE_ERROR' || sqlite.errcode === undefined || (sqlite.errcode & 0xff) !== 19 || !this.db.hasWriteTransaction) throw error;
+			this.log?.write('model.diagnostics.write_failed', { requestId });
+			return false;
+		}
+	}
+
+	private finishAttempt(requestId: number, write: () => void): void {
+		if (!this.writeAttempt(requestId, write)) this.writeAttempt(requestId, () => this.db.run(
+			`DELETE FROM model_request_attempts WHERE request_id = ? AND status = 'running'`, requestId));
+	}
+
+	private finishFailedRequest(requestId: number, stopped: boolean, summary: string,
+		category: FailureCategory = stopped ? 'stopped' : 'unknown', reason: RetryReason = stopped ? 'stopped' : 'not_retryable', retryAfterAt?: number,
+		usage?: IModelUsage,
+	): void {
+		this.db.run(`UPDATE model_requests SET status = ?, error = ?, ended_at = ?, failure_category = ?, retry_reason = ?, retry_after_at = ?,
+			input_tokens = ?, cached_tokens = ?, output_tokens = ? WHERE request_id = ?`,
+			stopped ? 'stopped' : 'failed', summary, Date.now(), category, reason, retryAfterAt ?? null,
+			usage?.inputTokens ?? null, usage?.cachedTokens ?? null, usage?.outputTokens ?? null, requestId);
 	}
 }
 
-/** 服务不支持 json_schema：参数错误（不能重试），报错提到格式参数。 */
+function waitForRetry(at: number, signal: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		signal.throwIfAborted();
+		const abort = () => {
+			clearTimeout(timer);
+			reject(signal.reason);
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener('abort', abort);
+			resolve();
+		}, Math.max(0, at - Date.now()));
+		signal.addEventListener('abort', abort, { once: true });
+	});
+}
+
+/** 只按结构化参数或协议错误码降级。 */
 function schemaRejected(error: unknown): error is ModelError {
-	return error instanceof ModelError && !error.inputTooLong && !error.retryable && /text\.format|response_format|json_schema/i.test(error.message);
+	if (!(error instanceof ModelError) || error.category !== 'client_error') return false;
+	const { code, parameter, reportedCodes } = error.evidence;
+	const schemaCode = (value: string | undefined) => value === 'unsupported_response_format' || value === 'invalid_json_schema';
+	return schemaCode(code) || reportedCodes?.some(item => schemaCode(item.value)) === true
+		|| parameter === 'text.format' || parameter === 'text.format.type' || parameter === 'response_format' || parameter === 'response_format.type';
 }
 
 /** 运行、压缩出错时记下的原因：模型的错误原样写，别的是运行时内部错误。 */

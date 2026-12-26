@@ -1,3 +1,5 @@
+import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
+import { RunDiagnostics, useRequestStatus, withRetryAfterHint } from './RunDiagnostics.tsx';
 import clsx from 'clsx';
 import { ChevronRight, LoaderCircle } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
@@ -11,7 +13,7 @@ import { TextButton } from '../ui/TextButton.tsx';
 import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
 import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
-import { countsText, MemoryOperations } from './TimelineRows.tsx';
+import { countsText, MemoryOperations, missingUsage, reportedUsage, usageCoverage } from './TimelineRows.tsx';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
 
 type OptimizationRowData = Extract<Row, { kind: 'optimization' }>;
@@ -43,22 +45,27 @@ const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
  * 出错的收起时也只有标题一行，原因在展开后的最后、悬停标题也能看到。retry 是最新一条出错时的重试：
  * 都是文字链接：收起时紧跟在标题后面，展开时跟在最后的原因后面。
  */
-export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: {
+export function OptimizationRow({ row, memberId, open, onToggle, openedThinking, retry }: {
 	row: OptimizationRowData;
+	memberId: string;
 	open: boolean;
 	onToggle: () => void;
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { compactionModel, status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId } = row.entry.optimization;
-	const label = status === 'completed' ? stopReason ? '已整理，仍需压缩' : '已整理上下文' : status === 'failed' ? '整理上下文出错' : `整理上下文已停止（${error ?? '已暂停'}）`;
+	const { runId, compactionModel, status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId, retryAfterAt } = row.entry.optimization;
+	const displayedError = withRetryAfterHint(error, retryAfterAt);
+	const label = status === 'completed' ? stopReason ? '仍需压缩' : '整理完成' : status === 'failed' ? '整理失败' : '整理已停止';
+	const autoRetries = requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0);
+	const amounts = optimizationUsage(requests);
 	const details = [
+		autoRetries > 0 && `自动重试 ${autoRetries} 次`,
 		shortTime(endedAt),
 		estimate.after !== null && `约 ${formatTokens(estimate.before)} → ${formatTokens(estimate.after)}`,
 		`用时 ${elapsedText(endedAt - startedAt)}`,
 	].filter(Boolean).join(' · ');
 	const title = (
-		<span title={status === 'failed' && error ? `${fullTime(endedAt)}\n${error}` : fullTime(endedAt)} className="min-w-0 truncate">
+		<span title={status !== 'completed' && displayedError ? `${fullTime(endedAt)}\n${displayedError}` : fullTime(endedAt)} className="min-w-0 truncate">
 			<span className={status === 'failed' ? 'text-danger' : status === 'completed' ? 'text-fg-2' : 'text-fg-3'}>{label}</span>
 			{status === 'completed' && (appliedRequestId === undefined ? requests.at(-1) : requests.find(r => r.requestId === appliedRequestId))?.memorySkipped && (
 				<span className="text-warning">，记忆修改已跳过</span>
@@ -67,8 +74,12 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 		</span>
 	);
 	return (
-		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
-			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], usageText(requests)].join(' · ')}</div>
+		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}
+			collapsedNote={retryAfterAt !== undefined && <div className="break-words pl-4 text-xs text-danger">
+				{displayedError}
+			</div>}>
+			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], `${amounts.endedRequests} 次请求`, reportedUsage(amounts)].filter(Boolean).join(' · ')}</div>
+			{missingUsage(amounts) && <div className="py-0.5 text-xs text-fg-3">{usageCoverage(amounts)}</div>}
 			{compactionModel && (
 				<div className="break-words py-0.5 text-xs text-fg-3">
 					压缩模型 · {compactionModel.provider} / {compactionModel.model} · 思考：{compactionModel.reasoning ? REASONING_LABELS[compactionModel.reasoning] ?? compactionModel.reasoning : '不指定'} · {MODEL_SOURCE[compactionModel.source]}
@@ -86,12 +97,16 @@ export function OptimizationRow({ row, open, onToggle, openedThinking, retry }: 
 						<div className="pl-4"><RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} /></div>
 					</div>
 				))}
-			{status === 'failed' && error && (
+			{status !== 'completed' && displayedError && (
 				<div className="group/copy flex items-baseline gap-1 py-0.5 text-xs text-danger">
-					<span className="min-w-0 whitespace-pre-wrap break-words">{error}</span>
-					<CopyButton text={error} />
+					<span className="min-w-0 whitespace-pre-wrap break-words">{displayedError}</span>
+					<CopyButton text={displayedError} />
 					{retry && <Retry retry={retry} />}
 				</div>
+			)}
+			{runId === undefined && requests.length > 0 && <div className="py-0.5 text-xs text-fg-3">旧版无尝试明细</div>}
+			{runId !== undefined && requests.length > 0 && (autoRetries > 0 || status !== 'completed' || requests.some(request => request.error || request.retries.length)) && (
+				<RunDiagnostics memberId={memberId} runId={runId} kind="optimization" requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />
 			)}
 			{row.cards.map(card => <CardStep key={card.itemId} card={card} />)}
 		</Frame>
@@ -120,8 +135,9 @@ function Retry({ retry }: { retry: IRecordRetry }) {
  * 进行中的压缩：转圈，第二次请求时写出来；展开看这一轮里已完成的请求（思考、输出方案、不合规的地方）和正在生成的思考。
  * 已完成的请求来自运行时推来的活动，整轮结束前就有；正在进行的那一次只有流式思考。
  */
-export function LiveOptimizationRow({ request, requests, memberId, streamRequestId, open, onToggle, openedThinking }: {
+export function LiveOptimizationRow({ request, activity, requests, memberId, streamRequestId, open, onToggle, openedThinking }: {
 	request: 1 | 2 | null;
+	activity?: IRequestActivity;
 	/** 这一轮里已经完成的请求，按先后；正在进行的那一次不在里面。 */
 	requests: readonly IOptimizationRequestRecord[];
 	memberId: string;
@@ -131,11 +147,12 @@ export function LiveOptimizationRow({ request, requests, memberId, streamRequest
 	onToggle: () => void;
 	openedThinking: Set<number>;
 }) {
+	const status = useRequestStatus(activity);
 	const title = (
 		<span className="flex min-w-0 items-center gap-1 text-accent">
 			<LoaderCircle size={12} className="shrink-0 animate-spin" />
 			{/* 展开时每一块自己写着「第 N 次请求」，标题栏不再重复；收起时只有标题栏，写上正在第几次。 */}
-			<span className="truncate">正在整理上下文{!open && request === 2 && ' · 第 2 次请求'}</span>
+			<span className="truncate" title={status}>整理中{!open && request === 2 && ' · 第 2 次请求'}{status && ` · ${status}`}</span>
 		</span>
 	);
 	const blocks = liveOptimizationBlocks(request, requests, streamRequestId);
@@ -168,7 +185,7 @@ function RequestBlock({ number, titled, children }: { number: number; titled: bo
  * 记录的外框和标题行：展开时标题停在时间线顶部，里面展开的一步停在它下面。trailing 是收起时紧跟在标题后面的东西；
  * 整行点了都展开收起，trailing 里的按钮自己拦住点击。
  */
-function Frame({ open, onToggle, title, trailing, children }: { open: boolean; onToggle: () => void; title: ReactNode; trailing?: ReactNode; children: ReactNode }) {
+function Frame({ open, onToggle, title, trailing, collapsedNote, children }: { open: boolean; onToggle: () => void; title: ReactNode; trailing?: ReactNode; collapsedNote?: ReactNode; children: ReactNode }) {
 	const sticky = useStickyHeader<HTMLDivElement>(open, onToggle);
 	return (
 		<div className="rounded-lg border border-dashed border-line-strong px-3 py-1.5">
@@ -183,7 +200,7 @@ function Frame({ open, onToggle, title, trailing, children }: { open: boolean; o
 				</button>
 				{!open && trailing}
 			</div>
-			{open && <div className="pl-4"><StickyLevel>{children}</StickyLevel></div>}
+			{open ? <div className="pl-4"><StickyLevel>{children}</StickyLevel></div> : collapsedNote}
 		</div>
 	);
 }
@@ -221,7 +238,7 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 				</>
 			)}
 			{request.retryMode && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{RETRY_MODE[request.retryMode]}</div>}
-			{request.retries.length > 0 && <div className="py-0.5 pl-[18px] text-xs text-fg-3">已重试 {request.retries.length} 次：{request.retries.join('；')}</div>}
+			{request.retries.length > 0 && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{request.formatFallbackRequestIds?.length ? '已改用 JSON 对象格式重新请求' : `旧记录记载 ${request.retries.length} 次重试`}</div>}
 		</>
 	);
 }
@@ -286,19 +303,17 @@ function Expandable({ label, contextState, children }: { label: ReactNode; conte
 	);
 }
 
-/** 请求的用量，写法和运行结束的分隔线一样；都没报告时只写次数。 */
-function usageText(requests: readonly IOptimizationRequestRecord[]): string {
-	const reported = requests.filter(request => request.inputTokens !== null);
-	const parts = [`${requests.length} 次请求`];
-	if (reported.length === 0) return parts.join(' · ');
-	const input = reported.reduce((sum, request) => sum + request.inputTokens!, 0);
-	const cachedReports = reported.filter(request => request.cachedTokens !== null);
-	const cached = cachedReports.reduce((sum, request) => sum + request.cachedTokens!, 0);
-	const output = reported.reduce((sum, request) => sum + (request.outputTokens ?? 0), 0);
-	parts.push(`输入 ${formatTokens(input)}`);
-	if (cachedReports.length > 0 && input > 0) parts.push(`缓存 ${(cached / input * 100).toFixed(1)}%`);
-	parts.push(`输出 ${formatTokens(output)}`);
-	return parts.join(' · ');
+/** 整理重问与格式降级各算一次逻辑请求。 */
+function optimizationUsage(requests: readonly IOptimizationRequestRecord[]) {
+	const values = requests.flatMap(request => [request, ...request.formatFallbackUsage ?? []]);
+	const amounts = (field: 'inputTokens' | 'cachedTokens' | 'outputTokens') => values.flatMap(request => request[field] ?? []);
+	const input = amounts('inputTokens');
+	const cached = amounts('cachedTokens');
+	const output = amounts('outputTokens');
+	const sum = (tokens: readonly number[]) => tokens.reduce((total, value) => total + value, 0);
+	const endedRequests = requests.length + requests.reduce((total, request) => total + (request.formatFallbackRequestIds?.length ?? 0), 0);
+	return { endedRequests, inputTokens: sum(input), cachedTokens: sum(cached), outputTokens: sum(output),
+		inputReports: input.length, cachedReports: cached.length, outputReports: output.length };
 }
 
 /** 格式化的 JSON：缩进两格，只有数字、文字的数组（比如编号）写在一行。 */

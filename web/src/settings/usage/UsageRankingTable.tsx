@@ -6,7 +6,7 @@ import type { IMember, IUsageGroup, IUsageSummary, IUsageTotals } from '../../ap
 import { formatPercent } from '../../lib/format.ts';
 import { Avatar } from '../../ui/Avatar.tsx';
 import { MemberNote } from '../../ui/MemberNote.tsx';
-import { formatUsageTokens, hitRate, tokenShare } from './helpers.ts';
+import { hitRate, tokenShare, usageValue } from './helpers.ts';
 
 type SortKey = 'requests' | 'inputTokens' | 'cachedTokens' | 'outputTokens';
 type SortDirection = 'asc' | 'desc';
@@ -80,12 +80,12 @@ export const UsageRankingTable = memo(function UsageRankingTable({ title, label,
 								</div>
 								<div className="grid w-full grid-cols-2 gap-x-4 gap-y-1 tabular-nums text-fg-2 @[21.5rem]:flex @[32rem]:w-auto @[21.5rem]:flex-wrap @[21.5rem]:items-center @[21.5rem]:justify-end @[21.5rem]:gap-2">
 									<span className="whitespace-nowrap @[21.5rem]:w-[4.5rem] @[21.5rem]:text-right" title={`${group.requests.toLocaleString()} 次成功请求`}>{group.requests.toLocaleString()} 次</span>
-									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输入 ${group.inputTokens.toLocaleString()} token`}>{formatUsageTokens(group.inputTokens)}</span>
-									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={`其中命中缓存 ${group.cachedTokens.toLocaleString()} token，命中率 ${hitRate(group) === null ? '—' : formatPercent(hitRate(group)!)}`}>
-										{formatUsageTokens(group.cachedTokens)}
-										{group.inputTokens > 0 && <span className="text-usage-aux"> · {formatPercent(group.cachedTokens / group.inputTokens)}</span>}
+									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输入 ${usageValue(group.inputTokens, group.inputReports, group.requests, true)}`}>{usageValue(group.inputTokens, group.inputReports, group.requests)}</span>
+									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={`其中命中缓存 ${usageValue(group.cachedTokens, group.cachedReports, group.requests, true)}，命中率 ${hitRate(group) === null ? '—' : formatPercent(hitRate(group)!)}`}>
+										{usageValue(group.cachedTokens, group.cachedReports, group.requests)}
+										{hitRate(group) !== null && <span className="text-usage-aux"> · {formatPercent(hitRate(group)!)}</span>}
 									</span>
-									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输出 ${group.outputTokens.toLocaleString()} token`}>{formatUsageTokens(group.outputTokens)}</span>
+									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输出 ${usageValue(group.outputTokens, group.outputReports, group.requests, true)}`}>{usageValue(group.outputTokens, group.outputReports, group.requests)}</span>
 								</div>
 							</div>
 						))}

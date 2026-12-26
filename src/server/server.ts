@@ -1,3 +1,4 @@
+import { readRunDiagnostics } from '../runs/requestDiagnostics.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -490,7 +491,7 @@ export class RuntimeServer {
 				}
 				if (member.paused) return { memberId: member.memberId, state, compactionCooldown, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
+				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, retryAfterAt: stop?.retryAfterAt, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
@@ -563,6 +564,17 @@ export class RuntimeServer {
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
 			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
 		}));
+		this.route('GET', '/v1/members/:memberId/runs/:runId/diagnostics', ({ memberId, runId }, _, url) => {
+			members.requireIncludingDeleted(memberId!);
+			const kind = url.searchParams.get('kind') ?? undefined;
+			if (kind !== undefined && kind !== 'response' && kind !== 'optimization') throw invalid('无效的请求类型');
+			const id = Number(runId);
+			const requestIds = url.searchParams.getAll('requestId').map(Number);
+			if (![id, ...requestIds].every(value => Number.isSafeInteger(value) && value > 0) || requestIds.length > 100) throw invalid('无效的运行或请求编号');
+			return readRunDiagnostics(this.runtime.db, memberId!, id, {
+				kind, after: queryNumber(url, 'after'), limit: queryNumber(url, 'limit'), requestIds, recovered: url.searchParams.get('recovered') === '1',
+			});
+		});
 		// 时间线：after 往后取，before 往前翻页。消息条目带上消息内容。已删除的成员的也能看。
 		this.route('GET', '/v1/members/:memberId/timeline', ({ memberId }, _, url) => {
 			members.requireIncludingDeleted(memberId!);

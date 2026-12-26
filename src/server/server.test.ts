@@ -64,7 +64,7 @@ test('用量接口：没有请求时是零，按成员过滤，成员不存在�
 
 	const empty = await call('');
 	assert.equal(empty.status, 200);
-	assert.deepEqual(await empty.json(), { usage: { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0, since: null, until: null, groups: [] } });
+	assert.deepEqual(await empty.json(), { usage: { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0, since: null, until: null, groups: [] } });
 
 	const human = runtime.members.createHuman('张三');
 	assert.equal((await call(`?memberId=${human.memberId}`)).status, 200);
@@ -96,7 +96,7 @@ test('用量看板接口：范围/时区/粒度校验，空库 all 返回空趋�
 	assert.deepEqual(body.usage['series'], []);
 	assert.equal(body.usage['previous'], null);
 	assert.deepEqual(body.usage['byKind'].map((item: { key: string }) => item.key), ['response', 'optimization']);
-	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 });
+	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0 });
 
 	const week = await call('?range=7d&timeZone=America%2FChicago&granularity=year');
 	assert.equal(week.status, 200);

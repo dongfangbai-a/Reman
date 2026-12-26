@@ -100,7 +100,7 @@ export function buildRows(entries: readonly TimelineEntry[], runs: readonly IRun
 	const emptyShown = new Set<number>();
 	const firstTime = entries[0]?.createdAt ?? 0;
 	const ended = runs
-		.filter(run => run.endedAt !== null && run.kind === 'response' && (complete || run.endedAt >= firstTime))
+		.filter(run => run.endedAt !== null && (run.kind === 'response' || run.recoveredOptimization) && (complete || run.endedAt >= firstTime))
 		.sort((left, right) => left.endedAt! - right.endedAt! || left.runId - right.runId);
 
 	const rows: Row[] = [];

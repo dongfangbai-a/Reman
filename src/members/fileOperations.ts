@@ -1,3 +1,4 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,13 +42,15 @@ export class MemberFileOperations {
 	private readonly directory: string;
 	private readonly db: Database;
 	private readonly events: EventHub;
+	private readonly log: RuntimeLog | undefined;
 	private readonly blocked = new Map<string, Set<string>>();
 	private readonly preparing = new Map<string, Set<MemberFile>>();
 
-	constructor(directory: string, db: Database, events: EventHub) {
+	constructor(directory: string, db: Database, events: EventHub, log?: RuntimeLog) {
 		this.directory = directory;
 		this.db = db;
 		this.events = events;
+		this.log = log;
 		this.staging = join(directory, STAGING);
 	}
 
@@ -141,7 +144,8 @@ export class MemberFileOperations {
 				this.finish(row.operation_id, targets);
 				for (const target of targets) this.events.emit({ type: 'member.changed', memberId: target.memberId });
 			} catch (error) {
-				console.warn(`恢复成员文件操作 ${row.operation_id} 失败：${errorMessage(error)}`);
+				if (this.log) this.log.write('files.operation.failed', { operationId: row.operation_id });
+				else console.warn(`恢复成员文件操作 ${row.operation_id} 失败：${errorMessage(error)}`);
 			}
 		}
 		try {
@@ -151,7 +155,8 @@ export class MemberFileOperations {
 				if (operationMembers(name).length > 0 && !recorded.has(name)) rmSync(join(this.staging, name), { recursive: true, force: true });
 			}
 		} catch (error) {
-			console.warn(`清理暂存目录失败：${errorMessage(error)}`);
+			if (this.log) this.log.write('files.staging.cleanup_failed');
+			else console.warn(`清理暂存目录失败：${errorMessage(error)}`);
 		}
 	}
 
@@ -199,6 +204,7 @@ export class MemberFileOperations {
 				if (operations?.size === 0) this.blocked.delete(memberId);
 			}
 		} catch (error) {
+			this.log?.write('files.operation.failed', { operationId });
 			throw new PendingFileOperationError(operationId, error);
 		}
 	}

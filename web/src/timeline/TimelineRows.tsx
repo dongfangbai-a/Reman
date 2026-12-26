@@ -1,3 +1,5 @@
+import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
+import { RunDiagnostics, useRequestStatus, withRetryAfterHint } from './RunDiagnostics.tsx';
 import clsx from 'clsx';
 import { ChevronRight, Paperclip } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -343,8 +345,14 @@ export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: b
 	const [error, setError] = useState<string>();
 	// 用时不算只在等审批的时间；等过审批的，悬停时写出来。
 	const waited = run.waitedMs >= 1000 ? `\n另等待审批 ${elapsedText(run.waitedMs)}` : '';
-	const stats = runStats(run, run.endedAt === null ? undefined : run.endedAt - run.startedAt - run.waitedMs);
+	const recovered = run.recoveredOptimization === true;
+	const recoveryOnly = recovered && run.kind === 'optimization';
+	// 重启发现中断时只知道恢复时刻，无法从它算出实际运行用时。
+	const elapsed = run.endedAt === null || recovered ? undefined : run.endedAt - run.startedAt - run.waitedMs;
+	const recoveryRetries = run.recoveredOptimizationRetries ?? 0;
+	const stats = runStats({ ...run, automaticRetries: recoveryOnly ? recoveryRetries : run.responseRetries }, elapsed);
 	const failed = run.status === 'failed';
+	const reason = withRetryAfterHint(run.error, run.retryAfterAt);
 	const retry = async () => {
 		setError(undefined);
 		try {
@@ -353,19 +361,34 @@ export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: b
 			setError(errorMessage(caught));
 		}
 	};
-	const label = failed ? '运行出错' : run.status === 'stopped' ? `运行已停止（${run.error ?? '已暂停'}）` : '运行结束';
+	const label = failed ? '运行失败' : run.status === 'stopped' ? recovered || canRetry ? '运行中断' : '运行已停止' : '运行结束';
 	const text = `${label} · ${stats}`;
+	const coverage = usageCoverage(run);
+	const times = `${fullTime(run.startedAt)}${run.endedAt === null ? '' : ` 至 ${fullTime(run.endedAt)}${recovered ? ' 恢复' : ''}`}`;
+	const stoppedReason = run.status === 'stopped' && run.error ? `\n${run.error}` : '';
+	const recoveryTitle = (
+		<>
+			<span className="shrink-0 font-medium text-accent">整理中断</span>
+			{run.endedAt !== null && <time dateTime={new Date(run.endedAt).toISOString()} title={fullTime(run.endedAt)} className="ml-1 shrink-0">{shortTime(run.endedAt)} 恢复</time>}
+		</>
+	);
 	return (
-		<div title={`${text}\n${fullTime(run.endedAt ?? run.startedAt)}${waited}`} className={clsx('py-1 text-[11px]', failed ? 'text-danger' : 'text-fg-3')}>
-			<RunLine text={text} failed={failed} />
-			{(failed ? !!run.error : canRetry) && (
+		<div title={recoveryOnly ? undefined : `${text}\n${times}${waited}${stoppedReason}`} className={clsx('py-1 text-[11px]', failed ? 'text-danger' : 'text-fg-3')}>
+			{!recoveryOnly && <RunLine text={text} failed={failed} />}
+			{(failed || canRetry) && (
 				<div className="group/copy mt-1 flex flex-wrap items-center justify-center gap-2 text-xs">
-					{failed && <span className="whitespace-pre-wrap break-words">{run.error}</span>}
-					{failed && run.error && <CopyButton text={run.error} className="-mx-1" />}
+					{failed && <span className="min-w-0 break-words">{reason}</span>}
+					{failed && reason && <CopyButton text={reason} className="-mx-1" />}
 					{canRetry && <TextButton problem={retryProblem} onClick={() => void retry()}>重试</TextButton>}
 					{error && <span>重试失败：{error}</span>}
 				</div>
 			)}
+			{run.hasResponseDiagnostics && <div className="mx-auto max-w-2xl"><RunDiagnostics memberId={run.memberId} runId={run.runId} kind="response" coverage={coverage} /></div>}
+			{recovered && <div className="mx-auto max-w-2xl"><RunDiagnostics memberId={run.memberId} runId={run.runId} kind="optimization"
+				coverage={run.hasResponseDiagnostics ? undefined : coverage}
+				recovery={{ title: recoveryTitle, summary: recoveryOnly ? stats : retryCountText(recoveryRetries) }} />
+			</div>}
+			{!run.hasResponseDiagnostics && !run.recoveredOptimization && missingUsage(run) && <details className="mx-auto w-fit max-w-full px-1 text-xs"><summary className="cursor-pointer text-accent">用量报告</summary>{coverage}</details>}
 		</div>
 	);
 }
@@ -377,7 +400,7 @@ export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: b
  * 用时和结束那一行一样不算等审批的时间：waiting 时停住。打开时已经在等的，从 waitStart（最早的那个待审批）算起；
  * 打开之前等过的不知道，会算进去，结束时以那一行为准。
  */
-export function LiveRunRow({ run, waiting, waitStart }: { run: IRunStats; waiting: boolean; waitStart: number | undefined }) {
+export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStats; waiting: boolean; waitStart: number | undefined; request?: IRequestActivity }) {
 	const [now, setNow] = useState(Date.now);
 	useEffect(() => {
 		const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -392,7 +415,8 @@ export function LiveRunRow({ run, waiting, waitStart }: { run: IRunStats; waitin
 		setNow(at);
 	}
 	const elapsed = Math.max(0, (wait.waiting ? wait.since : now) - run.startedAt - wait.waited);
-	const text = `运行中 · ${runStats(run, elapsed)}`;
+	const status = useRequestStatus(request);
+	const text = [status ?? '运行中', runStats(run, elapsed)].filter(Boolean).join(' · ');
 	return (
 		<div title={`${text}\n开始于 ${fullTime(run.startedAt)}`} className="py-1 text-[11px] text-fg-3">
 			<RunLine text={text} shimmer />
@@ -413,9 +437,33 @@ function RunLine({ text, failed = false, shimmer = false }: { text: string; fail
 
 /** 运行的统计：已用时间（elapsed，不算只在等审批的时间；undefined 时不写）、步数、token 和缓存命中率。 */
 function runStats(run: IRunStats, elapsed: number | undefined): string {
-	const cache = run.cachedTokens !== null && run.inputTokens > 0 ? ` · 缓存 ${(run.cachedTokens / run.inputTokens * 100).toFixed(1)}%` : '';
-	const time = elapsed === undefined ? '' : `${elapsedText(elapsed)} · `;
-	return `${time}${run.requestCount} 步 · 输入 ${formatTokens(run.inputTokens)}${cache} · 输出 ${formatTokens(run.outputTokens)}`;
+	return [elapsed === undefined ? '' : elapsedText(elapsed), `${run.requestCount} 步`,
+		retryCountText(run.automaticRetries), reportedUsage(run)].filter(Boolean).join(' · ');
+}
+
+function retryCountText(count: number): string {
+	return count > 0 ? `自动重试 ${count} 次` : '';
+}
+
+type ReportedUsage = Pick<IRunStats, 'endedRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports'>;
+
+export function missingUsage(run: ReportedUsage): boolean {
+	return run.endedRequests > 0 && [run.inputReports, run.cachedReports, run.outputReports].some(count => count < run.endedRequests);
+}
+
+export function reportedUsage(run: ReportedUsage): string {
+	if (!run.endedRequests) return '';
+	if (!(run.inputReports || run.cachedReports || run.outputReports)) return '用量未知';
+	const completeCache = run.inputReports === run.endedRequests && run.cachedReports === run.endedRequests && run.inputTokens > 0;
+	const partial = missingUsage(run);
+	return [`输入 ${run.inputReports ? formatTokens(run.inputTokens) : '未知'}`,
+		completeCache ? `缓存 ${((run.cachedTokens ?? 0) / run.inputTokens * 100).toFixed(1)}%` : '',
+		`输出 ${run.outputReports ? formatTokens(run.outputTokens) : '未知'}`, partial ? '部分用量' : ''].filter(Boolean).join(' · ');
+}
+
+export function usageCoverage(run: ReportedUsage): string {
+	const steps = run.endedRequests;
+	return `用量覆盖 · 输入 ${run.inputReports}/${steps} · 缓存 ${run.cachedReports}/${steps} · 输出 ${run.outputReports}/${steps}`;
 }
 
 function Line({ children, time, state = 'visible' }: { children: ReactNode; time: number; state?: ContextState }) {

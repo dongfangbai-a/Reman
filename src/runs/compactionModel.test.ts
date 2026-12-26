@@ -128,7 +128,7 @@ test('专用压缩模型：同一轮降级和纠错沿用首份选择，下一�
 	run.client.reply = req => {
 		if (++attempt === 1) {
 			run.config.compactionModel.enabled = false;
-			throw new ModelError('http_400', 'unsupported json_schema', false);
+			throw new ModelError('http_400', 'unsupported json_schema', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
 		}
 		return { output: attempt === 2 ? [say('坏方案')] : prune(ids(req).slice(0, 6)), usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 3 } };
 	};
@@ -157,7 +157,7 @@ for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const)
 		await run.send(22);
 		const [record] = run.records();
 		assert.equal(record?.status, 'failed');
-		assert.match(record.error!, failure === '引用丢失' ? /压缩模型.*不可用.*设置 → 模型/ : failure === '窗口过小' ? /压缩模型上限 1000/ : /服务停止/);
+		assert.match(record.error!, failure === '引用丢失' ? /压缩模型.*不可用.*设置 → 模型/ : failure === '窗口过小' ? /压缩模型上限 1000/ : /调用模型出错/);
 		assert.equal(record.requests.length, failure === '上游出错' ? 1 : 0);
 		assert.equal(run.requests.filter(r => r.textFormat && r.model === 'large').length, 0);
 		assert.ok(run.runtime.runs.hasPendingWake(run.memberId));
@@ -360,7 +360,7 @@ test('跨模型首次请求为低估留余量，拿到有效用量后用实测�
 	await run.send(58);
 	run.client.reply = req => {
 		const inputTokens = Math.ceil(estimate(req) * 1.3);
-		if (inputTokens > 64_000) throw new ModelError('http_400', 'context_length_exceeded', false);
+		if (inputTokens > 64_000) throw new ModelError('http_400', 'context_length_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' });
 		return { output: prune(ids(req).slice(0, 5)), usage: { inputTokens, cachedTokens: 0, outputTokens: 2 } };
 	};
 	await run.optimize();
@@ -379,7 +379,7 @@ test('上游首次拒绝过长输入，重启后按被拒分段缩小，恢复�
 	await run.send(64);
 	run.client.reply = req => {
 		const inputTokens = Math.ceil(estimate(req) * 1.9);
-		if (inputTokens > 64_000) throw new ModelError('http_400', `This model's maximum context length is 64000 tokens. You requested ${inputTokens}.`, false);
+		if (inputTokens > 64_000) throw new ModelError('http_400', `This model's maximum context length is 64000 tokens. You requested ${inputTokens}.`, { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' });
 		return { output: prune(ids(req).slice(0, 5)), usage: { inputTokens, cachedTokens: 0, outputTokens: 1 } };
 	};
 	await run.optimize();
@@ -405,7 +405,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	run.client.reply = success;
 	await run.optimize();
 	assert.equal(run.records()[0]?.compactionRatio, 1);
-	run.client.reply = () => { throw new ModelError('stream_error', 'json_schema 请求输入过长', true); };
+	run.client.reply = () => { throw new ModelError('stream_error', 'json_schema 请求输入过长', { source: 'event.error', code: 'context_length_exceeded' }); };
 	await run.optimize();
 	const first = run.records()[1]!;
 	assert.ok(first.partialTokens! > 40_960);
@@ -416,7 +416,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	const unrelated = run.records()[2]!;
 	assert.equal(unrelated.compactionOverflow, undefined);
 	assert.ok(unrelated.partialTokens! <= first.partialTokens! * 0.8);
-	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', false); };
+	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' }); };
 	await run.optimize();
 	const second = run.records()[3]!;
 	assert.equal(second.partialTokens, unrelated.partialTokens);
@@ -435,7 +435,7 @@ test('整份请求超窗也会缩段，改大压缩窗口后解除限制', async
 	const run = setup(t, { compactionModel: globalChoice }, 200_000, 200_000);
 	await run.send(40);
 	const ok = run.client.reply;
-	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', false); };
+	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' }); };
 	await run.optimize();
 	assert.equal(run.records()[0]?.partialTokens, undefined);
 	const initial = estimate(run.requests[1]!);
@@ -454,7 +454,7 @@ test('超窗后切换同名模型的供应商独立计算预算，切回来仍�
 	await run.send(60);
 	const supplier = run.config.providers[1]!;
 	run.config.providers.push({ ...supplier, id: 'third', baseUrl: 'https://third.test' });
-	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', false); };
+	run.client.reply = () => { throw new ModelError('http_400', 'context_length_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' }); };
 	await run.optimize();
 	const rejected = run.records()[0]!.compactionOverflow!;
 	run.config.compactionModel.provider = 'third';
@@ -471,7 +471,7 @@ test('重问超窗时有合法备选就采用首份，保留其用量，不写�
 	await run.send(22);
 	let count = 0;
 	run.client.reply = req => {
-		if (++count === 2) throw new ModelError('http_400', 'context_length_exceeded', false);
+		if (++count === 2) throw new ModelError('http_400', 'context_length_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_length_exceeded' });
 		return { output: prune(ids(req).slice(0, 1)), usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 2 } };
 	};
 	await run.send(22);
@@ -486,7 +486,7 @@ test('重问超窗时有合法备选就采用首份，保留其用量，不写�
 test('反复超窗缩到最早一组也放不下时停止发请求，不切换模型', async t => {
 	const run = setup(t, { compactionModel: custom });
 	await run.send(48);
-	run.client.reply = () => { throw new ModelError('http_400', 'context_window_exceeded', false); };
+	run.client.reply = () => { throw new ModelError('http_400', 'context_window_exceeded', { source: 'sdk.http', httpStatus: 400, code: 'context_window_exceeded' }); };
 	for (let i = 0; i < 12; i++) {
 		await run.optimize();
 		const record = run.records().at(-1)!;
@@ -650,4 +650,20 @@ test('自动整理期间修改对话模型和压缩设置，同轮重问沿用�
 		['large', 'high', false], ['small', 'low', true], ['small', 'low', true], ['small', 'medium', false],
 	]);
 	assert.equal(run.runtime.runs.contextUsage(run.memberId).contextWindow, 120_000);
+});
+
+
+test('整理失败卡片和运行保留实际报告用量，不进入成功用量看板', async t => {
+	const run = setup(t, { compactionModel: globalChoice });
+	await run.send(34);
+	await run.send(24);
+	run.client.reply = () => { throw new ModelError('response_failed', '合成输入超限',
+		{ source: 'response.failed', code: 'context_length_exceeded' }, { inputTokens: 1234, cachedTokens: 12 }); };
+	await run.optimize();
+	const [card] = run.records();
+	assert.equal(card?.status, 'failed');
+	assert.deepEqual(card?.requests.map(request => [request.inputTokens, request.cachedTokens, request.outputTokens]), [[1234, 12, null]]);
+	const [last] = run.runtime.runs.list(run.memberId);
+	assert.deepEqual([last?.inputReports, last?.cachedReports, last?.outputReports], [1, 1, 0]);
+	assert.equal(run.runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);
 });

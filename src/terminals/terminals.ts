@@ -1,3 +1,4 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { spawn as spawnProcess } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -193,13 +194,16 @@ export class Terminals {
 	/** 正在结束的终端：运行时退出时等它们结束。 */
 	private readonly killing = new Set<Promise<void>>();
 
-	constructor(db: Database, events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings) {
+	private readonly log: RuntimeLog | undefined;
+
+	constructor(db: Database, events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings, log?: RuntimeLog) {
 		this.db = db;
 		this.events = events;
 		this.shells = shells;
 		this.members = members;
 		this.timeline = timeline;
 		this.settings = settings;
+		this.log = log;
 		this.db.run("UPDATE terminal_states SET state = 'restarted' WHERE state = 'running'");
 	}
 
@@ -257,11 +261,17 @@ export class Terminals {
 		// Windows 10 自带的很旧：程序清屏重画时（例如改大小后 Claude Code 重画界面）会把整屏推进回滚区，每改一次大小就多一份画面。
 		// 新版和系统的不同之处：启动时先查询终端（ESC[c），等到回复才开始工作，回复见下面的 screen.onData；
 		// Git Bash 启动前收到的输入会乱序，见 startupInput；改大小时要终端自己重排，这里故意不让 xterm.js 重排，见 WINDOWS_PTY。
-		const pty = spawn(shell.executable, interactiveArguments(shell), {
-			name: 'xterm-256color', cols: DEFAULT_COLS, rows: DEFAULT_ROWS, cwd, env: terminalEnvironment(shell), useConptyDll: true,
-		});
+		let pty: ReturnType<typeof spawn>;
+		try {
+			pty = spawn(shell.executable, interactiveArguments(shell), {
+				name: 'xterm-256color', cols: DEFAULT_COLS, rows: DEFAULT_ROWS, cwd, env: terminalEnvironment(shell), useConptyDll: true,
+			});
+		} catch (error) {
+			this.log?.write('terminal.start_failed', { terminalId, memberId: createdBy });
+			throw error;
+		}
 		// 终端关掉时还没送出去的输入会写入失败。node-pty 在 Windows 上没处理这个错误，不处理的话整个运行时会退出。
-		windowsAgent(pty)?._inSocket?.on('error', () => undefined);
+		windowsAgent(pty)?._inSocket?.on('error', () => this.log?.write('terminal.io_failed', { terminalId, memberId: createdBy }));
 		const screen = new xterm.Terminal({
 			cols: DEFAULT_COLS, rows: DEFAULT_ROWS, scrollback: SCROLLBACK_LINES, allowProposedApi: true, ...WINDOWS_PTY && { windowsPty: WINDOWS_PTY },
 		});

@@ -171,6 +171,7 @@ function InstanceCard({ instance, instances, limitReached, busy, anyBusy, onStar
 }) {
 	const running = instance.status === 'running';
 	const starting = instance.status === 'starting';
+	const stopping = instance.status === 'stopping';
 	const failed = instance.status === 'failed';
 	const limitTitle = limitReached ? `最多同时运行 ${MAX_RUNNING_RUNTIMES} 个运行时实例，请先停止一个` : undefined;
 	const startAllowed = canStartInstance(instances, instance.id);
@@ -204,8 +205,8 @@ function InstanceCard({ instance, instances, limitReached, busy, anyBusy, onStar
 					)}
 				</div>
 				<div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-					{starting ? (
-						<span className="flex items-center gap-1.5 text-xs text-fg-3"><LoaderCircle size={13} className="animate-spin" aria-hidden />正在启动…</span>
+					{starting || stopping ? (
+						<span className="flex items-center gap-1.5 text-xs text-fg-3"><LoaderCircle size={13} className="animate-spin" aria-hidden />{stopping ? '正在停止…' : '正在启动…'}</span>
 					) : running ? (
 						<>
 							{!instance.active && (

@@ -62,7 +62,7 @@ type CalendarDate = Pick<ILocalTime, 'year' | 'month' | 'day'>;
 type MutableUsageSummary = { -readonly [K in keyof IUsageSummary]: IUsageSummary[K] };
 
 function emptyUsageSummary(): MutableUsageSummary {
-	return { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 };
+	return { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0 };
 }
 
 function dateOnly(local: ILocalTime): CalendarDate {
@@ -263,6 +263,7 @@ function usageAggregateSql(kind: UsageKind | ''): string {
 		tokens('input'),
 		tokens('cached'),
 		tokens('output'),
+		...(['input', 'cached', 'output'] as const).map(column => `COUNT(${column}_tokens) FILTER (WHERE ${completed}) AS ${kind}${column}Reports`),
 	].join(', ');
 }
 
@@ -280,7 +281,7 @@ export const USAGE_RANGE_SQL = `SELECT ${USAGE_KINDS.map(usageAggregateSql).join
 export const USAGE_EARLIEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at LIMIT 1";
 export const USAGE_LATEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at DESC LIMIT 1";
 
-type UsageRangeRow = Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens`, number>;
+type UsageRangeRow = Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens` | `${UsageKind}${'input' | 'cached' | 'output'}Reports`, number>;
 
 function readRange(reader: IReadOnlyDatabase, since: number, until: number): UsageRangeRow {
 	const row = reader.get<UsageRangeRow>(USAGE_RANGE_SQL, since, until);
@@ -295,6 +296,7 @@ function addRow(target: MutableUsageSummary, row: UsageRangeRow, kind: UsageKind
 	target.inputTokens += row[`${kind}inputTokens`];
 	target.cachedTokens += row[`${kind}cachedTokens`];
 	target.outputTokens += row[`${kind}outputTokens`];
+	for (const field of ['inputReports', 'cachedReports', 'outputReports'] as const) target[field] += row[`${kind}${field}`];
 }
 
 function usageConditions(memberId?: string, since?: number, until?: number): { range: string; params: (string | number)[] } {
@@ -327,11 +329,13 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 	const rows = reader.all<{
 		member_id: string | null; provider: string | null; model: string | null;
 		requests: number; input_tokens: number; cached_tokens: number; output_tokens: number;
+		inputReports: number; cachedReports: number; outputReports: number;
 	}>(`
 		SELECT ${groupColumns}, COUNT(*) AS requests,
 			COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(request.cached_tokens), 0) AS cached_tokens,
-			COALESCE(SUM(request.output_tokens), 0) AS output_tokens
+			COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
+			COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports
 		FROM ${from}
 		WHERE request.status = 'completed'${range}
 		GROUP BY ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
@@ -339,6 +343,7 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 	`, ...params);
 	return rows.map(row => ({
 		requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
+		inputReports: row.inputReports, cachedReports: row.cachedReports, outputReports: row.outputReports,
 		...groupBy === 'member'
 			? { key: row.member_id ?? '', memberId: row.member_id ?? undefined }
 			: { key: `${row.provider ?? ''}/${row.model ?? ''}`, provider: row.provider ?? undefined, model: row.model ?? undefined },

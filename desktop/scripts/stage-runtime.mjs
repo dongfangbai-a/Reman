@@ -6,7 +6,7 @@ import { buildRuntimeBundle } from './bundle-runtime.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repo = resolve(desktop, '..');
-const stage = join(desktop, 'src-tauri', 'runtime');
+const stage = process.argv[2] ? resolve(process.argv[2]) : join(desktop, 'src-tauri', 'runtime');
 
 if (process.platform !== 'win32' || process.arch !== 'x64') {
 	console.error(`桌面发行包目前只支持 Windows x64，当前是 ${process.platform}/${process.arch}`);
@@ -17,7 +17,11 @@ if (!existsSync(join(repo, 'web', 'dist', 'index.html'))) {
 	process.exit(1);
 }
 
-rmSync(stage, { recursive: true, force: true });
+if (process.argv[2] && existsSync(stage)) {
+	console.error(`指定的组装目录已存在：${stage}`);
+	process.exit(1);
+}
+if (!process.argv[2]) rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 
 const copy = (from, to = from, filter) => {

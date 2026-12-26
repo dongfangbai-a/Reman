@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 40;
+export const SCHEMA_VERSION = 41;
 
 /** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
 export const SCHEMA_V40_ADDITIONS = `
@@ -35,6 +35,33 @@ CREATE TABLE pending_file_operations (
 	payload TEXT NOT NULL,
 	created_at INTEGER NOT NULL
 );
+`;
+
+/** v41：请求摘要与异常尝试。旧请求的新增字段保留 NULL。 */
+export const SCHEMA_V41_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN attempt_count INTEGER CHECK (attempt_count >= 0);
+ALTER TABLE model_requests ADD COLUMN attempt_started_at INTEGER;
+ALTER TABLE model_requests ADD COLUMN context_window INTEGER;
+ALTER TABLE model_requests ADD COLUMN estimated_input_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN body_bytes INTEGER;
+ALTER TABLE model_requests ADD COLUMN image_count INTEGER;
+ALTER TABLE model_requests ADD COLUMN image_base64_bytes INTEGER;
+ALTER TABLE model_requests ADD COLUMN failure_category TEXT;
+ALTER TABLE model_requests ADD COLUMN retry_reason TEXT;
+ALTER TABLE model_requests ADD COLUMN retry_after_at INTEGER;
+CREATE TABLE model_request_attempts (
+	request_id INTEGER NOT NULL REFERENCES model_requests(request_id) ON DELETE CASCADE,
+	attempt INTEGER NOT NULL CHECK (attempt >= 1),
+	started_at INTEGER NOT NULL,
+	ended_at INTEGER,
+	status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'stopped', 'interrupted')),
+	category TEXT,
+	basis TEXT,
+	evidence_json TEXT,
+	decision_json TEXT,
+	summary TEXT,
+	PRIMARY KEY (request_id, attempt)
+) WITHOUT ROWID;
 `;
 
 export const SCHEMA_SQL = `
@@ -347,4 +374,5 @@ CREATE TABLE timeline_views (
 	viewed_through_item_id INTEGER NOT NULL
 );
 ${SCHEMA_V40_ADDITIONS}
+${SCHEMA_V41_ADDITIONS}
 `;

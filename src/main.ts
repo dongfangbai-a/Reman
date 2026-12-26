@@ -1,3 +1,4 @@
+import { RuntimeLog } from './common/runtimeLog.ts';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -28,20 +29,22 @@ const WEB_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), '..', 'web',
 async function main(): Promise<void> {
 	// 桌面壳、cmd 启动的运行时没有 HOME（Git Bash 才有）：bash 的 ~ 会变成当前目录，终端的历史文件写进终端的工作目录。
 	ensureHome();
-	const { values } = parseArgs({ options: { 'data-dir': { type: 'string' }, port: { type: 'string' } } });
+	const { values } = parseArgs({ options: { 'data-dir': { type: 'string' }, port: { type: 'string' }, 'shutdown-on-stdin': { type: 'boolean' } } });
 	const dataDirectory = values['data-dir'] ? resolve(values['data-dir']) : defaultDataDirectory();
 	mkdirSync(dataDirectory, { recursive: true });
 	const lock = await DataDirectoryLock.acquire(dataDirectory);
-	const directories = runtimeDirectories(dataDirectory);
-	mkdirSync(directories.eventRoutesDirectory, { recursive: true });
-	const secrets = Secrets.fromFile(join(dataDirectory, SECRET_KEY_FILE));
-	const models = ModelConfig.fromFile(join(dataDirectory, 'models.json'), secrets);
-	models.encryptKeys();
-	const token = accessToken(join(dataDirectory, TOKEN_FILE));
+	const log = new RuntimeLog(dataDirectory);
 	let runtime: Runtime;
+	let token: string;
 	try {
+		const directories = runtimeDirectories(dataDirectory);
+		mkdirSync(directories.eventRoutesDirectory, { recursive: true });
+		const secrets = Secrets.fromFile(join(dataDirectory, SECRET_KEY_FILE));
+		const models = ModelConfig.fromFile(join(dataDirectory, 'models.json'), secrets);
+		models.encryptKeys();
+		token = accessToken(join(dataDirectory, TOKEN_FILE));
 		runtime = new Runtime(join(dataDirectory, 'runtime.sqlite'), {
-			dataDirectory,
+			dataDirectory, log,
 			...directories,
 			models,
 			secrets,
@@ -58,6 +61,8 @@ async function main(): Promise<void> {
 			accessToken: token,
 		});
 	} catch (error) {
+		log.write('runtime.start_failed');
+		await log.close();
 		lock.release();
 		console.error(`打开数据目录失败：${errorMessage(error)}`);
 		console.error(`数据库文件：${join(dataDirectory, 'runtime.sqlite')}；执行过迁移时备份在 runtime.sqlite.bak`);
@@ -80,8 +85,7 @@ async function main(): Promise<void> {
 		port = await listenForDesktop(server, requestedPort, savedPortFile);
 	} catch (error) {
 		// 端口被占这类：已经启动的 MCP 服务器、事件来源要关掉再退出。
-		await runtime.close();
-		lock.release();
+		try { await runtime.close(); } finally { await log.close(); lock.release(); }
 		throw error;
 	}
 	if (requestedPort === 0) writeSavedPort(savedPortFile, port);
@@ -98,7 +102,8 @@ async function main(): Promise<void> {
 	void runtime.tunnel.sync();
 	console.log(`Reman Runtime 已启动，数据目录 ${dataDirectory}`);
 	if ((process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1') console.log('REMAN_AUTO_APPROVE=1：所有工具调用自动通过审批（无人值守）');
-	console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
+	if (process.env['REMAN_DESKTOP'] !== '1') console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
+	log.write('runtime.started', { port });
 
 	// 任何退出的路径都尽量把锁放开（进程被强杀时由系统放）。
 	process.on('exit', () => lock.release());
@@ -110,10 +115,13 @@ async function main(): Promise<void> {
 		rmSync(connectionFile, { force: true });
 		lock.markStopping();
 		await server.close();
-		await runtime.close();
-		lock.release();
+		try { await runtime.close(); } finally { await log.close(); lock.release(); }
 		process.exit(0);
 	};
+	if (values['shutdown-on-stdin']) {
+		process.stdin.once('end', () => void stop());
+		process.stdin.resume();
+	}
 	process.on('SIGINT', () => void stop());
 	process.on('SIGTERM', () => void stop());
 }

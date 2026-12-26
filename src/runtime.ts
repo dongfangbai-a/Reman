@@ -1,3 +1,4 @@
+import type { RuntimeLog } from './common/runtimeLog.ts';
 import { dirname, join } from 'node:path';
 import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
@@ -73,6 +74,7 @@ const BUILTIN_CUSTOM_TOOLS_DIRECTORY = runtimePath('custom-tools');
 const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface IRuntimeOptions {
+	readonly log?: RuntimeLog;
 	/** 数据目录：除了 workspaces 以外，成员改里面的文件、读令牌和密钥都要审批。不给时不保护。 */
 	readonly dataDirectory?: string;
 	/** 成员目录：每个 AI 成员一个文件夹。 */
@@ -195,11 +197,13 @@ export class Runtime {
 	 * 同一个数据目录恒定、不同数据目录不同。没有 secrets 时（测试里）是空串。
 	 */
 	readonly cacheSalt: string;
+	private readonly log: RuntimeLog | undefined;
 
 	constructor(databasePath: string, options: IRuntimeOptions) {
+		this.log = options.log;
 		this.cacheSalt = options.secrets?.cacheSalt ?? '';
 		this.events = new EventHub();
-		this.db = Database.open(databasePath, this.events);
+		this.db = Database.open(databasePath, this.events, this.log);
 		const { workspacesDirectory, eventRoutesDirectory, eventLogsDirectory } = options;
 		const customToolsDirectory = options.customToolsDirectory ?? (options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'custom-tools'));
 		const builtinCustomToolsDirectory = options.builtinCustomToolsDirectory ?? BUILTIN_CUSTOM_TOOLS_DIRECTORY;
@@ -213,7 +217,7 @@ export class Runtime {
 		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? Date.now);
 		this.groups = new Groups(this.db, this.events, this.members, this.timeline);
 		this.messages = new Messages(this.db, this.events, this.members, this.groups, this.timeline, this.attachments);
-		this.memberFiles = new MemberFileOperations(options.membersDirectory, this.db, this.events);
+		this.memberFiles = new MemberFileOperations(options.membersDirectory, this.db, this.events, this.log);
 		this.memberFiles.recover();
 		this.memories = new Memories(this.db, this.members, this.events, this.memberFiles);
 		this.plans = new Plans(this.db, this.events, this.timeline);
@@ -273,7 +277,7 @@ export class Runtime {
 		this.shells = new ShellLocator(() => this.portableGit.bashPath());
 		this.git = new GitReader(() => this.shells.git());
 		this.sandbox = new Sandbox({
-			settingsPath: options.sandboxSettingsPath,
+			settingsPath: options.sandboxSettingsPath, log: this.log,
 			data: options.dataDirectory === undefined ? undefined : { dataDirectory: options.dataDirectory, workspacesDirectory },
 			// 运行时自己装的 Git 在用户目录里，沙箱账户要授权才读得到。内置技能在程序自己的目录里，不在数据目录下，也要授权：技能里的脚本在沙箱里执行。
 			// 内置的自定义工具同样在程序目录里，成员创建自定义工具时要看它们当例子。
@@ -298,7 +302,7 @@ export class Runtime {
 		});
 		const commandParser = new CommandParser();
 		this.terminals = new Terminals(
-			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath),
+			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath), this.log,
 		);
 		this.browserBlocklist = new BrowserBlocklist(options.browserBlocklistPath, () => this.serverPort, () => this.events.emit({ type: 'browserBlocklist.changed' }));
 		this.browsers = new Browsers(options.browsersDirectory, undefined, this.browserBlocklist);
@@ -350,7 +354,7 @@ export class Runtime {
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
-			options.now ?? Date.now, this.memberFiles,
+			options.now ?? Date.now, this.memberFiles, this.log,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
@@ -488,6 +492,8 @@ export class Runtime {
 		await this.tunnel.shutdown();
 		await this.portableGit.shutdown();
 		this.db.close();
+		this.log?.write('runtime.closed');
+		await this.log?.close();
 	}
 }
 

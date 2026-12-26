@@ -18,5 +18,8 @@ npm 依赖不随仓库分发，装依赖时由各包自己带来，许可在各�
 |---|---|---|---|
 | pdf-lib | 1.17.1 | npm 依赖 | MIT |
 | @pdf-lib/fontkit | 1.1.1 | npm 依赖 | MIT |
+| Winston | 3.19.0 | 生产 npm 依赖，随 Windows 桌面运行时组装 | MIT |
+
+Winston 使用内置的 File Transport。其新增的间接依赖为 MIT 或 ISC（`inherits`）。精确版本与许可记录见 `package-lock.json`，对应许可文件随桌面运行时的 `node_modules` 分发。
 
 OfficeCLI 是用户自行安装的可选外部依赖，不随本仓库、npm 依赖或安装包分发，因此不列在本表。

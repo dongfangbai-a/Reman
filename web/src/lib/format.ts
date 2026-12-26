@@ -72,11 +72,10 @@ export function dayTime(time: number, now = Date.now()): string {
 	return date.getFullYear() === new Date(now).getFullYear() ? day : `${date.getFullYear()} 年 ${day}`;
 }
 
-/** 运行用时：「42 秒」「3 分 12 秒」「1 小时 5 分」；不到 1 秒写「不到 1 秒」。 */
+/** 运行用时：「42秒」「3 分 12 秒」「1 小时 5 分」，最短显示 1 秒。 */
 export function elapsedText(ms: number): string {
-	if (ms < 1000) return '不到 1 秒';
-	const seconds = Math.floor(ms / 1000);
-	if (seconds < 60) return `${seconds} 秒`;
+	const seconds = Math.max(1, Math.floor(ms / 1000));
+	if (seconds < 60) return `${seconds}秒`;
 	const minutes = Math.floor(seconds / 60);
 	if (minutes < 60) return seconds % 60 ? `${minutes} 分 ${seconds % 60} 秒` : `${minutes} 分`;
 	return minutes % 60 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : `${Math.floor(minutes / 60)} 小时`;

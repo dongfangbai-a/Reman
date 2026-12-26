@@ -2,7 +2,7 @@ import { Fragment, memo } from 'react';
 import clsx from 'clsx';
 import type { IUsageKindGroup, IUsageSummary } from '../../api/types.ts';
 import { formatPercent } from '../../lib/format.ts';
-import { formatUsageTokens, totalTokens, uncachedInput } from './helpers.ts';
+import { completeCacheCoverage, completeTokenCoverage, formatUsageTokens, totalTokens, totalUsageValue, uncachedInput, usageValue } from './helpers.ts';
 
 const CACHED_COLOR = 'var(--c-usage-cached)';
 const UNCACHED_COLOR = 'var(--c-usage-uncached)';
@@ -16,13 +16,21 @@ const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 /** Token 构成环形图：缓存命中输入、未命中输入、输出。 */
 export const TokenComposition = memo(function TokenComposition({ totals }: { readonly totals: IUsageSummary }) {
 	const total = totalTokens(totals);
+	const cacheComplete = completeCacheCoverage(totals);
+	const totalLabel = totalUsageValue(totals);
+	const totalComplete = completeTokenCoverage(totals);
+	const cached = Math.min(totals.cachedTokens, totals.inputTokens);
+	const uncached = uncachedInput(totals);
+	const input = cacheComplete ? [
+		{ key: 'cached', label: '缓存命中输入', value: cached, labelValue: formatUsageTokens(cached), color: CACHED_COLOR },
+		{ key: 'uncached', label: '未命中输入', value: uncached, labelValue: formatUsageTokens(uncached), color: UNCACHED_COLOR },
+	] : [{ key: 'input', label: '输入（缓存构成未知）', value: totals.inputTokens, labelValue: usageValue(totals.inputTokens, totals.inputReports, totals.requests), color: 'var(--c-line-strong)' }];
 	const segments = [
-		{ key: 'cached', label: '缓存命中输入', value: Math.min(totals.cachedTokens, totals.inputTokens), color: CACHED_COLOR },
-		{ key: 'uncached', label: '未命中输入', value: uncachedInput(totals), color: UNCACHED_COLOR },
-		{ key: 'output', label: '输出', value: totals.outputTokens, color: OUTPUT_COLOR },
+		...input,
+		{ key: 'output', label: '输出', value: totals.outputTokens, labelValue: usageValue(totals.outputTokens, totals.outputReports, totals.requests), color: OUTPUT_COLOR },
 	];
 	let offset = 0;
-	const summary = `总 Token ${formatUsageTokens(total)}，缓存命中输入 ${formatUsageTokens(segments[0]!.value)}，未命中输入 ${formatUsageTokens(segments[1]!.value)}，输出 ${formatUsageTokens(segments[2]!.value)}`;
+	const summary = `总 Token ${totalLabel}，${segments.map(segment => `${segment.label} ${segment.labelValue}`).join('，')}`;
 
 	return (
 		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
@@ -49,7 +57,7 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 						})}
 					</svg>
 					<div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-						<span className="text-[19px] font-semibold leading-tight tabular-nums">{total > 0 ? formatUsageTokens(total) : '—'}</span>
+						<span className="text-[19px] font-semibold leading-tight tabular-nums">{totals.requests > 0 ? totalLabel : '—'}</span>
 					</div>
 				</div>
 				<div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 text-xs @max-[19.5rem]:w-full">
@@ -59,8 +67,8 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 								<span aria-hidden className="size-[9px] shrink-0 rounded-[3px]" style={{ backgroundColor: segment.color }} />
 								<span className="truncate">{segment.label}</span>
 							</span>
-							<span className="text-right text-[13px] font-semibold tabular-nums text-fg" title={`${segment.value.toLocaleString()} token`}>{formatUsageTokens(segment.value)}</span>
-							<span className="w-12 text-right tabular-nums text-usage-aux"><span className="sr-only">占总 Token </span>{total > 0 ? formatPercent(segment.value / total) : '—'}</span>
+							<span className="text-right text-[13px] font-semibold tabular-nums text-fg">{segment.labelValue}</span>
+							<span className="w-12 text-right tabular-nums text-usage-aux"><span className="sr-only">占总 Token </span>{totalComplete && total > 0 ? formatPercent(segment.value / total) : '—'}</span>
 						</Fragment>
 					))}
 				</div>
@@ -78,8 +86,8 @@ export const RequestComposition = memo(function RequestComposition({ totals, byK
 	const optimization = byKind.find(item => item.key === 'optimization');
 	const completed = totals.requests;
 	const rows = [
-		{ key: 'response', label: '对话回复', requests: response?.requests ?? 0, tokens: response ? totalTokens(response) : 0, color: RESPONSE_COLOR },
-		{ key: 'optimization', label: '上下文整理', requests: optimization?.requests ?? 0, tokens: optimization ? totalTokens(optimization) : 0, color: OPTIMIZATION_COLOR },
+		{ key: 'response', label: '对话回复', requests: response?.requests ?? 0, tokens: response ? totalUsageValue(response) : '0', color: RESPONSE_COLOR },
+		{ key: 'optimization', label: '上下文整理', requests: optimization?.requests ?? 0, tokens: optimization ? totalUsageValue(optimization) : '0', color: OPTIMIZATION_COLOR },
 	];
 	const responseShare = completed > 0 ? rows[0]!.requests / completed : 0;
 
@@ -106,7 +114,7 @@ export const RequestComposition = memo(function RequestComposition({ totals, byK
 							<span className="truncate">{row.label}</span>
 						</span>
 						<span className="text-right text-[13px] font-semibold tabular-nums text-fg">{row.requests.toLocaleString()} 次</span>
-						<span className="w-[3.9rem] text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto" title={`${row.tokens.toLocaleString()} token`}>{formatUsageTokens(row.tokens)}</span>
+						<span className="w-[3.9rem] text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto">{row.tokens}</span>
 						<span className="w-12 text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto">{completed > 0 ? formatPercent(row.requests / completed) : '—'}</span>
 					</Fragment>
 				))}

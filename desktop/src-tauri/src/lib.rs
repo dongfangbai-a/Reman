@@ -137,6 +137,7 @@ struct RuntimeInput {
 enum RuntimeStatus {
 	Stopped,
 	Starting,
+	Stopping,
 	Running,
 	Failed,
 }
@@ -145,6 +146,7 @@ struct RuntimeEntry {
 	config: RuntimeConfigEntry,
 	is_default: bool,
 	status: RuntimeStatus,
+	stop_cleanup_in_progress: bool,
 	error: Option<String>,
 	info: Option<RuntimeInfo>,
 	child: Option<Child>,
@@ -158,6 +160,7 @@ impl RuntimeEntry {
 			config,
 			is_default,
 			status: RuntimeStatus::Stopped,
+			stop_cleanup_in_progress: false,
 			error: None,
 			info: None,
 			child: None,
@@ -728,7 +731,12 @@ async fn download_update(app: AppHandle) -> Result<UpdateStatus, String> {
 /// 用户确认立即重启后调用：先把运行时停下，再安装已经下载、校验过的更新。
 /// Windows 上 Update::install 启动安装器后会退出本进程，不会走到后面的成功返回。
 #[tauri::command]
-fn install_downloaded_update(app: AppHandle) -> Result<(), String> {
+async fn install_downloaded_update(app: AppHandle) -> Result<(), String> {
+	tauri::async_runtime::spawn_blocking(move || install_update_and_stop_runtimes(app))
+		.await.map_err(|error| format!("安装更新失败：{error}"))?
+}
+
+fn install_update_and_stop_runtimes(app: AppHandle) -> Result<(), String> {
 	let (update, file) = {
 		let state = app.state::<UpdateState>();
 		let status = state.status.lock().map_err(|_| "更新状态锁已损坏".to_string())?;
@@ -1037,8 +1045,11 @@ fn open_in_browser(app: &AppHandle) {
 
 fn quit(app: &AppHandle) {
 	mark_stopping(app);
-	stop_all_runtimes(app);
-	app.exit(0);
+	let app = app.clone();
+	tauri::async_runtime::spawn_blocking(move || {
+		stop_all_runtimes(&app);
+		app.exit(0);
+	});
 }
 
 fn mark_stopping(app: &AppHandle) {
@@ -1131,10 +1142,13 @@ fn wait_for_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 	None
 }
 
+/// 清理启动失败、已退出的进程，或超出正常退出期限的进程。
 fn stop_entry_process(entry: &mut RuntimeEntry) {
 	if let Some(mut child) = entry.child.take() {
-		let _ = child.kill();
-		let _ = child.wait();
+		if !matches!(child.try_wait(), Ok(Some(_))) {
+			let _ = child.kill();
+			let _ = child.wait();
+		}
 	}
 	#[cfg(windows)]
 	if let Some(job) = entry.job.take() {
@@ -1143,15 +1157,61 @@ fn stop_entry_process(entry: &mut RuntimeEntry) {
 	entry.info = None;
 }
 
+fn request_entry_stop(entry: &mut RuntimeEntry) {
+	if let Some(child) = entry.child.as_mut() {
+		drop(child.stdin.take());
+	}
+	entry.status = RuntimeStatus::Stopping;
+}
+
+fn wait_for_entry_stop(state: &RuntimeState, id: &str, deadline: Instant) {
+	loop {
+		let Ok(mut entries) = state.entries.lock() else { return; };
+		let Some(entry) = entries.iter_mut().find(|entry| entry.config.id == id) else { return; };
+		if entry.status != RuntimeStatus::Stopping {
+			return;
+		}
+		let pending = entry.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+		if !entry.stop_cleanup_in_progress && (!pending || Instant::now() >= deadline) {
+			entry.stop_cleanup_in_progress = true;
+			// 把清理所有权移出锁，状态发布前仍拒绝重新启动该实例。
+			let mut process = RuntimeEntry::new(entry.config.clone(), entry.is_default);
+			process.child = entry.child.take();
+			#[cfg(windows)]
+			{ process.job = entry.job.take(); }
+			entry.info = None;
+			drop(entries);
+			stop_entry_process(&mut process);
+			if let Ok(mut entries) = state.entries.lock() {
+				if let Some(entry) = entries.iter_mut().find(|entry| entry.config.id == id && entry.status == RuntimeStatus::Stopping) {
+					entry.status = RuntimeStatus::Stopped;
+					entry.stop_cleanup_in_progress = false;
+					entry.error = None;
+				}
+			}
+			return;
+		}
+		drop(entries);
+		thread::sleep(Duration::from_millis(25));
+	}
+}
+
 fn stop_all_runtimes(app: &AppHandle) {
 	let state = app.state::<RuntimeState>();
-	if let Ok(mut entries) = state.entries.lock() {
-		for entry in entries.iter_mut() {
-			stop_entry_process(entry);
-			entry.status = RuntimeStatus::Stopped;
-			entry.error = None;
-		}
+	stop_entries(&state, Instant::now() + Duration::from_secs(5));
+}
+
+fn stop_entries(state: &RuntimeState, deadline: Instant) {
+	let ids = {
+		let Ok(mut entries) = state.entries.lock() else { return; };
+		entries.iter_mut().map(|entry| {
+			request_entry_stop(entry);
+			entry.config.id.clone()
+		}).collect::<Vec<_>>()
 	};
+	for id in ids {
+		wait_for_entry_stop(state, &id, deadline);
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1684,11 +1744,12 @@ fn start_instance(app: &AppHandle, id: &str) -> Result<RuntimeInfo, String> {
 	}
 	let config = {
 		let mut entries = state.entries.lock().map_err(|_| "运行时状态锁已损坏".to_string())?;
-		let running = entries.iter().filter(|entry| matches!(entry.status, RuntimeStatus::Starting | RuntimeStatus::Running)).count();
+		let running = entries.iter().filter(|entry| matches!(entry.status, RuntimeStatus::Starting | RuntimeStatus::Stopping | RuntimeStatus::Running)).count();
 		let entry = entries.iter_mut().find(|entry| entry.config.id == id).ok_or_else(|| "找不到该运行时".to_string())?;
 		match entry.status {
 			RuntimeStatus::Running => return entry.info.clone().ok_or_else(|| "运行时信息不可用".to_string()),
 			RuntimeStatus::Starting => return Err("该运行时正在启动中，请稍候".to_string()),
+			RuntimeStatus::Stopping => return Err("该运行时正在停止中，请稍候".to_string()),
 			RuntimeStatus::Stopped | RuntimeStatus::Failed => {}
 		}
 		if running >= MAX_RUNNING_RUNTIMES {
@@ -1753,6 +1814,8 @@ fn start_instance(app: &AppHandle, id: &str) -> Result<RuntimeInfo, String> {
 		.arg(&data_dir)
 		.arg("--port")
 		.arg(config.port.unwrap_or(0).to_string())
+		.arg("--shutdown-on-stdin")
+		.stdin(Stdio::piped())
 		.current_dir(&runtime_dir)
 		.stdout(Stdio::from(log))
 		.stderr(Stdio::from(log_err));
@@ -1873,13 +1936,12 @@ fn stop_instance(app: &AppHandle, id: &str) -> Result<RuntimeView, String> {
 		match entry.status {
 			RuntimeStatus::Stopped => {}
 			RuntimeStatus::Starting => return Err("该运行时正在启动中，请稍候再试".to_string()),
-			RuntimeStatus::Running | RuntimeStatus::Failed => {
-				stop_entry_process(entry);
-				entry.status = RuntimeStatus::Stopped;
-				entry.error = None;
-			}
+			RuntimeStatus::Stopping => return Err("该运行时正在停止中，请稍候".to_string()),
+			RuntimeStatus::Running | RuntimeStatus::Failed => request_entry_stop(entry),
 		}
 	}
+	notify_runtimes_changed(app);
+	wait_for_entry_stop(&state, id, Instant::now() + Duration::from_secs(5));
 	notify_runtimes_changed(app);
 	runtime_view(app, id)
 }
@@ -1963,7 +2025,7 @@ fn update_runtime(app: AppHandle, id: String, input: RuntimeInput) -> Result<Run
 		if entry.is_default {
 			return Err("默认运行时不能修改".to_string());
 		}
-		if matches!(entry.status, RuntimeStatus::Starting | RuntimeStatus::Running) {
+		if matches!(entry.status, RuntimeStatus::Starting | RuntimeStatus::Stopping | RuntimeStatus::Running) {
 			return Err("请先停止该运行时再修改".to_string());
 		}
 		let previous = entry.config.clone();
@@ -1986,7 +2048,12 @@ fn update_runtime(app: AppHandle, id: String, input: RuntimeInput) -> Result<Run
 }
 
 #[tauri::command]
-fn remove_runtime(app: AppHandle, id: String) -> Result<(), String> {
+async fn remove_runtime(app: AppHandle, id: String) -> Result<(), String> {
+	tauri::async_runtime::spawn_blocking(move || remove_instance(app, id))
+		.await.map_err(|error| format!("删除运行时失败：{error}"))?
+}
+
+fn remove_instance(app: AppHandle, id: String) -> Result<(), String> {
 	let state = app.state::<RuntimeState>();
 	let active = state.active.lock().map(|value| value.clone()).unwrap_or_default();
 	if id == active {
@@ -2002,6 +2069,9 @@ fn remove_runtime(app: AppHandle, id: String) -> Result<(), String> {
 	};
 	if status == RuntimeStatus::Starting {
 		return Err("该运行时正在启动中，请稍候再试".to_string());
+	}
+	if status == RuntimeStatus::Stopping {
+		return Err("该运行时正在停止中，请稍候再试".to_string());
 	}
 	if status == RuntimeStatus::Running {
 		stop_instance(&app, &id)?;
@@ -2031,8 +2101,9 @@ async fn start_runtime(app: AppHandle, id: String) -> Result<RuntimeView, String
 }
 
 #[tauri::command]
-fn stop_runtime(app: AppHandle, id: String) -> Result<RuntimeView, String> {
-	stop_instance(&app, &id)
+async fn stop_runtime(app: AppHandle, id: String) -> Result<RuntimeView, String> {
+	tauri::async_runtime::spawn_blocking(move || stop_instance(&app, &id))
+		.await.map_err(|error| format!("停止运行时失败：{error}"))?
 }
 
 #[tauri::command]
@@ -2203,6 +2274,46 @@ fn open_data_directory(app: AppHandle) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(windows)]
+	#[test]
+	fn all_entries_close_stdin_before_waiting_and_share_the_deadline() {
+		let mut entries = Vec::new();
+		for i in 0..3 {
+			let mut entry = RuntimeEntry::new(RuntimeConfigEntry {
+				id: format!("fixture-{i}"), name: format!("Fixture {i}"), data_dir: String::new(), port: None,
+			}, false);
+			entry.status = RuntimeStatus::Running;
+			// 分别启动不会主动读 stdin 的合成子进程，强制退出走同一个截止时刻。
+			entry.child = Some(Command::new("powershell.exe")
+				.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 15"])
+				.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+			entries.push(entry);
+		}
+		let state = RuntimeState {
+			entries: Mutex::new(entries), active: Mutex::new(String::new()), stopping: AtomicBool::new(true),
+			main_focused: AtomicBool::new(false), notification_subscribers: Mutex::new(HashMap::new()),
+			notification_cursors: Mutex::new(HashMap::new()),
+		};
+		let begin = Instant::now();
+		thread::scope(|scope| {
+			let stopped = scope.spawn(|| stop_entries(&state, begin + Duration::from_millis(500)));
+			loop {
+				let entries = state.entries.lock().unwrap();
+				if entries[0].status == RuntimeStatus::Stopping {
+					assert!(entries.iter().all(|entry| entry.status == RuntimeStatus::Stopping
+						&& entry.child.as_ref().is_some_and(|child| child.stdin.is_none())));
+					break;
+				}
+				assert!(begin.elapsed() < Duration::from_millis(500));
+				drop(entries);
+				thread::yield_now();
+			}
+			stopped.join().unwrap();
+		});
+		assert!(begin.elapsed() < Duration::from_millis(1300));
+		assert!(state.entries.lock().unwrap().iter().all(|entry| entry.status == RuntimeStatus::Stopped && entry.child.is_none()));
+	}
 
 	#[test]
 	fn download_names_keep_the_name_for_a_failed_download() {

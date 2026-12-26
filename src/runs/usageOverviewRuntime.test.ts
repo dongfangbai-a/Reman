@@ -43,7 +43,8 @@ function sumSeries(series: readonly IUsageSeriesPoint[]) {
 		inputTokens: sum.inputTokens + point.inputTokens,
 		cachedTokens: sum.cachedTokens + point.cachedTokens,
 		outputTokens: sum.outputTokens + point.outputTokens,
-	}), { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+		inputReports: sum.inputReports + point.inputReports, cachedReports: sum.cachedReports + point.cachedReports, outputReports: sum.outputReports + point.outputReports,
+	}), { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 });
 }
 
 test('用量看板：状态口径、当前/上一周期、按类型/模型/成员和分桶求和一致', async t => {
@@ -77,24 +78,25 @@ test('用量看板：状态口径、当前/上一周期、按类型/模型/成�
 	assert.equal(overview.range, '7d');
 	assert.equal(overview.timeZone, CHICAGO);
 	assert.deepEqual([overview.since, overview.until, overview.previousSince, overview.previousUntil], [since, now, previousStart, previousEnd]);
-	assert.deepEqual(overview.totals, { requests: 2, failedRequests: 2, inputTokens: 1500, cachedTokens: 300, outputTokens: 120 });
-	assert.deepEqual(overview.previous, { requests: 1, failedRequests: 1, inputTokens: 300, cachedTokens: 0, outputTokens: 30 });
+	assert.deepEqual(overview.totals, { requests: 2, failedRequests: 2, inputTokens: 1500, cachedTokens: 300, outputTokens: 120, inputReports: 2, cachedReports: 2, outputReports: 2 });
+	assert.deepEqual(overview.previous, { requests: 1, failedRequests: 1, inputTokens: 300, cachedTokens: 0, outputTokens: 30, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.deepEqual(overview.byKind, [
-		{ key: 'response', requests: 1, failedRequests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100 },
-		{ key: 'optimization', requests: 1, failedRequests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20 },
+		{ key: 'response', requests: 1, failedRequests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100, inputReports: 1, cachedReports: 1, outputReports: 1 },
+		{ key: 'optimization', requests: 1, failedRequests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1 },
 	]);
 	assert.equal(overview.granularity, 'day');
 	assert.equal(overview.series.length, 7);
 	assert.deepEqual(sumSeries(overview.series), {
 		requests: overview.totals.requests, failedRequests: overview.totals.failedRequests,
 		inputTokens: overview.totals.inputTokens, cachedTokens: overview.totals.cachedTokens, outputTokens: overview.totals.outputTokens,
+		inputReports: overview.totals.inputReports, cachedReports: overview.totals.cachedReports, outputReports: overview.totals.outputReports,
 	});
 	assert.equal(overview.series.at(-1)!.end, Date.UTC(2026, 11, 24, 6, 0, 0, 0));
 	assert.ok(overview.series.at(-1)!.end > now);
 
 	const modelMap = new Map(overview.models.map(group => [group.key, group]));
-	assert.deepEqual(modelMap.get('p1/m1'), { key: 'p1/m1', provider: 'p1', model: 'm1', requests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100 });
-	assert.deepEqual(modelMap.get('p1/m2'), { key: 'p1/m2', provider: 'p1', model: 'm2', requests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20 });
+	assert.deepEqual(modelMap.get('p1/m1'), { key: 'p1/m1', provider: 'p1', model: 'm1', requests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100, inputReports: 1, cachedReports: 1, outputReports: 1 });
+	assert.deepEqual(modelMap.get('p1/m2'), { key: 'p1/m2', provider: 'p1', model: 'm2', requests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.equal(modelMap.has('p9/gap'), false);
 	assert.equal(modelMap.has('p9/old'), false);
 	assert.equal(modelMap.has('p2/m3'), false);
@@ -113,16 +115,18 @@ test('用量看板：状态口径、当前/上一周期、按类型/模型/成�
 	assert.deepEqual(sumSeries(weekly.series), {
 		requests: overview.totals.requests, failedRequests: overview.totals.failedRequests,
 		inputTokens: overview.totals.inputTokens, cachedTokens: overview.totals.cachedTokens, outputTokens: overview.totals.outputTokens,
+		inputReports: overview.totals.inputReports, cachedReports: overview.totals.cachedReports, outputReports: overview.totals.outputReports,
 	});
 
 	// 全部：没有 previous 和四个边界；从最早一条请求所在桶到当前桶，求和与全部合计一致。
 	const all = runtime.runs.usageOverview({ range: 'all', timeZone: CHICAGO });
 	assert.deepEqual([all.since, all.until, all.previousSince, all.previousUntil, all.previous], [null, null, null, null, null]);
-	assert.deepEqual(all.totals, { requests: 5, failedRequests: 3, inputTokens: 3687, cachedTokens: 300, outputTokens: 337 });
+	assert.deepEqual(all.totals, { requests: 5, failedRequests: 3, inputTokens: 3687, cachedTokens: 300, outputTokens: 337, inputReports: 5, cachedReports: 5, outputReports: 5 });
 	assert.equal(all.granularity, 'month');
 	assert.deepEqual(sumSeries(all.series), {
 		requests: all.totals.requests, failedRequests: all.totals.failedRequests,
 		inputTokens: all.totals.inputTokens, cachedTokens: all.totals.cachedTokens, outputTokens: all.totals.outputTokens,
+		inputReports: all.totals.inputReports, cachedReports: all.totals.cachedReports, outputReports: all.totals.outputReports,
 	});
 	assert.equal(all.models.some(group => group.key === 'p9/old'), true);
 });
@@ -149,12 +153,12 @@ test('用量看板：24 小时和今天按小时分桶，上一周期是前一�
 	assert.deepEqual([day.since, day.until, day.previousSince, day.previousUntil], [
 		Date.UTC(2026, 11, 22, 13, 0, 0, 0), now, Date.UTC(2026, 11, 21, 13, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
 	]);
-	assert.deepEqual(day.totals, { requests: 2, failedRequests: 1, inputTokens: 300, cachedTokens: 70, outputTokens: 30 });
-	assert.deepEqual(day.previous, { requests: 2, failedRequests: 0, inputTokens: 90, cachedTokens: 10, outputTokens: 9 });
+	assert.deepEqual(day.totals, { requests: 2, failedRequests: 1, inputTokens: 300, cachedTokens: 70, outputTokens: 30, inputReports: 2, cachedReports: 2, outputReports: 2 });
+	assert.deepEqual(day.previous, { requests: 2, failedRequests: 0, inputTokens: 90, cachedTokens: 10, outputTokens: 9, inputReports: 2, cachedReports: 2, outputReports: 2 });
 	assert.equal(day.series[0]!.start, Date.UTC(2026, 11, 22, 13, 0, 0, 0));
 	assert.deepEqual(day.series[0], {
 		start: Date.UTC(2026, 11, 22, 13, 0, 0, 0), end: Date.UTC(2026, 11, 22, 14, 0, 0, 0),
-		requests: 1, failedRequests: 1, inputTokens: 200, cachedTokens: 50, outputTokens: 20,
+		requests: 1, failedRequests: 1, inputTokens: 200, cachedTokens: 50, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1,
 	});
 	assert.equal(day.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
 	assert.equal(day.series.at(-1)!.end, Date.UTC(2026, 11, 23, 13, 0, 0, 0));
@@ -167,8 +171,8 @@ test('用量看板：24 小时和今天按小时分桶，上一周期是前一�
 	assert.deepEqual([today.since, today.previousSince, today.previousUntil], [
 		Date.UTC(2026, 11, 23, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
 	]);
-	assert.deepEqual(today.totals, { requests: 1, failedRequests: 0, inputTokens: 100, cachedTokens: 20, outputTokens: 10 });
-	assert.deepEqual(today.previous, { requests: 1, failedRequests: 0, inputTokens: 40, cachedTokens: 10, outputTokens: 4 });
+	assert.deepEqual(today.totals, { requests: 1, failedRequests: 0, inputTokens: 100, cachedTokens: 20, outputTokens: 10, inputReports: 1, cachedReports: 1, outputReports: 1 });
+	assert.deepEqual(today.previous, { requests: 1, failedRequests: 0, inputTokens: 40, cachedTokens: 10, outputTokens: 4, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.equal(today.series[0]!.start, Date.UTC(2026, 11, 23, 6, 0, 0, 0));
 	assert.equal(today.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
 	assert.deepEqual(sumSeries(today.series), today.totals);
@@ -220,7 +224,7 @@ test('用量看板：系统时间往回拨过、请求都晚于当前时刻时�
 	assert.equal(all.granularity, 'day');
 	assert.equal(all.series.length, 2);
 	assert.deepEqual(sumSeries(all.series), all.totals);
-	assert.deepEqual(all.totals, { requests: 2, failedRequests: 0, inputTokens: 400, cachedTokens: 40, outputTokens: 40 });
+	assert.deepEqual(all.totals, { requests: 2, failedRequests: 0, inputTokens: 400, cachedTokens: 40, outputTokens: 40, inputReports: 2, cachedReports: 2, outputReports: 2 });
 	assert.equal(all.members.length, 1);
 });
 
@@ -231,7 +235,7 @@ test('用量看板：空库 all 返回空趋势、day 和两项全零的 byKind'
 	const overview = runtime.runs.usageOverview({ range: 'all', timeZone: CHICAGO });
 	assert.equal(overview.granularity, 'day');
 	assert.deepEqual(overview.series, []);
-	assert.deepEqual(overview.totals, { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+	assert.deepEqual(overview.totals, { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 });
 	assert.deepEqual(overview.byKind.map(item => item.key), ['response', 'optimization']);
 	assert.deepEqual(overview.models, []);
 	assert.deepEqual(overview.members, []);

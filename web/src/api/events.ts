@@ -98,6 +98,8 @@ export function reconnected(queryClient: QueryClient, resumed: boolean): void {
 
 /** 成员换了一步：直接改状态里的 activity，不重新拉取。还没有这个成员的状态时等运行开始的事件去拉。 */
 function applyActivity(queryClient: QueryClient, event: IMemberActivityEvent): void {
+	const request = event.activity?.request;
+	if (event.activity && (request?.retry || request?.discard)) clearStream(event.memberId, event.activity.run.runId);
 	queryClient.setQueryData<Map<string, IMemberState>>(queryKeys.memberStates, states => {
 		const state = states?.get(event.memberId);
 		if (!states || !state) return states;

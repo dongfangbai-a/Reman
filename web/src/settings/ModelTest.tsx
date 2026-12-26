@@ -58,7 +58,8 @@ export function ModelTestStatus({ result, className }: { result: PingResult; cla
 	const detail = [
 		result.reply ? `回复：${result.reply}` : '请求成功，但回复中没有文本',
 		`用时：${times}`,
-		result.usage && `输入 ${result.usage.inputTokens} token · 输出 ${result.usage.outputTokens} token`,
+		result.usage?.inputTokens === undefined && result.usage?.outputTokens === undefined ? '用量未知'
+			: `输入 ${result.usage?.inputTokens ?? '未知'} · 输出 ${result.usage?.outputTokens ?? '未知'} token`,
 	].filter(Boolean).join('\n');
 	return (
 		<span className={clsx('shrink-0 text-xs', result.reply ? 'text-success' : 'text-warning', className)} title={detail}>

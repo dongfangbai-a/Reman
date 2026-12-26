@@ -21,6 +21,7 @@ export interface IMemberState {
 	readonly state: WorkState;
 	readonly status: MemberStatus;
 	readonly error: string | null;
+	readonly retryAfterAt?: number | null;
 	readonly activity: IMemberActivity | null;
 }
 

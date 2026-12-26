@@ -1,0 +1,528 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { test, type TestContext } from 'node:test';
+import { RuntimeLog } from '../common/runtimeLog.ts';
+import { ModelError, OpenAIModelClient } from '../models/client.ts';
+import { ModelConfig } from '../models/config.ts';
+import { RuntimeServer } from '../server/server.ts';
+import { addAi, temporaryDirectory, testRuntime } from '../testing.ts';
+import { readRunDiagnostics, type IRunDiagnostics } from './requestDiagnostics.ts';
+
+const SSE = { 'content-type': 'text/event-stream' };
+const REPORT = 'HTTP 400 11115 context_length_exceeded 100001 tokens > 100000 maximum Bearer test-secret https://gateway.example/?key=hidden';
+const ZERO = { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0 };
+
+function event(response: ServerResponse, type: string, data: object): void {
+	response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+}
+
+async function setup(t: TestContext, reply: (response: ServerResponse, call: number) => void, timeout?: number, options: { key?: string; log?: RuntimeLog } = {}) {
+	const bytes: number[] = [];
+	const upstream = createServer(async (request, response) => {
+		response.setHeader('connection', 'close');
+		let size = 0;
+		for await (const part of request) size += (part as Buffer).length;
+		bytes.push(size);
+		reply(response, bytes.length);
+	});
+	await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+	t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+	const { port } = upstream.address() as AddressInfo;
+	const models = new ModelConfig(() => ({ defaultModel: { provider: 'test', model: 'fake' },
+		providers: [{ id: 'test', baseUrl: `http://127.0.0.1:${port}`, apiKey: options.key ?? 'isolated', models: [{ model: 'fake', contextWindow: 1_000_000, vision: true }] }],
+	}));
+	const runtime = testRuntime(t, { models, modelClient: new OpenAIModelClient(timeout), log: options.log });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '北辰');
+	runtime.runs.start();
+	const waits: { at: number; attempt: number; maxRetries: number }[] = [];
+	let notify = () => {};
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== memberId) return;
+		const request = event.activity?.request;
+		if (request?.retry) { waits.push({ attempt: request.attempt, ...request.retry }); notify(); }
+	});
+	return { runtime, memberId, bytes, waits, wait: () => new Promise<void>(resolve => { notify = resolve; }) };
+}
+
+for (const [status, code, retryHeader, count] of [
+	[429, 'insufficient_quota', 'true', 1], [429, 'rate_limit_exceeded', undefined, 3], [429, 'unknown_reason', undefined, 2],
+	[408, undefined, undefined, 2], [409, undefined, undefined, 1], [409, undefined, 'true', 2], [503, undefined, undefined, 5],
+	[400, 'context_length_exceeded', undefined, 1], [400, undefined, undefined, 1],
+] as const) {
+	test(`SDK HTTP ${status} ${code ?? retryHeader ?? 'no code'} 发出 ${count} 次`, async t => {
+		const { runtime, memberId, bytes, waits, wait } = await setup(t, response => {
+			response.writeHead(status, { 'content-type': 'application/json', 'x-request-id': 'req_local', ...(retryHeader && { 'x-should-retry': retryHeader }) });
+			response.end(JSON.stringify({ error: { message: REPORT, code } }));
+		});
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		let nextWait = wait();
+		runtime.timeline.appendUserInput(memberId, { text: '合成消息' });
+		for (let attempt = 1; attempt < count; attempt++) {
+			await nextWait;
+			assert.equal(bytes.length, attempt);
+			assert.equal(waits.at(-1)!.attempt, attempt);
+			const interval = waits.at(-1)!.at - Date.now();
+			assert.equal(interval, status === 429 && code === 'unknown_reason' ? 8000 : 4000 * 2 ** (attempt - 1));
+			await new Promise<void>(resolve => setImmediate(resolve));
+			nextWait = wait();
+			t.mock.timers.tick(interval);
+		}
+		await runtime.runs.idle();
+		const run = runtime.runs.list(memberId)[0]!;
+		assert.deepEqual([run.status, run.requestCount, run.endedRequests, run.automaticRetries, run.inputReports], ['failed', 1, 1, count - 1, 0]);
+		assert.equal(bytes.length, count);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run.runId, {}).requests;
+		assert.equal(request!.attemptCount, count);
+		assert.equal(request!.bodyBytes, bytes[0]);
+		assert.deepEqual(request!.attempts.map(attempt => [attempt.evidence?.httpStatus, attempt.evidence?.code, attempt.evidence?.requestId]),
+			Array.from({ length: count }, () => [status, code, 'req_local']));
+		assert.doesNotMatch(JSON.stringify(request), /test-secret|gateway\.example|100001/);
+		assert.equal(runtime.timeline.hasPendingWake(memberId), true);
+	});
+}
+
+
+for (const source of ['response.failed', 'error', 'response.completed'] as const) {
+	test(`HTTP 200 ${source} 的结构化超限只发送一次`, async t => {
+		const { runtime, memberId, bytes } = await setup(t, response => {
+			const error = { code: 'context_length_exceeded', message: 'quota' };
+			response.writeHead(200, SSE);
+			event(response, source, source === 'error' ? { error } : { response: { status: 'failed', error } });
+			response.end();
+		});
+		runtime.timeline.appendUserInput(memberId, { text: '合成流式终态' });
+		await runtime.runs.idle();
+		const run = runtime.runs.list(memberId)[0]!;
+		const [request] = readRunDiagnostics(runtime.db, memberId, run.runId, {}).requests;
+		const [attempt] = request!.attempts;
+		assert.deepEqual([bytes.length, run.automaticRetries, attempt!.category, attempt!.evidence?.httpStatus], [1, 0, 'input_limit', 200]);
+		assert.equal(attempt!.evidence?.source, source === 'error' ? 'event.error' : source);
+		assert.equal(attempt!.evidence?.upstreamStatus, undefined);
+	});
+}
+
+for (const mode of ['timeout', 'stream_interrupted', 'recovered'] as const) {
+	test(`SDK ${mode} 尝试五次，终态和成功用量只统计一次`, async t => {
+		let receive: () => void = () => {};
+		const { runtime, memberId, bytes, waits, wait } = await setup(t, (response, call) => {
+			if (mode === 'timeout') { receive(); return; }
+			response.writeHead(200, SSE);
+			if (mode === 'recovered' && call === 5) {
+				event(response, 'response.completed', { response: { status: 'completed', output: [], usage: ZERO } });
+			} else event(response, 'response.output_text.delta', { output_index: 0, delta: '失效片段' });
+			response.end();
+		}, 1000);
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		let waiting = wait();
+		let arrived = new Promise<void>(resolve => { receive = resolve; });
+		runtime.timeline.appendUserInput(memberId, { text: '合成传输故障' });
+		for (let attempt = 1; attempt <= 5; attempt++) {
+			if (mode === 'timeout') { await arrived; t.mock.timers.tick(1000); }
+			if (attempt === 5) break;
+			await waiting;
+			assert.equal(bytes.length, attempt);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			waiting = wait();
+			arrived = new Promise<void>(resolve => { receive = resolve; });
+			t.mock.timers.tick(waits.at(-1)!.at - Date.now());
+		}
+		await runtime.runs.idle();
+		const run = runtime.runs.list(memberId)[0]!;
+		const [request] = readRunDiagnostics(runtime.db, memberId, run.runId, {}).requests;
+		const recovered = mode === 'recovered';
+		assert.deepEqual([bytes.length, run.requestCount, run.automaticRetries, run.inputReports, request!.status], [5, 1, 4, recovered ? 1 : 0, recovered ? 'completed' : 'failed']);
+		assert.deepEqual(request!.attempts.map(item => item.category), Array.from({ length: 5 }, (_, i) => recovered && i === 4 ? null : mode === 'timeout' ? 'timeout' : 'stream_interrupted'));
+		assert.equal(runtime.runs.usage().requests, recovered ? 1 : 0);
+		assert.equal(runtime.timeline.hasPendingWake(memberId), !recovered);
+		assert.doesNotMatch(JSON.stringify(runtime.timeline.all(memberId)), /失效片段/);
+	});
+}
+
+test('流内文案只按未分类失败重试；次试结构化超限立即结束，保留已处理的用量及手动重试', async t => {
+	const { runtime, memberId, bytes, wait } = await setup(t, (response, call) => {
+		response.writeHead(200, SSE);
+		if (call === 1) {
+			event(response, 'response.completed', { response: { status: 'completed', usage: ZERO, output: [{ type: 'function_call', name: 'update_plan', call_id: 'one', arguments: '{"items":[]}' }] } });
+		} else if (call === 2) {
+			event(response, 'response.output_text.delta', { output_index: 0, delta: '丢弃半截内容' });
+			event(response, 'response.failed', { response: { status: 'failed', error: { message: REPORT } } });
+		} else if (call === 3) {
+			event(response, 'error', { error: { code: 'context_length_exceeded', message: REPORT } });
+		} else {
+			event(response, 'response.completed', { response: { status: 'completed', output: [], usage: { input_tokens: 2100 } } });
+		}
+		response.end();
+	});
+	t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+	t.mock.method(Math, 'random', () => 0);
+	const waiting = wait();
+	runtime.timeline.appendUserInput(memberId, { text: '合成用例' });
+	await waiting;
+	assert.equal(runtime.events.current().some(event => event.type === 'run.delta'), false);
+	const live = runtime.runs.activity(memberId)!;
+	assert.equal(live.request?.retry?.category, 'stream_failure');
+	await new Promise<void>(resolve => setImmediate(resolve));
+	t.mock.timers.tick(4000);
+	await runtime.runs.idle();
+	assert.equal(bytes.length, 3);
+	const old = runtime.runs.list(memberId)[0]!;
+	assert.deepEqual([old.requestCount, old.endedRequests, old.inputTokens, old.inputReports, old.cachedReports, old.outputReports, old.automaticRetries], [2, 2, 0, 1, 1, 1, 1]);
+	const diag = readRunDiagnostics(runtime.db, memberId, old.runId, {});
+	assert.deepEqual(diag.requests[0]!.attempts.map(item => [item.category, item.decision?.reason]), [['stream_failure', 'retry'], ['input_limit', 'input_limit']]);
+	assert.doesNotMatch(JSON.stringify(runtime.timeline.all(memberId)), /丢弃半截内容/);
+	runtime.runs.retry(memberId);
+	await runtime.runs.idle();
+	const [retried, preserved] = runtime.runs.list(memberId);
+	assert.equal(retried?.status, 'completed');
+	assert.deepEqual([retried?.inputReports, retried?.cachedReports, retried?.outputReports], [1, 0, 0]);
+	assert.deepEqual(preserved, old);
+	assert.equal(runtime.db.get<{ total: number }>('SELECT COUNT(*) AS total FROM model_request_attempts')?.total, 2);
+	const usage = runtime.runs.usage();
+	assert.deepEqual([usage.requests, usage.failedRequests, usage.inputTokens, usage.inputReports, usage.cachedReports, usage.outputReports], [2, 1, 2100, 2, 1, 1]);
+});
+
+for (const retryAfter of ['60', '61']) {
+	test(`上游要求 ${retryAfter} 秒，取消等待或直接结束只记录已开始的尝试`, async t => {
+		const { runtime, memberId, bytes, wait } = await setup(t, response => {
+			response.writeHead(503, { 'retry-after': retryAfter });
+			response.end('');
+		});
+		const waiting = wait();
+		runtime.timeline.appendUserInput(memberId, { text: '测试取消' });
+		if (retryAfter === '60') { await waiting; runtime.runs.pause(memberId); }
+		await runtime.runs.idle();
+		const run = runtime.runs.list(memberId)[0]!;
+		const [request] = readRunDiagnostics(runtime.db, memberId, run.runId, {}).requests;
+		assert.deepEqual([bytes.length, request!.attemptCount, run.automaticRetries], [1, 1, 0]);
+		assert.equal(request!.attempts[0]!.decision?.reason, retryAfter === '60' ? 'retry' : 'wait_too_long');
+		assert.equal(request!.status, retryAfter === '60' ? 'stopped' : 'failed');
+		if (retryAfter === '61') {
+			assert.equal(run.retryAfterAt, request!.attempts[0]!.decision!.retryAfterAt);
+			assert.equal(runtime.runs.stopReason(memberId)?.retryAfterAt, run.retryAfterAt);
+			assert.doesNotMatch(run.error!, /T\d{2}:\d{2}/);
+		}
+	});
+}
+
+test('同时限流的成员各用独立的退避，取消只停止该成员', async t => {
+	const sendRateLimit = (response: ServerResponse) => {
+		response.writeHead(429, { 'content-type': 'application/json' });
+		response.end(JSON.stringify({ error: { code: 'rate_limit_exceeded' } }));
+	};
+	let secondResponse: ServerResponse | undefined;
+	let sample = 0;
+	const { runtime, memberId, bytes } = await setup(t, (response, call) => {
+		if (call !== 2) { sendRateLimit(response); return; }
+		if (sample === 0) secondResponse = response;
+		else sendRateLimit(response);
+	});
+	const other = addAi(runtime, '卢安').memberId;
+	const waits = new Map<string, number>();
+	let resolveBoth: () => void = () => {};
+	const both = new Promise<void>(resolve => { resolveBoth = resolve; });
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || !event.activity?.request?.retry) return;
+		waits.set(event.memberId, event.activity.request.retry.at);
+		if (waits.size === 2) resolveBoth();
+		else {
+			sample = 0.75;
+			if (secondResponse) sendRateLimit(secondResponse);
+		}
+	});
+	t.mock.method(Math, 'random', () => sample);
+	const start = Date.now();
+	t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+	runtime.timeline.appendUserInput(memberId, { text: '并行之一' });
+	runtime.timeline.appendUserInput(other, { text: '并行之二' });
+	await both;
+	assert.deepEqual([...waits.values()].sort(), [start + 4000, start + 4300]);
+	const first = [...waits.keys()][0]!;
+	const second = [...waits.keys()][1]!;
+	runtime.runs.pause(second);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	t.mock.timers.tick(4000);
+	await new Promise<void>(resolve => {
+		const unsubscribe = runtime.events.subscribe(({ event }) => {
+			if (event.type === 'member.activity' && event.memberId === first && event.activity?.request?.attempt === 2 && event.activity.request.retry) {
+				unsubscribe();
+				resolve();
+			}
+		});
+	});
+	runtime.runs.pause(first);
+	await runtime.runs.idle();
+	assert.equal(bytes.length, 3);
+	assert.equal(runtime.runs.list(first)[0]!.automaticRetries, 1);
+	assert.equal(runtime.runs.list(second)[0]!.automaticRetries, 0);
+});
+
+test('诊断按成员归属鉴权、按请求号分页、软删可读及彻底删除级联', async t => {
+	const { runtime, memberId } = await setup(t, response => { response.writeHead(401); response.end(); });
+	const other = addAi(runtime, '卢安');
+	const runId = runtime.db.run("INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', 'failed', 1, 2)", memberId).lastId;
+	const insert = (status: string, count: number | null) => runtime.db.run(`INSERT INTO model_requests
+		(run_id, kind, status, provider, model, seen_through_item_id, started_at, ended_at, attempt_count) VALUES (?, 'response', ?, 'test', 'fake', 0, 1, 2, ?)`, runId, status, count).lastId;
+	const first = insert('failed', null);
+	insert('completed', 1);
+	const last = insert('completed', 2);
+	runtime.db.run("INSERT INTO model_request_attempts (request_id, attempt, started_at, status) VALUES (?, 1, 1, 'failed'), (?, 2, 2, 'completed')", last, last);
+	const server = new RuntimeServer(runtime, 'test-secret');
+	const port = await server.listen(0);
+	t.after(() => server.close());
+	const path = (member: string) => `http://127.0.0.1:${port}/v1/members/${member}/runs/${runId}/diagnostics`;
+	const get = (member = memberId, query = '') => fetch(path(member) + query, { headers: { Authorization: 'Bearer test-secret' } });
+	assert.equal((await fetch(path(memberId))).status, 401);
+	assert.equal((await get(other.memberId)).status, 404);
+	const one = await (await get(memberId, '?limit=1')).json() as IRunDiagnostics;
+	assert.deepEqual([one.requests[0]!.requestId, one.requests[0]!.attemptCount, one.nextAfter], [first, null, first]);
+	const two = await (await get(memberId, `?limit=1&after=${first}`)).json() as IRunDiagnostics;
+	assert.deepEqual([two.requests[0]!.requestId, two.requests[0]!.attempts.length, two.nextAfter], [last, 2, null]);
+	runtime.memberFolders.remove(memberId);
+	assert.equal((await get()).status, 200);
+	runtime.memberFolders.restore(memberId);
+	assert.equal((await get()).status, 200);
+	runtime.memberFolders.remove(memberId);
+	await runtime.purgeMember(memberId);
+	assert.equal((await get()).status, 404);
+	assert.equal(runtime.db.get('SELECT 1 FROM model_request_attempts'), undefined);
+});
+
+for (const [title, type, payload, count, category, reason] of [
+	['外层额度码', 'error', { code: 'insufficient_quota', error: { code: 'unknown' } }, 1, 'quota', 'quota'],
+	['事件超限码', 'response.failed', { code: 'context_length_exceeded', response: { status: 'failed', error: {} } }, 1, 'input_limit', 'input_limit'],
+	['事件禁止重试', 'response.failed', { retryable: false, response: { status: 'failed', error: { code: 'server_error', retryable: true } } }, 1, 'server_error', 'forbidden'],
+	['上游 429 优先于笼统错误码', 'response.failed', { response: { status: 'failed', error: { http_status: 429, code: 'server_error' } } }, 2, 'unknown_rate_limit', 'exhausted'],
+] as const) {
+	test(`SDK ${title}只发送 ${count} 次`, async t => {
+		const { runtime, memberId, bytes, wait } = await setup(t, response => {
+			response.writeHead(200, SSE);
+			event(response, type, { message: REPORT, ...payload });
+			response.end();
+		});
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		const waiting = wait();
+		runtime.timeline.appendUserInput(memberId, { text: title });
+		if (count > 1) {
+			await waiting;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			t.mock.timers.tick(8000);
+		}
+		await runtime.runs.idle();
+		const [run] = runtime.runs.list(memberId);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
+		assert.deepEqual([bytes.length, request!.category, request!.retryReason], [count, category, reason]);
+		if (title === '外层额度码') assert.deepEqual(request!.attempts[0]?.evidence?.reportedCodes?.map(item => item.value), ['unknown', 'insufficient_quota']);
+		if (title === '事件禁止重试') assert.equal(request!.attempts[0]?.evidence?.conflictingRetry, true);
+	});
+}
+
+for (const [status, type, usage, expected] of [
+	['incomplete', 'response.incomplete', { input_tokens: 341, input_tokens_details: { cached_tokens: 100 }, output_tokens: 81 }, [341, 100, 81]],
+	['failed', 'response.failed', { input_tokens: 1234, input_tokens_details: { cached_tokens: 12 } }, [1234, 12, null]],
+] as const) {
+	test(`失败终态 ${type} 保存真实的独立用量，工具和全局用量不受影响`, async t => {
+		const { runtime, memberId, bytes } = await setup(t, response => {
+			response.writeHead(200, SSE);
+			const output = [{ type: 'function_call', name: 'update_plan', arguments: '{"items":[]}', call_id: 'call_unsafe' }];
+			event(response, type, { response: { status, usage, output, ...(status === 'failed' ? { error: { code: 'context_length_exceeded' } } : { incomplete_details: { reason: 'max_output_tokens' } }) } });
+			response.end();
+		});
+		runtime.timeline.appendUserInput(memberId, { text: '失败用量' });
+		await runtime.runs.idle();
+		const [run] = runtime.runs.list(memberId);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
+		assert.equal(bytes.length, 1);
+		assert.deepEqual([request!.inputTokens, request!.cachedTokens, request!.outputTokens], expected);
+		assert.deepEqual([run!.inputReports, run!.cachedReports, run!.outputReports], expected.map(x => x === null ? 0 : 1));
+		assert.equal(runtime.runs.usage().inputTokens, 0);
+		assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);
+		assert.ok(runtime.timeline.hasPendingWake(memberId));
+		assert.equal(runtime.timeline.all(memberId).some(item => item.kind === 'tool_result' || item.kind === 'model_output'), false);
+	});
+}
+
+test('已知凭据回显从所有协议标识、诊断返回和日志里移除', async t => {
+	const directory = temporaryDirectory(t);
+	const log = new RuntimeLog(directory);
+	const key = 'syntheticKeyForRequest';
+	const { runtime, memberId } = await setup(t, response => {
+		response.writeHead(200, { ...SSE, 'x-request-id': `request_${key}_echo` });
+		event(response, 'response.failed', { code: 'insufficient_quota', response: { id: `response_${key}`, status: 'failed', error: {
+			code: `code_${key}`, type: `${key}_type`, param: `${key}_param`, message: REPORT,
+		} } });
+		response.end();
+	}, undefined, { key, log });
+	runtime.timeline.appendUserInput(memberId, { text: '回显' });
+	await runtime.runs.idle();
+	const [run] = runtime.runs.list(memberId);
+	const result = readRunDiagnostics(runtime.db, memberId, run!.runId, {});
+	assert.equal(result.requests[0]?.category, 'quota');
+	assert.doesNotMatch(JSON.stringify(result) + JSON.stringify(runtime.db.all('SELECT * FROM model_request_attempts')), /syntheticKeyForRequest/);
+	await log.close();
+	assert.doesNotMatch(readFileSync(join(directory, 'logs/runtime.log'), 'utf8'), /syntheticKeyForRequest/);
+});
+
+for (const phase of ['first_failure', 'retry_success'] as const) {
+	test(`尝试明细 ${phase} 约束失败后，主请求及已读仍按模型结果收尾`, async t => {
+		const { runtime, memberId, bytes, wait } = await setup(t, (response, count) => {
+			if (count === 1) response.writeHead(phase === 'first_failure' ? 400 : 503);
+			else { response.writeHead(200, SSE); event(response, 'response.completed', { response: { output: [], status: 'completed', usage: ZERO } }); }
+			response.end();
+		});
+		runtime.db.run(phase === 'first_failure'
+			? `CREATE TRIGGER test_attempt BEFORE INSERT ON model_request_attempts WHEN NEW.status = 'failed' BEGIN SELECT RAISE(ABORT, 'fixture'); END`
+			: `CREATE TRIGGER test_attempt BEFORE UPDATE ON model_request_attempts WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+		const success = phase === 'retry_success';
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		const retry = wait();
+		runtime.timeline.appendUserInput(memberId, { text: '诊断写入失败' });
+		if (success) {
+			await retry;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			t.mock.timers.tick(4000);
+		}
+		await runtime.runs.idle();
+		const [run] = runtime.runs.list(memberId);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
+		assert.deepEqual([bytes.length, run!.status, request!.status, request!.attempts.length], success ? [2, 'completed', 'completed', 1] : [1, 'failed', 'failed', 0]);
+		assert.equal(runtime.timeline.hasPendingWake(memberId), !success);
+	});
+}
+
+test('SDK 独立中止保留未读，用户主动恢复才建立新运行', async t => {
+	let calls = 0;
+	const models = new ModelConfig(() => ({ defaultModel: { provider: 'test', model: 'fake' },
+		providers: [{ id: 'test', baseUrl: 'http://localhost', apiKey: 'fixture', models: [{ model: 'fake' }] }],
+	}));
+	const runtime = testRuntime(t, { models, modelClient: { async respond() {
+		if (++calls === 1) throw new ModelError('stopped', 'synthetic stop', { source: 'sdk.abort' });
+		return { output: [], usage: undefined };
+	} } });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '独立中止');
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '保留未读' });
+	await runtime.runs.idle();
+	assert.equal(calls, 1);
+	assert.ok(runtime.timeline.hasPendingWake(memberId));
+	assert.equal(runtime.runs.list(memberId)[0]?.status, 'stopped');
+	runtime.runs.resume(memberId);
+	await runtime.runs.idle();
+	assert.equal(calls, 2);
+	assert.equal(runtime.runs.list(memberId)[0]?.status, 'completed');
+});
+
+test('启动恢复的整理请求带只读诊断入口，无时间线新增项', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '整理恢复');
+	for (const kind of ['response', 'optimization']) {
+		const runId = runtime.db.run('INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, ?, \'running\', 1)', memberId, kind).lastId;
+		const requestId = runtime.db.run(`INSERT INTO model_requests (run_id, kind, status, provider, model, seen_through_item_id, started_at, attempt_count)
+			VALUES (?, 'optimization', 'running', 'test', 'fixture', 0, 1, 2)`, runId).lastId;
+		runtime.db.run("INSERT INTO model_request_attempts (request_id, attempt, status, started_at) VALUES (?, 2, 'running', 2)", requestId);
+		if (kind === 'response') {
+			// 同一运行还可能有前一张正常整理卡。它自己的重试不归入恢复汇总。
+			runtime.db.run(`INSERT INTO model_requests (run_id, kind, status, provider, model, seen_through_item_id, started_at, attempt_count)
+				VALUES (?, 'optimization', 'completed', 'test', 'fixture', 0, 1, 4)`, runId);
+		}
+	}
+	const completedRun = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'optimization', 'stopped', 1, 2)`, memberId).lastId;
+	runtime.db.run(`INSERT INTO model_requests (run_id, kind, status, provider, model, seen_through_item_id, started_at, attempt_count, retry_reason, error)
+		VALUES (?, 'optimization', 'stopped', 'test', 'fixture', 0, 1, 3, 'stopped', '运行时退出时中断')`, completedRun);
+	const legacyRun = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'optimization', 'stopped', 1, 2)`, memberId).lastId;
+	runtime.db.run(`INSERT INTO model_requests (run_id, kind, status, provider, model, seen_through_item_id, started_at, attempt_count, error)
+		VALUES (?, 'optimization', 'stopped', 'test', 'fixture', 0, 1, 2, '旧恢复说明')`, legacyRun);
+	const before = runtime.timeline.all(memberId);
+	runtime.runs.start();
+	await runtime.runs.idle();
+	assert.deepEqual(runtime.timeline.all(memberId), before);
+	runtime.db.run(`UPDATE model_requests SET error = '改写后的说明' WHERE retry_reason = 'runtime_interrupted'`);
+	const runs = runtime.runs.list(memberId);
+	assert.equal(runs.find(run => run.runId === completedRun)?.recoveredOptimization, undefined);
+	assert.equal(runs.find(run => run.runId === legacyRun)?.recoveredOptimizationRetries, 1);
+	for (const run of runs.filter(item => item.runId !== completedRun && item.runId !== legacyRun)) {
+		assert.equal(run.recoveredOptimization, true);
+		assert.equal(run.hasResponseDiagnostics, false);
+		assert.equal(run.recoveredOptimizationRetries, 1);
+		assert.equal(run.responseRetries, 0);
+		assert.equal(run.automaticRetries, run.kind === 'response' ? 4 : 1);
+		const { requests } = readRunDiagnostics(runtime.db, memberId, run.runId, { recovered: true });
+		assert.equal(requests.length, 1);
+		const [request] = requests;
+		assert.equal(request?.attempts[0]?.status, 'interrupted');
+		assert.equal(request?.retryReason, 'runtime_interrupted');
+	}
+});
+for (const [sseType, dataType] of [
+	['response.failed', 'response.completed'], ['response.completed', 'response.failed'],
+	['response.incomplete', 'response.completed'], ['response.completed', 'response.incomplete'],
+] as const) {
+	test(`SSE ${sseType} 与 data ${dataType} 冲突，保留未读且不执行完整工具`, async t => {
+		const failed = sseType === 'response.failed' || dataType === 'response.failed';
+		const { runtime, memberId, bytes, wait } = await setup(t, (response, count) => {
+			response.writeHead(200, SSE);
+			const output = [{ type: 'function_call', name: 'update_plan', arguments: '{"items":[]}', call_id: 'call_fixture' }];
+			response.write(`event: ${sseType}\ndata: ${JSON.stringify({ type: dataType, response: { status: 'completed', output } })}\n\n`);
+			event(response, 'response.completed', { response: { status: 'completed', output: count === 1 ? output : [] } });
+			response.end();
+		});
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		let waiting = wait();
+		runtime.timeline.appendUserInput(memberId, { text: '协议冲突合成样例' });
+		if (failed) {
+			for (const delay of [4000, 8000, 16000, 32000]) {
+				await waiting;
+				await new Promise<void>(resolve => setImmediate(resolve));
+				waiting = wait();
+				t.mock.timers.tick(delay);
+			}
+		}
+		await runtime.runs.idle();
+		const [run] = runtime.runs.list(memberId);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
+		assert.deepEqual([bytes.length, run!.status, run!.requestCount], [failed ? 5 : 1, 'failed', 1]);
+		assert.equal(request!.attempts[0]!.evidence?.source, failed ? 'response.failed' : 'response.incomplete');
+		assert.equal(runtime.timeline.hasPendingWake(memberId), true);
+		assert.ok(runtime.timeline.all(memberId).every(item => item.kind !== 'tool_result' && item.kind !== 'model_output'));
+	});
+}
+
+for (const [payload, category, count] of [
+	[{ response: { status: 'failed', error: { code: 'insufficient_quota' } } }, 'quota', 1],
+	[{ code: 'invalid_api_key' }, 'client_error', 1],
+	[{ error: { type: 'authentication_error' } }, 'client_error', 1],
+	[{ code: 'unknown_code', response: { error: { message: 'invalid_api_key' } } }, 'stream_failure', 5],
+] as const) {
+	test(`SSE error ${JSON.stringify(payload)} 按结构化信号实发 ${count} 次`, async t => {
+		const { runtime, memberId, bytes, wait } = await setup(t, response => {
+			response.writeHead(200, SSE);
+			event(response, 'error', payload);
+			response.end();
+		});
+		t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+		t.mock.method(Math, 'random', () => 0);
+		let waiting = wait();
+		runtime.timeline.appendUserInput(memberId, { text: '流内鉴权合成样例' });
+		for (let attempt = 1; attempt < count; attempt++) {
+			await waiting;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			waiting = wait();
+			t.mock.timers.tick(4000 * 2 ** (attempt - 1));
+		}
+		await runtime.runs.idle();
+		const [run] = runtime.runs.list(memberId);
+		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
+		assert.deepEqual([bytes.length, request!.category, run!.status], [count, category, 'failed']);
+		if (category === 'quota') assert.equal(request!.attempts[0]!.basis, 'event.error.error.code');
+	});
+}

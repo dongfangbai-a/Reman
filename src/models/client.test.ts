@@ -7,11 +7,14 @@ import { ModelError, OpenAIModelClient, type DeltaListener, type IModelResponse,
 /** 本地的流式服务：按顺序发出这些事件，end 时随后正常结束连接（不报错），否则一直挂着。发完调 sent。 */
 async function respondWith(
 	t: TestContext, events: readonly Record<string, unknown>[], end: boolean, signal = new AbortController().signal, outputs: ModelOutputStart[] = [], sent = () => {},
-	onDelta: DeltaListener = () => {},
+	onDelta: DeltaListener = () => {}, sseType?: string | null,
 ): Promise<IModelResponse> {
 	const server = createServer((_request, response) => {
 		response.writeHead(200, { 'content-type': 'text/event-stream' });
-		events.forEach((event, index) => response.write(`event: ${String(event['type'])}\ndata: ${JSON.stringify({ ...event, sequence_number: index })}\n\n`));
+		events.forEach((event, index) => {
+			const name = sseType === undefined ? event['type'] : sseType;
+			response.write(`${typeof name === 'string' ? `event: ${name}\n` : ''}data: ${JSON.stringify({ ...event, sequence_number: index })}\n\n`);
+		});
 		if (end) response.end();
 		sent();
 	});
@@ -55,6 +58,14 @@ const call = { type: 'function_call', name: 'send_message', call_id: 'call1', ar
 const done = (output_index: number, item: object) => ({ type: 'response.output_item.done', output_index, item });
 const completed = (output: object[]) => ({ type: 'response.completed', response: { status: 'completed', output,
 	usage: { input_tokens: 100, output_tokens: 17, input_tokens_details: { cached_tokens: 45 } } } });
+
+test('兼容只有 data 类型或只有 SSE 事件名的成功终态', async t => {
+	for (const [dataType, sseType] of [['response.completed', null], [undefined, 'response.completed']] as const) {
+		const finished = completed([text]);
+		const response = await respondWith(t, [{ ...finished, type: dataType }], true, undefined, undefined, undefined, undefined, sseType);
+		assert.deepEqual(response.output, [text]);
+	}
+});
 
 test('空消息、思考、空列表及带可选 phase 的终态都保留原始项和用量', async t => {
 	for (const items of [[], [empty], [REASONING.item], [REASONING.item, empty], [{ ...empty, phase: 'final_answer' }],
@@ -127,10 +138,21 @@ test('失败和不完整的响应即使有完整输出项也报错，内容过�
 	for (const type of ['response.incomplete', 'response.completed']) {
 		for (const reason of ['content_filter', 'max_output_tokens']) {
 			const event = { type, response: { status: 'incomplete', incomplete_details: { reason }, output: [call] } };
-			await assert.rejects(respondWith(t, [done(0, call), event], true), { code: 'response_incomplete', retryable: reason !== 'content_filter' });
+			await assert.rejects(respondWith(t, [done(0, call), event], true), { code: 'response_incomplete', retryable: false });
 		}
 	}
 	await assert.rejects(respondWith(t, [done(0, call), { type: 'response.completed', response: { status: 'failed', output: [] } }], true), { code: 'response_failed' });
+});
+
+test('响应事件顶层 error 优先于同一事件及后续的完整工具调用', async t => {
+	for (const [type, data] of [
+		['response.created', { response: { status: 'queued' } }],
+		['response.output_item.done', { output_index: 0, item: call }],
+		['response.completed', { response: { status: 'completed', output: [call] } }],
+	] as const) {
+		await assert.rejects(respondWith(t, [{ type, ...data, error: { code: 'insufficient_quota' } }, completed([call])], true),
+			(error: unknown) => error instanceof ModelError && error.category === 'quota' && !error.retryable);
+	}
 });
 
 test('开始输出一项时说是思考、文字还是工具调用和工具名；不认识的项不说', async t => {
@@ -174,38 +196,34 @@ test('服务返回错误状态：说明里状态码只写一次，没有内容�
 		connection: { baseUrl: `http://127.0.0.1:${port}`, apiKey: 'test' },
 		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [],
 	}, new AbortController().signal, () => {}, () => {});
-	await assert.rejects(request(), { code: 'http_401', message: '模型服务返回 401：Incorrect API key provided', retryable: false });
-	await assert.rejects(request(), { code: 'http_503', message: '模型服务返回 503', retryable: true });
+	await assert.rejects(request(), { code: 'http_401', message: '上游拒绝请求（HTTP 401）', retryable: false });
+	await assert.rejects(request(), { code: 'http_503', message: '模型服务暂时不可用（HTTP 503）', retryable: true });
 	await assert.rejects(request(), { code: 'http_400', inputTooLong: true, retryable: false });
 });
 
-test('流里报响应失败：原因开头带着状态码的照状态码算能不能重试，没带的能重试', async t => {
-	const failed = (message: string) => [{ type: 'response.failed', response: { id: 'r', object: 'response', status: 'failed', output: [], error: { code: 'server_error', message } } }];
-	const rejected = '<400> InternalError.Algo.InvalidParameter: This text.format type is unavailable now';
-	await assert.rejects(respondWith(t, failed(rejected), true), { code: 'response_failed', message: `模型响应失败：${rejected}`, retryable: false });
-	await assert.rejects(respondWith(t, failed('<429> Too many requests'), true), { retryable: true });
-	await assert.rejects(respondWith(t, failed('服务繁忙'), true), { retryable: true });
-});
-
-test('流式 response.failed 和 error 事件能保留仅由上游错误码指出的超窗', async t => {
-	const error = { code: 'context_length_exceeded', message: 'Invalid request' };
-	await assert.rejects(respondWith(t, [{ type: 'response.failed', response: { error } }], true), { inputTooLong: true });
-	await assert.rejects(respondWith(t, [{ type: 'error', ...error }], true), { inputTooLong: true });
-});
-
-test('只认明确的输入超窗，普通 400、输出限制、鉴权、网络和限流错误不改变预算', () => {
-	for (const [code, message] of [
-		['http_400', 'unsupported json_schema'], ['http_400', 'max_output_tokens exceeds the maximum context length'],
-		['http_400', 'Input exceeds 50 MB'], ['http_413', 'Payload Too Large'], ['http_401', 'context_length_exceeded'], ['http_429', 'input too long'],
-		['response_failed', '<429> context_length_exceeded'], ['network', 'input too long'], ['context', '输入过长'],
-	] as const) assert.equal(new ModelError(code, message, false).inputTooLong, false, message);
-	for (const message of ['context_length_exceeded', 'prompt is too long', '输入超过模型上下文窗口', 'Your input exceeds the context window of this model.']) {
-		assert.equal(new ModelError('http_400', message, false).inputTooLong, true, message);
+test('流内三种失败事件按结构化错误码识别超限和来源，说明文字不参与', async t => {
+	const message = '<400> 11115 context_length_exceeded 100001 tokens > 100000 maximum';
+	const failed = (type: string, error: object) => type === 'error'
+		? { type, error } : { type, response: { status: 'failed', error, output: [] } };
+	for (const type of ['response.failed', 'response.completed', 'error']) {
+		const source = type === 'error' ? 'event.error' : type;
+		await assert.rejects(respondWith(t, [failed(type, { message })], true), (error: unknown) => error instanceof ModelError
+			&& error.category === 'stream_failure' && error.retryable && error.evidence.httpStatus === 200 && !error.message.includes('100000'));
+		for (const detail of [message, '', '未知', '<503> insufficient_quota']) {
+			await assert.rejects(respondWith(t, [failed(type, { code: 'context_length_exceeded', message: detail })], true),
+				(error: unknown) => error instanceof ModelError && error.inputTooLong && !error.retryable && error.basis === `${source}.error.code`);
+		}
 	}
-});
-
-test('流里报错（error 事件）：原因原样带上，能重试', async t => {
-	await assert.rejects(respondWith(t, [{ type: 'error', message: 'upstream reset' }], true), { code: 'stream_error', message: '模型服务报错：upstream reset', retryable: true });
+	await assert.rejects(respondWith(t, [{ type: 'error', code: 'context_length_exceeded' }], true), { basis: 'event.error.code' });
+	await assert.rejects(respondWith(t, [{ type: 'error', status_code: 503, retryable: true,
+		error: { http_status: 409, retryable: false, code: 'rate_limit_exceeded' } }], true), (error: unknown) => {
+		assert.ok(error instanceof ModelError);
+		assert.equal(error.category, 'conflict');
+		assert.equal(error.retryable, false);
+		assert.equal(error.evidence.conflictingRetry, true);
+		assert.deepEqual(error.evidence.reportedStatuses, [{ status: 409, source: 'event.error.error.http_status' }, { status: 503, source: 'event.error.status_code' }]);
+		return true;
+	});
 });
 
 test('流读到一半连接断了：按连接中断报错，能重试', async t => {
@@ -229,7 +247,7 @@ data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, it
 		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [],
 	}, new AbortController().signal, () => {}, () => {}), (error: unknown) => {
 		const failure = error as { code?: string; retryable?: boolean; message?: string };
-		return failure.code === 'network' && failure.retryable === true && /^连接模型服务中断：/.test(failure.message ?? '');
+		return failure.code === 'stream_incomplete' && failure.retryable === true;
 	});
 });
 

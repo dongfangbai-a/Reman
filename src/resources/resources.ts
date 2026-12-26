@@ -104,16 +104,28 @@ export class Resources {
 	 * 发请求前把输入里引用资源的图片换成图片内容；模型不能看图时换成一句说明。
 	 * 找不到的资源也换成说明，不让请求失败。
 	 */
-	materialize(input: readonly object[], vision: boolean): object[] {
+	materialize(input: readonly object[], vision: boolean, images?: { count: number; base64Bytes: number }): object[] {
 		const visit = (value: unknown): unknown => {
 			if (Array.isArray(value)) return value.map(visit);
 			if (!value || typeof value !== 'object') return value;
 			const record = value as Record<string, unknown>;
 			const url = record['image_url'];
-			if (record['type'] === 'input_image' && typeof url === 'string' && url.startsWith(RESOURCE_URL_PREFIX)) {
-				if (!vision) return { type: 'input_text', text: IMAGE_OMITTED };
-				const dataUrl = this.dataUrl(url.slice(RESOURCE_URL_PREFIX.length));
-				return dataUrl ? { ...record, image_url: dataUrl } : { type: 'input_text', text: IMAGE_MISSING };
+			if (record['type'] === 'input_image' && typeof url === 'string') {
+				let imageUrl = url;
+				if (url.startsWith(RESOURCE_URL_PREFIX)) {
+					if (!vision) return { type: 'input_text', text: IMAGE_OMITTED };
+					const dataUrl = this.dataUrl(url.slice(RESOURCE_URL_PREFIX.length));
+					if (!dataUrl) return { type: 'input_text', text: IMAGE_MISSING };
+					imageUrl = dataUrl;
+				}
+				if (images) {
+					images.count++;
+					if (imageUrl.startsWith('data:')) {
+						const delimiter = imageUrl.indexOf(',');
+						if (delimiter >= 0 && imageUrl.slice(0, delimiter).toLowerCase().endsWith(';base64')) images.base64Bytes += imageUrl.length - delimiter - 1;
+					}
+				}
+				if (imageUrl !== url) return { ...record, image_url: imageUrl };
 			}
 			return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, visit(item)]));
 		};

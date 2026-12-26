@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { RuntimeLog } from '../common/runtimeLog.ts';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { ModelConfig } from '../models/config.ts';
-import { addAi, testRuntime } from '../testing.ts';
+import { addAi, temporaryDirectory, testRuntime } from '../testing.ts';
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
 
 // 经过 SDK 和真实响应收集逻辑，避免直接返回空数组的假客户端绕开完整性判定。
 test('私聊已发送后静默结束，运行中新到的消息单独处理，拒绝原样回放且只统计一次用量', async t => {
 	const inputs: Record<string, unknown>[][] = [];
-	const logs: string[] = [];
-	t.mock.method(console, 'info', (...args: unknown[]) => logs.push(args.join(' ')));
+	const directory = temporaryDirectory(t);
+	const log = new RuntimeLog(directory);
 	const refusal = { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'refusal', refusal: '拒绝说明' }] };
 	const thought = { type: 'reasoning', summary: [{ type: 'summary_text', text: '思考摘要' }] };
 	const server = createServer(async (request, response) => {
@@ -38,7 +41,7 @@ test('私聊已发送后静默结束，运行中新到的消息单独处理，�
 		defaultModel: { provider: 'test', model: 'fake' },
 		providers: [{ id: 'test', baseUrl: `http://127.0.0.1:${port}`, apiKey: 'test', models: [{ model: 'fake' }] }],
 	}));
-	const runtime = testRuntime(t, { models });
+	const runtime = testRuntime(t, { models, log });
 	t.after(() => runtime.close());
 	const peer = runtime.members.createHuman('张三');
 	const { memberId } = addAi(runtime, '沈安');
@@ -69,7 +72,9 @@ test('私聊已发送后静默结束，运行中新到的消息单独处理，�
 	]);
 	assert.equal(runtime.runs.stopReason(memberId), undefined);
 	assert.equal(runtime.runs.hasPendingWake(memberId), false);
-	assert.match(logs.join(''), /"retries":0/);
-	assert.match(logs.join(''), /"refusals":1/);
-	assert.doesNotMatch(logs.join(''), /思考摘要|拒绝说明|私聊汇报|后续问题|无需回复/);
+	await log.close();
+	const logs = readFileSync(join(directory, 'logs', 'runtime.log'), 'utf8');
+	assert.match(logs, /"attempt":1/);
+	assert.match(logs, /"refusals":1/);
+	assert.doesNotMatch(logs, /思考摘要|拒绝说明|私聊汇报|后续问题|无需回复/);
 });

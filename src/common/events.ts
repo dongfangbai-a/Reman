@@ -178,6 +178,9 @@ export class EventHub {
 		if (event.type === 'member.activity') {
 			if (event.activity) {
 				this.activities.set(event.memberId, event);
+				const stream = this.streams.get(event.memberId);
+				const request = event.activity.request;
+				if (stream && request && (request.discard || request.retry || request.requestId !== stream.requestId || request.attempt !== stream.attempt)) this.streams.delete(event.memberId);
 			} else {
 				this.activities.delete(event.memberId);
 				this.streams.delete(event.memberId);

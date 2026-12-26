@@ -70,6 +70,17 @@ test('压缩记录带着紧跟在后面的卡片；前面没有记录的卡片�
 	]);
 });
 
+test('异常重启时给未完成的整理显示只读入口，正常整理仍只有卡片', () => {
+	const entries = [record()];
+	const runs = [
+		{ runId: 1, kind: 'optimization', status: 'completed', endedAt: 1000 },
+		{ runId: 2, kind: 'optimization', status: 'stopped', recoveredOptimization: true, endedAt: 1001 },
+		{ runId: 3, kind: 'response', status: 'stopped', recoveredOptimization: true, endedAt: 1002 },
+	] as never;
+	const rows = buildRows(entries, runs, true);
+	assert.deepEqual(rows.map(row => row.kind === 'run' ? row.run.runId : row.kind), ['optimization', 2, 3]);
+});
+
 test('重新排行时内容没变的行沿用上一次的对象；调用有了结果的那段过程和新增的行是新的', () => {
 	const first = output(1, think('先看看'));
 	const pending = output(1, call('c1'));

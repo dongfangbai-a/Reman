@@ -3,6 +3,7 @@ import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
+import type { IModelUsage } from '../models/client.ts';
 import { messageText } from '../models/messageContent.ts';
 import type { IPlanItem } from '../plans/plans.ts';
 import type { IReminderFired } from '../reminders/reminders.ts';
@@ -159,6 +160,9 @@ export interface IOptimizationRequestRecord {
 	readonly problemCount?: number;
 	readonly error?: string;
 	readonly requestId: number;
+	readonly automaticRetries?: number;
+	readonly formatFallbackRequestIds?: readonly number[];
+	readonly formatFallbackUsage?: readonly IModelUsage[];
 	readonly reasoning: string;
 	readonly output: string | null;
 	readonly problems: readonly string[];
@@ -188,6 +192,7 @@ export interface ICompactionState {
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
+	readonly runId?: number;
 	/** 整轮固定使用的模型和强度，旧记录省略。 */
 	readonly compactionModel?: {
 		readonly source: 'conversation' | 'global' | 'custom';
@@ -207,6 +212,8 @@ export interface IOptimization {
 	readonly compactionRatio?: number;
 	/** 成功整理后仍能复用的连续对话单元，与产生依据的普通请求关联。 */
 	readonly reuse?: { readonly responseRequestId: number | null; readonly requestId: number; readonly units: number };
+	/** 上游要求等待超过上限。null 表示时间超出可显示范围。 */
+	readonly retryAfterAt?: number | null;
 	/** 上游明确拒绝过长输入时，记下压缩窗口和本轮首请求估算，供下轮缩段。 */
 	readonly compactionOverflow?: { readonly window: number; readonly firstEstimate: number };
 	readonly schedule?: ICompactionState;
@@ -980,7 +987,19 @@ function toItem(row: ITimelineRow): TimelineItem {
 					},
 				};
 			}
-			return { ...base, kind: 'optimization', optimization: payload as IOptimization };
+			const optimization = payload as IOptimization;
+			if (optimization.runId !== undefined || !optimization.requests.some(request => request.error || request.retries?.length)) {
+				return { ...base, kind: 'optimization', optimization };
+			}
+			// 旧版曾把未清洗的上游报错写进卡片。保留错误存在和历史说明条数，原文留在旧数据里。
+			return { ...base, kind: 'optimization', optimization: {
+				...optimization,
+				error: optimization.error && '旧版本记录的整理请求失败',
+				requests: optimization.requests.map(request => ({
+					...request, ...(request.error && { error: '旧版本记录的模型请求失败' }),
+					retries: request.retries?.map(() => '旧版本记录的请求重试') ?? [],
+				})),
+			} };
 		case 'change_notice':
 			if (!hasString('text') || !hasString('brief')) return unreadableNotice();
 			return { ...base, kind: 'change_notice', notice: payload as IChangeNotice };

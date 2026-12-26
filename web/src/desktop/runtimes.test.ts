@@ -23,7 +23,7 @@ test('运行时：端口说明区分自动和固定，状态有中文说明', ()
 	assert.equal(portLabel(instance({ status: 'running', runtimePort: 60123 })), '端口自动 · 当前 60123');
 	assert.equal(portLabel(instance({ port: 6100 })), '端口 6100（固定）');
 	assert.equal(portLabel(instance({ port: 6100, status: 'running', runtimePort: 6100 })), '端口 6100（固定）');
-	assert.deepEqual(['stopped', 'starting', 'running', 'failed'].map(status => statusLabel(status as IRuntimeInstance['status'])), ['未启动', '启动中', '运行中', '启动失败']);
+	assert.deepEqual(['stopped', 'starting', 'stopping', 'running', 'failed'].map(status => statusLabel(status as IRuntimeInstance['status'])), ['未启动', '启动中', '停止中', '运行中', '启动失败']);
 });
 
 test('运行时：默认实例和当前实例不能删除，运行中的实例不能编辑', () => {
@@ -34,6 +34,9 @@ test('运行时：默认实例和当前实例不能删除，运行中的实例�
 	assert.equal(canRemoveInstance(instance({})), true);
 	assert.equal(canRemoveInstance(instance({ status: 'running' })), true);
 	assert.equal(canRemoveInstance(instance({ status: 'starting' })), false);
+	assert.equal(canRemoveInstance(instance({ status: 'stopping' })), false);
+	assert.equal(canStartInstance([instance({ status: 'stopping' })], 'rt-1'), false);
+	assert.equal(runningCount([instance({ status: 'stopping' })]), 1);
 	assert.equal(canRemoveInstance(instance({ active: true })), false);
 	assert.equal(canRemoveInstance(instance({ isDefault: true })), false);
 });
