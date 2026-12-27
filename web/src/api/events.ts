@@ -35,7 +35,11 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 	const open = () => {
 		source = new EventSource(lastEventId ? `/v1/events?after=${encodeURIComponent(lastEventId)}` : '/v1/events');
 		source.onopen = () => {
-			if (!useConnection.getState().connected) {
+			// 模式查询可能早于事件流建立，补上两者之间的切换。
+			if (useConnection.getState().connected) {
+				refreshMode(queryClient, queryKeys.unattended);
+				refreshMode(queryClient, queryKeys.modelRequestDebug);
+			} else {
 				useConnection.setState({ connected: true });
 				reconnected(queryClient, lastEventId !== '');
 			}
@@ -116,6 +120,11 @@ function invalidate(queryClient: QueryClient, ...keys: QueryKey[]): void {
 	for (const queryKey of keys) void queryClient.invalidateQueries({ queryKey });
 }
 
+/** 切换时若首次查询还在路上，单纯 invalidate 会复用它，可能把旧状态一直留在页面上。 */
+function refreshMode(queryClient: QueryClient, queryKey: QueryKey): void {
+	void queryClient.cancelQueries({ queryKey }).then(() => queryClient.invalidateQueries({ queryKey }));
+}
+
 /** 每种有编号的事件怎么处理。按事件类型列全，运行时加了新事件这里没写会编译报错。 */
 const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryClient, event: Extract<RuntimeEvent, { type: Type }>) => void } = {
 	// 成员的工作状态变了：直接改状态里的 state，不重新拉取（和 member.activity 改 activity 一个模式：带的就是完整快照）。
@@ -186,6 +195,8 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 		invalidate(queryClient, queryKeys.runs(event.memberId), queryKeys.memberStates, queryKeys.contextUsage(event.memberId), queryKeys.idleCompaction(event.memberId));
 	},
 	'scheduledRetry.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
+	'unattended.changed': queryClient => refreshMode(queryClient, queryKeys.unattended),
+	'modelRequestDebug.changed': queryClient => refreshMode(queryClient, queryKeys.modelRequestDebug),
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
 	'compactionCooldown.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),

@@ -1016,6 +1016,37 @@ test('浏览器禁止访问的网址：运行时的网页端总是禁止，用�
 	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), 'The user blocked access to example.com');
 });
 
+test('search_history 始终可用，忽略旧设置，禁止配置开关和审批方式', async t => {
+	const directory = temporaryDirectory(t);
+	const toolDefaultsPath = join(directory, 'tool-defaults.json');
+	writeFileSync(toolDefaultsPath, JSON.stringify({ search_history: { enabled: false, policy: 'ask' } }));
+	const runtime = testRuntime(t, { toolDefaultsPath });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const call = async (method: string, path: string, body?: object): Promise<any> => (await fetch(`${base}${path}`, { method, headers, body: body && JSON.stringify(body) })).json();
+	const history = (result: { tools: { name: string }[] }) => result.tools.find(tool => tool.name === 'search_history');
+	const fixed = { configurable: false, enabled: true, progressive: true, policy: 'allow', policies: [] };
+	assert.partialDeepStrictEqual(history(await call('GET', '/v1/tools')), fixed);
+	for (const change of [{ enabled: false }, { policy: 'ask' }]) {
+		assert.match((await call('PUT', '/v1/tool-defaults/search_history', change)).error.message, /不支持该设置/);
+	}
+	assert.match((await call('POST', '/v1/members', { type: 'ai', name: '林舟', toolPolicies: { search_history: 'ask' } })).error.message, /不支持该设置/);
+	const { member } = await call('POST', '/v1/members', { type: 'ai', name: '沈安', definition: { tools: [] } });
+	const path = `/v1/members/${member.memberId}/tools`;
+	assert.deepEqual(member.tools, []);
+	assert.equal(runtime.tools.defaultEnabledNames().includes('search_history'), false);
+	await call('PUT', '/v1/tool-defaults/view_image', { enabled: false });
+	assert.deepEqual(JSON.parse(readFileSync(toolDefaultsPath, 'utf8')), { view_image: { enabled: false } });
+	assert.match((await call('PUT', `${path}/search_history`, { policy: 'ask' })).error.message, /不支持该设置/);
+	assert.partialDeepStrictEqual(history(await call('GET', path)), fixed);
+	assert.equal(runtime.db.get('SELECT policy FROM tool_policies WHERE tool_name = ?', 'search_history'), undefined);
+});
+
 test('run_tool_script 只能开关、不用审批：没有审批方式可选，设置审批方式被拒绝', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');
@@ -1539,6 +1570,139 @@ test('公网访问：配置的域名能访问，写请求接受 https 的 Origin
 	// 链接只给配过的域名
 	runtime.tunnel.update({ hostnames: [] });
 	assert.equal((await call('/v1/members', { Authorization: 'Bearer secret', Host: 'human.tail1234.ts.net' })).status, 403);
+});
+
+test('请求调试开关：鉴权、本机开启、正文确认、过期版本和跨端事件；文件接口不提供记录', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const controller = new AbortController();
+	t.after(async () => { controller.abort(); await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const url = `${base}/v1/model-request-debug`;
+	const put = (body: object, forwarded = false) => fetch(url, { method: 'PUT', body: JSON.stringify(body),
+		headers: forwarded ? { ...headers, 'X-Forwarded-For': '203.0.113.1' } : headers });
+	const stream = new TestSse(await fetch(`${base}/v1/events`, { headers, signal: controller.signal }));
+	assert.equal((await fetch(url)).status, 401);
+	assert.equal((await fetch(url, { method: 'PUT', body: '{}' })).status, 401);
+	const initial = runtime.requestDebug.state;
+	assert.equal(initial.mode, 'off');
+	assert.deepEqual(await (await fetch(url, { headers })).json(), initial);
+	const { version } = initial;
+	for (const body of [{ mode: 'full', version }, { mode: 'full', version, confirmContent: 'true' }, { mode: 'raw', version }, { mode: 'summary' }]) {
+		assert.equal((await put(body)).status, 400);
+	}
+	assert.equal((await put({ mode: 'summary', version }, true)).status, 403);
+	assert.equal((await put({ mode: 'full', version, confirmContent: true })).status, 200);
+	const changed = await stream.waitFor(item => item.event === 'modelRequestDebug.changed');
+	assert.deepEqual(JSON.parse(changed.data), { type: 'modelRequestDebug.changed' });
+	assert.equal((await put({ mode: 'off', version })).status, 409);
+	assert.equal(runtime.requestDebug.state.mode, 'full');
+	const path = join(initial.directory!, 'request.json');
+	mkdirSync(initial.directory!, { recursive: true });
+	writeFileSync(path, 'private');
+	for (const route of ['/v1/files', '/v1/files/content']) {
+		assert.equal((await fetch(`${base}${route}?path=${encodeURIComponent(path)}`, { headers })).status, 403);
+	}
+	assert.equal((await put({ mode: 'off', version: runtime.requestDebug.state.version }, true)).status, 200);
+	assert.equal(runtime.requestDebug.state.mode, 'off');
+	assert.equal(readFileSync(path, 'utf8'), 'private');
+});
+
+test('无人值守只影响当前进程的当前实例，重启恢复环境变量，显式选项优先', async t => {
+	const previous = process.env['REMAN_AUTO_APPROVE'];
+	t.after(() => {
+		if (previous === undefined) delete process.env['REMAN_AUTO_APPROVE'];
+		else process.env['REMAN_AUTO_APPROVE'] = previous;
+	});
+	const dataDirectory = temporaryDirectory(t);
+	const open = () => new Runtime(join(dataDirectory, 'runtime.sqlite'), { dataDirectory, ...runtimeDirectories(dataDirectory), portableGitDirectory: null });
+	delete process.env['REMAN_AUTO_APPROVE'];
+	const first = open();
+	assert.equal(first.unattended.enabled, false);
+	const other = testRuntime(t);
+	first.setUnattended(true);
+	assert.equal(other.unattended.enabled, false);
+	await other.close();
+	await first.close();
+	const second = open();
+	assert.equal(second.unattended.enabled, false);
+	assert.notEqual(first.unattended.version, second.unattended.version);
+	await second.close();
+	process.env['REMAN_AUTO_APPROVE'] = '1';
+	const third = open();
+	assert.equal(third.unattended.enabled, true);
+	third.setUnattended(false);
+	assert.equal(third.unattended.enabled, false);
+	await third.close();
+	const fourth = open();
+	assert.equal(fourth.unattended.enabled, true);
+	await fourth.close();
+	const explicit = testRuntime(t, { autoApprove: false });
+	assert.equal(explicit.unattended.enabled, false);
+	await explicit.close();
+});
+
+test('无人值守接口：鉴权、实例版本、跨端事件，只批准确认时选中的待审批且只允许本次', async t => {
+	const runtime = testRuntime(t, { autoApprove: false });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const controller = new AbortController();
+	t.after(async () => {
+		controller.abort();
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const url = `${base}/v1/unattended`;
+	const put = (body: object) => fetch(url, { method: 'PUT', headers, body: JSON.stringify(body) });
+	const stream = new TestSse(await fetch(`${base}/v1/events`, { headers, signal: controller.signal }));
+	const initial = runtime.unattended;
+	assert.equal(initial.enabled, false);
+	assert.equal((await fetch(url)).status, 401);
+	assert.equal((await fetch(url, { method: 'PUT', body: JSON.stringify({ ...initial, enabled: true }) })).status, 401);
+	assert.deepEqual(await (await fetch(url, { headers })).json(), initial);
+	for (const body of [{ enabled: true }, { ...initial, enabled: 'true' }, { ...initial, approveIds: [1] },
+		...[[0], [-1], [1.5], ['1'], null, true].map(approveIds => ({ ...initial, enabled: true, approveIds }))]) {
+		assert.equal((await put(body)).status, 400);
+	}
+	assert.deepEqual(runtime.unattended, initial);
+	const { memberId } = addAi(runtime, '沈安');
+	const runId = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 1)`, memberId).lastId;
+	const ask = (callId: string) => {
+		const result = runtime.approvals.request({
+			memberId, runId, callId, nestedIndex: null, toolName: 'shell', args: {}, reasons: [], protectedReasons: ['受保护'], runKey: 'shell',
+		}, controller.signal);
+		void result.catch(() => undefined);
+		return { result, id: runtime.approvals.list()[0]!.approvalId };
+	};
+	const first = ask('first');
+	const second = ask('second');
+	const later = ask('later');
+	runtime.approvals.deny(second.id, null);
+	const change = { enabled: true, version: initial.version, approveIds: [first.id, second.id, first.id] };
+	const enabled = await put(change);
+	assert.equal(enabled.status, 200);
+	assert.equal(runtime.unattended.enabled, true);
+	assert.notEqual(runtime.unattended.version, initial.version);
+	assert.deepEqual(await enabled.json(), runtime.unattended);
+	assert.deepEqual(await first.result, { approved: true, scope: 'once' });
+	assert.equal((await second.result).approved, false);
+	assert.match(runtime.approvals.list().find(item => item.approvalId === first.id)!.reason!, /无人值守/);
+	const event = await stream.waitFor(item => item.event === 'unattended.changed');
+	assert.ok(event.id);
+	assert.deepEqual(JSON.parse(event.data), { type: 'unattended.changed' });
+	// 旧页面、重复开启都不能顺带允许后来新到的审批。
+	const current = runtime.unattended;
+	assert.equal((await put({ ...change, approveIds: [later.id] })).status, 409);
+	assert.equal((await put({ ...current, approveIds: [later.id] })).status, 200);
+	assert.deepEqual(runtime.unattended, current);
+	assert.deepEqual(runtime.approvals.list({ pendingOnly: true }).map(item => item.approvalId), [later.id]);
+	runtime.approvals.deny(later.id, null);
+	assert.equal((await later.result).approved, false);
+	assert.equal((await put({ ...current, enabled: false })).status, 200);
+	assert.equal((await put(change)).status, 409);
+	assert.equal(runtime.unattended.enabled, false);
 });
 
 test('不用接管的接口：缺成员时 400，终端不在了也照常返回', async t => {

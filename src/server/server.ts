@@ -392,6 +392,27 @@ export class RuntimeServer {
 			tools.setPolicy(memberId!, toolName!, string(body, 'policy') as ToolPolicy);
 			return { tools: tools.list(memberId!) };
 		});
+		this.route('GET', '/v1/model-request-debug', () => this.runtime.requestDebug.state);
+		this.route('PUT', '/v1/model-request-debug', (_, body, _url, _raw, request) => {
+			const mode = string(body, 'mode');
+			if (mode !== 'off' && (!LOCAL_HOSTS.has(hostName(request.headers.host)) || request.headers['x-forwarded-for'] || request.headers['cf-connecting-ip'])) {
+				throw new RuntimeError('forbidden', '只能在运行时本机开启请求记录', 403);
+			}
+			if (mode === 'full' && body['confirmContent'] !== true) throw invalid('详细记录需确认保存对话正文');
+			return this.runtime.requestDebug.change(mode, string(body, 'version'));
+		});
+		this.route('GET', '/v1/unattended', () => this.runtime.unattended);
+		this.route('PUT', '/v1/unattended', (_, body) => {
+			const enabled = boolean(body, 'enabled');
+			const version = string(body, 'version');
+			const ids = body['approveIds'] === undefined ? [] : body['approveIds'];
+			if (!Array.isArray(ids) || !ids.every(id => Number.isSafeInteger(id) && id > 0) || (!enabled && ids.length > 0)) {
+				throw invalid('approveIds 必须是正整数数组，只能在开启无人值守时一并允许');
+			}
+			if (version !== this.runtime.unattended.version) throw new RuntimeError('stale_mode', '无人值守状态已变化，请重新确认', 409);
+			this.runtime.setUnattended(enabled, ids);
+			return this.runtime.unattended;
+		});
 		this.route('GET', '/v1/approvals', (_, __, url) => ({
 			approvals: approvals.list({ memberId: url.searchParams.get('memberId') ?? undefined, pendingOnly: url.searchParams.get('pending') !== '0' }),
 		}));

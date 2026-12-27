@@ -31,7 +31,8 @@ test('成员文件夹：新建、更新；有误时保持上一次的配置；�
 	assert.equal(runtime.members.findByName('顾宁')?.type, 'ai');
 	assert.deepEqual([host.description, host.prompt, host.tools, host.directMessage], ['主持人', '你是主持人', ['shell'], { mode: 'allow', memberIds: [alice.memberId] }]);
 	assert.ok(runtime.tools.available(host.memberId).some(tool => tool.name === 'send_message'));
-	assert.ok(!runtime.tools.available(host.memberId).some(tool => tool.name === 'search_history'));
+	assert.ok(runtime.tools.available(host.memberId).some(tool => tool.name === 'search_history'));
+	assert.ok(!runtime.tools.available(host.memberId).some(tool => tool.name === 'view_image'));
 	assert.match(readFileSync(join(folders.directory, 'INDEX.md'), 'utf8'), /\| 沈安 \| M_\w+ \| 主持人 \| 有警告：/);
 
 	// 文件写错了：成员保持上一次正确的配置。
@@ -172,8 +173,9 @@ test('通过接口改成员文件：始终可用的工具自动清理，文件�
 	const runtime = testRuntime(t);
 	runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { description: '主持人' });
-	const updated = runtime.memberFolders.update(host.memberId, { definition: { description: '主持人', tools: ['send_message'] } });
+	const updated = runtime.memberFolders.update(host.memberId, { definition: { description: '主持人', tools: ['send_message', 'search_history'] } });
 	assert.deepEqual(updated.tools, []);
+	assert.ok(runtime.tools.available(host.memberId).some(tool => tool.name === 'search_history'));
 	assert.equal(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'), '{\n  "description": "主持人",\n  "tools": []\n}\n');
 	assert.throws(() => addAi(runtime, '张三'), /已被使用/);
 	assert.equal(existsSync(join(runtime.memberFolders.directory, '张三')), false);

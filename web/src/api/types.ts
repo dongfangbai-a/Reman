@@ -37,6 +37,7 @@ export type { IContentCounts } from '../../../src/timeline/counts.ts';
 export type { ContextState, IExternalEventItem, IGroupEvent, IModelOutputItem, IOptimization, IOptimizationRequestRecord, IPlanNote, ITaskResult, IToolResult } from '../../../src/timeline/timeline.ts';
 export type { IExternalOverview, IExternalRoute, IExternalSource } from '../../../src/external/external.ts';
 export type { EventLogEntry, IDeliveryLog, IEventLogPage, IRouteLog, PlacedEntry } from '../../../src/external/eventLog.ts';
+export type { IUnattended } from '../../../src/common/unattended.ts';
 export type { ApprovalScope, IApproval } from '../../../src/tools/approvals.ts';
 export type { ICodeCall } from '../../../src/tools/codeCalls.ts';
 export type { ITask } from '../../../src/tools/tasks.ts';

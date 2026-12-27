@@ -190,19 +190,21 @@ export class Terminals {
 	private readonly members: Members;
 	private readonly timeline: Timeline;
 	private readonly settings: TerminalSettings;
+	private readonly unattended: () => boolean;
 	private readonly sessions = new Map<string, ISession>();
 	/** 正在结束的终端：运行时退出时等它们结束。 */
 	private readonly killing = new Set<Promise<void>>();
 
 	private readonly log: RuntimeLog | undefined;
 
-	constructor(db: Database, events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings, log?: RuntimeLog) {
+	constructor(db: Database, events: EventHub, shells: ShellLocator, members: Members, timeline: Timeline, settings: TerminalSettings, unattended: () => boolean, log?: RuntimeLog) {
 		this.db = db;
 		this.events = events;
 		this.shells = shells;
 		this.members = members;
 		this.timeline = timeline;
 		this.settings = settings;
+		this.unattended = unattended;
 		this.log = log;
 		this.db.run("UPDATE terminal_states SET state = 'restarted' WHERE state = 'running'");
 	}
@@ -355,7 +357,7 @@ export class Terminals {
 		const session = this.require(terminalId);
 		if (session.info.status === 'exited') throw invalid(`终端 ${terminalId} 中的程序已退出`);
 		if (actor === 'user') {
-			if (session.info.controller === 'ai') this.update(session, { controller: 'user' });
+			if (session.info.controller === 'ai') this.takeover(terminalId);
 		} else {
 			if (session.info.controller === 'user') {
 				this.markWaiting(session, actor.memberId);
@@ -423,22 +425,36 @@ export class Terminals {
 	 * 用户不用接管：撤掉这个成员请用户接管的请求，记一条 declined 唤醒它继续；同一个终端上其他成员的请求不动。
 	 * 终端已经没了、或者没有这条请求时什么都不做。
 	 */
-	decline(terminalId: string, memberId: string): ITerminalInfo | undefined {
+	decline(terminalId: string, memberId: string, unattended = false): ITerminalInfo | undefined {
 		const session = this.sessions.get(terminalId);
 		const item = session?.info.takeoverRequests.find(entry => entry.memberId === memberId);
 		if (!session || !item) return session?.info;
-		session.waiting.delete(memberId);
 		if (this.members.get(memberId)?.deleted === false) {
-			this.timeline.appendTerminalEvent(memberId, { terminalId, event: 'declined', request: item.request, waiting: true });
+			this.timeline.appendTerminalEvent(memberId, { terminalId, event: 'declined', request: item.request, waiting: true, ...unattended && { unattended: true } });
 		}
-		return this.update(session, { takeoverRequests: session.info.takeoverRequests.filter(entry => entry.memberId !== memberId) });
+		this.db.afterCommit(() => {
+			session.waiting.delete(memberId);
+			this.update(session, { takeoverRequests: session.info.takeoverRequests.filter(entry => entry.memberId !== memberId) });
+		});
+		return session.info;
 	}
 
-	/** 成员请用户接管，request 是要用户做什么。交还时唤醒它。 */
-	requestTakeover(terminalId: string, memberId: string, request: string): ITerminalInfo {
+	/** 开启无人值守时只撤销未接管的请求。用户占用中的终端及其交还通知不动。 */
+	declinePendingTakeovers(): void {
+		for (const { terminalId, status, controller, takeoverRequests } of this.list()) {
+			if (status !== 'running' || controller === 'user') continue;
+			for (const request of takeoverRequests) this.decline(terminalId, request.memberId, true);
+		}
+	}
+
+	/** 以实际登记时的模式为准：无人值守时不入队、不发通知、不登记等待交还。 */
+	requestTakeover(terminalId: string, memberId: string, request: string): 'requested' | 'unattended' | 'user' {
 		const session = this.require(terminalId);
+		if (session.info.controller === 'user') return 'user';
+		if (this.unattended()) return 'unattended';
 		session.waiting.set(memberId, request);
-		return this.update(session, { takeoverRequests: [...session.info.takeoverRequests.filter(item => item.memberId !== memberId), { memberId, request, requestedAt: Date.now() }] });
+		this.update(session, { takeoverRequests: [...session.info.takeoverRequests.filter(item => item.memberId !== memberId), { memberId, request, requestedAt: Date.now() }] });
+		return 'requested';
 	}
 
 	/**

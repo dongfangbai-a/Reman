@@ -235,7 +235,7 @@ export const SAMPLES: Readonly<Record<string, ISample>> = {
 				],
 				[
 					call('edit_file', { path: 'deploy.md', edits: [{ old_text: '2. 上传\n', new_text: '2. 上传\n3. 通知张三\n' }] }),
-					call('more_tools', { action: 'call', tool_name: 'view_image', arguments: { paths: [chart] } }),
+					call('view_image', { paths: [chart] }),
 					call('shell', { command: 'git push' }),
 				],
 				[call('more_tools', { action: 'call', tool_name: 'manage_reminders', arguments: { action: 'add', delay_seconds: 1, note: '提醒张三看部署结果' } })],

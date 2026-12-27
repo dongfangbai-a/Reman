@@ -92,6 +92,8 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 `GET /v1/tools` 的每一项：
 
 - `enabled`、`policy` 是新成员的默认设置，`builtinEnabled`、`builtinPolicy` 是内置默认。
+- `configurable` 为 `false` 的工具始终可用，调用无需审批，不能设置开关或审批方式。`search_history` 属于这类工具，`policies` 为空数组。
+- `progressive` 表示是否通过 `more_tools` 渐进式提供。`search_history` 为 `true`，`view_image` 为 `false`，启用后直接提供工具定义。
 - `label`：给用户看的短说明，如「执行命令」；MCP 服务器是 `null`。
 - `autoPolicy`：能由工具自己判断要不要审批（审批方式 `auto`）的工具，写这种方式的名字和规则说明（`{ "label": "...", "description": "..." }`）；其他工具是 `null`。
 - `run_tool_script` 只能开关、不用审批：它的 `policies` 是空的，`policy` 总是 `allow`，不能给它设审批方式。
@@ -102,6 +104,10 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 | 接口 | 说明 |
 |---|---|
+| `GET /v1/model-request-debug` | 当前模型请求记录设置 `{ mode, version, directory, limitBytes, lastSaved?, lastError? }`。`directory` 是本机目录（无数据目录为 `null`），`lastSaved` 是本进程最近写入的 `{ requestId, attempt, kind }`。不返回文件内容。 |
+| `PUT /v1/model-request-debug` | `{ mode: "off" \| "summary" \| "full", version, confirmContent? }`，返回最新状态。仅本机可开启，`full` 必须带 `confirmContent: true`。过期版本返回 409 `stale_mode`。切换只影响后续发出的尝试，不修改正在发送的请求。见[模型请求记录](CONFIG.md#模型请求记录)。 |
+| `GET /v1/unattended` | 当前实例的无人值守状态 `{ "enabled": false, "version": "..." }`。版本随切换或重启改变，不跨实例使用 |
+| `PUT /v1/unattended` | `{ "enabled": true, "version": "...", "approveIds": [1, 2] }`，返回最新状态。必须带上读取的版本，不匹配时返回 409 `stale_mode`。仅从关闭切到开启时，一并允许 `approveIds` 中仍在等待的工具审批（每项仅本次，默认空）；现有未接管的终端请求自动拒绝并唤醒等待者，不影响用户正在操作的终端。开启后，新的工具审批仍记录原因但直接批准；新的终端接管请求不入队，直接告诉成员无人值守。仅当前进程生效，见 [配置参考](CONFIG.md#无人值守) |
 | `GET /v1/approvals?memberId=&pending=0` | 审批请求；默认只列待处理的，`pending=0` 时也列已处理的；`memberId` 只看一个成员 |
 | `POST /v1/approvals/:approvalId/approve` | 批准：`{ "scope": "once" }` 只允许这一次（默认）；`"code"` 这段脚本里这个工具都允许，只用于脚本里的调用；`"run"` 这次运行里这个工具都允许（写入文件和修改文件算一起），同一次运行里这个工具其他待处理的审批一起通过；`"terminal"` 这个成员往这个终端里的输入都允许，到终端关闭为止，只用于 `terminal` 有审批原因（`reasons` 不为空）的调用，新建终端的调用管新建的终端。受保护的调用（审批请求的 `protectedReasons` 不为空：改运行时的数据、读令牌和密钥）只能 `once` |
 | `POST /v1/approvals/:approvalId/deny` | 拒绝：`{ "reason": "..." }`，原因可以不给，会告诉成员 |
@@ -477,6 +483,8 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `scheduledRetry.changed` | 成员的定时重试创建、改期、取消或到期消费（`memberId`），重新查询 `GET /v1/member-states` |
 | `compactionCooldown.changed` | 成员整理冷却开始、延长、解除或到期（`memberId`），重新查询 `GET /v1/member-states` |
 | `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
+| `modelRequestDebug.changed` | 当前实例切换记录模式、保存或跳过一次记录，重新查询 `GET /v1/model-request-debug`。事件不含正文或路径。 |
+| `unattended.changed` | 当前实例的无人值守模式已切换，重新查询 `GET /v1/unattended` |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |
 | `task.changed` | 后台任务变了（`memberId`、`taskId`） |
 | `codeCall.changed` | `run_tool_script` 的脚本里的一次调用变了（`memberId`、`runId`、`callId`、`callIndex`） |

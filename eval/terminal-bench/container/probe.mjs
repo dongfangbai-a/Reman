@@ -59,7 +59,9 @@ try {
 		// 反查一遍实际装上的工具：评测环境里不该出现计划外的工具（浏览器、发消息、群聊这些）。
 		// 以后改新成员的默认工具也不会悄悄漏进来。
 		const actual = [...(await call('GET', `/v1/members/${ai.memberId}`)).member.tools].sort();
-		const expected = [...new Set(wanted)].sort();
+		// 始终启用的工具可能仍在旧评测清单里，运行时不会再把它们写进成员文件。
+		const fixed = new Set(info.filter(tool => tool.configurable === false && tool.enabled).map(tool => tool.name));
+		const expected = wanted.filter(name => !fixed.has(name)).sort();
 		const extra = actual.filter(name => !expected.includes(name));
 		const missing = expected.filter(name => !actual.includes(name));
 		if (extra.length > 0 || missing.length > 0) {

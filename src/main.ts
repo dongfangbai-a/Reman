@@ -100,7 +100,7 @@ async function main(): Promise<void> {
 	runtime.runs.start(() => runtime.reminders.start());
 	void runtime.tunnel.sync();
 	console.log(`Reman Runtime 已启动，数据目录 ${dataDirectory}`);
-	if ((process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1') console.log('REMAN_AUTO_APPROVE=1：所有工具调用自动通过审批（无人值守）');
+	if (runtime.unattended.enabled) console.log('REMAN_AUTO_APPROVE=1：无人值守已开启，工具审批自动通过，终端接管请求自动拒绝');
 	if (process.env['REMAN_DESKTOP'] !== '1') console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
 	log.write('runtime.started', { port });
 

@@ -3,7 +3,9 @@ import { Eye, Settings, UsersRound } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link, useMatch } from 'react-router';
 import { useIsPhone } from '../lib/media.ts';
+import { useRequestDebug } from '../api/modelRequestDebug.ts';
 import { useNotifyUnread, usePerspectiveTarget, useUnreadHumans, useUnreadJump } from '../perspective/notifyHumans.ts';
+import { UnattendedIndicator } from '../overview/Unattended.tsx';
 import { usePreferences } from '../stores.ts';
 import type { Page } from './panes.ts';
 
@@ -15,6 +17,8 @@ import type { Page } from './panes.ts';
  */
 export function IconBar({ page }: { page: Page }) {
 	const phone = useIsPhone();
+	const { data: debug } = useRequestDebug();
+	const recording = debug && debug.mode !== 'off';
 	const perspective = usePerspectiveTarget();
 	const membersPath = usePreferences(state => state.membersPath);
 	const unread = useNotifyUnread();
@@ -37,7 +41,11 @@ export function IconBar({ page }: { page: Page }) {
 				onNavigate={() => perspective.jump && useUnreadJump.setState({ jump: perspective.jump, arrived: false })}
 			/>
 			<div className="hidden flex-1 md:block" />
-			<RailLink to="/settings" label="设置" icon={<Settings size={20} />} active={page === 'settings'} />
+			<UnattendedIndicator />
+			<RailLink to="/settings" label="设置" icon={<>
+				<Settings size={20} />
+				{recording && <span className="absolute top-2 right-2 size-2 rounded-full bg-danger" title={`正在记录模型请求（${debug.mode === 'full' ? '详细' : '摘要'}）`} />}
+			</>} active={page === 'settings'} />
 		</nav>
 	);
 }

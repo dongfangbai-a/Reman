@@ -4,6 +4,8 @@ import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
 import { Browsers } from './browsers/browsers.ts';
 import { EventHub } from './common/events.ts';
+import type { IUnattended } from './common/unattended.ts';
+import { ModelRequestDebug } from './models/requestDebug.ts';
 import { Secrets } from './common/secrets.ts';
 import { ExternalEvents } from './external/external.ts';
 import { Database } from './database/database.ts';
@@ -114,7 +116,7 @@ export interface IRuntimeOptions {
 	readonly recentRatio?: number;
 	/** 成员默认工作目录的上级目录，每个成员一个子目录。 */
 	readonly workspacesDirectory: string;
-	/** 无人值守：所有工具调用都自动通过审批，不产生待审批的记录。不给时看环境变量 REMAN_AUTO_APPROVE=1；评测镜像用。 */
+	/** 无人值守的启动值。不给时看环境变量 REMAN_AUTO_APPROVE=1；运行期间的切换不写入配置。 */
 	readonly autoApprove?: boolean;
 	/** 成员浏览器的浏览数据，每个成员一个子目录。 */
 	readonly browsersDirectory: string;
@@ -145,6 +147,8 @@ export interface IRuntimeOptions {
 
 /** 把各模块装配在一起。HTTP 服务和测试都从这里拿到同一套模块。 */
 export class Runtime {
+	private unattendedEnabled: boolean;
+	private unattendedRevision = 0;
 	readonly events: EventHub;
 	readonly db: Database;
 	readonly members: Members;
@@ -161,6 +165,7 @@ export class Runtime {
 	readonly models: ModelConfig;
 	/** 调模型的客户端：成员运行和设置页的「测试」共用。 */
 	readonly modelClient: IModelClient;
+	readonly requestDebug: ModelRequestDebug;
 	readonly tools: Tools;
 	readonly approvals: Approvals;
 	readonly resources: Resources;
@@ -204,6 +209,8 @@ export class Runtime {
 		this.log = options.log;
 		this.cacheSalt = options.secrets?.cacheSalt ?? '';
 		this.events = new EventHub();
+		this.unattendedEnabled = options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1';
+		const unattended = () => this.unattendedEnabled;
 		this.db = Database.open(databasePath, this.events, this.log);
 		const { workspacesDirectory, eventRoutesDirectory, eventLogsDirectory } = options;
 		const customToolsDirectory = options.customToolsDirectory ?? (options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'custom-tools'));
@@ -303,7 +310,7 @@ export class Runtime {
 		});
 		const commandParser = new CommandParser();
 		this.terminals = new Terminals(
-			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath), this.log,
+			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath), unattended, this.log,
 		);
 		this.browserBlocklist = new BrowserBlocklist(options.browserBlocklistPath, () => this.serverPort, () => this.events.emit({ type: 'browserBlocklist.changed' }));
 		this.browsers = new Browsers(options.browsersDirectory, undefined, this.browserBlocklist);
@@ -336,7 +343,7 @@ export class Runtime {
 		});
 		const executor = new ToolExecutor(this.tools, this.approvals, this.tasks, this.codeCalls, workspaces, this.liveOutputs, {
 			backgroundAfterMs, earlyBackgroundAfterMs: options.earlyBackgroundAfterMs ?? EARLY_BACKGROUND_AFTER_MS,
-		}, options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1');
+		}, unattended);
 		const currentModel = (member: IMember) => {
 			try {
 				const resolved = this.models.resolve(member.model);
@@ -353,9 +360,10 @@ export class Runtime {
 		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, snapshots, currentModel);
 		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, currentModel, options.recentRatio);
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
+		this.requestDebug = new ModelRequestDebug(options.dataDirectory, this.events, this.log, options.accessToken);
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
-			options.now ?? (() => Date.now()), this.memberFiles, this.log, options.secrets,
+			options.now ?? (() => Date.now()), this.memberFiles, this.log, options.secrets, this.requestDebug,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
@@ -375,6 +383,27 @@ export class Runtime {
 			settingsPath: options.notificationSettingsPath,
 			events: this.events, members: this.members, approvals: this.approvals, terminals: this.terminals,
 			messages: this.messages, groups: this.groups, runs: this.runs, tools: this.tools,
+		});
+	}
+
+	/** 版本只在本实例切换模式时改变。重启后的 epoch 不同，旧页面的确认不能跨进程生效。 */
+	get unattended(): IUnattended {
+		return { enabled: this.unattendedEnabled, version: `${this.events.epoch}:${this.unattendedRevision}` };
+	}
+
+	/** 开启时仅放行明确勾选的旧审批。切换、通知与等待者的恢复都在写入成功后生效。 */
+	setUnattended(enabled: boolean, approveIds: readonly number[] = []): void {
+		if (enabled === this.unattendedEnabled) return;
+		this.db.transaction(() => {
+			this.db.afterCommit(() => {
+				this.unattendedEnabled = enabled;
+				this.unattendedRevision++;
+			});
+			if (enabled) {
+				this.approvals.approvePendingOnce(approveIds);
+				this.terminals.declinePendingTakeovers();
+			}
+			this.events.emit({ type: 'unattended.changed' });
 		});
 	}
 
@@ -485,6 +514,7 @@ export class Runtime {
 		await this.external.close();
 		this.reminders.close();
 		await this.runs.shutdown();
+		await this.requestDebug.flush();
 		// 后台任务先于终端：等终端的任务要按「运行时退出」中止、下次启动时标为中断；终端先关的话，它会当成正常等完，
 		// 结果写着终端还在运行，还把成员唤醒。
 		await this.tasks.shutdown();

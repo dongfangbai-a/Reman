@@ -90,7 +90,8 @@ test('以此成员为模板新建：工具的启用状态、审批方式和不�
 	const tools = [
 		{ name: 'shell', configurable: true, enabled: true, policy: 'allow' },
 		{ name: 'browser', configurable: true, enabled: false, policy: 'ask' },
-		{ name: 'read_file', configurable: false, enabled: true, policy: 'ask' },
+		{ name: 'search_history', configurable: false, enabled: true, policy: 'allow', policies: [] },
+		{ name: 'send_message', configurable: false, enabled: true, policy: 'allow', policies: [] },
 	] as unknown as IToolInfo[];
 	const form = templateForm({ ...template, tools: ['shell', 'mcp:demo'] }, tools);
 	assert.deepEqual(form.tools, {

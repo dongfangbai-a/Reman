@@ -28,6 +28,23 @@ npm test
 
 检查静默结束、拒绝或逐项与最终列表数量不符的请求时，在实例的 `logs/runtime.log` 查找 `model.response`。模型失败及重试记录为 `model.request.failed`、`model.request.retry`，可用 `requestId` 同 `model_requests` 对照。只有异常或发生过重试的请求保存 `model_request_attempts`。比较统计时用独立数据目录和模拟端点。单独运行时可用 `npm --prefix desktop run stage -- <新的输出目录>` 将 Windows 运行时组装到忽略的目录。`--shutdown-on-stdin` 是桌面壳使用的退出约定，关闭管道后等待退出再检查文件句柄、日志及数据目录锁。`src/common/runtimeLog.test.ts` 用较小阈值验证同一实例停顿后的轮转及跨重启保留，并注入文件错误验证降级。`model.diagnostics.write_failed` 表示可选尝试明细的 SQLite 约束失败。主请求、正式输出和已读仍按主事务提交。
 
+## 比较模型请求
+
+本机「设置 → 模型」最下方开启[模型请求记录](CONFIG.md#模型请求记录)。从下一次 SDK `fetch` 收到的字符串请求体取样，不使用配置对象、预览或重建的历史替代；观测点在网关转换**之前**。想查压缩缓存，先录一轮成功的普通对话和紧随其后的压缩。一般先用摘要；要定位到字段和文本行，两次都需开启详细。
+
+```bash
+# 默认数据目录，最近一次有首尝试记录的压缩与其对应的成功对话
+node scripts/compare-model-requests.ts
+# 指定成员或目录；也可直接指定两个请求 ID，冒号后为尝试号（省略取最后一次）
+node scripts/compare-model-requests.ts --member M_ABCD --data-dir <数据目录>
+node scripts/compare-model-requests.ts 120 121:1
+node scripts/compare-model-requests.ts 121:1 121:2
+```
+
+记录位于 `debug/model-requests/<成员 ID>/<UTC 日期>/<请求 ID>-<response 或 optimization>-<尝试号>/`。`metadata.json` 包含成员、运行、模型、尝试、时间、用量及缓存诊断。带比较参数时，`comparisonRequestId` 记录目标的本地请求号，不写上游响应 ID；自动比较优先按它配对，目标没录到时不拿更早的记录代替。`manifest.json` 的整包摘要取 SDK 请求体的 UTF-8 原始字节，分块摘要对解析后按原顺序紧凑序列化的 JSON 计算，均在正文脱敏前生成。详细模式另存 `request.json` 和便于逐行对比的 `blocks.txt`；不是可供重放的原始报文。失败、停止和重试单独保留，不记录错误正文。强行终止进程可能丢失尚未完成的记录或留下 `.writing-*` 临时目录，检查后自行清理。
+
+比较脚本只报告增删改、连续相同的输入/工具项数、首次差异位置和用量，不输出正文。前缀按 JSON 数组项、从 0 开始计数，不等同于上游可缓存 token。跨模式、曾中途关闭或有请求跳过时，先核对运行记录中的请求号，不能据此认定两个已保存的请求在上游也相邻。发给网关的请求一致不代表最终转发完全一致。测试见 `src/models/requestDebug.test.ts`，使用本地模拟的 Responses 流验证发送字节、比较参数拒绝重试和 CLI。
+
 ## 上下文和文件恢复验证
 
 上下文依次由工具定义、开发者身份和规则、用户设定及运行环境、时间线组成。每个成员持久化开头原文和最近已处理状态。普通权限与环境变动追加说明，固定原文变化只刷新受影响的前缀块及其后续块。换模型沿用同一成员的前缀和 `prompt_cache_key`。成功整理后，用连续保留且已发送单元的原始估算计算额外缓存代价，各块阈值为 20,000 token，含等号。被删掉且仍需表达的说明按原文重新追加。

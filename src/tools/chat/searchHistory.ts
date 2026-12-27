@@ -71,7 +71,6 @@ export function createSearchHistoryTool(messages: Messages, timeline: Timeline, 
 		label: '查找历史记录',
 		progressive: true,
 		description: searchHistoryDescription,
-		defaultPolicy: 'allow',
 		returns: '{ total: number; omitted: number; timeZone: string; offset: string | null; entries: { time: string; text: string }[] }',
 		parameters: {
 			type: 'object',

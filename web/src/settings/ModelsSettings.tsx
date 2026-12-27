@@ -21,6 +21,7 @@ import { apiEndpoint } from '../../../src/models/endpoint.ts';
 import { forgetModelTests, modelKey, ModelTestButton, ModelTestStatus, useModelTestResult } from './ModelTest.tsx';
 import { suggestProviderId } from './providerId.ts';
 import { SettingsPage } from './SettingsPage.tsx';
+import { RequestDebugSettings } from './RequestDebugSettings.tsx';
 
 type IProviderView = IModelList['providers'][number];
 type IProviderInput = Omit<IProviderView, 'apiKey'> & { readonly apiKey?: string };
@@ -120,6 +121,7 @@ export function ModelsSettings() {
 					<GlobalCompactionModel list={list} followers={followers} />
 				</div>
 			)}
+			<RequestDebugSettings />
 			{dialog?.kind === 'newProvider' && <ProviderDialog onClose={close} />}
 			{dialog?.kind === 'editProvider' && dialogProvider && <ProviderDialog provider={dialogProvider} onClose={close} />}
 			{dialog?.kind === 'addModels' && dialogProvider && <AddModelsDialog provider={dialogProvider} onClose={close} />}

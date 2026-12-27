@@ -2,6 +2,7 @@ import { CONTINUATION_FIELDS, ScheduledRetries, type IRetryWait, type IRunContin
 import { Secrets } from '../common/secrets.ts';
 import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { cacheUsage } from '../models/promptCache.ts';
+import type { FinishCapture, ModelRequestDebug } from '../models/requestDebug.ts';
 import { addCacheTotals, cacheAggregateSql, usageValues, USAGE_UPDATE, type CacheTotals } from './cacheUsage.ts';
 import { CacheComparisons } from './cacheComparison.ts';
 import { compactionInput } from './context.ts';
@@ -329,6 +330,7 @@ export class Runs {
 	private readonly snapshots: ContextSnapshots;
 	private readonly models: ModelConfig;
 	private readonly client: IModelClient;
+	private readonly requestDebug?: ModelRequestDebug;
 	private readonly resources: Resources;
 	/** 算 prompt_cache_key 用的盐：同一个数据目录恒定，不同数据目录不同。 */
 	private readonly cacheSalt: string;
@@ -360,7 +362,7 @@ export class Runs {
 	constructor(
 		db: Database, events: EventHub, members: Members, timeline: Timeline, context: ContextBuilder, optimizer: Optimizer,
 		executor: ToolExecutor, snapshots: ContextSnapshots, models: ModelConfig, client: IModelClient, resources: Resources, cacheSalt: string,
-		now: () => number = Date.now, memberFiles?: MemberFileOperations, log?: RuntimeLog, secrets = Secrets.temporary(),
+		now: () => number = Date.now, memberFiles?: MemberFileOperations, log?: RuntimeLog, secrets = Secrets.temporary(), requestDebug?: ModelRequestDebug,
 	) {
 		this.db = db;
 		this.events = events;
@@ -372,6 +374,7 @@ export class Runs {
 		this.snapshots = snapshots;
 		this.models = models;
 		this.client = client;
+		this.requestDebug = requestDebug;
 		this.resources = resources;
 		this.cacheSalt = cacheSalt;
 		this.now = now;
@@ -2140,6 +2143,7 @@ export class Runs {
 			});
 			if (!claimed) throw new RecoveryProofError();
 			this.requestActivity(memberId, { requestId, attempt }, true);
+			let finishCapture: FinishCapture | undefined;
 			let response: IModelResponse;
 			try {
 				const markStreaming = () => {
@@ -2152,13 +2156,22 @@ export class Runs {
 				}, output => {
 					if (this.activities.get(memberId)?.phase === 'optimizing') markStreaming();
 					onOutput(output);
-				}, bytes => {
+				}, (bytes, body) => {
 					try { this.db.run('UPDATE model_requests SET body_bytes = ? WHERE request_id = ?', bytes, requestId); }
 					catch { /* 诊断采集失败不影响模型调用。 */ }
+					if (!finishCapture && body !== undefined && this.requestDebug?.enabled) {
+						finishCapture = this.requestDebug.capture({
+							memberId, runId, requestId, kind, attempt, provider, model: modelName, startedAt: started,
+							comparisonRequestId: comparisonResponseId ? this.comparisons.localRequestId(memberId, comparisonResponseId) : undefined,
+						}, body, bytes, request.connection.apiKey);
+					}
 				});
 				signal.throwIfAborted();
 			} catch (caught) {
-				if (signal.aborted && this.active.get(memberId)?.shuttingDown) throw signal.reason;
+				if (signal.aborted && this.active.get(memberId)?.shuttingDown) {
+					finishCapture?.({ status: 'stopped', endedAt: this.now() });
+					throw signal.reason;
+				}
 				const error = caught instanceof ModelError ? caught : new ModelError('unknown', '调用模型出错');
 				const stopped = signal.aborted || error.code === 'stopped';
 				const ended = this.now();
@@ -2166,6 +2179,8 @@ export class Runs {
 				// 可选参数被明确拒绝也走持久化重试路径，真实调用次数和中断恢复与普通请求一致。
 				const fallback = !stopped && attempt <= MAX_AUTOMATIC_RETRIES && !error.evidence.retryAfter
 					&& this.comparisons.rejectedParameter(provider, request, error);
+				finishCapture?.({ status: stopped ? 'stopped' : 'failed', endedAt: ended, usage: error.usage,
+					httpStatus: error.evidence.httpStatus, ...(fallback && { comparisonRejected: true }) });
 				const decision = fallback ? { reason: 'retry' as const, nextAt: ended, waitMs: 0, maxRetries: attempt } : ordinary;
 				const category = stopped ? 'stopped' : error.category;
 				const summary = failureSummary(error.evidence, category);
@@ -2206,11 +2221,12 @@ export class Runs {
 				}
 				continue;
 			}
-			if (kind === 'response') this.comparisons.remember(memberId, provider, request, response);
+			if (kind === 'response') this.comparisons.remember(memberId, provider, request, response, requestId);
 			else if (!response.cacheDiagnostic) {
 				if (comparisonResponseId) response = { ...response, cacheDiagnostic: { type: 'not_reported' } };
 				else if (this.comparisons.unsupported(provider, request)) response = { ...response, cacheDiagnostic: { type: 'unsupported' } };
 			}
+			finishCapture?.({ status: 'completed', endedAt: this.now(), usage: response.usage, cacheDiagnostic: response.cacheDiagnostic });
 			const info = response.diagnostics;
 			if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
 				this.log?.write('model.response', { memberId, runId, requestId, attempt, ...info, ...response.usage });

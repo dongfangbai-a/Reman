@@ -90,6 +90,8 @@ export interface ITaskResult {
 export interface ITerminalEvent {
 	readonly terminalId: string;
 	readonly event: 'released' | 'declined' | 'closed' | 'exited';
+	/** 开启无人值守时自动拒绝了挂起的请求，并非用户手动拒绝。 */
+	readonly unattended?: true;
 	/** closed 时：谁关的，user 是用户，否则是成员 ID。 */
 	readonly closedBy?: string;
 	/** exited 时：退出码。 */

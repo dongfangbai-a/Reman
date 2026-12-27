@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ChevronRight, Dices, Eraser, TriangleAlert } from 'lucide-react';
+import { ChevronRight, Dices, Eraser, LockKeyhole, TriangleAlert } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router';
@@ -630,13 +630,25 @@ function ToolsSection({ tools, loadError, form, update, onOpenDefaults, onOpenCu
 				</div>
 			))}
 			{fixed.length > 0 && (
-				<div className="px-4 py-2.5">
-					<button type="button" onClick={() => setShowFixed(value => !value)} className="flex items-center gap-1 text-xs text-fg-3 hover:text-fg-2">
-						<ChevronRight size={13} className={clsx('transition-transform', showFixed && 'rotate-90')} />始终可用的工具 {fixed.length} 个
+				<div className="@container px-4 py-2.5">
+					<button type="button" aria-expanded={showFixed} onClick={() => setShowFixed(value => !value)} className="flex w-full items-center gap-1 text-xs text-fg-3 hover:text-fg-2">
+						<ChevronRight size={13} aria-hidden className={clsx('transition-transform', showFixed && 'rotate-90')} />始终可用的工具 {fixed.length} 个
 					</button>
-					{showFixed && <div className="mt-1 pl-4 text-xs">{fixed.map((tool, index) => (
-						<span key={tool.name}>{index > 0 && <span className="text-fg-3">、</span>}<span className="font-mono text-fg-2">{tool.name}</span>{tool.label && <span className="ml-1 text-fg-3">{tool.label}</span>}</span>
-					))}</div>}
+					{showFixed && (
+						<ul className={clsx(
+							'mt-2 grid grid-cols-[max-content_minmax(0,max-content)_max-content] gap-x-2 text-xs text-fg-3',
+							'@max-[17rem]:gap-x-1 @max-[17rem]:text-[11px] @max-[15rem]:-mx-2.5',
+							'@min-[21rem]:grid-cols-[2.25rem_minmax(0,max-content)_max-content] @min-[21rem]:gap-x-3',
+						)}>
+							{fixed.map(tool => (
+								<li key={tool.name} title={tool.description} className="col-span-full grid min-h-8 grid-cols-subgrid items-center">
+									<LockKeyhole size={14} aria-hidden className="justify-self-center" />
+									<span className="truncate font-mono text-fg-2 @max-[17rem]:tracking-tight @min-[21rem]:text-[13px]">{tool.name}</span>
+									<span>{tool.label}</span>
+								</li>
+							))}
+						</ul>
+					)}
 				</div>
 			)}
 		</Panel>

@@ -196,6 +196,37 @@ test('上下文预览不生成、不存下快照：之后改了工具，下一�
 	await runtime.close();
 });
 
+test('升级旧工具清单时直接提供 view_image，并补上旧配置关闭的 search_history', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	t.after(() => runtime.close());
+	const snapshots = snapshotsOf(runtime);
+	const available = runtime.tools.available.bind(runtime.tools);
+	const images = addAi(runtime, '明月', { tools: ['view_image', 'run_tool_script'] });
+	const empty = addAi(runtime, '浮云', { tools: [] });
+	const legacy = t.mock.method(runtime.tools, 'available', (id: string) => available(id)
+		.filter(tool => id !== empty.memberId || tool.name !== 'search_history')
+		.map(tool => tool.name === 'view_image' ? { ...tool, progressive: true } : tool));
+	const more = (tools: IModelRequest['tools']) => tools.find(tool => tool.name === 'more_tools')!.description;
+	assert.match(more(snapshots.prepare(images).tools), /- view_image:/);
+	assert.doesNotMatch(more(snapshots.prepare(empty).tools), /- search_history:/);
+	legacy.mock.restore();
+	runtime.runs.start();
+	for (const member of [images, empty]) {
+		const { memberId } = member;
+		const expected = runtime.tools.definitions(memberId);
+		assert.deepEqual((await runtime.runs.contextPreview(memberId)).tools, expected);
+		assert.match(more(expected), /- search_history:/);
+		assert.doesNotMatch(more(expected), /- view_image:/);
+		assert.equal(expected.some(tool => tool.name === 'view_image'), member === images);
+		runtime.timeline.appendUserInput(memberId, { text: '继续' });
+		await runtime.runs.idle();
+		assert.deepEqual(model.requests.at(-1)!.tools, expected);
+		assert.deepEqual(snapshots.prepare(member, { reusableTokens: 100_000 }).tools, expected);
+		assert.deepEqual(notices(runtime, memberId), []);
+	}
+});
+
 test('靠前整理可采用工具变动，单独换模型保留前缀并通知工具变动', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'a', contextWindow: 100_000 }, { model: 'b', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });

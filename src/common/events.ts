@@ -32,6 +32,8 @@ export type RuntimeEvent =
 	| { readonly type: 'task.changed'; readonly memberId: string; readonly taskId: string }
 	| { readonly type: 'reminder.changed'; readonly memberId: string }
 	| { readonly type: 'portableGit.changed' }
+	| { readonly type: 'unattended.changed' }
+	| { readonly type: 'modelRequestDebug.changed' }
 	| { readonly type: 'sandbox.changed' }
 	| { readonly type: 'remote.changed' }
 	| { readonly type: 'models.changed' }

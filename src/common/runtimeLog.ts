@@ -18,6 +18,7 @@ const EVENTS = {
 	'model.request.failed': ['warn', MODEL_FAILURE],
 	'model.request.stopped': ['info', MODEL_FAILURE],
 	'model.diagnostics.write_failed': ['warn', ['requestId']],
+	'model.request_debug.skipped': ['warn', ['requestId', 'attempt']],
 	'model.response': ['info', [...MODEL_IDS, 'completed', 'doneItems', 'finalItems', 'messages', 'reasoning', 'calls', 'refusals', 'textLength', 'inputTokens', 'cachedTokens', 'outputTokens']],
 	'files.operation.failed': ['warn', ['operationId']],
 	'files.staging.cleanup_failed': ['warn', []],

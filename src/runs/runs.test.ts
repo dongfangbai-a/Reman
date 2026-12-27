@@ -494,7 +494,7 @@ test('关注群聊的操作说明随 manage_group 工具提供', async t => {
 	assert.doesNotMatch(rules(plain.memberId), /manage_group/);
 	assert.doesNotMatch(rules(manager.memberId), /manage_group/);
 	assert.match(runtime.tools.get('manage_group')!.description, /follow a group chat/);
-	// 摘要一节不随工具的开关变化：只开了 manage_group、没有 search_history 的成员也有。
+	// 只选了 manage_group 的成员仍可查找已压缩的历史。
 	assert.ok(rules(manager.memberId).includes('# Summaries and omitted content\\n- Earlier content may have been compacted into summaries'));
 	await runtime.close();
 });
@@ -1573,6 +1573,11 @@ test('手动压缩：不管有没有到七成压一轮；全是最近的内容�
 	assert.match(taskOf(optimizations[0]!), /and after it is recent content and must not be handled this time/);
 	assert.doesNotMatch(taskOf(optimizations[0]!), /only part of it is provided/);
 	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.contextState === 'pruned').length, 10);
+	// 查看图片的定义随请求提供，压缩后不依赖历史里的工具说明。
+	const tools = model.requests[0]!.tools;
+	assert.ok(tools.some(tool => tool.name === 'view_image'));
+	assert.deepEqual(optimizations[0]!.tools, tools);
+	assert.deepEqual((await runtime.runs.contextPreview(host.memberId)).tools, tools);
 	assert.ok(runtime.runs.contextUsage(host.memberId).usedTokens < before.usedTokens);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}`), ['optimization/completed', 'response/completed']);
 	await runtime.close();

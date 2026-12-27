@@ -173,7 +173,11 @@ export class ContextSnapshots {
 		else {
 			const direct = new Map(available.filter(tool => !tool.progressive).map(tool => [tool.name, tool]));
 			const declarations = new Map(state.listing.scripts);
-			const fixedToolChanged = old.tools.some(definition => {
+			// 升级后按内置工具的新披露方式更新旧快照，动态工具组仍走原有的变更通知。
+			const disclosureChanged = old.state.listing.progressive.some(([name]) => direct.has(name) && !direct.get(name)!.group)
+				|| available.some(tool => tool.defaultPolicy === undefined && tool.progressive
+					&& !old.state.listing.progressive.some(([name]) => name === tool.name));
+			const fixedToolChanged = disclosureChanged || old.tools.some(definition => {
 				const tool = direct.get(definition.name);
 				return tool !== undefined && !equal(definition, tools.definition(member.memberId, tool, old.state.listing));
 			}) || (old.tools.some(tool => tool.name === 'run_tool_script') && direct.has('run_tool_script')

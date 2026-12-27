@@ -381,6 +381,75 @@ test('用户占用时成员硬输入会被拒绝，接管请求不该被误撤�
 	assert.deepEqual(released(second.memberId), [{ terminalId, event: 'released', request: '输入 sudo 密码', waiting: true }]);
 });
 
+test('无人值守：已有接管请求逐个拒绝并唤醒，新请求不入队也不通知，手动接管和交还不受影响', async t => {
+	const { runtime, first, second, terminal, directory } = setup(t);
+	runtime.setUnattended(false);
+	const firstId = first.memberId;
+	const secondId = second.memberId;
+	const { terminalId } = runtime.terminals.create(firstId, directory);
+	const request = (memberId: string) => terminal(memberId, { terminal_id: terminalId, ask_user: '请本人确认' });
+	const events = (id: string) => runtime.timeline.all(id).flatMap(item => item.kind === 'terminal_event' ? [{ event: item.event, wakes: item.wakes }] : []);
+	const notifications: string[] = [];
+	runtime.notifications.subscribe(item => notifications.push(item.kind));
+	await request(firstId);
+	await request(secondId);
+	assert.equal(runtime.terminals.get(terminalId).takeoverRequests.length, 2);
+	const occupied = runtime.terminals.create(secondId, directory).terminalId;
+	runtime.terminals.requestTakeover(occupied, secondId, '正在确认');
+	runtime.terminals.input(occupied, ' ', 'user');
+	assert.deepEqual(runtime.terminals.get(occupied).takeoverRequests, []);
+	runtime.setUnattended(true);
+	assert.deepEqual(runtime.terminals.get(terminalId).takeoverRequests, []);
+	assert.equal(runtime.terminals.get(occupied).controller, 'user');
+	for (const id of [firstId, secondId]) {
+		assert.deepEqual(events(id), [{ event: { terminalId, event: 'declined', request: '请本人确认', waiting: true, unattended: true }, wakes: true }]);
+	}
+	const before = notifications.length;
+	assert.match(await request(secondId), /automatically declined in unattended mode/);
+	assert.deepEqual(runtime.terminals.get(terminalId).takeoverRequests, []);
+	assert.equal(notifications.length, before);
+	assert.equal(events(secondId).length, 1);
+	// 自动拒绝后没有留下等交还的成员。用户仍能主动接管；此时 AI 不能输入或关终端。
+	runtime.terminals.takeover(terminalId);
+	assert.throws(() => runtime.terminals.input(terminalId, ' ', { memberId: firstId }), /user is operating/);
+	assert.throws(() => runtime.terminals.close(terminalId, { memberId: firstId }), /user is operating/);
+	assert.match(await request(firstId), /the user is operating/);
+	assert.deepEqual(runtime.terminals.get(terminalId).takeoverRequests, []);
+	runtime.terminals.release(terminalId);
+	assert.equal(events(secondId).length, 1);
+	runtime.terminals.release(occupied);
+	assert.deepEqual(events(secondId).at(-1), { event: { terminalId: occupied, event: 'released', request: '正在确认', waiting: true }, wakes: true });
+	runtime.setUnattended(false);
+	assert.match(await request(firstId), /the user has been asked/);
+	assert.equal(runtime.terminals.get(terminalId).takeoverRequests.length, 1);
+});
+
+test('无人值守：批量处理回滚不丢失审批和接管等待者', async t => {
+	const { runtime, first: { memberId }, directory } = setup(t);
+	runtime.setUnattended(false);
+	const before = runtime.unattended;
+	const runId = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 1)`, memberId).lastId;
+	const { terminalId } = runtime.terminals.create(memberId, directory);
+	runtime.terminals.requestTakeover(terminalId, memberId, '请确认');
+	const pending = runtime.approvals.request({ memberId, runId, callId: 'test', toolName: 'shell', args: {}, reasons: [], protectedReasons: [], nestedIndex: null, runKey: 'shell' }, new AbortController().signal);
+	const id = runtime.approvals.list()[0]!.approvalId;
+	const revision = runtime.events.currentRevision;
+	assert.throws(() => runtime.db.transaction(() => {
+		runtime.setUnattended(true, [id]);
+		throw new Error('未能提交');
+	}), /未能提交/);
+	assert.equal(runtime.events.currentRevision, revision);
+	assert.deepEqual(runtime.unattended, before);
+	assert.equal(runtime.terminals.get(terminalId).takeoverRequests.length, 1);
+	assert.equal(runtime.approvals.list()[0]!.status, 'pending');
+	runtime.approvals.deny(id, null);
+	assert.equal((await pending).approved, false);
+	runtime.terminals.takeover(terminalId);
+	runtime.terminals.release(terminalId);
+	const last = runtime.timeline.all(memberId).at(-1)!;
+	assert.ok(last.kind === 'terminal_event' && last.wakes && last.event.request === '请确认');
+});
+
 test('用户不用接管：只撤这个成员的请求并唤醒它继续，同一个终端上别人的请求不动', { skip: !isBash }, async t => {
 	const { runtime, first, second, terminal } = setup(t);
 	const terminalId = /\[terminal (T_\w+)/.exec(await terminal(first.memberId, {}))![1]!;

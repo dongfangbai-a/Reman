@@ -97,21 +97,24 @@ export type ModelOutputStart = { readonly type: 'reasoning' } | { readonly type:
 /** 模型开始输出一项时调用；有的服务不说，就一次也不调用。 */
 export type OutputListener = (output: ModelOutputStart) => void;
 
+/** 只传 SDK 序列化后的 JSON 字符串，绝不传 URL 或 HTTP 请求头。测试客户端可以只报告长度。 */
+type BodyObserver = (bytes: number, body?: string) => void;
+
 /** 调一次模型。测试里换成假的实现。 */
 export interface IModelClient {
-	respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: (bytes: number) => void): Promise<IModelResponse>;
+	respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: BodyObserver): Promise<IModelResponse>;
 }
 
 /** 通过 openai SDK 调 Responses API，流式、不在服务端保存（store=false）。 */
 export class OpenAIModelClient implements IModelClient {
 	private cached: { key: string; client: OpenAI } | undefined;
-	private readonly bodyObserver = new AsyncLocalStorage<(bytes: number) => void>();
+	private readonly bodyObserver = new AsyncLocalStorage<BodyObserver>();
 
 	private readonly timeout: number | undefined;
 
 	constructor(timeout?: number) { this.timeout = timeout; }
 
-	async respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: (bytes: number) => void): Promise<IModelResponse> {
+	async respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: BodyObserver): Promise<IModelResponse> {
 		const sdk = (await import('openai')).default;
 		// 地址按配置算成完整地址，按请求传进去：SDK 见到绝对地址就直接用，不再拼 /responses，
 		// 所以不用 /v1/responses 这一套的服务也能配（见 endpoint.ts）。
@@ -213,7 +216,7 @@ export class OpenAIModelClient implements IModelClient {
 				fetch: (input, init) => {
 					const observe = this.bodyObserver.getStore();
 					if (observe && typeof init?.body === 'string') {
-						try { observe(Buffer.byteLength(init.body, 'utf8')); } catch { /* 诊断采集不影响发送。 */ }
+						try { observe(Buffer.byteLength(init.body, 'utf8'), init.body); } catch { /* 诊断采集不影响发送。 */ }
 					}
 					return globalThis.fetch(input, init);
 				},

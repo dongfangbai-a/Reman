@@ -2,11 +2,13 @@ import clsx from 'clsx';
 import { BookOpen, ChartColumn, CircleAlert, Cloud, Cpu, Globe, Hammer, Inbox, Palette, Plug, SquareTerminal, Wrench } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router';
+import { useRequestDebug } from '../api/modelRequestDebug.ts';
 import { useCustomTools, useExternal, useMcp, useModels } from '../api/directory.ts';
 
 /** 设置的分类。 */
 export function SettingsList() {
 	const models = useModels();
+	const { data: debug } = useRequestDebug();
 	const mcp = useMcp();
 	const customTools = useCustomTools();
 	const customToolsFailed = !!customTools.data && (!!customTools.data.configError || customTools.data.issues.length > 0 || customTools.data.tools.some(tool => tool.undecryptable));
@@ -24,6 +26,7 @@ export function SettingsList() {
 			</header>
 			<nav className="py-1">
 				<Item to="/settings/models" icon={<Cpu size={16} />} label="模型">
+					{debug && debug.mode !== 'off' && <span className="text-xs text-danger">记录中</span>}
 					{models.data?.error && <CircleAlert size={14} className="text-danger" aria-label="模型配置有误" />}
 				</Item>
 				<Item to="/settings/usage" icon={<ChartColumn size={16} />} label="用量" />

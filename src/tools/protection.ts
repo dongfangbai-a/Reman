@@ -6,6 +6,7 @@ import { contains } from './paths.ts';
 const SENSITIVE: readonly { readonly name: string; readonly reason: string; readonly directory?: true }[] = [
 	...['access-token', 'runtime.json', 'secret-key'].map(name => ({ name, reason: '涉及运行时的令牌和密钥' })),
 	{ name: 'browsers', reason: '涉及成员浏览器的数据', directory: true },
+	{ name: 'debug', reason: '涉及模型请求调试数据', directory: true },
 	...['runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak'].map(name => ({ name, reason: '涉及全部对话数据' })),
 ];
 

@@ -1,4 +1,5 @@
 import { invalid, RuntimeError } from '../../common/errors.ts';
+import { UNATTENDED_TAKEOVER } from '../../common/unattended.ts';
 import type { ShellLocator } from '../../shells/shells.ts';
 import type { ITerminalReading, Terminals } from '../../terminals/terminals.ts';
 import type { DataProtection } from '../protection.ts';
@@ -62,6 +63,7 @@ interface ITerminalResult {
 	readonly userControlling: boolean;
 	/** 这次调用请了用户接管。 */
 	readonly askedUser: boolean;
+	readonly takeoverDeclined?: 'unattended';
 	/** 等待期间终端被关闭了：user 是用户，否则是关闭它的成员 ID；没被关闭时是 null。 */
 	readonly closedBy: string | null;
 	/** 等待被中止了（运行停止），没等输出告一段落就返回。 */
@@ -151,7 +153,7 @@ export function createTerminalTool(
 			},
 			additionalProperties: false,
 		},
-		returns: '{ terminalId: string; running: boolean; exitCode: number | null; userControlling: boolean; askedUser: boolean; closedBy: string | null; interrupted: boolean; output: string; ended?: string; expired?: boolean; waitingTask?: string; noEnter?: boolean } | string',
+		returns: '{ terminalId: string; running: boolean; exitCode: number | null; userControlling: boolean; askedUser: boolean; takeoverDeclined?: "unattended"; closedBy: string | null; interrupted: boolean; output: string; ended?: string; expired?: boolean; waitingTask?: string; noEnter?: boolean } | string',
 		defaultPolicy: 'auto',
 		enabledByDefault: false,
 		autoPolicy: { label: '安全命令免审批', description: '新建终端时输入的查看类命令直接执行，向已有终端输入须审批；审批时可选择允许该终端中的所有输入' },
@@ -269,10 +271,10 @@ export function createTerminalTool(
 			} finally {
 				if (own && waits.get(key) === own) waits.delete(key);
 			}
-			if (askUser && reading.closedBy === undefined && reading.info.status === 'running') terminals.requestTakeover(id, memberId, askUser);
 			const { info } = reading;
 			const closedBy = reading.closedBy === undefined ? null : reading.closedBy === 'user' ? 'user' : reading.closedBy.memberId;
 			const running = closedBy === null && info.status === 'running';
+			const takeover = askUser && running ? terminals.requestTakeover(id, memberId, askUser) : undefined;
 			const backgrounded = own?.taskId !== undefined;
 			// 后台任务的结果怎么交给成员。它自己关的终端：不另发、不唤醒，关闭的结果里已经说了。用户接管了：进时间线但不唤醒，
 			// 它已经记为在等这个终端，交还时会唤醒；接管时就唤醒，它只能得知用户在操作，交还时还要再唤醒一次。
@@ -285,13 +287,15 @@ export function createTerminalTool(
 			// 只靠工具说明，较弱的模型往往还是一遍遍地看；连着只读了几次程序还在跑，就提示一次（同一次运行里对同一个终端最多一次）。
 			// 提示不直接写时间线：由外层在结果之后追加系统提示，脚本里的调用由 run_tool_script 收集后交回外层。
 			const notices: string[] = [];
-			if (reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
+			if (takeover === 'unattended' && context.inScript) notices.push(`Terminal ${id}: ${UNATTENDED_TAKEOVER}`);
+			if (takeover === undefined && reads >= READS_BEFORE_HINT && running && info.controller === 'ai' && runId !== undefined && terminals.claimReadsHint(id, memberId, runId)) {
 				// 已经有后台任务在等这个终端的：只说结果会在它结束时推送，不再叫它去设 background（那会搭上现有的等待）。
 				notices.push(waitingTask ? `System notice: you have read terminal ${id} ${READS_BEFORE_HINT} times in a row and the program is still running.\nBackground task ${waitingTask} on this terminal pushes its result when it finishes; there is no need to keep reading.` : readsText(id));
 			}
 			const result: ITerminalResult = {
 				terminalId: id, running, exitCode: info.exitCode, userControlling: info.controller === 'user',
-				askedUser: !!askUser && running,
+				askedUser: takeover === 'requested',
+				...takeover === 'unattended' && { takeoverDeclined: 'unattended' as const },
 				closedBy, interrupted: reading.interrupted, output: reading.output,
 				...backgrounded && reading.ended === 'idle' && { ended: `output paused for ${durationText(idleMs)}` },
 				...reading.ended === 'silent' && { ended: `no new output for ${durationText(idleMs)}` },
@@ -365,7 +369,7 @@ export function createTerminalTool(
 					...result.ended ? [result.ended] : [],
 					...result.expired ? [`The wait ended at its limit; new output from terminal ${result.terminalId} is no longer pushed to you automatically.`] : [],
 					...result.waitingTask ? [`the result is pushed automatically when background task ${result.waitingTask} finishes`] : [],
-					...result.userControlling ? ['the user is operating it; you are notified when it is handed back'] : result.askedUser ? ['the user has been asked to take over; you are notified when it is handed back'] : [],
+					...result.takeoverDeclined ? [UNATTENDED_TAKEOVER] : result.userControlling ? ['the user is operating it; you are notified when it is handed back'] : result.askedUser ? ['the user has been asked to take over; you are notified when it is handed back'] : [],
 					...result.interrupted && result.running ? ['the wait was aborted; the command may still be running'] : [],
 				];
 			const text = `[terminal ${result.terminalId}, ${status.join(', ')}]\n${result.output || '(no output)'}`;

@@ -23,7 +23,7 @@ test('下属工具的六个动作遵守归属、配置范围、双向私聊及�
 	assert.equal(runtime.tools.list().find(item => item.name === SUB_MEMBERS)?.policy, 'ask');
 	assert.equal(runtime.tools.list().find(item => item.name === SUB_MEMBERS)?.enabled, false);
 	const catalog = (await call(parent.memberId, { action: 'catalog' })).value as { tools: { name: string; enabled_by_default: boolean }[] };
-	assert.equal(catalog.tools.some(tool => tool.name === SUB_MEMBERS || tool.name === 'manage_group'), false);
+	assert.equal(catalog.tools.some(tool => tool.name === SUB_MEMBERS || tool.name === 'manage_group' || tool.name === 'search_history'), false);
 	assert.equal(catalog.tools.find(tool => tool.name === 'browser')?.enabled_by_default, false);
 	assert.equal(catalog.tools.find(tool => tool.name === 'shell')?.enabled_by_default, true);
 	const named = await call(parent.memberId, { action: 'create', name: '人工取名' });
@@ -65,6 +65,8 @@ test('下属工具的六个动作遵守归属、配置范围、双向私聊及�
 	const updated = await call(parent.memberId, { action: 'update', member_id: id, tools: [], prompt: '长期职责' });
 	assert.equal(updated.result.isError, false, updated.result.output);
 	assert.deepEqual(runtime.members.requireAi(id).tools, ['manage_group']);
+	const history = runtime.tools.list(id).find(tool => tool.name === 'search_history')!;
+	assert.deepEqual([history.enabled, history.configurable, history.policies], [true, false, []]);
 	assert.equal(runtime.members.requireAi(id).prompt, '长期职责');
 	assert.equal(runtime.members.canDirectMessage(runtime.members.requireAi(parent.memberId), runtime.members.requireAi(id)), false);
 	assert.equal((await call(parent.memberId, { action: 'delete', member_id: id })).result.isError, false);
@@ -87,14 +89,14 @@ test('工具和技能的可指定范围取并集，省略清单时按交集，�
 	const skills = ['both', 'owner-only', 'default-only', 'neither'];
 	for (const name of skills) runtime.skills.create(name, name, `# ${name}`);
 	for (const name of ['both', 'default-only']) runtime.setSkillDefault(name, true);
-	runtime.setToolDefault('search_history', { enabled: false });
+	runtime.setToolDefault('view_image', { enabled: false });
 	runtime.setToolDefault('manage_group', { enabled: true });
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS, 'shell', 'terminal'], skills: ['both', 'owner-only'] });
 	const call = (args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
 		memberId: parent.memberId, signal, workingDirectory: parent.defaultWorkingDirectory!,
 	}, args);
 	const catalog = (await call({ action: 'catalog' })).value as Record<'tools' | 'skills', { name: string; enabled_by_default: boolean }[]>;
-	for (const [field, names] of [['tools', ['shell', 'terminal', 'browser', 'search_history', 'manage_group']], ['skills', skills]] as const) {
+	for (const [field, names] of [['tools', ['shell', 'terminal', 'browser', 'view_image', 'manage_group', 'search_history']], ['skills', skills]] as const) {
 		const [both, ownerOnly, defaultOnly, ...excluded] = names;
 		const defaultEnabled = (name: string) => catalog[field].find(item => item.name === name)?.enabled_by_default;
 		assert.deepEqual([both, ownerOnly, defaultOnly].map(defaultEnabled), [true, false, false]);
@@ -113,7 +115,7 @@ test('工具和技能的可指定范围取并集，省略清单时按交集，�
 	assert.deepEqual(runtime.members.requireAi(id).skills, ['owner-only', 'default-only']);
 	runtime.memberFolders.update(id, { definition: { tools: ['browser', 'manage_group'], skills: ['default-only', 'neither'] } });
 	const before = runtime.members.requireAi(id);
-	for (const list of [{ tools: ['terminal', 'manage_group'] }, { tools: ['terminal', 'search_history'] }, { skills: ['both', 'neither'] }]) {
+	for (const list of [{ tools: ['terminal', 'manage_group'] }, { tools: ['terminal', 'view_image'] }, { skills: ['both', 'neither'] }]) {
 		const rejected = await call({ action: 'update', member_id: id, description: '整次不应写入', ...list });
 		assert.equal(rejected.result.isError, true);
 		assert.match(rejected.result.output, /Cannot assign/);
