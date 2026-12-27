@@ -8,6 +8,8 @@ import { messageText } from '../models/messageContent.ts';
 import type { IPlanItem } from '../plans/plans.ts';
 import type { IReminderFired } from '../reminders/reminders.ts';
 import type { MemoryOperation } from '../members/memory.ts';
+import type { IRunIssue } from '../runs/requestDiagnostics.ts';
+import type { RunStatus } from '../runs/runs.ts';
 import { clockAt, nextTimeNote, timeRangeText, type IClock, type ITimeNote } from './clock.ts';
 import type { IContentCounts } from './counts.ts';
 
@@ -163,6 +165,7 @@ export interface IOptimizationRequestRecord {
 	readonly error?: string;
 	readonly requestId: number;
 	readonly automaticRetries?: number;
+	readonly status?: RunStatus;
 	readonly formatFallbackRequestIds?: readonly number[];
 	readonly formatFallbackUsage?: readonly IModelUsage[];
 	readonly reasoning: string;
@@ -197,6 +200,8 @@ export interface ICompactionState {
  */
 export interface IOptimization {
 	readonly runId?: number;
+	readonly issue?: IRunIssue;
+	readonly hasDiagnostics?: boolean;
 	/** 采用方案的模型和强度，失败时取最后一次准备的模型，旧记录省略。 */
 	readonly compactionModel?: {
 		readonly source: 'conversation' | 'global' | 'custom';
@@ -1018,19 +1023,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 					},
 				};
 			}
-			const optimization = payload as IOptimization;
-			if (optimization.runId !== undefined || !optimization.requests.some(request => request.error || request.retries?.length)) {
-				return { ...base, kind: 'optimization', optimization };
-			}
-			// 旧版曾把未清洗的上游报错写进卡片。保留错误存在和历史说明条数，原文留在旧数据里。
-			return { ...base, kind: 'optimization', optimization: {
-				...optimization,
-				error: optimization.error && '旧版本记录的整理请求失败',
-				requests: optimization.requests.map(request => ({
-					...request, ...(request.error && { error: '旧版本记录的模型请求失败' }),
-					retries: request.retries?.map(() => '旧版本记录的请求重试') ?? [],
-				})),
-			} };
+			return { ...base, kind: 'optimization', optimization: payload as IOptimization };
 		case 'change_notice':
 			if (!hasString('text') || !hasString('brief')) return unreadableNotice();
 			return { ...base, kind: 'change_notice', notice: payload as IChangeNotice };

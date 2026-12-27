@@ -15,7 +15,7 @@ import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type IModelUsage, type ModelOutputStart } from '../models/client.ts';
 import type { IModelRef, IResolvedModel, ModelConfig } from '../models/config.ts';
 import { decideRetry, diagnosticEvidence, failureSummary, MAX_AUTOMATIC_RETRIES, type FailureCategory, type RetryReason } from '../models/failures.ts';
-import { RECOVERED_OPTIMIZATION, recoverRequestAttempts, runRetryAfter, type IRequestActivity } from './requestDiagnostics.ts';
+import { DETAIL_CANDIDATE, EXCEPTIONAL_REQUEST, LAST_REQUEST_ISSUE, RECOVERED_OPTIMIZATION, presentOptimizationRequest, readLocalRunFailure, recoverRequestAttempts, requestIssue, runIssueText, runRetryAfter, type IRequestActivity, type IRequestIssueRow, type IRunIssue, type LocalRunFailure } from './requestDiagnostics.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
@@ -42,8 +42,10 @@ export interface IRun extends IRunStats {
 	readonly status: RunStatus;
 	readonly error: string | null;
 	readonly endedAt: number | null;
+	readonly issue?: IRunIssue;
 	readonly recoveredOptimization?: true;
 	readonly recoveredOptimizationRetries?: number;
+	readonly hasRecoveredOptimizationDetails?: boolean;
 	/** 上游要求等候超过上限。null 表示时刻超出可显示范围。 */
 	readonly retryAfterAt?: number | null;
 	/** 只在等审批的毫秒数，用时是结束减开始再减掉它。见设计文档「运行用时」。 */
@@ -63,9 +65,12 @@ export interface IUsageCoverage {
 
 export interface IRunStats extends IUsageCoverage {
 	readonly endedRequests: number;
+	readonly successfulRequests: number;
 	readonly automaticRetries: number;
 	readonly responseRetries: number;
 	readonly hasResponseDiagnostics: boolean;
+	/** 按请求摘要和已有尝试判断能否展开，不预读错误详情。 */
+	readonly hasResponseDetails: boolean;
 	readonly runId: number;
 	readonly kind: RunKind;
 	readonly startedAt: number;
@@ -240,18 +245,33 @@ interface IIdleState {
 	outcome: IIdleCompactionOutcome | undefined;
 }
 
+const SUCCESSFUL_REQUEST = `FILTER (WHERE request.status = 'completed')`;
+// 用同一次聚合统计成功用量。仅异常请求需要判断是否有展开入口。
 const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request.ended_at) AS endedRequests,
-	COALESCE(SUM(request.input_tokens), 0) AS inputTokens, SUM(request.cached_tokens) AS cachedTokens,
-	COALESCE(SUM(request.output_tokens), 0) AS outputTokens,
-	COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports,
-	COALESCE(SUM(MAX(0, request.attempt_count - 1)), 0) AS automaticRetries,
-	COALESCE(SUM(MAX(0, request.attempt_count - 1)) FILTER (WHERE request.kind = 'response'), 0) AS responseRetries,
-	COUNT(*) FILTER (WHERE request.kind = 'response' AND (request.status IN ('failed', 'stopped') OR request.attempt_count > 1)) AS responseDiagnostics,
-	COUNT(*) FILTER (WHERE request.status IN ('failed', 'stopped') AND request.attempt_count IS NULL) AS legacyFailures`;
-type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics'> & { responseDiagnostics: number; legacyFailures: number };
+	COUNT(*) ${SUCCESSFUL_REQUEST} AS successfulRequests,
+	COALESCE(SUM(request.input_tokens) ${SUCCESSFUL_REQUEST}, 0) AS inputTokens, SUM(request.cached_tokens) ${SUCCESSFUL_REQUEST} AS cachedTokens,
+	COALESCE(SUM(request.output_tokens) ${SUCCESSFUL_REQUEST}, 0) AS outputTokens,
+	COUNT(request.input_tokens) ${SUCCESSFUL_REQUEST} AS inputReports, COUNT(request.cached_tokens) ${SUCCESSFUL_REQUEST} AS cachedReports,
+	COUNT(request.output_tokens) ${SUCCESSFUL_REQUEST} AS outputReports,
+	COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE request.attempt_count > 1), 0) AS automaticRetries,
+	COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE request.attempt_count > 1 AND request.kind = 'response'), 0) AS responseRetries,
+	COUNT(*) FILTER (WHERE request.kind = 'response' AND ${EXCEPTIONAL_REQUEST}) AS responseDiagnostics,
+	COUNT(*) FILTER (WHERE request.kind = 'response' AND ${DETAIL_CANDIDATE}) AS responseDetails`;
+type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics' | 'hasResponseDetails'> & { responseDiagnostics: number; responseDetails: number };
 
-function runTotals<T extends RunAggregates>({ responseDiagnostics, legacyFailures: _, ...totals }: T) {
-	return { ...totals, hasResponseDiagnostics: responseDiagnostics > 0 };
+function runTotals<T extends RunAggregates>({ responseDiagnostics, responseDetails, ...totals }: T) {
+	return { ...totals, hasResponseDiagnostics: responseDiagnostics > 0, hasResponseDetails: responseDetails > 0 };
+}
+
+function runIssue(status: RunStatus, stopCode: RunStopReason | LocalRunFailure | null, row: IRequestIssueRow | undefined, positionUnknown = false): IRunIssue | undefined {
+	if (positionUnknown) return { code: 'position_unknown' };
+	if (status === 'stopped' && (stopCode === 'result_unknown' || stopCode === 'recovery_incomplete' || stopCode === 'sdk_stopped' || stopCode === 'deleted')) {
+		return { code: stopCode };
+	}
+	if (status !== 'failed' && status !== 'stopped') return undefined;
+	const local = readLocalRunFailure(stopCode);
+	if (local) return { code: local };
+	return requestIssue(row) ?? (status === 'failed' && row?.kind === 'optimization' ? { code: 'optimization_failed' } : undefined);
 }
 
 /** 模型什么都没返回时代它记下的一条空文字。 */
@@ -625,27 +645,29 @@ export class Runs {
 	 * 最近一次回复运行没正常结束、要用户处理时的状态和原因，点重试接着运行：failed 是出错停止；interrupted 是停在了工具结果上
 	 * （如运行时退出时中断）。没有（或之后又成功运行过）时为 undefined。
 	 */
-	stopReason(memberId: string): { readonly runId: number; readonly status: 'failed' | 'interrupted'; readonly error: string; readonly retryAfterAt?: number | null } | undefined {
+	stopReason(memberId: string): { readonly runId: number; readonly status: 'failed' | 'interrupted'; readonly error: string; readonly issue?: IRunIssue; readonly retryAfterAt?: number | null } | undefined {
 		const fault = this.storageFaults.get(memberId);
-		if (fault !== undefined) return { runId: fault, status: 'interrupted', error: '运行状态写入失败，请在存储恢复后重启运行时' };
-		const last = this.db.get<{ status: RunStatus; error: string | null; legacy: number; runId: number; stopCode: RunStopReason | null; legacyWake: number | null }>(`
-			SELECT status, error, run.run_id AS runId, stop_reason AS stopCode,
-				(SELECT legacy_wake_boundary FROM member_states WHERE member_id = run.member_id) AS legacyWake, EXISTS (SELECT 1 FROM model_requests request WHERE request.run_id = run.run_id
-				AND request.status = 'failed' AND request.attempt_count IS NULL) AS legacy
+		if (fault !== undefined) return { runId: fault, status: 'interrupted', error: '运行状态写入失败，请在存储恢复后重启运行时', issue: { code: 'storage_fault' } };
+		const last = this.db.get<{ status: RunStatus; error: string | null; runId: number; stopCode: RunStopReason | LocalRunFailure | null; legacyWake: number | null; lastRequest: string | null; startReason: RunStartReason | null }>(`
+			SELECT status, error, run.run_id AS runId, stop_reason AS stopCode, start_reason AS startReason, ${LAST_REQUEST_ISSUE} AS lastRequest,
+				(SELECT legacy_wake_boundary FROM member_states WHERE member_id = run.member_id) AS legacyWake
 			FROM runs run WHERE member_id = ? AND kind = 'response' AND status <> 'running' ORDER BY run_id DESC LIMIT 1
 		`, memberId);
-		if (last?.status === 'failed') {
+		if (!last) return undefined;
+		if (last.status !== 'failed' && last.status !== 'stopped') return undefined;
+		const issue = runIssue(last.status, last.stopCode, last.lastRequest ? JSON.parse(last.lastRequest) : undefined, last.legacyWake !== null);
+		if (last.status === 'failed') {
 			const retryAfterAt = runRetryAfter(this.db, last.runId);
-			return { runId: last.runId, status: 'failed', error: last.legacyWake !== null ? '旧版未记录处理位置，请确认后重试' : last.legacy ? '旧版本记录的模型请求失败' : last.error ?? '运行出错',
-				...(retryAfterAt !== undefined && { retryAfterAt }) };
+			const error = issue?.code === 'position_unknown' ? runIssueText(issue)! : (last.startReason ? last.error : null) ?? runIssueText(issue) ?? '运行出错';
+			return { runId: last.runId, status: 'failed', error, ...(issue && { issue }), ...(retryAfterAt !== undefined && { retryAfterAt }) };
 		}
-		if (last?.status !== 'stopped') return undefined;
 		const interrupted = last.stopCode === 'result_unknown' || last.stopCode === 'recovery_incomplete' || last.stopCode === 'sdk_stopped'
 			|| last.stopCode === 'deleted' && this.hasRetryWork(memberId, last.runId) || this.stoppedOnToolResults(memberId);
 		if (!interrupted) return undefined;
-		const error = last.legacyWake !== null ? '旧版未记录处理位置，请确认后重试'
-			: last.stopCode === 'deleted' ? '上次运行因成员删除而中断' : last.error ?? '运行已停止';
-		return { runId: last.runId, status: 'interrupted', error };
+		const interruption = issue ?? { code: 'tool_results' as const };
+		const error = issue?.code === 'position_unknown' || last.stopCode === 'deleted' ? runIssueText(interruption)!
+			: (last.startReason ? last.error : null) ?? (last.stopCode === 'result_unknown' ? UNKNOWN_UPSTREAM : runIssueText(interruption) ?? '运行已停止');
+		return { runId: last.runId, status: 'interrupted', error, issue: interruption };
 	}
 
 	/**
@@ -680,7 +702,9 @@ export class Runs {
 		const state = this.idleStates.get(memberId);
 		// 开始计时的时间没记下时（刚结束运行）按现在算，只用于显示。后台任务在跑时照常计时。
 		const idleSince = state?.chance && !this.active.has(memberId) ? state.idleSince ?? this.now() : null;
-		return { ...member.idleCompaction, chance: state?.chance ?? false, idleSince, outcome: state?.outcome ?? null };
+		const outcome = state?.outcome;
+		return { ...member.idleCompaction, chance: state?.chance ?? false, idleSince,
+			outcome: outcome?.kind === 'compacted' ? { ...outcome, error: outcome.status === 'failed' ? '整理失败' : null } : outcome ?? null };
 	}
 
 	/**
@@ -861,24 +885,41 @@ export class Runs {
 	list(memberId: string, limit = 50, endedAfter?: number): IRun[] {
 		const ended = endedAfter === undefined ? '' : ' AND run.ended_at IS NOT NULL AND run.ended_at >= ?';
 		return this.db.all<RunAggregates & {
-			runId: number; memberId: string; kind: RunKind; status: RunStatus; error: string | null; recoveredOptimizationCount: number; recoveredOptimizationRetries: number; lastWaitTooLong: number; retryAfterAt: number | null;
+			runId: number; memberId: string; kind: RunKind; status: RunStatus; error: string | null; startReason: RunStartReason | null; stopCode: RunStopReason | LocalRunFailure | null;
+			recoveredOptimizationCount: number; recoveredOptimizationRetries: number; recoveredOptimizationDetails: number;
+			lastId: number | null; lastKind: RunKind | null; lastStatus: RunStatus | null; category: string | null;
+			retryReason: string | null; attemptCount: number | null; retryAfterAt: number | null;
 			startedAt: number; endedAt: number | null; waitedMs: number;
 		}>(`
-			SELECT run.run_id AS runId, run.member_id AS memberId, run.kind, run.status, run.error,
-				run.started_at AS startedAt, run.ended_at AS endedAt, run.waited_ms AS waitedMs, ${RUN_AGGREGATES},
-				COUNT(*) FILTER (WHERE ${RECOVERED_OPTIMIZATION}) AS recoveredOptimizationCount,
-				COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE ${RECOVERED_OPTIMIZATION}), 0) AS recoveredOptimizationRetries,
-				COALESCE((SELECT retry_reason = 'wait_too_long' FROM model_requests WHERE run_id = run.run_id ORDER BY request_id DESC LIMIT 1), 0) AS lastWaitTooLong,
-				(SELECT retry_after_at FROM model_requests WHERE run_id = run.run_id ORDER BY request_id DESC LIMIT 1) AS retryAfterAt
-			FROM (SELECT * FROM runs run WHERE run.member_id = ?${ended} ORDER BY run.run_id DESC LIMIT ?) run
-			LEFT JOIN model_requests request ON request.run_id = run.run_id
-			GROUP BY run.run_id ORDER BY run.run_id DESC
-		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(({ recoveredOptimizationCount, recoveredOptimizationRetries, lastWaitTooLong, retryAfterAt, ...row }) => ({
-			...runTotals(row),
-			...(recoveredOptimizationCount > 0 && { recoveredOptimization: true as const, recoveredOptimizationRetries }),
-			...(lastWaitTooLong && row.status === 'failed' && { retryAfterAt }),
-			...(row.legacyFailures && row.status === 'failed' && { error: '旧版本记录的模型请求失败' }),
-		}));
+			WITH totals AS (
+				SELECT run.run_id AS runId, run.member_id AS memberId, run.kind, run.status, run.error, run.start_reason AS startReason, run.stop_reason AS stopCode,
+					run.started_at AS startedAt, run.ended_at AS endedAt, run.waited_ms AS waitedMs, ${RUN_AGGREGATES},
+					COUNT(*) FILTER (WHERE ${RECOVERED_OPTIMIZATION}) AS recoveredOptimizationCount,
+					COUNT(*) FILTER (WHERE ${RECOVERED_OPTIMIZATION} AND ${DETAIL_CANDIDATE}) AS recoveredOptimizationDetails,
+					COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE ${RECOVERED_OPTIMIZATION}), 0) AS recoveredOptimizationRetries,
+					CASE WHEN run.status IN ('failed', 'stopped') THEN
+						(SELECT MAX(request_id) FROM model_requests WHERE run_id = run.run_id) END AS lastId
+				FROM runs run LEFT JOIN model_requests request ON request.run_id = run.run_id
+				WHERE run.member_id = ?${ended} GROUP BY run.run_id ORDER BY run.run_id DESC LIMIT ?
+			)
+			SELECT totals.*, last.kind AS lastKind, last.status AS lastStatus, last.failure_category AS category,
+				last.retry_reason AS retryReason, last.attempt_count AS attemptCount, last.retry_after_at AS retryAfterAt
+			FROM totals LEFT JOIN model_requests last ON last.request_id = totals.lastId
+			ORDER BY totals.runId DESC
+		`, memberId, ...(endedAfter === undefined ? [] : [endedAfter]), Math.min(Math.max(limit, 1), 200)).map(({
+			startReason, stopCode, recoveredOptimizationCount, recoveredOptimizationRetries, recoveredOptimizationDetails,
+			lastId, lastKind, lastStatus, category, retryReason, attemptCount, retryAfterAt, ...row
+		}) => {
+			const issue = runIssue(row.status, stopCode, lastId !== null && lastKind && lastStatus
+				? { kind: lastKind, status: lastStatus, category, retryReason, attemptCount } : undefined);
+			return {
+				...runTotals(row), error: startReason ? row.error : runIssueText(issue) ?? null,
+				...(issue && { issue }),
+				...(recoveredOptimizationCount > 0 && { recoveredOptimization: true as const, recoveredOptimizationRetries,
+					hasRecoveredOptimizationDetails: recoveredOptimizationDetails > 0 }),
+				...(retryReason === 'wait_too_long' && row.status === 'failed' && { retryAfterAt }),
+			};
+		});
 	}
 
 	private continuation(runId: number): IRunContinuation | undefined {
@@ -1106,6 +1147,7 @@ export class Runs {
 		});
 		let status: Exclude<RunStatus, 'running'> = 'completed';
 		let error: string | null = null;
+		let localFailure: LocalRunFailure | undefined;
 		try {
 			const state = this.continuation(runId);
 			if (!state || state.memberId !== memberId || !this.validCheckpoint(kind, state, this.lastCheckpoint(runId))) throw new RecoveryProofError();
@@ -1132,6 +1174,7 @@ export class Runs {
 				error = run.stopReason ?? '已暂停';
 			} else {
 				status = 'failed';
+				localFailure = localRunFailure(caught);
 				if (!(caught instanceof ModelError || caught instanceof RequestPreparationError)) console.error(caught);
 				error = errorText(caught);
 			}
@@ -1151,7 +1194,7 @@ export class Runs {
 				if (unfinished && state.phase === 'calling') throw new Error('未能持久化模型调用的结果');
 			}
 			this.db.run('UPDATE runs SET status = ?, error = ?, stop_reason = ?, waited_ms = ?, ended_at = ? WHERE run_id = ?',
-				status, error, run.stopCode ?? (status === 'failed' ? 'failed' : null), waited, this.now(), runId);
+				status, error, run.stopCode ?? localFailure ?? (status === 'failed' ? 'failed' : null), waited, this.now(), runId);
 			if (kind === 'response') {
 				this.db.run('UPDATE member_states SET legacy_wake_boundary = NULL WHERE member_id = ?', memberId);
 				if (status === 'completed') this.timeline.wakeRecoveredTasks(memberId);
@@ -1323,7 +1366,7 @@ export class Runs {
 			const resuming = this.isOptimizationPhase(this.continuation(runId));
 			if (!resuming && inputTokens < max * OPTIMIZE_RATIO) return room;
 			if (!resuming && !this.optimizer.canOptimize(memberId, max, built.units)) {
-				if (inputTokens > max) throw new ModelError('context', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
+				if (inputTokens > max) throw new ModelError('local_input_limit', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
 				return room;
 			}
 			if (!resuming && this.compaction.until(memberId)) {
@@ -1331,12 +1374,12 @@ export class Runs {
 					this.wakeBlockedTools(memberId);
 					this.compaction.defer(memberId);
 				}
-				throw new ModelError('optimization', '上下文整理冷却中，请等待冷却结束或手动整理上下文', false);
+				throw new ModelError('compaction_cooldown', '上下文整理冷却中，请等待冷却结束或手动整理上下文', false);
 			}
 			const result = await this.optimizeOnce(runId, member, model, { prefix, units: built.units, inputTokens, snapshot }, signal, trigger, rounds,
 				trigger === 'before_request' ? built.seenThroughItemId : undefined);
 			if (result.stopReason) {
-				throw new ModelError('context', result.stopReason, false);
+				throw new ModelError('compaction_stalled', result.stopReason, false);
 			}
 		}
 	}
@@ -1475,7 +1518,7 @@ export class Runs {
 					if (!input) throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
 					id = this.requestTransaction(() => {
 						const next = this.insertRequest(runId, 'optimization', target!.model, state.through, estimate(packet, input));
-						requests[index] = { requestId: next, reasoning: '', output: null, problems: [], retries, formatFallbackRequestIds: fallbackIds,
+						requests[index] = { requestId: next, status: 'running', reasoning: '', output: null, problems: [], retries, formatFallbackRequestIds: fallbackIds,
 							...(fallbackUsage.length && { formatFallbackUsage: fallbackUsage }), inputTokens: null, cachedTokens: null, outputTokens: null };
 						this.saveOptimization(runId, progress);
 						return next;
@@ -1509,7 +1552,7 @@ export class Runs {
 					if (signal.aborted || error instanceof RunWriteError || error instanceof RecoveryProofError) throw error;
 					const usage = error instanceof ModelError ? error.usage : undefined;
 					const automaticRetries = [...fallbackIds, id].reduce((count, request) => count + this.requestRetryCount(request), 0);
-					requests[index] = { ...requests[index]!, reasoning: '', error: errorText(error), automaticRetries,
+					requests[index] = { ...requests[index]!, status: 'failed', reasoning: '', error: errorText(error), automaticRetries,
 						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null };
 					if (!progress.objectOnly && schemaRejected(error)) {
 						const actual = this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', id)!;
@@ -1543,7 +1586,7 @@ export class Runs {
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			const existing = requests[index]!;
-			requests[index] = { ...existing, error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
+			requests[index] = { ...existing, status: 'completed', error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
 				automaticRetries: [...existing.formatFallbackRequestIds ?? [], id].reduce((count, request) => count + this.requestRetryCount(request), 0),
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
 				...(retryReason ? { retryReason } : {}), ...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}), ...(proposal.memorySkipped ? { memorySkipped: true } : {}),
@@ -1699,7 +1742,7 @@ export class Runs {
 				budget = { window: metrics.compactionWindow, firstEstimate: metrics.firstEstimate };
 			};
 			if (target) noteAttempt(optimizationAttempt(target, conversation, built));
-			if (built.overBudget && !prior) throw new ModelError('context', `最早一组内容和整理说明超出整理预算（压缩模型上限 ${built.compactionWindow} 的 80%），请更换窗口更大的压缩模型`, false);
+			if (built.overBudget && !prior) throw new ModelError('compaction_budget', `最早一组内容和整理说明超出整理预算（压缩模型上限 ${built.compactionWindow} 的 80%），请更换窗口更大的压缩模型`, false);
 			const { proposal, requestId, inputEstimate, fallbackReason, sent } = await this.chooseProposal(runId, member, target, built, conversation, context, signal, progress, !!prior, noteAttempt);
 			noteAttempt(sent);
 			this.publishOptimizationRequests(memberId, requests.slice());
@@ -1786,8 +1829,10 @@ export class Runs {
 			if (error instanceof RunWriteError || error instanceof RecoveryProofError || error instanceof PendingFileOperationError || this.active.get(memberId)?.shuttingDown) throw error;
 			const stopped = signal.aborted;
 			const reason = stopped ? this.active.get(memberId)?.stopReason ?? '已暂停' : errorText(error);
+			const local = localRunFailure(error);
 			const failed: IOptimization = {
 				...record(stopped ? 'stopped' : 'failed', reason),
+				...(!stopped && local && { issue: { code: local } }),
 				...(!stopped && error instanceof ModelError && error.retryDecision?.reason === 'wait_too_long'
 					&& { retryAfterAt: error.retryDecision.retryAfterAt ?? null }),
 				...(!stopped && budget && error instanceof ModelError && error.inputTooLong ? { compactionOverflow: budget } : {}),
@@ -1808,7 +1853,7 @@ export class Runs {
 			});
 			if (schedule && this.started && !this.members.get(memberId)?.deleted) this.compaction.set(memberId, itemId, schedule);
 			if (through && !stopped) {
-				throw new ModelError('optimization', `上下文整理失败：${reason}`, false);
+				throw new ModelError(local ?? 'optimization', `上下文整理失败：${reason}`, false);
 			}
 			throw error;
 		}
@@ -1871,7 +1916,7 @@ export class Runs {
 		// 整理上下文时留着已完成的请求（重新请求时接着显示）；换到别的一步就清空。
 		if (current) this.setActivity(memberId, {
 			...current, ...change, request: undefined, optimizationRequest: change.optimizationRequest ?? null, output: null, since: Date.now(),
-			optimizationRequests: change.phase === 'optimizing' ? change.optimizationRequests ?? current.optimizationRequests : [],
+			optimizationRequests: change.phase === 'optimizing' ? change.optimizationRequests?.map(presentOptimizationRequest) ?? current.optimizationRequests : [],
 		});
 	}
 
@@ -1881,7 +1926,7 @@ export class Runs {
 	 */
 	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
 		const current = this.activities.get(memberId);
-		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, request: undefined, optimizationRequests: requests });
+		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, request: undefined, optimizationRequests: requests.map(presentOptimizationRequest) });
 	}
 
 	/** 一次运行到现在为止的统计：请求次数和 token 合计，和运行列表里的算法一样。 */
@@ -2044,7 +2089,8 @@ export class Runs {
 			} catch (error) {
 				if (!this.active.get(memberId)?.shuttingDown) {
 					this.requestTransaction(() => {
-						this.finishFailedRequest(requestId, signal.aborted, signal.aborted ? '模型请求已停止' : errorText(error), undefined, undefined, undefined, waiting?.usage);
+						this.finishFailedRequest(requestId, signal.aborted, signal.aborted ? '模型请求已停止' : errorText(error),
+							undefined, signal.aborted ? 'stopped' : 'preparation_failed', undefined, waiting?.usage);
 						this.setPhase(runId, 'failed', requestId, state.through);
 					});
 				}
@@ -2221,6 +2267,12 @@ function schemaRejected(error: unknown): error is ModelError {
 	const schemaCode = (value: string | undefined) => value === 'unsupported_response_format' || value === 'invalid_json_schema';
 	return schemaCode(code) || reportedCodes?.some(item => schemaCode(item.value)) === true
 		|| parameter === 'text.format' || parameter === 'text.format.type' || parameter === 'response_format' || parameter === 'response_format.type';
+}
+
+function localRunFailure(error: unknown): LocalRunFailure | undefined {
+	const cause = error instanceof RequestPreparationError ? error.cause : error;
+	if (!(cause instanceof ModelError) || cause.evidence.source !== 'local') return undefined;
+	return cause.code === 'config' ? 'model_unavailable' : readLocalRunFailure(cause.code);
 }
 
 /** 运行、压缩出错时记下的原因：模型的错误原样写，别的是运行时内部错误。 */

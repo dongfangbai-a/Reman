@@ -2,6 +2,7 @@
 import type { IMessage } from '../messages/messages.ts';
 import type { WorkState } from '../members/work.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
+import type { IRunIssue } from '../runs/requestDiagnostics.ts';
 import type { IScheduledRetry } from '../runs/scheduling.ts';
 import type { TimelineItem } from '../timeline/timeline.ts';
 
@@ -24,6 +25,7 @@ export interface IMemberState {
 	readonly state: WorkState;
 	readonly status: MemberStatus;
 	readonly error: string | null;
+	readonly issue?: IRunIssue;
 	readonly retryAfterAt?: number | null;
 	readonly activity: IMemberActivity | null;
 }

@@ -27,8 +27,9 @@ export function hitRate(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedTokens'
 }
 
 export function usageValue(value: number, reports: number, requests: number, exact = false): string {
-	if (requests && !reports) return '未知';
-	return `${exact ? `${value.toLocaleString()} token` : formatUsageTokens(value)}${reports < requests ? '（部分）' : ''}`;
+	if (!reports) return '';
+	const count = exact ? `${value.toLocaleString()} token` : formatUsageTokens(value);
+	return reports < requests ? `已知 ${count}` : count;
 }
 
 export function completeTokenCoverage(usage: IUsageTotals): boolean {
@@ -36,8 +37,9 @@ export function completeTokenCoverage(usage: IUsageTotals): boolean {
 }
 
 export function totalUsageValue(usage: IUsageTotals): string {
-	if (usage.requests && !usage.inputReports && !usage.outputReports) return '未知';
-	return `${formatUsageTokens(totalTokens(usage))}${completeTokenCoverage(usage) ? '' : '（部分）'}`;
+	if (!usage.inputReports && !usage.outputReports) return '';
+	const count = formatUsageTokens(totalTokens(usage));
+	return completeTokenCoverage(usage) ? count : `已知 ${count}`;
 }
 
 export function successRate(usage: Pick<IUsageSummary, 'requests' | 'failedRequests'>): number | null {

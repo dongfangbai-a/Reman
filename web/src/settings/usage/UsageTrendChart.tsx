@@ -18,7 +18,7 @@ interface ISegment {
 
 const CACHED: ISegment = { key: 'cached', label: '缓存命中输入', color: 'var(--c-usage-cached)' };
 const UNCACHED: ISegment = { key: 'uncached', label: '未命中输入', color: 'var(--c-usage-uncached)' };
-const INPUT: ISegment = { key: 'input', label: '输入（缓存构成未知）', color: 'var(--c-line-strong)' };
+const INPUT: ISegment = { key: 'input', label: '输入', color: 'var(--c-line-strong)' };
 const OUTPUT: ISegment = { key: 'output', label: '输出', color: 'var(--c-usage-output)' };
 const REQUESTS: ISegment = { key: 'requests', label: '成功请求', color: 'var(--c-usage-response)' };
 
@@ -54,8 +54,13 @@ function segmentValue(point: IUsageSeriesPoint, key: SegmentKey): number {
 }
 
 function pointSegments(point: IUsageSeriesPoint, metric: Metric): readonly ISegment[] {
-	const complete = completeCacheCoverage(point);
-	return SEGMENTS[metric].filter(({ key }) => key === 'input' ? !complete : key !== 'cached' && key !== 'uncached' || complete);
+	const complete = point.inputTokens > 0 && completeCacheCoverage(point);
+	return SEGMENTS[metric].filter(({ key }) => {
+		if (key === 'requests') return true;
+		if (key === 'output') return point.outputReports > 0;
+		if (!point.inputReports) return false;
+		return key === 'input' ? !complete : complete;
+	});
 }
 
 function pointMetricLabel(point: IUsageSeriesPoint, metric: Metric, value: number): string {
@@ -181,6 +186,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 
 	const values = useMemo(() => series.map(point => pointSegments(point, metric).reduce((sum, segment) => sum + segmentValue(point, segment.key), 0)), [series, metric]);
 	const max = useMemo(() => niceMax(Math.max(0, ...values)), [values]);
+	const ticks = max === 0 ? [0] : max < 4 ? Array.from({ length: max + 1 }, (_, i) => i / max) : TICKS;
 	const bars = useMemo<IBar[]>(() => series.map((point, index) => {
 		const value = values[index]!;
 		const segments = pointSegments(point, metric).map(segment => ({ ...segment, value: segmentValue(point, segment.key) }));
@@ -200,11 +206,12 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 			weekday: granularity === 'day' || granularity === 'hour' ? weekdayNameOf(point.start, timeZone) : null,
 			rate,
 			inputLabel, valueLabel: pointMetricLabel(point, metric, value), requests: point.requests, failedRequests: point.failedRequests,
-			label: `${range}：成功请求 ${point.requests} 次，失败 ${point.failedRequests} 次，输入 ${inputLabel}，缓存命中 ${cachedLabel}，输出 ${outputLabel}，缓存命中率 ${rate === null ? '—' : formatPercent(rate)}`,
+			label: [range, `成功请求 ${point.requests} 次`, `失败 ${point.failedRequests} 次`, inputLabel && `输入 ${inputLabel}`,
+				cachedLabel && `缓存命中 ${cachedLabel}`, outputLabel && `输出 ${outputLabel}`, rate !== null && `缓存命中率 ${formatPercent(rate)}`].filter(Boolean).join(' · '),
 		};
 	}), [series, values, max, metric, metricInfo.unit, granularity, timeZone]);
 
-	const hasData = count > 0 && (max > 0 || metric !== 'requests' && series.some(point => point.requests > 0));
+	const hasData = count > 0 && (max > 0 || metric !== 'requests' && bars.some(bar => bar.segments.length > 0));
 	const legend = SEGMENTS[metric].filter(segment => bars.some(bar => bar.segments.some(item => item.key === segment.key)));
 	useLayoutEffect(() => {
 		const element = chartRef.current;
@@ -279,6 +286,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 	const pinnedIndex = pinned === null ? -1 : bars.findIndex(bar => bar.start === pinned);
 	const active = hovered !== null && hovered < count ? hovered : pinnedIndex >= 0 ? pinnedIndex : null;
 	const activeBar = active === null ? undefined : bars[active];
+	const showInputTotal = activeBar?.inputLabel && metric !== 'input' && !activeBar.segments.some(segment => segment.key === 'input');
 	const pendingFrom = until ?? Date.now();
 	const pendingLast = count > 0 && bars[count - 1]!.end > pendingFrom;
 	const gap = count > 80 ? 0 : chartWidth === 0 ? 2 : Math.min(8, Math.max(2, Math.floor(chartWidth / count * 0.25)));
@@ -348,7 +356,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 					</div>
 					<div className="mt-3.5 flex gap-2">
 						<div className="relative h-[12.5rem] w-10 shrink-0 @max-[40rem]:h-[10.5rem]" aria-hidden>
-							{TICKS.map(fraction => (
+							{ticks.map(fraction => (
 								<span key={fraction} style={{ bottom: `${fraction * 100}%` }} className="absolute right-2 translate-y-1/2 text-[11px] tabular-nums text-usage-aux">
 									{metricInfo.unit === 'token' ? formatUsageTokens(Math.max(0, Math.round(max * fraction))) : Math.max(0, Math.round(max * fraction))}
 								</span>
@@ -357,7 +365,7 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 						<div className="min-w-0 flex-1">
 							<div className="relative h-[12.5rem] @max-[40rem]:h-[10.5rem]">
 								<div className="pointer-events-none absolute inset-0" aria-hidden>
-									{TICKS.map(fraction => (
+									{ticks.map(fraction => (
 										<div key={fraction} style={{ bottom: `${fraction * 100}%` }} className={clsx('absolute inset-x-0 border-t', fraction === 0 ? 'border-line-strong' : 'border-dashed border-usage-grid')} />
 									))}
 								</div>
@@ -397,10 +405,12 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 											</span>
 											{activeBar.weekday && <span className="shrink-0 text-[11px] text-usage-aux">{activeBar.weekday}</span>}
 										</div>
-										<div className="mt-2 flex items-baseline justify-between gap-3">
-											<span className="text-usage-aux">{metricInfo.label}</span>
-											<strong className="text-[15px] font-semibold tabular-nums text-fg">{activeBar.valueLabel}</strong>
-										</div>
+										{activeBar.valueLabel && (
+											<div className="mt-2 flex items-baseline justify-between gap-3">
+												<span className="text-usage-aux">{metricInfo.label}</span>
+												<strong className="text-[15px] font-semibold tabular-nums text-fg">{activeBar.valueLabel}</strong>
+											</div>
+										)}
 										{activeBar.segments.length > 1 && (
 											<div className="mt-1.5 space-y-1">
 												{activeBar.segments.map(segment => (
@@ -415,7 +425,9 @@ export const UsageTrendChart = memo(function UsageTrendChart({ series, granulari
 											</div>
 										)}
 										<div className="mt-2 space-y-0.5 border-t border-line pt-1.5 text-[11px] text-usage-aux">
-											<div className="flex justify-between gap-3"><span>输入 {activeBar.inputLabel}</span><span>命中率 {activeBar.rate === null ? '—' : formatPercent(activeBar.rate)}</span></div>
+											{(showInputTotal || activeBar.rate !== null) && <div className="flex justify-between gap-3">
+												{showInputTotal && <span>输入 {activeBar.inputLabel}</span>}{activeBar.rate !== null && <span>命中率 {formatPercent(activeBar.rate)}</span>}
+											</div>}
 											<div className="flex justify-between gap-3"><span>成功 {activeBar.requests.toLocaleString()} 次</span><span>失败 {activeBar.failedRequests.toLocaleString()} 次</span></div>
 										</div>
 									</div>

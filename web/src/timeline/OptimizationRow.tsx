@@ -1,19 +1,20 @@
 import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
-import { RunDiagnostics, useRequestStatus, withRetryAfterHint } from './RunDiagnostics.tsx';
+import { DetailToggle, RunDiagnostics, useRequestStatus } from './RunDiagnostics.tsx';
 import clsx from 'clsx';
 import { ChevronRight, LoaderCircle } from 'lucide-react';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
 import { REASONING_LABELS } from '../members/aiForm.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
-import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
+import { CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
 import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
 import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
-import { countsText, MemoryOperations, missingUsage, reportedUsage, usageCoverage } from './TimelineRows.tsx';
+import { countsText, MemoryOperations } from './TimelineRows.tsx';
+import { currentIssueText, hasOptimizationSteps, issueLabel, optimizationStageLabel, optimizationUsage, reportedUsage, retryCountText } from './runPresentation.ts';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
 
 type OptimizationRowData = Extract<Row, { kind: 'optimization' }>;
@@ -53,33 +54,37 @@ export function OptimizationRow({ row, memberId, open, onToggle, openedThinking,
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { runId, compactionModel, status, error, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId, retryAfterAt } = row.entry.optimization;
-	const displayedError = withRetryAfterHint(error, retryAfterAt);
+	const { runId, compactionModel, status, issue, hasDiagnostics, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId, retryAfterAt } = row.entry.optimization;
+	const reason = issueLabel(issue);
+	const applied = status === 'completed' ? appliedRequestId ?? requests.at(-1)?.requestId : undefined;
+	const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+	const diagnosticId = useId();
 	const label = status === 'completed' ? stopReason ? '仍需压缩' : '整理完成' : status === 'failed' ? '整理失败' : '整理已停止';
 	const autoRetries = requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0);
-	const amounts = optimizationUsage(requests);
+	const usage = reportedUsage(optimizationUsage(requests));
+	const requestCount = requests.reduce((count, request) => count + 1 + (request.formatFallbackRequestIds?.length ?? 0), 0);
+	const retryText = retryCountText(autoRetries);
+	const detailLabel = retryText || '请求明细';
 	const details = [
-		autoRetries > 0 && `自动重试 ${autoRetries} 次`,
+		!hasDiagnostics && retryText,
 		shortTime(endedAt),
 		estimate.after !== null && `约 ${formatTokens(estimate.before)} → ${formatTokens(estimate.after)}`,
 		`用时 ${elapsedText(endedAt - startedAt)}`,
 	].filter(Boolean).join(' · ');
 	const title = (
-		<span title={status !== 'completed' && displayedError ? `${fullTime(endedAt)}\n${displayedError}` : fullTime(endedAt)} className="min-w-0 truncate">
+		<span title={fullTime(endedAt)} className="min-w-0 [overflow-wrap:anywhere]">
 			<span className={status === 'failed' ? 'text-danger' : status === 'completed' ? 'text-fg-2' : 'text-fg-3'}>{label}</span>
-			{status === 'completed' && (appliedRequestId === undefined ? requests.at(-1) : requests.find(r => r.requestId === appliedRequestId))?.memorySkipped && (
+			{status === 'completed' && requests.find(request => request.requestId === applied)?.memorySkipped && (
 				<span className="text-warning">，记忆修改已跳过</span>
 			)}
 			<span className="ml-2">{details}</span>
 		</span>
 	);
+	const note = status === 'failed' && (reason || retryAfterAt !== undefined) ? currentIssueText('failed', issue, !!retry && !retry.problem, retryAfterAt) : undefined;
 	return (
-		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}
-			collapsedNote={retryAfterAt !== undefined && <div className="break-words pl-4 text-xs text-danger">
-				{displayedError}
-			</div>}>
-			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], `${amounts.endedRequests} 次请求`, reportedUsage(amounts)].filter(Boolean).join(' · ')}</div>
-			{missingUsage(amounts) && <div className="py-0.5 text-xs text-fg-3">{usageCoverage(amounts)}</div>}
+		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
+			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], `${requestCount} 次请求`, usage].filter(Boolean).join(' · ')}</div>
+			{note && <p className="py-0.5 text-xs text-fg-2 [overflow-wrap:anywhere]">{note}</p>}
 			{compactionModel && (
 				<div className="break-words py-0.5 text-xs text-fg-3">
 					压缩模型 · {compactionModel.provider} / {compactionModel.model} · 思考：{compactionModel.reasoning ? REASONING_LABELS[compactionModel.reasoning] ?? compactionModel.reasoning : '不指定'} · {MODEL_SOURCE[compactionModel.source]}
@@ -89,24 +94,18 @@ export function OptimizationRow({ row, memberId, open, onToggle, openedThinking,
 			{schedule?.until && <div className="py-0.5 text-xs text-warning">已进入 7 分钟冷却期，至 {fullTime(schedule.until)} 暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
 			{lowReduction && <div className="py-0.5 text-xs text-warning">采用的方案预计减少约 {lowReduction.freedPercent}%，整理后约占窗口的 {lowReduction.afterPercent}%。</div>}
 			{fallbackReason && <div className="py-0.5 text-xs text-warning">{fallbackReason}</div>}
-			{requests.length === 1
-				? <RequestSteps request={requests[0]!} problems={problemsKind(row.entry.optimization, 0)} openedThinking={openedThinking} />
-				: requests.map((request, index) => (
-					<div key={request.requestId}>
-						<div className="py-0.5 text-xs text-fg-3">第 {index + 1} 次请求{request.requestId === appliedRequestId && ' · 已采用'}</div>
-						<div className="pl-4"><RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} /></div>
+			{requests.map((request, index) => hasOptimizationSteps(request) && (
+				<OptimizationStage key={request.requestId} label={requests.length > 1 ? optimizationStageLabel(index, request, applied) : undefined}>
+					<RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} />
+				</OptimizationStage>
+			))}
+			{hasDiagnostics && runId !== undefined && (
+				<div className="text-xs" onClick={event => event.stopPropagation()}>
+					<DetailToggle open={diagnosticsOpen} controls={diagnosticId} onClick={() => setDiagnosticsOpen(value => !value)}>{detailLabel}</DetailToggle>
+					<div id={diagnosticId} hidden={!diagnosticsOpen}>
+						{diagnosticsOpen && <RunDiagnostics memberId={memberId} runId={runId} kind="optimization" requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />}
 					</div>
-				))}
-			{status !== 'completed' && displayedError && (
-				<div className="group/copy flex items-baseline gap-1 py-0.5 text-xs text-danger">
-					<span className="min-w-0 whitespace-pre-wrap break-words">{displayedError}</span>
-					<CopyButton text={displayedError} />
-					{retry && <Retry retry={retry} />}
 				</div>
-			)}
-			{runId === undefined && requests.length > 0 && <div className="py-0.5 text-xs text-fg-3">旧版无尝试明细</div>}
-			{runId !== undefined && requests.length > 0 && (autoRetries > 0 || status !== 'completed' || requests.some(request => request.error || request.retries.length)) && (
-				<RunDiagnostics memberId={memberId} runId={runId} kind="optimization" requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />
 			)}
 			{row.cards.map(card => <CardStep key={card.itemId} card={card} />)}
 		</Frame>
@@ -151,45 +150,47 @@ export function LiveOptimizationRow({ request, activity, requests, memberId, str
 	const title = (
 		<span className="flex min-w-0 items-center gap-1 text-accent">
 			<LoaderCircle size={12} className="shrink-0 animate-spin" />
-			{/* 展开时每一块自己写着「第 N 次请求」，标题栏不再重复；收起时只有标题栏，写上正在第几次。 */}
-			<span className="truncate" title={status}>整理中{!open && request === 2 && ' · 第 2 次请求'}{status && ` · ${status}`}</span>
+			<span className="truncate" title={status}>{request === 2 ? '正在重新整理' : '整理中'}{status && ` · ${status}`}</span>
 		</span>
 	);
+	const usage = reportedUsage(optimizationUsage(requests));
 	const blocks = liveOptimizationBlocks(request, requests, streamRequestId);
-	// 这一轮不止一次请求时按「第 N 次请求」分开写并缩进，和结束后的记录一样。
 	const titled = request === 2 || blocks.length > 1;
 	return (
-		<Frame open={open} onToggle={onToggle} title={title}>
-			{blocks.map(block => (
-				<RequestBlock key={block.done?.requestId ?? `stream:${block.streamRequestId}`} number={block.number} titled={titled}>
-					{block.done
-						? <RequestSteps request={block.done} problems={block.rejected ? 'rejected' : 'pending'} openedThinking={openedThinking} />
-						: <StreamThinking memberId={memberId} requestId={block.streamRequestId} opened={openedThinking} />}
-				</RequestBlock>
-			))}
+		<Frame open={open} onToggle={onToggle} title={title} trailing={usage && <span className="text-xs text-fg-3">{usage}</span>}>
+			{blocks.map(block => {
+				const { done, streamRequestId } = block;
+				if (done ? !hasOptimizationSteps(done) : streamRequestId === undefined) return null;
+				return (
+					<OptimizationStage key={done?.requestId ?? `stream:${streamRequestId}`} label={titled && done ? optimizationStageLabel(block.number - 1, done) : undefined}>
+						{done ? <RequestSteps request={done} problems={block.rejected ? 'rejected' : 'pending'} openedThinking={openedThinking} />
+							: <StreamThinking memberId={memberId} requestId={streamRequestId} opened={openedThinking} />}
+					</OptimizationStage>
+				);
+			})}
 		</Frame>
 	);
 }
 
-/** 一次请求的一块：只有一次请求时不写标题，有多次时写「第 N 次请求」并缩进。 */
-function RequestBlock({ number, titled, children }: { number: number; titled: boolean; children: ReactNode }) {
+function OptimizationStage({ label, children }: { label?: string; children: ReactNode }) {
+	if (!label) return children;
 	return (
 		<div>
-			{titled && <div className="py-0.5 text-xs text-fg-3">第 {number} 次请求</div>}
-			<div className={titled ? 'pl-4' : undefined}>{children}</div>
+			<div className="py-0.5 text-xs text-fg-3">{label}</div>
+			<div className="pl-4">{children}</div>
 		</div>
 	);
 }
 
 /**
- * 记录的外框和标题行：展开时标题停在时间线顶部，里面展开的一步停在它下面。trailing 是收起时紧跟在标题后面的东西；
+ * 记录的外框和标题行：展开时标题停在时间线顶部，里面展开的一步停在它下面。trailing 放在标题后面；
  * 整行点了都展开收起，trailing 里的按钮自己拦住点击。
  */
-function Frame({ open, onToggle, title, trailing, collapsedNote, children }: { open: boolean; onToggle: () => void; title: ReactNode; trailing?: ReactNode; collapsedNote?: ReactNode; children: ReactNode }) {
+function Frame({ open, onToggle, title, trailing, children }: { open: boolean; onToggle: () => void; title: ReactNode; trailing?: ReactNode; children: ReactNode }) {
 	const sticky = useStickyHeader<HTMLDivElement>(open, onToggle);
 	return (
 		<div className="rounded-lg border border-dashed border-line-strong px-3 py-1.5">
-			<div ref={sticky.ref} style={sticky.style} onClick={sticky.toggle} className={clsx('group/frame flex cursor-pointer items-center gap-2', sticky.className)}>
+			<div ref={sticky.ref} style={sticky.style} onClick={sticky.toggle} className={clsx('group/frame flex cursor-pointer flex-wrap items-center gap-x-2', sticky.className)}>
 				<button
 					type="button"
 					aria-expanded={open}
@@ -198,9 +199,9 @@ function Frame({ open, onToggle, title, trailing, collapsedNote, children }: { o
 					<ChevronRight size={13} className={clsx('shrink-0 transition-transform', open && 'rotate-90')} />
 					{title}
 				</button>
-				{!open && trailing}
+				{trailing}
 			</div>
-			{open ? <div className="pl-4"><StickyLevel>{children}</StickyLevel></div> : collapsedNote}
+			{open && <div className="pl-3"><StickyLevel>{children}</StickyLevel></div>}
 		</div>
 	);
 }
@@ -214,7 +215,7 @@ function problemsKind(optimization: IOptimization, index: number): ProblemsKind 
 	return optimization.status === 'completed' ? 'skipped' : 'failed';
 }
 
-/** 一次请求的经过：思考、输出、不合规的地方，自动重试过的写一行原因。没有可显示的思考时不写思考。 */
+/** 一份整理方案的思考、输出、校验和格式降级。 */
 function RequestSteps({ request, problems, openedThinking }: { request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number> }) {
 	const count = request.problemCount ?? request.problems.length;
 	const problemLabel = {
@@ -228,7 +229,6 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
 			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}
-			{request.error && <div className="break-words py-0.5 pl-[18px] text-xs text-danger">{request.error}</div>}
 			{count > 0 && (
 				<>
 					<div className="break-words py-0.5 pl-[18px] text-xs text-fg-2">{request.problems[0]}</div>
@@ -238,7 +238,7 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 				</>
 			)}
 			{request.retryMode && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{RETRY_MODE[request.retryMode]}</div>}
-			{request.retries.length > 0 && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{request.formatFallbackRequestIds?.length ? '已改用 JSON 对象格式重新请求' : `旧记录记载 ${request.retries.length} 次重试`}</div>}
+			{request.formatFallbackRequestIds?.length ? <div className="py-0.5 pl-[18px] text-xs text-fg-3">已改用 JSON 对象格式重新请求</div> : null}
 		</>
 	);
 }
@@ -301,19 +301,6 @@ function Expandable({ label, contextState, children }: { label: ReactNode; conte
 			{open && children && <StepDetails>{children}</StepDetails>}
 		</div>
 	);
-}
-
-/** 整理重问与格式降级各算一次逻辑请求。 */
-function optimizationUsage(requests: readonly IOptimizationRequestRecord[]) {
-	const values = requests.flatMap(request => [request, ...request.formatFallbackUsage ?? []]);
-	const amounts = (field: 'inputTokens' | 'cachedTokens' | 'outputTokens') => values.flatMap(request => request[field] ?? []);
-	const input = amounts('inputTokens');
-	const cached = amounts('cachedTokens');
-	const output = amounts('outputTokens');
-	const sum = (tokens: readonly number[]) => tokens.reduce((total, value) => total + value, 0);
-	const endedRequests = requests.length + requests.reduce((total, request) => total + (request.formatFallbackRequestIds?.length ?? 0), 0);
-	return { endedRequests, inputTokens: sum(input), cachedTokens: sum(cached), outputTokens: sum(output),
-		inputReports: input.length, cachedReports: cached.length, outputReports: output.length };
 }
 
 /** 格式化的 JSON：缩进两格，只有数字、文字的数组（比如编号）写在一行。 */

@@ -379,3 +379,7 @@ body.resizing * {
 @media (prefers-reduced-motion: reduce) {
 	.shimmer-text { animation: none; background: none; color: var(--c-text-3); }
 }
+
+.run-detail {
+	@apply mx-auto mt-1.5 w-full max-w-[32.5rem] rounded-lg bg-hover px-3 py-2.5 text-left text-xs text-fg-2 sm:px-4;
+}

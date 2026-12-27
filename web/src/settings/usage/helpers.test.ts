@@ -9,8 +9,8 @@ test('用量文案计算：合计、命中率、成功率、占比和平均，�
 	const totals = { requests: 3, failedRequests: 1, inputTokens: 1000, cachedTokens: 250, outputTokens: 100, inputReports: 3, cachedReports: 3, outputReports: 3 };
 	assert.equal(totalTokens(totals), 1100);
 	assert.equal(totalUsageValue(totals), '1.1k');
-	assert.equal(totalUsageValue({ ...totals, inputReports: 0, inputTokens: 0 }), '100（部分）');
-	assert.equal(totalUsageValue({ ...totals, inputReports: 0, outputReports: 0, inputTokens: 0, outputTokens: 0 }), '未知');
+	assert.equal(totalUsageValue({ ...totals, inputReports: 0, inputTokens: 0 }), '已知 100');
+	assert.equal(totalUsageValue({ ...totals, inputReports: 0, outputReports: 0, inputTokens: 0, outputTokens: 0 }), '');
 	assert.equal(totalUsageValue({ ...totals, inputTokens: 0, outputTokens: 0 }), '0');
 	assert.equal(uncachedInput(totals), 750);
 	assert.equal(hitRate(totals), 0.25);

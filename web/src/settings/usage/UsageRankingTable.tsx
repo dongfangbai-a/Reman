@@ -80,12 +80,12 @@ export const UsageRankingTable = memo(function UsageRankingTable({ title, label,
 								</div>
 								<div className="grid w-full grid-cols-2 gap-x-4 gap-y-1 tabular-nums text-fg-2 @[21.5rem]:flex @[32rem]:w-auto @[21.5rem]:flex-wrap @[21.5rem]:items-center @[21.5rem]:justify-end @[21.5rem]:gap-2">
 									<span className="whitespace-nowrap @[21.5rem]:w-[4.5rem] @[21.5rem]:text-right" title={`${group.requests.toLocaleString()} 次成功请求`}>{group.requests.toLocaleString()} 次</span>
-									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输入 ${usageValue(group.inputTokens, group.inputReports, group.requests, true)}`}>{usageValue(group.inputTokens, group.inputReports, group.requests)}</span>
-									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={`其中命中缓存 ${usageValue(group.cachedTokens, group.cachedReports, group.requests, true)}，命中率 ${hitRate(group) === null ? '—' : formatPercent(hitRate(group)!)}`}>
+									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={group.inputReports ? `输入 ${usageValue(group.inputTokens, group.inputReports, group.requests, true)}` : undefined}>{usageValue(group.inputTokens, group.inputReports, group.requests)}</span>
+									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={group.cachedReports ? `其中命中缓存 ${usageValue(group.cachedTokens, group.cachedReports, group.requests, true)}${hitRate(group) === null ? '' : `，命中率 ${formatPercent(hitRate(group)!)}`}` : undefined}>
 										{usageValue(group.cachedTokens, group.cachedReports, group.requests)}
 										{hitRate(group) !== null && <span className="text-usage-aux"> · {formatPercent(hitRate(group)!)}</span>}
 									</span>
-									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={`输出 ${usageValue(group.outputTokens, group.outputReports, group.requests, true)}`}>{usageValue(group.outputTokens, group.outputReports, group.requests)}</span>
+									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={group.outputReports ? `输出 ${usageValue(group.outputTokens, group.outputReports, group.requests, true)}` : undefined}>{usageValue(group.outputTokens, group.outputReports, group.requests)}</span>
 								</div>
 							</div>
 						))}

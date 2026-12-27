@@ -456,7 +456,7 @@ test('v41 的明确失败、边界缺失和未领取输入分别恢复', async t
 	assert.ok(sent.some(input => input.includes('旧输入C') && input.includes('失败后新的输入')));
 	assert.ok(sent.some(input => input.includes('旧输入D')));
 	assert.equal(runtime.runs.stopReason('M_A')?.status, 'failed');
-	assert.match(runtime.runs.stopReason('M_B')?.error ?? '', /旧版未记录处理位置/);
+	assert.equal(runtime.runs.stopReason('M_B')?.issue?.code, 'position_unknown');
 	assert.equal(runtime.runs.stopReason('M_E')?.status, 'interrupted');
 	assert.equal(runtime.runs.usage().inputTokens, 24);
 	assert.equal(runtime.db.get<{ user_version: number }>('PRAGMA user_version')?.user_version, 42);
@@ -470,7 +470,7 @@ test('v41 的明确失败、边界缺失和未领取输入分别恢复', async t
 		const stop = runtime.runs.stopReason(id)!;
 		assert.equal(stop.status, 'interrupted');
 		assert.equal(runtime.runs.retryEligibility(id).canSchedule, true);
-		if (id === 'M_G') assert.match(stop.error, /旧版未记录处理位置/);
+		if (id === 'M_G') assert.equal(stop.issue?.code, 'position_unknown');
 		runtime.runs.retry(id, stop.runId);
 		await runtime.runs.idle();
 		assert.ok(JSON.stringify(calls.at(-1)?.input).includes(`旧输入${id.slice(-1)}`));

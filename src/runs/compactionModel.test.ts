@@ -670,7 +670,7 @@ test('自动整理期间修改对话模型和压缩设置，同轮重问沿用�
 });
 
 
-test('整理失败卡片和运行保留实际报告用量，不进入成功用量看板', async t => {
+test('整理失败原记录保留上游报告，运行统计和看板排除失败用量', async t => {
 	const run = setup(t, { compactionModel: globalChoice });
 	await run.send(34);
 	await run.send(24);
@@ -681,6 +681,6 @@ test('整理失败卡片和运行保留实际报告用量，不进入成功用�
 	assert.equal(card?.status, 'failed');
 	assert.deepEqual(card?.requests.map(request => [request.inputTokens, request.cachedTokens, request.outputTokens]), [[1234, 12, null]]);
 	const [last] = run.runtime.runs.list(run.memberId);
-	assert.deepEqual([last?.inputReports, last?.cachedReports, last?.outputReports], [1, 1, 0]);
+	assert.deepEqual([last?.successfulRequests, last?.inputReports, last?.cachedReports, last?.outputReports], [0, 0, 0, 0]);
 	assert.equal(run.runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);
 });

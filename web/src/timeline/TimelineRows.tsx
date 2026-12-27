@@ -1,28 +1,26 @@
 import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
-import { RunDiagnostics, useRequestStatus, withRetryAfterHint } from './RunDiagnostics.tsx';
+import { DetailToggle, RunDiagnostics, useRequestStatus } from './RunDiagnostics.tsx';
 import clsx from 'clsx';
-import { ChevronRight, Paperclip } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { ChevronRight, CircleAlert, CircleX, Paperclip } from 'lucide-react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { api } from '../api/client.ts';
 import { conversationPath, refTarget } from '../api/keys.ts';
 import { useGroup } from '../api/queries.ts';
 import type { ContextState, IContentCounts, IMember, IRun, IRunStats, TimelineEntry } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { attachmentLabel, Attachments, attachmentViews, Mentions, type IAttachmentView } from '../chat/MessageItem.tsx';
-import { errorMessage } from '../lib/errors.ts';
-import { dayTime, elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
+import { compactDuration, dayTime, elapsedText, fullTime, shortTime } from '../lib/format.ts';
 import { durationText, reminderDateTime, timeZoneName } from '../lib/reminder.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
 import { MetaDetails } from '../ui/ExternalMeta.tsx';
 import { SelfName } from '../ui/SelfName.tsx';
-import { TextButton } from '../ui/TextButton.tsx';
 import { FADED } from './faded.ts';
 import { messageSourceLabel, USER_INPUT_LABEL } from './labels.ts';
 import { LongText, type IFold } from './LongText.tsx';
 import { hasRefusal } from '../../../src/models/messageContent.ts';
 import { messageText } from './rows.ts';
+import { issueLabel, reportedUsage, retryCountText } from './runPresentation.ts';
 import { useStickyHeader } from './sticky.tsx';
 import { ContextTag, Pre } from './ToolCard.tsx';
 
@@ -337,58 +335,52 @@ export function MemoryOperations({ entry }: { entry: Entry<'memory_change'> }) {
 	);
 }
 
-/**
- * 运行结束的分隔线：用时、步数、token 和缓存命中率；出错时变红。最近一次出错、或者停在了工具结果上的运行可以重试。
- * 统计只占一行，见 RunLine。
- */
-export function RunRow({ run, canRetry, retryProblem }: { run: IRun; canRetry: boolean; retryProblem?: string }) {
-	const [error, setError] = useState<string>();
-	// 用时不算只在等审批的时间；等过审批的，悬停时写出来。
-	const waited = run.waitedMs >= 1000 ? `\n另等待审批 ${elapsedText(run.waitedMs)}` : '';
-	const recovered = run.recoveredOptimization === true;
-	const recoveryOnly = recovered && run.kind === 'optimization';
-	// 重启发现中断时只知道恢复时刻，无法从它算出实际运行用时。
-	const elapsed = run.endedAt === null || recovered ? undefined : run.endedAt - run.startedAt - run.waitedMs;
-	const recoveryRetries = run.recoveredOptimizationRetries ?? 0;
-	const stats = runStats({ ...run, automaticRetries: recoveryOnly ? recoveryRetries : run.responseRetries }, elapsed);
+/** 历史运行分隔线与所属请求的按需明细。 */
+export function RunRow({ run }: { run: IRun }) {
+	const [open, setOpen] = useState<'response' | 'optimization' | 'usage'>();
+	const detailsId = useId();
+	const sticky = useStickyHeader<HTMLDivElement>(!!open, () => setOpen(undefined));
+	const select = (item: NonNullable<typeof open>) => open === item ? sticky.toggle?.() : setOpen(item);
+	const elapsed = run.endedAt === null || run.recoveredOptimization ? undefined : run.endedAt - run.startedAt - run.waitedMs;
+	const recoveryOnly = run.kind === 'optimization' && run.recoveredOptimization;
 	const failed = run.status === 'failed';
-	const reason = withRetryAfterHint(run.error, run.retryAfterAt);
-	const retry = async () => {
-		setError(undefined);
-		try {
-			await api('POST', `/v1/members/${run.memberId}/retry`, { runId: run.runId });
-		} catch (caught) {
-			setError(errorMessage(caught));
-		}
-	};
-	const label = failed ? '运行失败' : run.status === 'stopped' ? recovered || canRetry ? '运行中断' : '运行已停止' : '运行结束';
-	const text = `${label} · ${stats}`;
-	const coverage = usageCoverage(run);
-	const times = `${fullTime(run.startedAt)}${run.endedAt === null ? '' : ` 至 ${fullTime(run.endedAt)}${recovered ? ' 恢复' : ''}`}`;
-	const stoppedReason = run.status === 'stopped' && run.error ? `\n${run.error}` : '';
-	const recoveryTitle = (
-		<>
-			<span className="shrink-0 font-medium text-accent">整理中断</span>
-			{run.endedAt !== null && <time dateTime={new Date(run.endedAt).toISOString()} title={fullTime(run.endedAt)} className="ml-1 shrink-0">{shortTime(run.endedAt)} 恢复</time>}
-		</>
+	const interrupted = run.status === 'stopped' && !!run.issue?.code;
+	const label = recoveryOnly ? '整理中断' : failed ? '运行失败' : interrupted ? '运行中断' : run.status === 'stopped' ? '运行已停止' : '运行结束';
+	const retries = retryCountText(recoveryOnly ? run.recoveredOptimizationRetries ?? 0 : run.responseRetries);
+	const details = recoveryOnly ? 'optimization' : 'response';
+	const hasDetails = recoveryOnly ? run.hasRecoveredOptimizationDetails : run.hasResponseDetails;
+	// 配置错误等发生在发送前，已有安全的原因时直接展示，不请求空的诊断页。
+	const localReason = !hasDetails && !recoveryOnly && !run.recoveredOptimization && run.issue?.code ? issueLabel(run.issue) : undefined;
+	const link = (item: NonNullable<typeof open>, text: ReactNode) => <DetailToggle open={open === item} controls={detailsId} onClick={() => select(item)}>{text}</DetailToggle>;
+	const status = (
+		<span className={clsx('inline-flex items-center gap-1 font-medium', failed ? 'text-danger' : interrupted || recoveryOnly ? 'text-warning' : 'text-fg-2')}>
+			{failed ? <CircleX size={13} aria-hidden /> : (interrupted || recoveryOnly) && <CircleAlert size={13} aria-hidden />}{label}
+		</span>
 	);
+	const usage = reportedUsage(run);
+	const times = `${fullTime(run.startedAt)}${run.endedAt === null ? '' : ` 至 ${fullTime(run.endedAt)}`}`;
+	const waited = run.waitedMs >= 1000 ? `
+另等待审批 ${elapsedText(run.waitedMs)}` : '';
 	return (
-		<div title={recoveryOnly ? undefined : `${text}\n${times}${waited}${stoppedReason}`} className={clsx('py-1 text-[11px]', failed ? 'text-danger' : 'text-fg-3')}>
-			{!recoveryOnly && <RunLine text={text} failed={failed} />}
-			{(failed || canRetry) && (
-				<div className="group/copy mt-1 flex flex-wrap items-center justify-center gap-2 text-xs">
-					{failed && <span className="min-w-0 break-words">{reason}</span>}
-					{failed && reason && <CopyButton text={reason} className="-mx-1" />}
-					{canRetry && <TextButton problem={retryProblem} onClick={() => void retry()}>立即重试</TextButton>}
-					{error && <span>重试失败：{error}</span>}
-				</div>
-			)}
-			{run.hasResponseDiagnostics && <div className="mx-auto max-w-2xl"><RunDiagnostics memberId={run.memberId} runId={run.runId} kind="response" coverage={coverage} /></div>}
-			{recovered && <div className="mx-auto max-w-2xl"><RunDiagnostics memberId={run.memberId} runId={run.runId} kind="optimization"
-				coverage={run.hasResponseDiagnostics ? undefined : coverage}
-				recovery={{ title: recoveryTitle, summary: recoveryOnly ? stats : retryCountText(recoveryRetries) }} />
-			</div>}
-			{!run.hasResponseDiagnostics && !run.recoveredOptimization && missingUsage(run) && <details className="mx-auto w-fit max-w-full px-1 text-xs"><summary className="cursor-pointer text-accent">用量报告</summary>{coverage}</details>}
+		<div className="@container py-1 text-xs text-fg-3">
+			<div ref={sticky.ref} style={sticky.style} className={clsx(sticky.className, open === 'usage' && '@[34rem]:static')}>
+				<RunLine>
+					{!retries && (hasDetails || localReason) ? link(details, status) : status}
+					<span title={`${times}${waited}`} className="shrink-0 whitespace-nowrap tabular-nums">
+						{elapsed !== undefined && <><span className="@max-[22rem]:hidden">{elapsedText(elapsed)} · </span><span className="@[22rem]:hidden">{compactDuration(elapsed)} · </span></>}{run.requestCount} 步
+					</span>
+					{retries && (hasDetails ? link(details, retries) : <span>{retries}</span>)}
+					{run.recoveredOptimization && !recoveryOnly && (run.hasRecoveredOptimizationDetails ? link('optimization', '整理中断') : <span>整理中断</span>)}
+					{usage && <><span className="@max-[34rem]:hidden">{usage}</span><span className="@[34rem]:hidden">{link('usage', '用量')}</span></>}
+				</RunLine>
+			</div>
+			<div id={detailsId} hidden={!open}>
+				{open === 'usage' && <div className="run-detail @[34rem]:hidden">{usage}</div>}
+				{open === 'response' && localReason && <div className="run-detail">{localReason}</div>}
+				{(open === 'response' && !localReason || open === 'optimization') && (
+					<RunDiagnostics key={open} memberId={run.memberId} runId={run.runId} kind={open} recovered={open === 'optimization'} />
+				)}
+			</div>
 		</div>
 	);
 }
@@ -416,54 +408,23 @@ export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStat
 	}
 	const elapsed = Math.max(0, (wait.waiting ? wait.since : now) - run.startedAt - wait.waited);
 	const status = useRequestStatus(request);
-	const text = [status ?? '运行中', runStats(run, elapsed)].filter(Boolean).join(' · ');
+	const usage = reportedUsage(run);
+	const retries = request?.retry || (request?.attempt ?? 0) > 1 && !request?.discard ? '' : retryCountText(run.automaticRetries);
 	return (
-		<div title={`${text}\n开始于 ${fullTime(run.startedAt)}`} className="py-1 text-[11px] text-fg-3">
-			<RunLine text={text} shimmer />
+		<div title={`开始于 ${fullTime(run.startedAt)}`} className="@container py-1 text-xs text-fg-3">
+			<RunLine><span className="shimmer-text">{status ?? '运行中'}</span><span>{elapsedText(elapsed)} · {run.requestCount} 步</span>
+				{retries && <span>{retries}</span>}{usage && <span>{usage}</span>}
+			</RunLine>
 		</div>
 	);
 }
 
-/** 运行的统计那一行，两边是横线。不换行：放得下时两边留横线，放不下时横线没了，只显示文字，超出的截断，悬停看全部。 */
-function RunLine({ text, failed = false, shimmer = false }: { text: string; failed?: boolean; shimmer?: boolean }) {
+function RunLine({ children }: { children: ReactNode }) {
 	return (
-		<div className="flex items-center gap-2">
-			<div className={clsx('h-px min-w-0 flex-1', failed ? 'bg-danger/40' : 'bg-line')} />
-			<span className={clsx('min-w-0 truncate', shimmer && 'shimmer-text')}>{text}</span>
-			<div className={clsx('h-px min-w-0 flex-1', failed ? 'bg-danger/40' : 'bg-line')} />
+		<div className="flex min-h-[17px] items-center gap-2 before:h-px before:min-w-1 before:flex-1 before:bg-line after:h-px after:min-w-1 after:flex-1 after:bg-line">
+			<div className="flex min-w-0 flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-center">{children}</div>
 		</div>
 	);
-}
-
-/** 运行的统计：已用时间（elapsed，不算只在等审批的时间；undefined 时不写）、步数、token 和缓存命中率。 */
-function runStats(run: IRunStats, elapsed: number | undefined): string {
-	return [elapsed === undefined ? '' : elapsedText(elapsed), `${run.requestCount} 步`,
-		retryCountText(run.automaticRetries), reportedUsage(run)].filter(Boolean).join(' · ');
-}
-
-function retryCountText(count: number): string {
-	return count > 0 ? `自动重试 ${count} 次` : '';
-}
-
-type ReportedUsage = Pick<IRunStats, 'endedRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports'>;
-
-export function missingUsage(run: ReportedUsage): boolean {
-	return run.endedRequests > 0 && [run.inputReports, run.cachedReports, run.outputReports].some(count => count < run.endedRequests);
-}
-
-export function reportedUsage(run: ReportedUsage): string {
-	if (!run.endedRequests) return '';
-	if (!(run.inputReports || run.cachedReports || run.outputReports)) return '用量未知';
-	const completeCache = run.inputReports === run.endedRequests && run.cachedReports === run.endedRequests && run.inputTokens > 0;
-	const partial = missingUsage(run);
-	return [`输入 ${run.inputReports ? formatTokens(run.inputTokens) : '未知'}`,
-		completeCache ? `缓存 ${((run.cachedTokens ?? 0) / run.inputTokens * 100).toFixed(1)}%` : '',
-		`输出 ${run.outputReports ? formatTokens(run.outputTokens) : '未知'}`, partial ? '部分用量' : ''].filter(Boolean).join(' · ');
-}
-
-export function usageCoverage(run: ReportedUsage): string {
-	const steps = run.endedRequests;
-	return `用量覆盖 · 输入 ${run.inputReports}/${steps} · 缓存 ${run.cachedReports}/${steps} · 输出 ${run.outputReports}/${steps}`;
 }
 
 function Line({ children, time, state = 'visible' }: { children: ReactNode; time: number; state?: ContextState }) {

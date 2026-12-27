@@ -340,7 +340,7 @@ for (const [status, type, usage, expected] of [
 		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
 		assert.equal(bytes.length, 1);
 		assert.deepEqual([request!.inputTokens, request!.cachedTokens, request!.outputTokens], expected);
-		assert.deepEqual([run!.inputReports, run!.cachedReports, run!.outputReports], expected.map(x => x === null ? 0 : 1));
+		assert.deepEqual([run!.successfulRequests, run!.inputReports, run!.cachedReports, run!.outputReports], [0, 0, 0, 0]);
 		assert.equal(runtime.runs.usage().inputTokens, 0);
 		assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);
 		assert.ok(runtime.timeline.hasPendingWake(memberId));
@@ -529,3 +529,77 @@ for (const [payload, category, count] of [
 		if (category === 'quota') assert.equal(request!.attempts[0]!.basis, 'event.error.error.code');
 	});
 }
+
+test('成功用量独立于失败、停止和等待，诊断分页保留真实步骤', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { db } = runtime;
+	const { memberId } = addAi(runtime, '展示用量');
+	const runId = db.run("INSERT INTO runs(member_id, kind, status, started_at, ended_at, error) VALUES (?, 'response', 'failed', 1, 99, ?)", memberId, REPORT).lastId;
+	const insert = (status: string, attempts: number | null, input: number, cached: number, output: number, end: number | null) => db.run(`
+		INSERT INTO model_requests(run_id,kind,status,provider,model,seen_through_item_id,started_at,ended_at,attempt_count,input_tokens,cached_tokens,output_tokens)
+		VALUES (?, 'response', ?, 'test','fixture',0,1,?,?,?,?,?)`, runId, status, end, attempts, input, cached, output).lastId;
+	for (let step = 0; step < 10; step++) insert('completed', step < 5 ? null : 1, 100_000, 90_000, 2_000, 2);
+	const failed = insert('failed', 3, 777_777, 123, 555_555, 3);
+	const addAttempt = (id: number, raw: string) => db.run(`INSERT INTO model_request_attempts(request_id, attempt, started_at, ended_at, status, evidence_json, summary)
+		VALUES (?,1,1,2,'failed',?,?)`, id, raw, REPORT);
+	addAttempt(failed, JSON.stringify({ source: 'sdk.http', httpStatus: 429, code: 'rate_limit_exceeded', requestId: 'req_fixture', response: REPORT }));
+	const check = () => runtime.runs.list(memberId)[0]!;
+	const result = check();
+	assert.deepEqual([result.requestCount, result.endedRequests, result.successfulRequests, result.automaticRetries], [11, 11, 10, 2]);
+	assert.deepEqual([result.inputTokens, result.cachedTokens, result.outputTokens, result.inputReports, result.cachedReports, result.outputReports], [1_000_000, 900_000, 20_000, 10, 10, 10]);
+	assert.equal(runtime.runs.usage().inputTokens, result.inputTokens);
+	assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.outputTokens, result.outputTokens);
+	for (const [index, payload] of ['{"source":"superseded","code":"x"}', '{"source":"invalid","httpStatus":429}', '{"source":"sdk.http","code":true}', '{"source":"sdk.http","httpStatus":403.5}', '{invalid'].entries()) {
+		const id = insert('failed', 1, 0, 0, 0, index + 4);
+		db.run('UPDATE model_requests SET input_tokens = NULL, cached_tokens = NULL, output_tokens = NULL WHERE request_id = ?', id);
+		addAttempt(id, payload);
+	}
+	const stopped = insert('stopped', 1, 55, 44, 33, 9);
+	insert('running', 1, 999, 777, 555, null);
+	const page = readRunDiagnostics(db, memberId, runId, { display: true, limit: 1 });
+	assert.deepEqual(page.requests.map(request => [request.step, request.requestId, request.inputTokens]), [[11, failed, 777_777]]);
+	assert.equal(page.nextAfter, failed);
+	assert.doesNotMatch(JSON.stringify(page), /Bearer|gateway\.example|test-secret/);
+	assert.deepEqual(readRunDiagnostics(db, memberId, runId, { display: true, after: page.nextAfter! }).requests.map(request => request.requestId), [stopped]);
+	assert.deepEqual([check().requestCount, check().endedRequests, check().successfulRequests, check().inputTokens], [18, 17, 10, 1_000_000]);
+	db.run("UPDATE model_requests SET status = 'completed', input_tokens = 0, cached_tokens = NULL, output_tokens = 1 WHERE request_id = ?", failed);
+	assert.deepEqual([check().successfulRequests, check().inputReports, check().cachedReports, check().outputReports, check().outputTokens], [11, 11, 10, 11, 20_001]);
+});
+
+test('运行列表按摘要判断入口，展开后再读取尝试和过滤错误字段', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { db } = runtime;
+	const { memberId } = addAi(runtime, '历史结果');
+	const add = (status: string, count: number | null, category: string | null, reason: string | null = null) => {
+		const runId = db.run("INSERT INTO runs (member_id, kind, status, started_at, ended_at) VALUES (?, 'response', ?, 1, 2)", memberId, status).lastId;
+		const request = db.run(`INSERT INTO model_requests (run_id, kind, status, provider, model, seen_through_item_id,
+			started_at, ended_at, attempt_count, failure_category, retry_reason)
+			VALUES (?, 'response', ?, 'test', 'fixture', 0, 1, 2, ?, ?, ?)`, runId, status, count, category, reason).lastId;
+		return { runId, request };
+	};
+	const legacy = add('failed', null, null);
+	const missing = add('completed', 3, null);
+	const quota = add('failed', 1, 'quota', 'quota');
+	const interrupted = add('stopped', 1, null, 'runtime_interrupted');
+	const unknown = add('failed', 1, 'unrecognized');
+	const recovered = add('completed', 2, null);
+	const addAttempt = (id: number, evidence: string) => db.run(`INSERT INTO model_request_attempts
+		(request_id, attempt, status, started_at, ended_at, evidence_json) VALUES (?, 1, 'failed', 1, 2, ?)`, id, evidence);
+	addAttempt(quota.request, JSON.stringify({ source: 'sdk.http', httpStatus: 429, code: 'insufficient_quota', message: REPORT }));
+	addAttempt(recovered.request, '{invalid');
+	const queries = t.mock.method(db, 'all');
+	const rows = runtime.runs.list(memberId);
+	assert.equal(queries.mock.calls.length, 1);
+	assert.doesNotMatch(queries.mock.calls[0]!.arguments[0], /evidence_json|decision_json|json_extract|json_valid/i);
+	const details = (id: number) => rows.find(row => row.runId === id)!.hasResponseDetails;
+	assert.deepEqual([legacy, missing, quota, interrupted, unknown, recovered].map(item => details(item.runId)), [false, false, true, true, false, true]);
+	assert.equal(rows.find(row => row.runId === missing.runId)!.responseRetries, 2);
+	const single = readRunDiagnostics(db, memberId, quota.runId, { display: true });
+	assert.equal(single.requests[0]?.attempts[0]?.evidence?.code, 'insufficient_quota');
+	assert.doesNotMatch(JSON.stringify(single), /test-secret/);
+	assert.equal(readRunDiagnostics(db, memberId, recovered.runId, { display: true }).requests[0]?.attempts[0]?.evidence, null);
+	assert.deepEqual(runtime.runs.list(memberId, 2, 2).map(row => row.runId), [recovered.runId, unknown.runId]);
+	assert.deepEqual(runtime.runs.list(memberId, 2, 3), []);
+});

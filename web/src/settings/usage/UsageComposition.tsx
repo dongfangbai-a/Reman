@@ -16,7 +16,7 @@ const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 /** Token 构成环形图：缓存命中输入、未命中输入、输出。 */
 export const TokenComposition = memo(function TokenComposition({ totals }: { readonly totals: IUsageSummary }) {
 	const total = totalTokens(totals);
-	const cacheComplete = completeCacheCoverage(totals);
+	const cacheComplete = totals.inputTokens > 0 && completeCacheCoverage(totals);
 	const totalLabel = totalUsageValue(totals);
 	const totalComplete = completeTokenCoverage(totals);
 	const cached = Math.min(totals.cachedTokens, totals.inputTokens);
@@ -24,10 +24,10 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 	const input = cacheComplete ? [
 		{ key: 'cached', label: '缓存命中输入', value: cached, labelValue: formatUsageTokens(cached), color: CACHED_COLOR },
 		{ key: 'uncached', label: '未命中输入', value: uncached, labelValue: formatUsageTokens(uncached), color: UNCACHED_COLOR },
-	] : [{ key: 'input', label: '输入（缓存构成未知）', value: totals.inputTokens, labelValue: usageValue(totals.inputTokens, totals.inputReports, totals.requests), color: 'var(--c-line-strong)' }];
+	] : [{ key: 'input', label: '输入', value: totals.inputTokens, labelValue: usageValue(totals.inputTokens, totals.inputReports, totals.requests), color: 'var(--c-line-strong)' }];
 	const segments = [
-		...input,
-		{ key: 'output', label: '输出', value: totals.outputTokens, labelValue: usageValue(totals.outputTokens, totals.outputReports, totals.requests), color: OUTPUT_COLOR },
+		...(totals.inputReports ? input : []),
+		...(totals.outputReports ? [{ key: 'output', label: '输出', value: totals.outputTokens, labelValue: usageValue(totals.outputTokens, totals.outputReports, totals.requests), color: OUTPUT_COLOR }] : []),
 	];
 	let offset = 0;
 	const summary = `总 Token ${totalLabel}，${segments.map(segment => `${segment.label} ${segment.labelValue}`).join('，')}`;
@@ -57,7 +57,8 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 						})}
 					</svg>
 					<div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-						<span className="text-[19px] font-semibold leading-tight tabular-nums">{totals.requests > 0 ? totalLabel : '—'}</span>
+						{!totalComplete && <span className="text-xs text-usage-aux">已知</span>}
+						<span className="text-[19px] font-semibold leading-tight tabular-nums">{formatUsageTokens(total)}</span>
 					</div>
 				</div>
 				<div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 text-xs @max-[19.5rem]:w-full">
@@ -86,8 +87,8 @@ export const RequestComposition = memo(function RequestComposition({ totals, byK
 	const optimization = byKind.find(item => item.key === 'optimization');
 	const completed = totals.requests;
 	const rows = [
-		{ key: 'response', label: '对话回复', requests: response?.requests ?? 0, tokens: response ? totalUsageValue(response) : '0', color: RESPONSE_COLOR },
-		{ key: 'optimization', label: '上下文整理', requests: optimization?.requests ?? 0, tokens: optimization ? totalUsageValue(optimization) : '0', color: OPTIMIZATION_COLOR },
+		{ key: 'response', label: '对话回复', requests: response?.requests ?? 0, tokens: response ? totalUsageValue(response) : '', color: RESPONSE_COLOR },
+		{ key: 'optimization', label: '上下文整理', requests: optimization?.requests ?? 0, tokens: optimization ? totalUsageValue(optimization) : '', color: OPTIMIZATION_COLOR },
 	];
 	const responseShare = completed > 0 ? rows[0]!.requests / completed : 0;
 
@@ -114,7 +115,7 @@ export const RequestComposition = memo(function RequestComposition({ totals, byK
 							<span className="truncate">{row.label}</span>
 						</span>
 						<span className="text-right text-[13px] font-semibold tabular-nums text-fg">{row.requests.toLocaleString()} 次</span>
-						<span className="w-[3.9rem] text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto">{row.tokens}</span>
+						<span className="text-right tabular-nums text-usage-aux">{row.tokens}</span>
 						<span className="w-12 text-right tabular-nums text-usage-aux @max-[19.5rem]:w-auto">{completed > 0 ? formatPercent(row.requests / completed) : '—'}</span>
 					</Fragment>
 				))}

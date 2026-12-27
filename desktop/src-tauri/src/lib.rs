@@ -423,8 +423,17 @@ struct UpdateState {
 /// 桌面端一直开着时，每隔这么久再检查一次更新。
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+// 更新插件为 reqwest 启用 rustls-no-provider，但只在检查更新时安装 ring。
+// 即使是本地 HTTP，通知客户端也会构建 TLS 配置，必须先于后台线程完成初始化。
+fn init_tls_provider() {
+	// 沿用更新插件的 ring。rustls 0.23.48 起因它不支持后量子算法而标记弃用。
+	#[allow(deprecated)]
+	let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn run() {
 	let started = Instant::now();
+	init_tls_provider();
 	let mut builder = tauri::Builder::default()
 		.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| handle_single_instance(app, &args)))
 		.plugin(tauri_plugin_dialog::init())
@@ -2386,6 +2395,12 @@ mod tests {
 		assert!(validate_runtime_input(&entries, None, &relative).unwrap_err().contains("绝对路径"));
 		let unc = RuntimeInput { data_dir: r"\\server\share\reman".to_string(), ..valid };
 		assert!(validate_runtime_input(&entries, None, &unc).unwrap_err().contains("本机磁盘"));
+	}
+
+	#[test]
+	fn notification_client_works_without_an_update_check() {
+		init_tls_provider();
+		reqwest::blocking::Client::builder().build().unwrap();
 	}
 
 	#[test]

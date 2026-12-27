@@ -115,7 +115,7 @@ export class ModelConfig {
 	resolve(ref: IModelRef | null): IResolvedModel {
 		const parsed = this.parse();
 		const target = ref ?? parsed.defaultModel;
-		if (!target) throw new ModelError('config', 'models.json 未设置默认模型 defaultModel', false);
+		if (!target) throw new ModelError('model_unconfigured', 'models.json 未设置默认模型 defaultModel', false);
 		return this.resolveIn(parsed, target);
 	}
 
@@ -130,7 +130,7 @@ export class ModelConfig {
 			return { model: this.resolveIn(parsed, target), reasoningEffort: target.reasoning ?? null, source: choice.mode };
 		} catch (error) {
 			const where = choice.mode === 'global' ? '设置 → 模型' : '成员设置 → 压缩模型';
-			throw new ModelError('config', `压缩模型 ${target.provider} / ${target.model} 不可用，请在「${where}」中检查。${errorMessage(error)}`, false);
+			throw new ModelError('compaction_model_unavailable', `压缩模型 ${target.provider} / ${target.model} 不可用，请在「${where}」中检查。${errorMessage(error)}`, false);
 		}
 	}
 

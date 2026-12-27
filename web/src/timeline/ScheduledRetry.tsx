@@ -9,7 +9,7 @@ import { fullTime } from '../lib/format.ts';
 import { Button } from '../ui/Button.tsx';
 import { Dialog, Field, INPUT_CLASS } from '../ui/Dialog.tsx';
 
-const PRESETS = [[5, '5 分'], [15, '15 分'], [30, '30 分'], [60, '1 小时'], [120, '2 小时'], [360, '6 小时']] as const;
+const PRESETS = [[10, '10 分'], [30, '30 分'], [60, '1 小时'], [120, '2 小时'], [360, '6 小时']] as const;
 
 function useClock(enabled: boolean) {
 	const [now, setNow] = useState(Date.now);

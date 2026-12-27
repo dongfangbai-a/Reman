@@ -120,10 +120,11 @@ test('通知中心：成员出错只在新变成 failed 时推，关闭开关时
 		const result = runtime.db.run(`INSERT INTO runs (member_id, kind, status, error, started_at, ended_at) VALUES (?, 'response', 'failed', ?, 1, 2)`, ai.memberId, error);
 		runtime.events.emit({ type: 'run.changed', memberId: ai.memberId, runId: Number(result.lastId) });
 	};
-	fail('模型服务返回 500');
+	// 历史运行只有原始报错，通知只显示安全的终态。
+	fail('模型服务返回 500，原文含上游回显');
 	assert.equal(received.length, 1);
 	assert.deepEqual(received[0], {
-		id: 1, kind: 'failure', title: '沈安 因出错停止', body: '模型服务返回 500', tag: `failed-${ai.memberId}`, path: `/members/${ai.memberId}`,
+		id: 1, kind: 'failure', title: '沈安 因出错停止', body: '运行出错', tag: `failed-${ai.memberId}`, path: `/members/${ai.memberId}`,
 	});
 	// 同一个失败状态再次触发事件不重复推。
 	runtime.events.emit({ type: 'run.changed', memberId: ai.memberId, runId: 1 });

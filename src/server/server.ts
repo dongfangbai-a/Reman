@@ -1,4 +1,4 @@
-import { readRunDiagnostics } from '../runs/requestDiagnostics.ts';
+import { optimizationPresentation, readRunDiagnostics, runIssueText } from '../runs/requestDiagnostics.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -500,7 +500,8 @@ export class RuntimeServer {
 				}
 				if (member.paused) return { ...info, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { ...info, status: stop?.status ?? 'idle', error: stop?.error ?? null, retryAfterAt: stop?.retryAfterAt, activity: null };
+				return { ...info, status: stop?.status ?? 'idle', error: stop ? runIssueText(stop.issue) ?? (stop.status === 'failed' ? '运行失败' : '运行中断') : null,
+					...(stop?.issue && { issue: stop.issue }), retryAfterAt: stop?.retryAfterAt, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
@@ -571,7 +572,9 @@ export class RuntimeServer {
 			return { usage: runs.usageOverview({ range, timeZone, granularity }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
-			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
+			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter')).map(run => ({
+				...run, error: runIssueText(run.issue) ?? (run.status === 'failed' ? '运行失败' : null),
+			}))),
 		}));
 		this.route('GET', '/v1/members/:memberId/runs/:runId/diagnostics', ({ memberId, runId }, _, url) => {
 			members.requireIncludingDeleted(memberId!);
@@ -581,7 +584,8 @@ export class RuntimeServer {
 			const requestIds = url.searchParams.getAll('requestId').map(Number);
 			if (![id, ...requestIds].every(value => Number.isSafeInteger(value) && value > 0) || requestIds.length > 100) throw invalid('无效的运行或请求编号');
 			return readRunDiagnostics(this.runtime.db, memberId!, id, {
-				kind, after: queryNumber(url, 'after'), limit: queryNumber(url, 'limit'), requestIds, recovered: url.searchParams.get('recovered') === '1',
+				kind, after: queryNumber(url, 'after'), limit: queryNumber(url, 'limit'), requestIds,
+				recovered: url.searchParams.get('recovered') === '1', display: url.searchParams.get('display') === '1',
 			});
 		});
 		// 时间线：after 往后取，before 往前翻页。消息条目带上消息内容。已删除的成员的也能看。
@@ -590,7 +594,12 @@ export class RuntimeServer {
 			const items = timeline.list(memberId!, { afterItemId: queryNumber(url, 'after'), beforeItemId: queryNumber(url, 'before'), limit: queryNumber(url, 'limit') });
 			// 这一页的消息一次取完，不一条一条查。
 			const byId = messages.getMany(items.flatMap(item => item.kind === 'message' ? [item.messageId] : []));
-			return { items: items.map((item): TimelineEntry => item.kind === 'message' ? { ...item, message: byId.get(item.messageId)! } : item) };
+			const optimizations = optimizationPresentation(this.runtime.db, memberId!, items.flatMap(item => item.kind === 'optimization' ? [item.optimization] : [])).values();
+			return { items: items.map((item): TimelineEntry => {
+				if (item.kind === 'message') return { ...item, message: byId.get(item.messageId)! };
+				if (item.kind === 'optimization') return { ...item, optimization: optimizations.next().value! };
+				return item;
+			}) };
 		});
 		// 用户直接对成员说话：进时间线并唤醒它，不属于任何对话。
 		this.route('POST', '/v1/members/:memberId/timeline', ({ memberId }, body) => ({

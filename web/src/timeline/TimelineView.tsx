@@ -41,7 +41,7 @@ import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.ts
 import { buildRows, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
 import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
-import { withRetryAfterHint } from './RunDiagnostics.tsx';
+import { currentIssueText } from './runPresentation.ts';
 import { ScheduledRetryButton, ScheduledRetryDialog } from './ScheduledRetry.tsx';
 import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRow, MessageRow, OmissionRow, OutputRow, PlanNoteRow, PruningRow, ReminderRow, RunRow, SummaryRow, UserInputRow } from './TimelineRows.tsx';
 
@@ -158,7 +158,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 	const act = async (path: string) => {
 		setError(undefined);
 		try {
-			await api('POST', `/v1/members/${member.memberId}/${path}`, path === 'retry' ? { runId: state?.retry.runId } : undefined);
+			await api('POST', `/v1/members/${member.memberId}/${path}`, path === 'retry' && state?.retry.runId != null ? { runId: state.retry.runId } : undefined);
 			if (path === 'restore') await queryClient.invalidateQueries({ queryKey: queryKeys.members });
 		} catch (caught) {
 			setError(errorMessage(caught));
@@ -216,12 +216,17 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					/>
 				</div>
 			</div>
-			{(status === 'failed' || status === 'interrupted') && state?.error && (
-				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
-					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{withRetryAfterHint(state.error, state.retryAfterAt)}</span>
-					<div className="flex shrink-0 flex-wrap justify-end gap-x-2">
-						{(state.retry.canSchedule || state.scheduledRetry) && <TextButton tone="danger" onClick={() => setScheduleOpen(true)}>{state.scheduledRetry ? '查看定时' : '定时重试'}</TextButton>}
-						<TextButton tone="danger" problem={retryProblem(state)} onClick={() => void act('retry')}>立即重试</TextButton>
+			{!member.deleted && state && (status === 'failed' || status === 'interrupted' || state.retry.canRetry || state.retry.canSchedule) && (
+				<div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line bg-hover px-4 py-2 text-[13px] text-fg-2">
+					<div className="flex min-w-0 flex-[1_1_20rem] items-start gap-2">
+						{status === 'failed' ? <CircleAlert aria-hidden size={15} className="mt-0.5 shrink-0 text-danger" /> : status === 'interrupted' ? <TriangleAlert aria-hidden size={15} className="mt-0.5 shrink-0 text-warning" /> : null}
+						<span className="min-w-0 [overflow-wrap:anywhere]">
+							{status === 'failed' || status === 'interrupted' ? currentIssueText(status, state.issue, state.retry.canRetry, state.retryAfterAt) : '可以重试回复。'}
+						</span>
+					</div>
+					<div className="flex flex-wrap items-center gap-2">
+						{state.retry.canSchedule && !state.scheduledRetry && <Button className="h-8 px-2.5 text-xs" onClick={() => setScheduleOpen(true)}>定时重试</Button>}
+						{(state.retry.canRetry || state.retry.canSchedule) && <Button variant="primary" className="h-8 px-2.5 text-xs" disabled={!state.retry.canRetry} title={retryProblem(state)} onClick={() => void act('retry')}>立即重试</Button>}
 					</div>
 				</div>
 			)}
@@ -368,7 +373,6 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const runningRunId = currentRun?.runId;
 	/** 进行中的回复运行：时间线最后一行写「运行中」和统计，结束时原地换成运行结束的分隔线。 */
 	const liveRun = member.deleted || hasNewer || currentRun?.kind !== 'response' ? undefined : currentRun;
-	const latestFailed = state?.status === 'failed' || state?.status === 'interrupted' ? state.retry.runId : undefined;
 	// 压缩请求的思考在压缩记录里，不算在过程里。
 	const visibleStream = stream && !hasNewer && stream.optimizingSince === null && !entries.some(entry => 'requestId' in entry && entry.requestId === stream.requestId) ? stream : undefined;
 	const optimizing = state?.activity?.phase === 'optimizing' && !hasNewer ? state.activity : undefined;
@@ -677,8 +681,6 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							context={blockContext}
 							member={member}
 							memberById={memberById}
-							canRetry={row.kind === 'run' && row.run.runId === latestFailed}
-							retryProblem={row.kind === 'run' && row.run.runId === latestFailed ? retryProblem(state) : undefined}
 							retry={!member.deleted && row.kind === 'optimization' && row.key === latestRecord && row.entry.optimization.status === 'failed' ? retryRecord : undefined}
 						/>
 					))}
@@ -752,7 +754,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
  * 时间线的一行。行的对象和其他属性都没变时跳过重画（排行时内容没变的行沿用上一次的对象），
  * 所以属性里只放这一行要的：展开状态是布尔，回调不跟着渲染变，运行中的那段才有 live、streamRequestId。
  */
-const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retryProblem, retry }: {
+const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, retry }: {
 	row: Row;
 	className: string | undefined;
 	open: boolean;
@@ -762,14 +764,12 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 	context: IBlockContext;
 	member: IMember;
 	memberById: Map<string, IMember>;
-	canRetry: boolean;
-	retryProblem?: string;
 	retry: IRecordRetry | undefined;
 }) {
 	const content = (() => {
 		switch (row.kind) {
 			case 'run':
-				return <RunRow run={row.run} canRetry={canRetry} retryProblem={retryProblem} />;
+				return <RunRow run={row.run} />;
 			case 'process':
 				return <ProcessBlock steps={row.steps} context={context} open={open} onToggle={() => onToggle(row.key)} live={live} streamRequestId={streamRequestId} />;
 			case 'sent':

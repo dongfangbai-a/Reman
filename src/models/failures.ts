@@ -77,7 +77,7 @@ export function classifyFailure(evidence: FailureEvidence): { category: FailureC
 	}
 }
 
-export type RetryReason = 'retry' | 'stopped' | 'forbidden' | 'input_limit' | 'quota' | 'not_retryable' | 'exhausted' | 'wait_too_long' | 'runtime_interrupted';
+export type RetryReason = 'retry' | 'stopped' | 'forbidden' | 'input_limit' | 'quota' | 'not_retryable' | 'exhausted' | 'wait_too_long' | 'runtime_interrupted' | 'preparation_failed';
 export interface RetryDecision {
 	readonly reason: RetryReason;
 	readonly maxRetries: number;
@@ -152,8 +152,19 @@ const LABELS: Record<FailureCategory, string> = {
 	stream_interrupted: '模型输出中途断开', stream_failure: '模型响应失败，缺少明确的结构化分类依据', incomplete: '模型响应不完整', unknown: '调用模型出错',
 };
 
+/** 适合单独展示的失败分类，排除无具体原因的失败和主动停止。 */
+export const FAILURE_LABELS = {
+	input_limit: '输入超限', quota: '额度不足', rate_limit: '限流', unknown_rate_limit: '请求受限',
+	http_timeout: '请求超时', conflict: '请求冲突', client_error: '请求被拒', server_error: '服务不可用',
+	timeout: '连接超时', network: '连接失败', stream_interrupted: '流式中断', stream_failure: '响应失败', incomplete: '响应不完整',
+} satisfies Record<Exclude<FailureCategory, 'unknown' | 'stopped'>, string>;
+
 export function failureLabel(category: FailureCategory): string {
 	return LABELS[category];
+}
+
+export function readFailureCategory(value: unknown): FailureCategory | undefined {
+	return typeof value === 'string' && Object.hasOwn(LABELS, value) ? value as FailureCategory : undefined;
 }
 
 export function safeIdentifier(value: unknown): string | undefined {

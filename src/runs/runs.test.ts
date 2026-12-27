@@ -573,7 +573,7 @@ test('运行中每次回复请求完成后推送这次运行的统计；进行�
 	// 活动里的统计和列表里这次运行的合计算法一样，开始时间也一样。
 	assert.deepEqual(latest!.run, {
 		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 2, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
-		endedRequests: 1, inputReports: 1, cachedReports: 1, outputReports: 1, automaticRetries: 0, responseRetries: 0, hasResponseDiagnostics: false,
+		endedRequests: 1, successfulRequests: 1, inputReports: 1, cachedReports: 1, outputReports: 1, automaticRetries: 0, responseRetries: 0, hasResponseDiagnostics: false, hasResponseDetails: false,
 	});
 	// 运行开始、两次请求各自开始及结束、运行结束。
 	assert.deepEqual(stats, ['0/0/null/0', '1/0/null/0', '1/1000/400/30', '2/1000/400/30']);
@@ -924,7 +924,7 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	});
 	assert.deepEqual(requests.map(request => ({ ...request, requestId: 0 })), [1, 2].map(attempt => ({
 		...(attempt === 1 ? { retryMode: 'full' } : {}),
-		requestId: 0, reasoning: '', output: JSON.stringify({ ops: [{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }], memory: [] }),
+		requestId: 0, status: 'completed', reasoning: '', output: JSON.stringify({ ops: [{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }], memory: [] }),
 		problems: ['Ineligible content numbers in summarize or prune operations (1): 3'], retries: [], automaticRetries: 0, formatFallbackRequestIds: [], inputTokens: null, cachedTokens: null, outputTokens: null,
 	})));
 	assert.ok(estimate.after !== null && estimate.after < estimate.before);
@@ -1701,7 +1701,7 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	assert.equal(records[0]!.estimate.after, null);
 	const [first, second] = records[1]!.requests;
 	assert.deepEqual({ ...first!, requestId: 0 }, {
-		requestId: 0, retryMode: 'full', reasoning: '先看旧内容', output: JSON.stringify({ ops: [{ op: 'prune', ids: [9999] }], memory: [] }), problemCount: 1, problems: ['No summarize or prune operation can be applied', 'Nonexistent content numbers in summarize or prune operations (1): 9999'],
+		requestId: 0, status: 'completed', retryMode: 'full', reasoning: '先看旧内容', output: JSON.stringify({ ops: [{ op: 'prune', ids: [9999] }], memory: [] }), problemCount: 1, problems: ['No summarize or prune operation can be applied', 'Nonexistent content numbers in summarize or prune operations (1): 9999'],
 		retries: [], automaticRetries: 1, formatFallbackRequestIds: [], inputTokens: 900, cachedTokens: 800, outputTokens: 30,
 	});
 	assert.deepEqual([second!.problems, second!.retries], [[], []]);
@@ -1885,7 +1885,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	await fromHuman('你好'.repeat(14_000));
 	await fromHuman(LONG_ORDER);
 	assert.deepEqual(statuses(), ['completed', 'failed']);
-	assert.deepEqual(runtime.runs.stopReason(host.memberId), { runId: 2, status: 'failed', error: '上下文整理失败：No summarize or prune operation can be applied；Nonexistent content numbers in summarize or prune operations (1): 9999' });
+	assert.deepEqual(runtime.runs.stopReason(host.memberId), { runId: 2, status: 'failed', error: '上下文整理失败：No summarize or prune operation can be applied；Nonexistent content numbers in summarize or prune operations (1): 9999', issue: { code: 'optimization_failed' } });
 
 	// 不是用户恢复、重试时，不因此运行。
 	runtime.runs.wake(host.memberId);
