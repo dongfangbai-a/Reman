@@ -98,7 +98,7 @@ function startDragCard(event: DragEvent<HTMLElement>, extra?: string): void {
 	event.dataTransfer.setDragImage(blank, 0, 0);
 	setTimeout(() => blank.remove(), 0);
 }
-const FILTERS: readonly [MemberFilter, string][] = [['all', '全部'], ['ai', 'AI'], ['human', '真人']];
+const FILTERS: readonly [MemberFilter, string][] = [['ai', 'AI'], ['human', '真人'], ['all', '全部']];
 const SORTS: readonly [MemberSort, string][] = [['name', '按名字'], ['newest', '最新创建'], ['oldest', '最早创建']];
 
 /** 成员菜单针对的成员，以及在哪个分组里点的（多一项「从分组移除」）。 */
