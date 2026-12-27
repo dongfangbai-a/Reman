@@ -1,6 +1,7 @@
 import { Fragment, memo } from 'react';
 import clsx from 'clsx';
 import type { IUsageKindGroup, IUsageSummary } from '../../api/types.ts';
+import { cacheFacts } from '../../lib/cacheUsage.ts';
 import { formatPercent } from '../../lib/format.ts';
 import { completeCacheCoverage, completeTokenCoverage, formatUsageTokens, totalTokens, totalUsageValue, uncachedInput, usageValue } from './helpers.ts';
 
@@ -13,17 +14,28 @@ const RADIUS = 51;
 const STROKE = 12;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 
-/** Token 构成环形图：缓存命中输入、未命中输入、输出。 */
+/** 只有全部成功请求都可拆分时，才把未命中输入分成写入与普通输入。 */
 export const TokenComposition = memo(function TokenComposition({ totals }: { readonly totals: IUsageSummary }) {
 	const total = totalTokens(totals);
 	const cacheComplete = totals.inputTokens > 0 && completeCacheCoverage(totals);
 	const totalLabel = totalUsageValue(totals);
 	const totalComplete = completeTokenCoverage(totals);
+	const facts = cacheFacts(totals, totals.requests);
+	if (!totals.inputReports && !totals.outputReports) {
+		return facts.length ? <section className="min-w-0 rounded-xl border border-line bg-raised p-4 shadow-xs">
+			<h2 className="font-semibold">缓存明细</h2>
+			<CacheDetails facts={facts} />
+		</section> : null;
+	}
+	const split = totals.plainInputReports === totals.requests && totals.cacheWriteReports === totals.requests;
 	const cached = Math.min(totals.cachedTokens, totals.inputTokens);
 	const uncached = uncachedInput(totals);
 	const input = cacheComplete ? [
 		{ key: 'cached', label: '缓存命中输入', value: cached, labelValue: formatUsageTokens(cached), color: CACHED_COLOR },
-		{ key: 'uncached', label: '未命中输入', value: uncached, labelValue: formatUsageTokens(uncached), color: UNCACHED_COLOR },
+		...split ? [
+			{ key: 'write', label: '缓存写入', value: totals.cacheWriteTokens!, labelValue: formatUsageTokens(totals.cacheWriteTokens!), color: OPTIMIZATION_COLOR },
+			{ key: 'plain', label: '普通输入', value: totals.plainInputTokens!, labelValue: formatUsageTokens(totals.plainInputTokens!), color: UNCACHED_COLOR },
+		] : [{ key: 'uncached', label: '未命中输入', value: uncached, labelValue: formatUsageTokens(uncached), color: UNCACHED_COLOR }],
 	] : [{ key: 'input', label: '输入', value: totals.inputTokens, labelValue: usageValue(totals.inputTokens, totals.inputReports, totals.requests), color: 'var(--c-line-strong)' }];
 	const segments = [
 		...(totals.inputReports ? input : []),
@@ -74,9 +86,24 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 					))}
 				</div>
 			</div>
+			{facts.length > 0 && <details className="mt-3 border-t border-line pt-2 text-xs text-fg-2">
+				<summary className="cursor-pointer hover:text-fg">缓存明细</summary>
+				<CacheDetails facts={facts} />
+			</details>}
 		</section>
 	);
 });
+
+function CacheDetails({ facts }: { facts: ReturnType<typeof cacheFacts> }) {
+	return (
+		<div className="mt-2 text-xs text-fg-2">
+			<dl className="space-y-1 tabular-nums">
+				{facts.map(([name, value]) => <div key={name} className="flex flex-wrap justify-between gap-x-3"><dt>{name}</dt><dd>{value}</dd></div>)}
+			</dl>
+			<p className="mt-2 text-fg-3">缓存读写已计入输入。三项数据齐全时，输入减去缓存读写即为普通输入。</p>
+		</div>
+	);
+}
 
 /** 请求构成：对话回复和上下文整理的完成请求数、Token 占比（一根堆叠条），以及失败请求数。 */
 export const RequestComposition = memo(function RequestComposition({ totals, byKind }: {

@@ -101,7 +101,7 @@ export function UsageSettings() {
 							<div className="grid grid-cols-1 gap-4 @[72rem]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
 								<UsageTrendChart series={data.series} granularity={data.granularity} until={data.until} timeZone={data.timeZone} />
 								<div className="grid grid-cols-1 gap-4 @[48rem]:grid-cols-2 @[72rem]:grid-cols-1 @[72rem]:grid-rows-2">
-									{(data.totals.inputReports > 0 || data.totals.outputReports > 0) && <TokenComposition totals={data.totals} />}
+									<TokenComposition totals={data.totals} />
 									<RequestComposition totals={data.totals} byKind={data.byKind} />
 								</div>
 							</div>

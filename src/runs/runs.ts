@@ -1,6 +1,9 @@
 import { CONTINUATION_FIELDS, ScheduledRetries, type IRetryWait, type IRunContinuation, type IScheduledRetry, type RunStartReason, type RunStopReason } from './scheduling.ts';
 import { Secrets } from '../common/secrets.ts';
 import type { RuntimeLog } from '../common/runtimeLog.ts';
+import { cacheUsage } from '../models/promptCache.ts';
+import { addCacheTotals, cacheAggregateSql, usageValues, USAGE_UPDATE, type CacheTotals } from './cacheUsage.ts';
+import { CacheComparisons } from './cacheComparison.ts';
 import { compactionInput } from './context.ts';
 import { PendingFileOperationError, type MemberFileOperations } from '../members/fileOperations.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
@@ -57,7 +60,7 @@ export interface IRun extends IRunStats {
  * 每完成一次请求随活动推给网页端（见 IMemberActivity.run），时间线最后那行「运行中」用它；已结束的运行在运行列表里。
  * 纯压缩运行不推：它没有「运行中」那一行，每次请求的用量在压缩记录里。
  */
-export interface IUsageCoverage {
+export interface IUsageCoverage extends Readonly<CacheTotals> {
 	readonly inputReports: number;
 	readonly cachedReports: number;
 	readonly outputReports: number;
@@ -248,7 +251,7 @@ interface IIdleState {
 const SUCCESSFUL_REQUEST = `FILTER (WHERE request.status = 'completed')`;
 // 用同一次聚合统计成功用量。仅异常请求需要判断是否有展开入口。
 const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request.ended_at) AS endedRequests,
-	COUNT(*) ${SUCCESSFUL_REQUEST} AS successfulRequests,
+	COUNT(*) ${SUCCESSFUL_REQUEST} AS successfulRequests, ${cacheAggregateSql('', SUCCESSFUL_REQUEST)},
 	COALESCE(SUM(request.input_tokens) ${SUCCESSFUL_REQUEST}, 0) AS inputTokens, SUM(request.cached_tokens) ${SUCCESSFUL_REQUEST} AS cachedTokens,
 	COALESCE(SUM(request.output_tokens) ${SUCCESSFUL_REQUEST}, 0) AS outputTokens,
 	COUNT(request.input_tokens) ${SUCCESSFUL_REQUEST} AS inputReports, COUNT(request.cached_tokens) ${SUCCESSFUL_REQUEST} AS cachedReports,
@@ -260,6 +263,12 @@ const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request
 type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics' | 'hasResponseDetails'> & { responseDiagnostics: number; responseDetails: number };
 
 function runTotals<T extends RunAggregates>({ responseDiagnostics, responseDetails, ...totals }: T) {
+	for (const key of ['cacheWrite', 'cacheWrite30m', 'cacheWrite12h', 'plainInput'] as const) {
+		if (!totals[`${key}Reports`]) {
+			delete totals[`${key}Tokens`];
+			delete totals[`${key}Reports`];
+		}
+	}
 	return { ...totals, hasResponseDiagnostics: responseDiagnostics > 0, hasResponseDetails: responseDetails > 0 };
 }
 
@@ -323,6 +332,7 @@ export class Runs {
 	private readonly resources: Resources;
 	/** 算 prompt_cache_key 用的盐：同一个数据目录恒定，不同数据目录不同。 */
 	private readonly cacheSalt: string;
+	private readonly comparisons = new CacheComparisons();
 	private readonly active = new Map<string, IActiveRun>();
 	private readonly compaction: CompactionSchedule;
 	/** 拒绝了 json_schema 的模型（供应商 ID 和模型名）：压缩直接用 json_object。只记在内存里，重启后再试。 */
@@ -419,6 +429,7 @@ export class Runs {
 
 	/** 彻底删除成员时释放上下文和调度状态。 */
 	forget(memberId: string): void {
+		this.comparisons.forget(memberId);
 		this.snapshots.forget(memberId);
 		this.context.forget(memberId);
 		this.optimizer.forget(memberId);
@@ -685,8 +696,10 @@ export class Runs {
 			}),
 			{ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 },
 		);
+		const cache: CacheTotals = {};
+		for (const item of groups) addCacheTotals(cache, item);
 		return {
-			...totals, failedRequests: usageFailedCount(this.db, query.memberId, query.since, query.until),
+			...totals, ...cache, failedRequests: usageFailedCount(this.db, query.memberId, query.since, query.until),
 			since: query.since ?? null, until: query.until ?? null, groups,
 		};
 	}
@@ -1570,7 +1583,7 @@ export class Runs {
 					if (fallback) return fallback;
 					throw error;
 				}
-				const returned = { output: response.output, usage: response.usage };
+				const returned = { output: response.output, usage: response.usage, cacheDiagnostic: response.cacheDiagnostic };
 				const covered = { ...progress, returned, sent };
 				this.requestTransaction(() => {
 					this.completeRequest(activeId, response!);
@@ -1589,6 +1602,9 @@ export class Runs {
 			requests[index] = { ...existing, status: 'completed', error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
 				automaticRetries: [...existing.formatFallbackRequestIds ?? [], id].reduce((count, request) => count + this.requestRetryCount(request), 0),
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
+				...cacheUsage(response.usage?.inputTokens, response.usage?.cachedTokens, response.usage?.cacheWriteTokens,
+					response.usage?.cacheWrite30mTokens, response.usage?.cacheWrite12hTokens),
+				...(response.cacheDiagnostic && { cacheDiagnostic: response.cacheDiagnostic }),
 				...(retryReason ? { retryReason } : {}), ...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}), ...(proposal.memorySkipped ? { memorySkipped: true } : {}),
 			};
 			if (attempt === 1 && (proposal.contextInvalid || low)) {
@@ -2046,8 +2062,8 @@ export class Runs {
 	private completeRequest(requestId: number, response: IModelResponse): void {
 		const ended = this.now();
 		this.db.transaction(() => {
-			this.db.run(`UPDATE model_requests SET status = 'completed', input_tokens = ?, cached_tokens = ?, output_tokens = ?, ended_at = ? WHERE request_id = ?`,
-				response.usage?.inputTokens ?? null, response.usage?.cachedTokens ?? null, response.usage?.outputTokens ?? null, ended, requestId);
+			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ? WHERE request_id = ?`,
+				...usageValues(response.usage), ended, requestId);
 			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ? WHERE request_id = ? AND status = 'running'`, ended, requestId));
 		});
 	}
@@ -2098,8 +2114,10 @@ export class Runs {
 			}
 			const started = this.now();
 			if (waiting && waiting.decision.nextAt > started) continue;
-			const { request, model, estimated } = prepared;
+			const { model, estimated } = prepared;
 			const provider = model.provider.id;
+			const comparisonResponseId = kind === 'optimization' ? this.comparisons.comparison(memberId, provider, prepared.request) : undefined;
+			const request = comparisonResponseId ? { ...prepared.request, comparisonResponseId } : prepared.request;
 			const modelName = model.entry.model;
 			const attempt = attempts + 1;
 			const claimed = this.requestTransaction(() => {
@@ -2144,7 +2162,11 @@ export class Runs {
 				const error = caught instanceof ModelError ? caught : new ModelError('unknown', '调用模型出错');
 				const stopped = signal.aborted || error.code === 'stopped';
 				const ended = this.now();
-				const decision = decideRetry(error.evidence, attempt, stopped, ended, Math.random);
+				const ordinary = decideRetry(error.evidence, attempt, stopped, ended, Math.random);
+				// 可选参数被明确拒绝也走持久化重试路径，真实调用次数和中断恢复与普通请求一致。
+				const fallback = !stopped && attempt <= MAX_AUTOMATIC_RETRIES && !error.evidence.retryAfter
+					&& this.comparisons.rejectedParameter(provider, request, error);
+				const decision = fallback ? { reason: 'retry' as const, nextAt: ended, waitMs: 0, maxRetries: attempt } : ordinary;
 				const category = stopped ? 'stopped' : error.category;
 				const summary = failureSummary(error.evidence, category);
 				const evidence = diagnosticEvidence(error.evidence, request.connection.apiKey);
@@ -2183,6 +2205,11 @@ export class Runs {
 					throw new ModelError(error.code, detail, error.evidence, error.usage, decision);
 				}
 				continue;
+			}
+			if (kind === 'response') this.comparisons.remember(memberId, provider, request, response);
+			else if (!response.cacheDiagnostic) {
+				if (comparisonResponseId) response = { ...response, cacheDiagnostic: { type: 'not_reported' } };
+				else if (this.comparisons.unsupported(provider, request)) response = { ...response, cacheDiagnostic: { type: 'unsupported' } };
 			}
 			const info = response.diagnostics;
 			if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
@@ -2233,9 +2260,9 @@ export class Runs {
 		usage?: IModelUsage,
 	): void {
 		this.db.run(`UPDATE model_requests SET status = ?, error = ?, ended_at = ?, failure_category = ?, retry_reason = ?, retry_after_at = ?,
-			input_tokens = ?, cached_tokens = ?, output_tokens = ? WHERE request_id = ?`,
+			${USAGE_UPDATE} WHERE request_id = ?`,
 			stopped ? 'stopped' : 'failed', summary, this.now(), category, reason, retryAfterAt ?? null,
-			usage?.inputTokens ?? null, usage?.cachedTokens ?? null, usage?.outputTokens ?? null, requestId);
+			...usageValues(usage), requestId);
 	}
 }
 

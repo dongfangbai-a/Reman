@@ -4,6 +4,7 @@ import clsx from 'clsx';
 import { ChevronRight, LoaderCircle } from 'lucide-react';
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
+import { cacheFacts, cacheLossDetails } from '../lib/cacheUsage.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
 import { REASONING_LABELS } from '../members/aiForm.ts';
@@ -218,6 +219,8 @@ function problemsKind(optimization: IOptimization, index: number): ProblemsKind 
 /** 一份整理方案的思考、输出、校验和格式降级。 */
 function RequestSteps({ request, problems, openedThinking }: { request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number> }) {
 	const count = request.problemCount ?? request.problems.length;
+	const facts = cacheFacts(request);
+	const loss = cacheLossDetails(request.cacheDiagnostic);
 	const problemLabel = {
 		rejected: <span className="text-danger">{count} 处不合规，整份方案均未执行</span>,
 		skipped: <span className="text-warning">{count} 处不合规，{request.memorySkipped ? '已执行可用压缩操作，记忆修改整组跳过' : '仅执行可用操作'}</span>,
@@ -226,6 +229,18 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 	}[problems];
 	return (
 		<>
+			{(loss.previous || loss.current) && (
+				<div className="@container flex gap-x-1 py-0.5 text-xs text-fg-2 tabular-nums">
+					<span className="shrink-0">缓存损失 ·</span>
+					<div className="min-w-0 [overflow-wrap:anywhere]">
+						{loss.previous}
+						{loss.previous && loss.current && <span className="@max-[21rem]:hidden"> · </span>}
+						{loss.current && <span className="@max-[21rem]:block">{loss.current}</span>}
+					</div>
+				</div>
+			)}
+			{loss.reason && <div className="flex gap-x-1 py-0.5 text-xs text-fg-2"><span className="shrink-0">损失原因 ·</span>{loss.reason}</div>}
+			{facts.length > 0 && <div className="py-0.5 text-xs text-fg-3 tabular-nums [overflow-wrap:anywhere]">{facts.map(([name, value]) => `${name} ${value}`).join(' · ')}</div>}
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
 			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}

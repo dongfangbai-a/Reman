@@ -132,7 +132,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
 | `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
-| `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（失败和停止的逻辑请求数，不含进行中的请求，Token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key`、成功数、三项用量及各自的报告数。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。合计使用模型服务报告的成功请求用量。上下文占用是另一项估算，实际费用以服务商账单为准 |
+| `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（失败和停止的逻辑请求数，不含进行中的请求，Token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key`、成功数、输入、缓存读取、输出及各自报告数，可选缓存写入和普通输入明细见下文。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。合计使用模型服务报告的成功请求用量。上下文占用是另一项估算，实际费用以服务商账单为准 |
 | `GET /v1/usage/overview?range=&timeZone=&granularity=` | 用量看板：`{ usage }`。`range` 为 `today`、`24h`、`7d`、`30d` 或 `all`；`timeZone` 必填且是合法的 IANA 时区；`granularity` 是 `auto`（默认）或 `hour`、`day`、`week`、`month`、`year`，参数非法返回 400。口径：`requests` 只算 `completed`，`failedRequests` 只算 `failed` 和 `stopped`，进行中的不算；`inputTokens`/`cachedTokens`/`outputTokens` 只算 `completed`，`cachedTokens` 是输入里命中缓存的部分；`totals` 是当前范围合计，`previous` 是上一个同样的本地日历长度周期的合计（`all` 时为 `null`）；`byKind` 固定两项 `response`（对话回复）和 `optimization`（上下文整理），是当前范围内只算 `completed` 的请求和 Token（`failedRequests` 另计）；`models`、`members` 是当前范围内只含 `completed` 的分组，结构同旧 `/v1/usage`。窗口：设本地今天零点为 T、当前时刻为 now，`today` 为 `T` 到 now，上一周期为本地昨天 00:00 到昨天同一本地钟点；`24h` 为当前本地整点往前 23 小时到 now（整 24 个小时桶），上一周期是再往前 24 小时；`7d` 为 `T-6 天 00:00` 到 now，上一周期为 `T-13 天 00:00` 到 `T-7 天` 的同一本地钟点；`30d` 为 `T-29 天 00:00` 到 now，上一周期为 `T-59 天 00:00` 到 `T-30 天` 的同一本地钟点；`all` 的 `since`、`until`、`previousSince`、`previousUntil`、`previous` 都是 `null`。`series` 每点带 `{ start, end, requests, failedRequests, inputTokens, cachedTokens, outputTokens, inputReports, cachedReports, outputReports }`，`end` 是同一时区下一个本地桶边界（不含）；当前范围有空桶也补零，`all` 从最早一条 completed/failed/stopped 请求所在桶到当前桶（系统时间往回拨过、请求都晚于当前时刻时到最晚一条请求所在桶），没有已结束的请求时 `[]`；`totals`、`byKind` 由各桶相加得到，`all` 时最后一个桶没有上界，所以各桶之和就是全部。`start`/`end` 始终是完整的本地桶边界（`end` 不含）；非 `all` 时首尾桶的数字只统计窗口内的请求，边界不裁剪到窗口。`hour` 是本地小时（每小时一桶，夏令时回拨那天 `today` 有 25 个小时桶）；`day` 是本地自然日（夏令时切换日 23/25 小时），`week` 从周一，`month` 从 1 号，`year` 从 1 月 1 日；`auto` 对 `today` 和 `24h` 用小时，其余按跨度 ≤45 天用日、≤180 天用周、≤240 个月用月、更久用年；显式粒度超过 240 个桶时自动降级（`hour` 按 `auto` 的规则重选，其余 day→week→month→year）并返回实际 `granularity`，`year` 最粗不再降级；响应里的 `granularity` 是实际采用的粒度。当前范围和上一周期由运行时按 `timeZone` 的本地日历计算 |
 | `POST /v1/members/:memberId/optimize` | 手动压缩一次：运行中、历史不满 48k（上下文长度的 60% 更小时按它算）、或者没有能处理的内容（全是最近的内容）时拒绝 |
 | `GET /v1/members/:memberId/idle-compaction` | 缓存过期前整理的状态 `{ idleCompaction }`：`enabled`、`tokens`、`idleMinutes`（成员现在的设置）；`chance`（这次运行之后还有没有机会）；`idleSince`（从什么时候开始计时，即最后一次运行结束的时间，毫秒时间戳，运行中或没有机会时是 `null`；后台任务在跑不影响计时）；`outcome`（机会用掉时的结果，没有时是 `null`）：`{ kind: "compacted", status, error }` 整理了一次（`status` 是 `completed`、`failed` 或 `stopped`；整理进行中还没有结果，是 `null`），或 `{ kind: "skipped", reason }` 到时间时没有整理（`reason`：`off` 开关没开、`below` 没到阈值、`nothing` 没有能处理的内容、`cooling` 压缩失败后的冷却时间里、`paused` 已暂停、`model` 模型配置不可用、`barrier` 等更新重启的确认、`missed` 漏了检查、`late` 计时已超过 K 分钟才改设置）。规则见运行时设计第 5 部分「缓存过期前整理」 |
@@ -145,6 +145,19 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `automaticRetries` 统计实际开始的自动重试，`responseRetries` 只统计回复请求的自动重试。等待重试时不增加次数，历史记录缺少次数时不补猜。自动重试不增加步数，重试成功只累计最终成功那一次的用量。
 - `inputTokens`、`cachedTokens`、`outputTokens` 分别累计成功请求报告的输入、命中缓存的输入和输出。`inputReports`、`cachedReports`、`outputReports` 分别统计报告该项的成功请求数。明确报告的零也算一次。失败、停止和进行中的请求都不影响合计及完整性判断。
 - `/v1/usage` 和用量看板的合计、分组与趋势点沿用上述规则，成功数为 `requests`，失败和停止按逻辑请求计入 `failedRequests`。判断某一项是否完整时，将该项的报告数与成功数比较。报告数为零表示没有该项数据。输入及缓存都完整且输入合计大于零时，缓存命中率等于缓存合计除以输入合计。成功请求中仅部分返回某项时，已报告的数字仍可相加，显示时应注明是已知合计。
+
+缓存读写明细适用于运行列表、`activity.run`、`/v1/usage` 和用量看板各级合计。`cachedTokens` 表示上游报告的缓存读取。新增字段均可选，某项没有有效报告时同时省略该项用量和报告数。明确报告的 0 仍参与统计。
+
+| 用量 | 报告数 | 含义 |
+|---|---|---|
+| `cacheWriteTokens` | `cacheWriteReports` | `input_tokens_details.cache_write_tokens`，包含写入各档时长的输入 |
+| `cacheWrite30mTokens` | `cacheWrite30mReports` | `cache_write_tokens_details.ttl_30m_tokens` |
+| `cacheWrite12hTokens` | `cacheWrite12hReports` | `cache_write_tokens_details.ttl_12h_tokens` |
+| `plainInputTokens` | `plainInputReports` | 每条成功请求的输入减去读取和写入，三者都有效且差值非负时才计入 |
+
+输入已含缓存读写，分时写入是写入总量的细分。不能把这些数重复加到输入里。未命中输入包含缓存写入，不能直接按普通输入计价。各字段独立计算覆盖数，缺报时不要通过不同样本的合计做减法。旧记录不回填推测值。异常请求明细可以带相同的单次用量字段，失败和停止仍不计入成功用量。
+
+整理记录的 `requests[]` 在成功时可带上述单次用量以及 `cacheDiagnostic`。`type` 可为 `cache_hit`、`cache_miss`、`comparison_response_not_found` 或 `unavailable`。上游拒绝可选对比参数后回退成功记为 `unsupported`，请求了对比但没有可识别的结果记为 `not_reported`。未请求且没有诊断时省略。只有 `cache_miss` 可带 `reason`（上游标准原因枚举）、`missedTokens`（预计受影响的输入量）、`reusableTokens`（对照前缀长度）。对比失败不代表实际命中为零，实际读取量以 `cachedTokens` 为准。不会返回用于发起对比的上一次响应 ID。
 
 例如，前 10 步成功，第 11 步自动重试 2 次仍失败。结束后 `requestCount` 和 `endedRequests` 均为 11，`successfulRequests` 为 10，`automaticRetries` 为 2。即使最后一次失败返回用量，合计和命中率也只采用前 10 步的数据。
 

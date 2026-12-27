@@ -4,6 +4,7 @@ import { useEffect, useId, useState, type ReactNode } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import type { IRequestActivity, IRequestAttempt, IRequestDiagnostic, IRunDiagnostics } from '../../../src/runs/requestDiagnostics.ts';
 import { api } from '../api/client.ts';
+import { cacheFacts } from '../lib/cacheUsage.ts';
 import { useCopy } from '../lib/clipboard.ts';
 import { elapsedText, formatSize, formatTokens, fullTime, shortTime } from '../lib/format.ts';
 import { TextButton } from '../ui/TextButton.tsx';
@@ -85,7 +86,7 @@ function RequestDetails({ request }: { request: IRequestDiagnostic }) {
 	const byAttempt = attempts.map(attempt => ({
 		attempt, ...attemptFacts(attempt.evidence), model: changedModel ? modelLabel(attempt.provider, attempt.model) : undefined,
 	}));
-	const technical: Fact[] = [];
+	const technical: Fact[] = cacheFacts(request).filter(([key]) => request.status === 'completed' || key !== '缓存读取');
 	if (request.category === 'input_limit') {
 		if (request.estimatedInputTokens !== null) technical.push(['估算输入', formatTokens(request.estimatedInputTokens)]);
 		if (request.contextWindow !== null) technical.push(['配置的上下文长度', formatTokens(request.contextWindow)]);

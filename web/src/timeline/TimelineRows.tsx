@@ -9,6 +9,7 @@ import { useGroup } from '../api/queries.ts';
 import type { ContextState, IContentCounts, IMember, IRun, IRunStats, TimelineEntry } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { attachmentLabel, Attachments, attachmentViews, Mentions, type IAttachmentView } from '../chat/MessageItem.tsx';
+import { cacheFacts } from '../lib/cacheUsage.ts';
 import { compactDuration, dayTime, elapsedText, fullTime, shortTime } from '../lib/format.ts';
 import { durationText, reminderDateTime, timeZoneName } from '../lib/reminder.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
@@ -358,6 +359,7 @@ export function RunRow({ run }: { run: IRun }) {
 		</span>
 	);
 	const usage = reportedUsage(run);
+	const cache = cacheFacts(run, run.successfulRequests);
 	const times = `${fullTime(run.startedAt)}${run.endedAt === null ? '' : ` 至 ${fullTime(run.endedAt)}`}`;
 	const waited = run.waitedMs >= 1000 ? `
 另等待审批 ${elapsedText(run.waitedMs)}` : '';
@@ -371,11 +373,15 @@ export function RunRow({ run }: { run: IRun }) {
 					</span>
 					{retries && (hasDetails ? link(details, retries) : <span>{retries}</span>)}
 					{run.recoveredOptimization && !recoveryOnly && (run.hasRecoveredOptimizationDetails ? link('optimization', '整理中断') : <span>整理中断</span>)}
-					{usage && <><span className="@max-[34rem]:hidden">{usage}</span><span className="@[34rem]:hidden">{link('usage', '用量')}</span></>}
+					{usage ? <><span className="@max-[34rem]:hidden">{cache.length ? link('usage', usage) : usage}</span><span className="@[34rem]:hidden">{link('usage', '用量')}</span></>
+						: cache.length > 0 && link('usage', '用量')}
 				</RunLine>
 			</div>
 			<div id={detailsId} hidden={!open}>
-				{open === 'usage' && <div className="run-detail @[34rem]:hidden">{usage}</div>}
+				{open === 'usage' && <div className={clsx('run-detail', !cache.length && '@[34rem]:hidden')}>
+					<div className="@[34rem]:hidden">{usage}</div>
+					{cache.length > 0 && <div className="tabular-nums [overflow-wrap:anywhere]">{cache.map(([name, value]) => `${name} ${value}`).join(' · ')}</div>}
+				</div>}
 				{open === 'response' && localReason && <div className="run-detail">{localReason}</div>}
 				{(open === 'response' && !localReason || open === 'optimization') && (
 					<RunDiagnostics key={open} memberId={run.memberId} runId={run.runId} kind={open} recovered={open === 'optimization'} />

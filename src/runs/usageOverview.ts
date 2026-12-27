@@ -1,3 +1,4 @@
+import { addCacheTotals, cacheAggregateSql, cacheTotals, type CacheRow } from './cacheUsage.ts';
 import { addDays, localTime, toInstant, weekday, type ILocalTime } from '../common/time.ts';
 import type { IReadOnlyDatabase } from '../database/database.ts';
 import type { IUsageGroup, IUsageTotals, UsageGroupBy } from './runs.ts';
@@ -252,7 +253,7 @@ export function usageBuckets(
 const USAGE_KINDS = ['response', 'optimization'] as const;
 type UsageKind = typeof USAGE_KINDS[number];
 
-/** 一类请求在一段时间里的五项合计；kind 为空字符串时不分类。 */
+/** 一类请求在一段时间里的用量和覆盖数；kind 为空字符串时不分类。 */
 function usageAggregateSql(kind: UsageKind | ''): string {
 	const ofKind = kind === '' ? '' : ` AND kind = '${kind}'`;
 	const completed = `status = 'completed'${ofKind}`;
@@ -263,12 +264,13 @@ function usageAggregateSql(kind: UsageKind | ''): string {
 		tokens('input'),
 		tokens('cached'),
 		tokens('output'),
+		cacheAggregateSql(kind, `FILTER (WHERE ${completed})`),
 		...(['input', 'cached', 'output'] as const).map(column => `COUNT(${column}_tokens) FILTER (WHERE ${completed}) AS ${kind}${column}Reports`),
 	].join(', ');
 }
 
 /**
- * 一段时间 [?, ?) 里两类请求各五项合计。趋势的每个桶和上一周期都用这一条：
+ * 一段时间 [?, ?) 里两类请求各项合计。趋势的每个桶和上一周期都用这一条：
  * 每次都是 started_at 索引上的一次范围查找，没有分组，也不用临时 B-tree；
  * 当前范围的合计和按类型的拆分由各桶相加得到，不另外再查一遍。
  */
@@ -281,7 +283,7 @@ export const USAGE_RANGE_SQL = `SELECT ${USAGE_KINDS.map(usageAggregateSql).join
 export const USAGE_EARLIEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at LIMIT 1";
 export const USAGE_LATEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at DESC LIMIT 1";
 
-type UsageRangeRow = Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens` | `${UsageKind}${'input' | 'cached' | 'output'}Reports`, number>;
+type UsageRangeRow = CacheRow<UsageKind> & Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens` | `${UsageKind}${'input' | 'cached' | 'output'}Reports`, number>;
 
 function readRange(reader: IReadOnlyDatabase, since: number, until: number): UsageRangeRow {
 	const row = reader.get<UsageRangeRow>(USAGE_RANGE_SQL, since, until);
@@ -291,6 +293,7 @@ function readRange(reader: IReadOnlyDatabase, since: number, until: number): Usa
 
 function addRow(target: MutableUsageSummary, row: UsageRangeRow, kind: UsageKind): void {
 	target.requests += row[`${kind}requests`];
+	addCacheTotals(target, cacheTotals(row, kind));
 	// 列名和 usageAggregateSql 里拼出来的一致。
 	target.failedRequests += row[`${kind}failedRequests`];
 	target.inputTokens += row[`${kind}inputTokens`];
@@ -326,12 +329,12 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 	const from = groupBy === 'member' || memberId !== undefined
 		? 'model_requests request JOIN runs run ON run.run_id = request.run_id'
 		: 'model_requests request';
-	const rows = reader.all<{
+	const rows = reader.all<CacheRow & {
 		member_id: string | null; provider: string | null; model: string | null;
 		requests: number; input_tokens: number; cached_tokens: number; output_tokens: number;
 		inputReports: number; cachedReports: number; outputReports: number;
 	}>(`
-		SELECT ${groupColumns}, COUNT(*) AS requests,
+		SELECT ${groupColumns}, COUNT(*) AS requests, ${cacheAggregateSql()},
 			COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(request.cached_tokens), 0) AS cached_tokens,
 			COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
@@ -342,6 +345,7 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 		ORDER BY input_tokens DESC, ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
 	`, ...params);
 	return rows.map(row => ({
+		...cacheTotals(row, ''),
 		requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
 		inputReports: row.inputReports, cachedReports: row.cachedReports, outputReports: row.outputReports,
 		...groupBy === 'member'

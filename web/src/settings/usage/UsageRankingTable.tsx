@@ -6,6 +6,7 @@ import type { IMember, IUsageGroup, IUsageSummary, IUsageTotals } from '../../ap
 import { formatPercent } from '../../lib/format.ts';
 import { Avatar } from '../../ui/Avatar.tsx';
 import { MemberNote } from '../../ui/MemberNote.tsx';
+import { cacheFacts } from '../../lib/cacheUsage.ts';
 import { hitRate, tokenShare, usageValue } from './helpers.ts';
 
 type SortKey = 'requests' | 'inputTokens' | 'cachedTokens' | 'outputTokens';
@@ -81,7 +82,7 @@ export const UsageRankingTable = memo(function UsageRankingTable({ title, label,
 								<div className="grid w-full grid-cols-2 gap-x-4 gap-y-1 tabular-nums text-fg-2 @[21.5rem]:flex @[32rem]:w-auto @[21.5rem]:flex-wrap @[21.5rem]:items-center @[21.5rem]:justify-end @[21.5rem]:gap-2">
 									<span className="whitespace-nowrap @[21.5rem]:w-[4.5rem] @[21.5rem]:text-right" title={`${group.requests.toLocaleString()} 次成功请求`}>{group.requests.toLocaleString()} 次</span>
 									<span className="@[21.5rem]:w-14 @[21.5rem]:text-right" title={group.inputReports ? `输入 ${usageValue(group.inputTokens, group.inputReports, group.requests, true)}` : undefined}>{usageValue(group.inputTokens, group.inputReports, group.requests)}</span>
-									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={group.cachedReports ? `其中命中缓存 ${usageValue(group.cachedTokens, group.cachedReports, group.requests, true)}${hitRate(group) === null ? '' : `，命中率 ${formatPercent(hitRate(group)!)}`}` : undefined}>
+									<span className="whitespace-nowrap @[21.5rem]:w-[6.5rem] @[21.5rem]:text-right" title={cacheTitle(group)}>
 										{usageValue(group.cachedTokens, group.cachedReports, group.requests)}
 										{hitRate(group) !== null && <span className="text-usage-aux"> · {formatPercent(hitRate(group)!)}</span>}
 									</span>
@@ -94,6 +95,14 @@ export const UsageRankingTable = memo(function UsageRankingTable({ title, label,
 		</section>
 	);
 });
+
+function cacheTitle(group: IUsageGroup): string | undefined {
+	const lines = cacheFacts(group, group.requests).map(([name, value]) => `${name} ${value}`);
+	if (!lines.length && group.cachedReports) lines.push(`其中命中缓存 ${usageValue(group.cachedTokens, group.cachedReports, group.requests, true)}`);
+	const rate = hitRate(group);
+	if (rate !== null) lines.push(`命中率 ${formatPercent(rate)}`);
+	return lines.join('\n') || undefined;
+}
 
 function ShareBar({ group, totals }: { readonly group: IUsageGroup; readonly totals: Pick<IUsageTotals, 'inputTokens' | 'outputTokens'> }) {
 	const share = tokenShare(group, totals);

@@ -3,6 +3,7 @@ import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
+import type { ICacheDiagnostic, ICacheUsage } from '../models/promptCache.ts';
 import type { IModelUsage } from '../models/client.ts';
 import { messageText } from '../models/messageContent.ts';
 import type { IPlanItem } from '../plans/plans.ts';
@@ -153,7 +154,8 @@ interface IPruning {
 }
 
 /** 压缩记录里的一次请求：思考的文字（摘要，没有时用原文）、输出的原文（没收到时是 null）、不合规的地方、自动重试过的错误、用量。 */
-export interface IOptimizationRequestRecord {
+export interface IOptimizationRequestRecord extends ICacheUsage {
+	readonly cacheDiagnostic?: ICacheDiagnostic;
 	/** 合规但减少得太少，单列重问原因。error 记录请求本身失败的原因，回退成功时也保留。 */
 	readonly retryReason?: string;
 	/** 首次方案的重问方式：完整回放、仅反馈问题、仅纠正压缩且禁写记忆。 */

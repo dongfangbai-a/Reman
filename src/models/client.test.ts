@@ -180,6 +180,7 @@ test('服务返回错误状态：说明里状态码只写一次，没有内容�
 	const replies: [number, string][] = [
 		[401, JSON.stringify({ error: { message: 'Incorrect API key provided' } })], [503, ''],
 		[400, JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Invalid request' } })],
+		[422, JSON.stringify({ error: { param: 'prompt_cache_options', usage: { input_tokens_details: { cache_write_tokens: 7 } } } })],
 	];
 	const server = createServer((_request, response) => {
 		const [status, body] = replies.shift()!;
@@ -199,6 +200,8 @@ test('服务返回错误状态：说明里状态码只写一次，没有内容�
 	await assert.rejects(request(), { code: 'http_401', message: '上游拒绝请求（HTTP 401）', retryable: false });
 	await assert.rejects(request(), { code: 'http_503', message: '模型服务暂时不可用（HTTP 503）', retryable: true });
 	await assert.rejects(request(), { code: 'http_400', inputTooLong: true, retryable: false });
+	await assert.rejects(request(), (error: unknown) => error instanceof ModelError && error.evidence.parameter === 'prompt_cache_options'
+		&& error.usage?.cacheWriteTokens === 7 && error.usage.inputTokens === undefined);
 });
 
 test('流内三种失败事件按结构化错误码识别超限和来源，说明文字不参与', async t => {
@@ -274,4 +277,23 @@ test('请求打到算出来的完整地址：域名补 /v1/responses，完整地
 	await request(`http://127.0.0.1:${port}/api/openai`, 'auto');
 	await request(`http://127.0.0.1:${port}/api/openai`, 'exact');
 	assert.deepEqual(paths, ['/v1/responses', '/api/v1/responses', '/api/openai', '/api/openai']);
+});
+
+test('缓存用量和对比结果只接收白名单字段，缺报、零和无效值分开', async t => {
+	const read = (details: object, diagnostic: unknown) => respondWith(t, [{ type: 'response.completed', response: {
+		id: 'resp_last', status: 'completed', output: [text], prompt_cache_diagnostics: diagnostic,
+		usage: { input_tokens: 1300, input_tokens_details: details, output_tokens: 100 },
+	} }], true);
+	const full = await read({ cached_tokens: 750, cache_write_tokens: 500, cache_write_tokens_details: { ttl_30m_tokens: 500, ttl_12h_tokens: 0 } }, {
+		type: 'cache_miss', reason: 'text_format_changed', comparison_reusable_tokens: 1100, cache_missed_tokens: 350, message: 'sk-do-not-copy',
+	});
+	assert.equal(full.responseId, 'resp_last');
+	assert.deepEqual(full.usage, { inputTokens: 1300, cachedTokens: 750, cacheWriteTokens: 500, cacheWrite30mTokens: 500, cacheWrite12hTokens: 0, plainInputTokens: 50, outputTokens: 100 });
+	assert.deepEqual(full.cacheDiagnostic, { type: 'cache_miss', reason: 'text_format_changed', reusableTokens: 1100, missedTokens: 350 });
+	const absent = await read({ cached_tokens: 0, cache_write_tokens: -1, cache_write_tokens_details: { ttl_30m_tokens: '0', ttl_12h_tokens: 0.5 } }, { type: 'cache_miss', reason: 'sk-secret', cache_missed_tokens: -1 });
+	assert.deepEqual(absent.cacheDiagnostic, { type: 'cache_miss' });
+	assert.deepEqual(absent.usage, { inputTokens: 1300, cachedTokens: 0, outputTokens: 100 });
+	assert.equal((await read({ cached_tokens: 0, cache_write_tokens: 0 }, { type: 'cache_hit' })).usage?.plainInputTokens, 1300);
+	assert.equal((await read({ cached_tokens: 1100, cache_write_tokens: 500 }, null)).usage?.plainInputTokens, undefined);
+	assert.equal((await read({ cache_write_tokens: 500 }, null)).usage?.plainInputTokens, undefined);
 });

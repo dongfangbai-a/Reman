@@ -10,6 +10,7 @@ import { ModelError, type IModelRequest, type IModelResponse } from '../models/c
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
 import { addAi, temporaryDirectory } from '../testing.ts';
+import { readRunDiagnostics } from './requestDiagnostics.ts';
 import { estimateTokens } from './tokens.ts';
 
 const conversation = { provider: 'main', model: 'large' };
@@ -675,12 +676,62 @@ test('整理失败原记录保留上游报告，运行统计和看板排除失�
 	await run.send(34);
 	await run.send(24);
 	run.client.reply = () => { throw new ModelError('response_failed', '合成输入超限',
-		{ source: 'response.failed', code: 'context_length_exceeded' }, { inputTokens: 1234, cachedTokens: 12 }); };
+		{ source: 'response.failed', code: 'context_length_exceeded' }, { inputTokens: 1234, cachedTokens: 12, cacheWriteTokens: 1000, cacheWrite30mTokens: 1000 }); };
 	await run.optimize();
 	const [card] = run.records();
 	assert.equal(card?.status, 'failed');
 	assert.deepEqual(card?.requests.map(request => [request.inputTokens, request.cachedTokens, request.outputTokens]), [[1234, 12, null]]);
 	const [last] = run.runtime.runs.list(run.memberId);
 	assert.deepEqual([last?.successfulRequests, last?.inputReports, last?.cachedReports, last?.outputReports], [0, 0, 0, 0]);
-	assert.equal(run.runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);
+	const [detail] = readRunDiagnostics(run.runtime.db, run.memberId, last!.runId, { display: true }).requests;
+	assert.deepEqual([detail?.cacheWriteTokens, detail?.cacheWrite30mTokens, detail?.plainInputTokens], [1000, 1000, 222]);
+	const { totals } = run.runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' });
+	assert.equal(totals.inputTokens, 0);
+	assert.equal(totals.cacheWriteTokens, undefined);
+	assert.equal(last?.cacheWriteReports, undefined);
+});
+
+test('整理缓存对比使用最近一次成功回复，写入量与诊断随方案保留，响应 ID 不写入时间线或跨重启沿用', async t => {
+	const run = setup(t, {});
+	let i = 0;
+	run.client.reply = req => req.textFormat ? {
+		output: prune(ids(req).slice(0, 4)), usage: { inputTokens: 80000, cachedTokens: 70000, cacheWriteTokens: 8000, cacheWrite30mTokens: 6000, cacheWrite12hTokens: 2000 },
+		cacheDiagnostic: { type: 'cache_miss', reason: 'text_format_changed', missedTokens: 540, reusableTokens: 70540 },
+	} : { output: [say('好')], usage: undefined, supportsCacheComparison: true, responseId: `resp_private_${++i}` };
+	await run.send(34);
+	await run.send(18);
+	await run.optimize();
+	assert.deepEqual(run.requests.map(r => r.comparisonResponseId), [undefined, undefined, 'resp_private_2']);
+	const [record] = run.records();
+	const req = record!.requests[0]!;
+	assert.deepEqual(req.cacheDiagnostic, { type: 'cache_miss', reason: 'text_format_changed', missedTokens: 540, reusableTokens: 70540 });
+	assert.deepEqual([req.cacheWriteTokens, req.cacheWrite30mTokens, req.cacheWrite12hTokens, req.plainInputTokens], [8000, 6000, 2000, 2000]);
+	assert.doesNotMatch(JSON.stringify(run.runtime.timeline.all(run.memberId)), /resp_private/);
+	await run.restart();
+	assert.deepEqual(run.records()[0]?.requests[0]?.cacheDiagnostic, req.cacheDiagnostic);
+	assert.equal(run.runtime.runs.usage().plainInputTokens, 2000);
+	await run.optimize();
+	assert.equal(run.requests.length, 4);
+	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);
+});
+
+test('不支持比较参数只去掉诊断重试一次，沿用严格格式，后续请求不重复探测', async t => {
+	const run = setup(t, {});
+	run.client.reply = req => {
+		if (!req.textFormat) return { output: [say('好')], usage: undefined, responseId: 'resp_a', supportsCacheComparison: true };
+		if (req.comparisonResponseId) throw new ModelError('http_400', '拒绝诊断', { source: 'sdk.http', httpStatus: 400, parameter: 'prompt_cache_options' });
+		return { output: prune(ids(req).slice(0, 4)), usage: { cacheWriteTokens: 0 } };
+	};
+	await run.send(54);
+	await run.optimize();
+	assert.equal(run.records()[0]?.status, 'completed');
+	assert.equal(run.records()[0]?.requests[0]?.cacheDiagnostic?.type, 'unsupported');
+	assert.equal(run.records()[0]?.requests[0]?.automaticRetries, 1);
+	assert.deepEqual(run.requests.map(r => r.comparisonResponseId), [undefined, 'resp_a', undefined]);
+	assert.deepEqual(run.requests[2]?.input, run.requests[1]?.input);
+	assert.equal(run.requests[2]?.textFormat?.type, 'json_schema');
+	await run.optimize();
+	assert.equal(run.requests.length, 4);
+	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);
+	assert.equal(run.runtime.runs.usage().cacheWriteReports, 2);
 });

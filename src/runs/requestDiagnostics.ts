@@ -1,3 +1,4 @@
+import { cacheUsage, type ICacheUsage } from '../models/promptCache.ts';
 import { notFound } from '../common/errors.ts';
 import type { Database } from '../database/database.ts';
 import { isRecord } from '../common/json.ts';
@@ -27,7 +28,7 @@ export interface IRequestAttempt {
 	readonly summary: string | null;
 }
 
-export interface IRequestDiagnostic {
+export interface IRequestDiagnostic extends ICacheUsage {
 	readonly requestId: number;
 	readonly step: number;
 	readonly kind: RunKind;
@@ -92,7 +93,8 @@ export const DETAIL_CANDIDATE = `${EXCEPTIONAL_REQUEST} AND (
 	(request.status = 'failed' AND (request.attempt_count = 0 OR request.retry_reason IN ('preparation_failed', 'wait_too_long')
 		OR request.failure_category IN (${Object.keys(FAILURE_LABELS).map(category => `'${category}'`).join(', ')})))
 	OR (request.status = 'stopped' AND request.retry_reason = 'runtime_interrupted')
-	OR (request.status IN ('failed', 'stopped') AND (request.input_tokens IS NOT NULL OR request.cached_tokens IS NOT NULL OR request.output_tokens IS NOT NULL))
+	OR (request.status IN ('failed', 'stopped') AND (request.input_tokens IS NOT NULL OR request.cached_tokens IS NOT NULL OR request.output_tokens IS NOT NULL
+		OR request.cache_write_tokens IS NOT NULL OR request.cache_write_30m_tokens IS NOT NULL OR request.cache_write_12h_tokens IS NOT NULL))
 	OR EXISTS (SELECT 1 FROM model_request_attempts attempt WHERE attempt.request_id = request.request_id
 		AND (attempt.status = 'interrupted' OR (request.attempt_count > 1 AND attempt.status <> 'running'))))`;
 
@@ -151,13 +153,14 @@ export function readRunDiagnostics(db: Database, memberId: string, runId: number
 }): IRunDiagnostics {
 	if (!db.get('SELECT 1 FROM runs WHERE member_id = ? AND run_id = ?', memberId, runId)) throw notFound('没有这次运行');
 	const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), 100);
-	const rows = db.all<Omit<IRequestDiagnostic, 'attempts'>>(`
+	const rows = db.all<Omit<IRequestDiagnostic, 'attempts'> & { writes: number | null; short: number | null; long: number | null }>(`
 		SELECT request_id AS requestId, kind, provider, model, status, attempt_count AS attemptCount,
 			(SELECT COUNT(*) FROM model_requests step WHERE step.run_id = request.run_id AND step.request_id <= request.request_id) AS step,
 			context_window AS contextWindow, estimated_input_tokens AS estimatedInputTokens, body_bytes AS bodyBytes,
 			image_count AS imageCount, image_base64_bytes AS imageBase64Bytes, started_at AS startedAt, ended_at AS endedAt,
 			failure_category AS category, retry_reason AS retryReason, retry_after_at AS retryAfterAt,
-			input_tokens AS inputTokens, cached_tokens AS cachedTokens, output_tokens AS outputTokens
+			input_tokens AS inputTokens, cached_tokens AS cachedTokens, output_tokens AS outputTokens,
+			cache_write_tokens AS writes, cache_write_30m_tokens AS short, cache_write_12h_tokens AS long
 		FROM model_requests request WHERE run_id = ? AND request_id > ?
 			AND (${options.display ? DETAIL_CANDIDATE : EXCEPTIONAL_REQUEST})
 			${options.recovered ? `AND ${RECOVERED_OPTIMIZATION}` : ''}
@@ -187,7 +190,8 @@ export function readRunDiagnostics(db: Database, memberId: string, runId: number
 		byRequest.set(requestId, details);
 	}
 	return {
-		requests: rows.map(row => ({ ...row, category: readFailureCategory(row.category) ?? null,
+		requests: rows.map(({ writes, short, long, ...row }) => ({ ...row, ...cacheUsage(row.inputTokens, row.cachedTokens, writes, short, long),
+			category: readFailureCategory(row.category) ?? null,
 			retryReason: readRetryReason(row.retryReason) ?? null, attempts: byRequest.get(row.requestId) ?? [] })),
 		nextAfter: hasMore ? rows.at(-1)!.requestId : null,
 	};

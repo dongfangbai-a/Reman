@@ -240,3 +240,28 @@ test('用量看板：空库 all 返回空趋势、day 和两项全零的 byKind'
 	assert.deepEqual(overview.models, []);
 	assert.deepEqual(overview.members, []);
 });
+
+test('缓存写入按成功请求和字段独立统计，旧数据不参与普通输入差值，分组与趋势结果一致', async t => {
+	const now = Date.UTC(2026, 11, 23, 12, 0, 0, 0);
+	const runtime = testRuntime(t, { now: () => now });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	for (const [i, status] of (['completed', 'completed', 'completed', 'failed', 'stopped', 'running'] as const).entries()) {
+		insertRequest(runtime, { memberId, provider: 'p1', model: 'm1', status, input: 100, cached: 40, output: 10, startedAt: now - 5000 + i });
+		if (!i) continue;
+		runtime.db.run(`UPDATE model_requests SET cache_write_tokens = ?, cache_write_30m_tokens = ?, cache_write_12h_tokens = ? WHERE started_at = ?`,
+			i === 1 ? 50 : i === 2 ? 0 : 90, i === 1 ? 40 : null, i === 1 ? 10 : 0, now - 5000 + i);
+	}
+	const usage = runtime.runs.usage({ memberId });
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	for (const row of [usage, usage.groups[0]!, overview.totals, overview.byKind[0]!, overview.models[0]!, overview.members[0]!, overview.series.find(point => point.requests)!]) {
+		assert.deepEqual([row.requests, row.inputTokens, row.cachedTokens, row.outputTokens], [3, 300, 120, 30]);
+		assert.deepEqual([row.cacheWriteTokens, row.cacheWriteReports, row.plainInputTokens, row.plainInputReports], [50, 2, 70, 2]);
+		assert.deepEqual([row.cacheWrite30mTokens, row.cacheWrite30mReports, row.cacheWrite12hTokens, row.cacheWrite12hReports], [40, 1, 10, 2]);
+	}
+	assert.equal(overview.previous?.cacheWriteReports, undefined);
+	assert.equal(overview.byKind[1]?.cacheWriteReports, undefined);
+	const runs = runtime.runs.list(memberId).reverse();
+	assert.deepEqual(runs.map(r => r.plainInputTokens), [undefined, 10, 60, undefined, undefined, undefined]);
+	assert.deepEqual(runs.map(r => r.cacheWriteTokens), [undefined, 50, 0, undefined, undefined, undefined]);
+});

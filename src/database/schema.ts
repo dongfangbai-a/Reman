@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 42;
+export const SCHEMA_VERSION = 43;
 
 /** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
 export const SCHEMA_V40_ADDITIONS = `
@@ -99,6 +99,13 @@ CREATE TABLE scheduled_retries (
 	revision TEXT NOT NULL UNIQUE
 );
 CREATE INDEX scheduled_retries_due_idx ON scheduled_retries (due_at, member_id);
+`;
+
+/** v43：仅存供应商实际报告的缓存写入量。旧记录及未报告的字段保持 NULL。 */
+export const SCHEMA_V43_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN cache_write_30m_tokens INTEGER CHECK (cache_write_30m_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN cache_write_12h_tokens INTEGER CHECK (cache_write_12h_tokens >= 0);
 `;
 
 export const SCHEMA_SQL = `
@@ -413,4 +420,5 @@ CREATE TABLE timeline_views (
 ${SCHEMA_V40_ADDITIONS}
 ${SCHEMA_V41_ADDITIONS}
 ${SCHEMA_V42_ADDITIONS}
+${SCHEMA_V43_ADDITIONS}
 `;

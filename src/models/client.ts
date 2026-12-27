@@ -1,3 +1,4 @@
+import { cacheDiagnostic, cacheUsage, reportedTokens, type ICacheDiagnostic, type ICacheUsage } from './promptCache.ts';
 import type OpenAI from 'openai';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { classifyFailure, failureSummary, safeHttpStatus, safeIdentifier, type FailureCategory, type FailureEvidence, type FailureSource, type RetryDecision } from './failures.ts';
@@ -53,6 +54,8 @@ export interface IModelRequest {
 	/** 一次回复最多多少 token；没写时不发，按服务商的默认值。 */
 	readonly maxOutputTokens?: number;
 	readonly promptCacheKey: string;
+	/** 只请求上游比较缓存，不接续上轮会话。 */
+	readonly comparisonResponseId?: string;
 	readonly input: readonly object[];
 	readonly tools: readonly IFunctionTool[];
 	/** 压缩请求用：不让模型调用工具，并用 JSON 格式约束输出。 */
@@ -60,13 +63,17 @@ export interface IModelRequest {
 	readonly textFormat?: Record<string, unknown>;
 }
 
-export interface IModelUsage {
+export interface IModelUsage extends ICacheUsage {
 	readonly inputTokens?: number;
 	readonly cachedTokens?: number;
 	readonly outputTokens?: number;
 }
 
 export interface IModelResponse {
+	/** 仅供运行时在内存中关联同一成员的压缩请求，不进入日志或时间线。 */
+	readonly responseId?: string;
+	readonly supportsCacheComparison?: boolean;
+	readonly cacheDiagnostic?: ICacheDiagnostic;
 	readonly output: readonly IModelOutputItem[];
 	readonly usage: IModelUsage | undefined;
 	/** 仅记录响应的结构，不能包含正文、思考、工具参数或请求凭据。 */
@@ -192,6 +199,9 @@ export class OpenAIModelClient implements IModelClient {
 				textLength: messages.reduce((size, item) => size + messageText(item['content']).trim().length, 0),
 			},
 			usage: responseUsage(completed?.usage),
+			responseId: safeIdentifier(completed?.id),
+			supportsCacheComparison: !!completed?.prompt_cache_options || reportedTokens(completed?.usage?.input_tokens_details?.cache_write_tokens) !== undefined,
+			cacheDiagnostic: cacheDiagnostic(completed?.prompt_cache_diagnostics),
 		};
 	}
 
@@ -225,15 +235,12 @@ export function requestBody(request: IModelRequest): Record<string, unknown> {
 		include: ['reasoning.encrypted_content'],
 		stream_options: { include_obfuscation: false },
 		prompt_cache_key: request.promptCacheKey,
+		...(request.comparisonResponseId && { prompt_cache_options: { comparison_response_id: request.comparisonResponseId } }),
 		...(request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
 		...(request.reasoningEffort ? { reasoning: { effort: request.reasoningEffort, summary: 'concise' } } : {}),
 		...(request.toolChoice ? { tool_choice: request.toolChoice } : {}),
 		...(request.textFormat ? { text: { format: request.textFormat } } : {}),
 	};
-}
-
-function reportedTokens(value: unknown): number | undefined {
-	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
@@ -307,12 +314,14 @@ function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal, 
 	if (error instanceof sdk.APIConnectionError) return remoteError('network', { source: 'sdk.connection' });
 	if (error instanceof sdk.APIError) {
 		const source = error.status === undefined ? 'sdk.stream' : 'sdk.http';
-		const evidence = streamEvidence(source, recordOf(error.error));
+		const body = recordOf(error.error);
+		const evidence = streamEvidence(source, body);
+		const usage = responseUsage(body['usage']) ?? responseUsage(responseData(body)?.['usage']);
 		return remoteError(error.status === undefined ? 'stream_error' : `http_${error.status}`, withTransport(
 			error.headers ? transportEvidence(error.status ?? transport.httpStatus, error.headers) : transport,
 			{ ...evidence, code: evidence.code ?? safeIdentifier(error.code), codeSource: evidence.codeSource ?? (error.code ? 'sdk.code' : undefined),
 				type: evidence.type ?? safeIdentifier(error.type), typeSource: evidence.typeSource ?? (error.type ? 'sdk.type' : undefined) },
-		));
+		), usage);
 	}
 	return reading ? remoteError('stream_incomplete', { ...transport, source: 'stream.interrupted' }) : remoteError('unknown', { source: 'local' });
 }
@@ -357,9 +366,14 @@ function checkResponse({ type, response }: EndEvent, data: Record<string, unknow
 function responseUsage(value: unknown): IModelUsage | undefined {
 	const usage = recordOf(value);
 	const inputTokens = reportedTokens(usage['input_tokens']);
-	const cachedTokens = reportedTokens(recordOf(usage['input_tokens_details'])['cached_tokens']);
+	const details = recordOf(usage['input_tokens_details']);
+	const cachedTokens = reportedTokens(details['cached_tokens']);
 	const outputTokens = reportedTokens(usage['output_tokens']);
-	if (inputTokens !== undefined || cachedTokens !== undefined || outputTokens !== undefined) return { inputTokens, cachedTokens, outputTokens };
+	const writes = recordOf(details['cache_write_tokens_details']);
+	const cache = cacheUsage(inputTokens, cachedTokens, details['cache_write_tokens'], writes['ttl_30m_tokens'], writes['ttl_12h_tokens']);
+	if (inputTokens !== undefined || cachedTokens !== undefined || outputTokens !== undefined || Object.keys(cache).length) {
+		return { inputTokens, cachedTokens, outputTokens, ...cache };
+	}
 	return undefined;
 }
 
