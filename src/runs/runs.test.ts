@@ -1617,15 +1617,15 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	await runtime.close();
 });
 
-test('服务不支持 json_schema：这次请求改用 json_object 马上重新请求，记作一次重试；之后这个模型直接用 json_object。任务说明总是写明 JSON 格式', async t => {
+test('服务明确拒绝 JSON 对象：同一方案只去掉格式参数重新请求，之后这个模型直接省略格式，任务说明仍要求 JSON', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
 	const rejected = '模型响应失败：<400> InternalError.Algo.InvalidParameter: This text.format type is unavailable now';
 	model.script = (_, _index, request) => {
-		if (!request.textFormat) return [];
-		if (request.textFormat['type'] === 'json_schema') throw new ModelError('response_failed', rejected, { source: 'response.failed', upstreamStatus: 400, parameter: 'text.format' });
+		if (!request.input.some(item => (item as any).content?.[0]?.text?.startsWith('[Context compaction task]'))) return [];
+		if (request.textFormat) throw new ModelError('response_failed', rejected, { source: 'response.failed', upstreamStatus: 400, parameter: 'text.format' });
 		return proposal([{ op: 'prune', ids: processable(request).slice(0, 5) }]);
 	};
 	runtime.runs.start();
@@ -1638,10 +1638,13 @@ test('服务不支持 json_schema：这次请求改用 json_object 马上重新�
 		await runtime.runs.idle();
 	}
 
-	const optimizations = model.requests.filter(request => request.textFormat);
-	assert.deepEqual(optimizations.map(request => request.textFormat!['type']), ['json_schema', 'json_object', 'json_object']);
-	assert.match(taskOf(optimizations[0]!), /Output one JSON object/);
+	const optimizations = model.requests.slice(1);
+	assert.deepEqual(optimizations.map(request => request.textFormat), [{ type: 'json_object' }, undefined, undefined]);
+	const { textFormat: _, ...withoutFormat } = optimizations[0]!;
+	assert.deepEqual(optimizations[1], withoutFormat);
+	for (const request of optimizations) assert.match(taskOf(request), /Output one JSON object/);
 	const records = runtime.timeline.all(host.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
+	assert.deepEqual(records.map(record => record.requests[0]!.formatFallbackRequestIds?.length), [1, 0]);
 	assert.deepEqual(records.map(record => [record.status, record.requests.length, record.requests[0]!.retries]), [['completed', 1, ['上游拒绝请求（HTTP 400）']], ['completed', 1, []]]);
 	await runtime.close();
 });
@@ -2667,6 +2670,10 @@ test('压缩时模型调用了工具：不合规说明写明工具名，第二�
 
 	const [first, second] = model.requests.filter(request => request.textFormat);
 	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
+	assert.deepEqual(first!.textFormat, { type: 'json_object' });
+	assert.deepEqual(second!.textFormat, first!.textFormat);
+	assert.deepEqual(second!.tools, first!.tools);
+	assert.equal(second!.toolChoice, undefined);
 	// 第一次的方案里有工具调用：整份不执行，报的是工具调用那条，写明工具名。
 	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
 	assert.ok(record?.kind === 'optimization');
@@ -3754,13 +3761,12 @@ function memoryEdits(count: number) {
 	return Array.from({ length: count }, (_, i) => ({ op: 'memory_add', text: `临时日志-${i}，禁止回放此项` }));
 }
 
-for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记忆', '仅支持 JSON 对象'] as const) {
+for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记忆'] as const) {
 	test(`首份只有 589 项记忆：${mode}，纠错只追加指令且禁止写入记忆`, async t => {
 		let attempts = 0;
 		const firstPlan = JSON.stringify({ ops: memoryEdits(589) });
 		const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => {
 			if (!req.textFormat) return [];
-			if (mode === '仅支持 JSON 对象' && req.textFormat['type'] === 'json_schema') throw new ModelError('http_400', 'json_schema unsupported', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
 			if (++attempts === 1) return [think('rs_memory_only'), say(firstPlan)];
 			if (mode === '继续纯记忆') return proposal([], memoryEdits(660));
 			return proposal([{ op: 'summarize', ids: processable(req).slice(0, 12), summary: '此前讨论已经结束。', keywords: ['讨论'] }],
@@ -3769,7 +3775,7 @@ for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记
 		assert.equal(attempts, 2);
 		const [first, second] = model.requests.filter(req => req.textFormat).slice(-2);
 		assert.ok(first && second);
-		assert.equal(first.textFormat?.['type'], mode === '仅支持 JSON 对象' ? 'json_object' : 'json_schema');
+		assert.deepEqual(first.textFormat, { type: 'json_object' });
 		assert.deepEqual(second.input.slice(0, -1), first.input);
 		assert.deepEqual(second.tools, first.tools);
 		assert.deepEqual(second.textFormat, first.textFormat);
@@ -3824,28 +3830,10 @@ for (const count of [5, 589]) {
 	});
 }
 
-test('新版压缩结构严格区分两个数组，旧格式、错位和无效编号不能单独写入记忆', async t => {
+test('不依赖上游 Schema：本地严格区分两个数组，旧格式、错位和无效编号不能单独写入记忆', async t => {
 	const { build, optimizer, memberId } = await calibratedSetup(t, 2, 74_000);
 	const request = build(100_000);
-	const schema = request.textFormat['schema'] as Record<string, any>;
-	assert.equal(request.textFormat['strict'], true);
-	assert.deepEqual(schema.required, ['ops', 'memory']);
-	assert.deepEqual(Object.keys(schema.properties), ['ops', 'memory']);
-	assert.equal(schema.additionalProperties, false);
-	const { ops, memory } = schema.properties;
-	assert.equal(ops.minItems, 1);
-	assert.equal(memory.maxItems, 4);
-	assert.equal(memory.minItems, undefined);
-	const allowed = (field: any) => field.items.anyOf.map((branch: any) => branch.properties.op.enum[0]);
-	assert.deepEqual(allowed(ops), ['summarize', 'prune']);
-	assert.deepEqual(allowed(memory), ['memory_add', 'memory_replace']);
-	for (const branch of [...ops.items.anyOf, ...memory.items.anyOf]) {
-		assert.equal(branch.additionalProperties, false);
-		assert.deepEqual(branch.required, Object.keys(branch.properties));
-		if (branch.properties.ids) assert.equal(branch.properties.ids.minItems, 1);
-	}
-	const keys = ops.items.anyOf[0].properties.keywords;
-	assert.deepEqual([keys.minItems, keys.maxItems], [1, 10]);
+	assert.deepEqual(request.textFormat, { type: 'json_object' });
 	const id = [...request.groups.keys()][0]!;
 	const prune = { op: 'prune', ids: [id] };
 	const check = (plan: unknown) => optimizer.check(memberId, request, [say(JSON.stringify(plan))]);

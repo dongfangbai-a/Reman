@@ -43,7 +43,7 @@ function fixture(t: TestContext, extraTools: readonly ITool[] = []) {
 		rmSync(directory, { recursive: true, force: true });
 	});
 	return {
-		get runtime() { return runtime; }, memberId, human, config, requests,
+		get runtime() { return runtime; }, memberId, human, config, requests, secrets,
 		set reply(next: typeof reply) { reply = next; },
 		now: () => now,
 		advance(ms: number) { now += ms; },
@@ -207,6 +207,47 @@ for (const action of ['retry', 'resume', 'message', 'none'] as const) test(`历�
 	if (action !== 'none') assert.deepEqual(status(f), ['completed', 'failed']);
 });
 
+for (const objectOnly of [false, true]) test(`旧整理进度 objectOnly=${objectOnly} 重启续发仍用 JSON 对象，不误判为拒绝格式`, async t => {
+	const f = fixture(t);
+	await seedCompaction(f);
+	const before = f.requests.length;
+	f.reply = () => { throw wait(8); };
+	f.runtime.runs.optimize(f.memberId);
+	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
+	const saved = f.runtime.db.get<{ progress: string }>('SELECT progress FROM run_continuations WHERE member_id = ?', f.memberId)!;
+	const progress = JSON.parse(f.secrets.decrypt(saved.progress)!);
+	delete progress.omitFormatFor;
+	progress.objectOnly = objectOnly;
+	f.runtime.db.run('UPDATE run_continuations SET progress = ? WHERE member_id = ?', f.secrets.encrypt(JSON.stringify(progress)), f.memberId);
+	f.reply = request => prune(request);
+	f.advance(10_000);
+	await f.reopen();
+	await f.runtime.runs.idle();
+	assert.deepEqual(f.requests.slice(before).map(r => r.textFormat), [{ type: 'json_object' }, { type: 'json_object' }]);
+	assert.equal(f.runtime.runs.list(f.memberId)[0]?.status, 'completed');
+});
+
+test('整理格式降级后等待重试，重启换模型时不用上一模型的降级决定', async t => {
+	const f = fixture(t);
+	await seedCompaction(f);
+	const before = f.requests.length;
+	f.reply = request => {
+		if (request.textFormat) throw new ModelError('http_400', 'fixture', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
+		throw wait(8);
+	};
+	f.runtime.runs.optimize(f.memberId);
+	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
+	f.config.defaultModel = { provider: 'b', model: 'beta' };
+	f.reply = request => prune(request);
+	f.advance(10_000);
+	await f.reopen();
+	await f.runtime.runs.idle();
+	assert.deepEqual(f.requests.slice(before).map(r => [r.model, r.textFormat?.type]), [
+		['alpha', 'json_object'], ['alpha', undefined], ['beta', 'json_object'],
+	]);
+	assert.equal(f.runtime.runs.list(f.memberId)[0]?.status, 'completed');
+});
+
 for (const mode of ['first', 'second', 'format', 'before_request'] as const) test(`整理退避重启保留已提交的步骤：${mode}`, async t => {
 	const f = fixture(t);
 	const prune = (ids: readonly number[]): IModelResponse => {
@@ -224,8 +265,8 @@ for (const mode of ['first', 'second', 'format', 'before_request'] as const) tes
 	const beforeRequest = mode === 'before_request';
 	f.reply = request => {
 		if (beforeRequest && !request.textFormat) return success;
-		assert.ok(request.textFormat);
 		const index = f.requests.length - before;
+		assert.deepEqual(request.textFormat, mode === 'format' && index > 1 ? undefined : { type: 'json_object' });
 		if (index === 1 && mode === 'second') return prune([9999]);
 		if (index === 1 && mode === 'format') throw new ModelError('http_400', 'fixture', { source: 'sdk.http', httpStatus: 400, code: 'unsupported_response_format' });
 		if (index === (mode === 'first' || beforeRequest ? 1 : 2)) throw wait(8);
@@ -252,13 +293,13 @@ for (const mode of ['first', 'second', 'format', 'before_request'] as const) tes
 	f.advance(10_000);
 	await f.reopen();
 	await f.runtime.runs.idle();
-	const calls = f.requests.slice(before).filter(call => call.textFormat);
+	const calls = f.requests.slice(before).filter(call => !beforeRequest || call.textFormat);
 	const records = f.runtime.timeline.all(f.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
 	const details = JSON.stringify(records.flatMap(record => record.requests.map(request => request.problems)));
 	assert.equal(calls.length, mode === 'first' || beforeRequest ? 2 : 3, details);
 	assert.match(JSON.stringify(calls.at(-1)?.input), /重启后的整理规则/);
 	assert.doesNotMatch(JSON.stringify(calls.at(-1)?.input), /晚到事件/);
-	if (mode === 'format') assert.deepEqual(calls.map(call => call.textFormat?.['type']), ['json_schema', 'json_object', 'json_object']);
+	if (mode === 'format') assert.deepEqual(calls.map(call => call.textFormat?.['type']), ['json_object', undefined, undefined]);
 	if (mode === 'second') assert.ok(JSON.stringify(calls.at(-1)?.input).includes(compactionPrompt.retryHead), '续发的是第二份方案请求');
 	const run = f.runtime.runs.list(f.memberId)[0]!;
 	assert.deepEqual([run.runId, run.status, run.requestCount, run.automaticRetries], [saved.run_id, 'completed', mode === 'first' ? 1 : 2, 1], `${run.error ?? ''} ${details}`);

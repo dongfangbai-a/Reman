@@ -27,7 +27,7 @@ import { CompactionSchedule, OPTIMIZE_RATIO, compactionProgress, type IRounds } 
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, ContextUnit, IBuiltContext } from './context.ts';
 import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
-import { JSON_OBJECT_FORMAT, calibrationRatio, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
+import { calibrationRatio, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
 import { estimateTokens } from './tokens.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { readUsageOverview, usageFailedCount, usageGroups, type IUsageOverview, type UsageGranularityInput, type UsageRange } from './usageOverview.ts';
@@ -233,7 +233,8 @@ interface IOptimizationProgress {
 	readonly memoryBefore: string;
 	readonly requests: IOptimizationRequestRecord[];
 	readonly proposalNumber: 1 | 2;
-	readonly objectOnly: boolean;
+	/** 已明确拒绝 JSON 对象的供应商和模型。重启时沿用降级，不影响重新选定的其他模型。 */
+	readonly omitFormatFor: string | null;
 	readonly first?: { readonly requestId: number; readonly response: IModelResponse; readonly estimated: number; readonly sent: IOptimizationAttempt };
 	readonly sent?: IOptimizationAttempt;
 	readonly returned?: IModelResponse;
@@ -337,8 +338,8 @@ export class Runs {
 	private readonly comparisons = new CacheComparisons();
 	private readonly active = new Map<string, IActiveRun>();
 	private readonly compaction: CompactionSchedule;
-	/** 拒绝了 json_schema 的模型（供应商 ID 和模型名）：压缩直接用 json_object。只记在内存里，重启后再试。 */
-	private readonly jsonSchemaRejected = new Set<string>();
+	/** 只在本进程记住明确拒绝 json_object 的模型，省略格式后仍要求输出同一份 JSON 方案。 */
+	private readonly jsonObjectRejected = new Set<string>();
 	private readonly activities = new Map<string, IMemberActivity>();
 	/** 每个成员没看过的内容估算的 token，以及算到了哪一条。看到的位置变了就重算。 */
 	private readonly backlogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
@@ -1443,10 +1444,15 @@ export class Runs {
 			const value: unknown = JSON.parse(this.secrets.decrypt(state.progress) ?? 'null');
 			if (!isRecord(value) || !isRecord(value.rounds) || ![value.rounds.full, value.rounds.stalled].every(count => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)) return undefined;
 			if (Object.keys(value).length === 1) return value as unknown as IOptimizationProgress;
+			// 旧 objectOnly 表示从严格 Schema 降到 JSON 对象，两个旧取值均没有拒绝过 JSON 对象。
+			if (value.omitFormatFor === undefined && typeof value.objectOnly === 'boolean') {
+				value.omitFormatFor = null;
+				delete value.objectOnly;
+			}
 			if (!Array.isArray(value.groups) || !value.groups.length || !value.groups.every(group => Array.isArray(group) && group.length === 2
 				&& Number.isSafeInteger(group[0]) && Array.isArray(group[1]) && group[1].length && group[1].every(Number.isSafeInteger))
 				|| !Array.isArray(value.carriedNumbers) || !value.carriedNumbers.every(Number.isSafeInteger) || !Array.isArray(value.requests)
-				|| typeof value.memoryBefore !== 'string' || typeof value.partial !== 'boolean' || typeof value.objectOnly !== 'boolean'
+				|| typeof value.memoryBefore !== 'string' || typeof value.partial !== 'boolean' || (value.omitFormatFor !== null && typeof value.omitFormatFor !== 'string')
 				|| value.proposalNumber !== 1 && value.proposalNumber !== 2
 				|| value.requests.some(request => !isRecord(request) || !Number.isSafeInteger(request.requestId))
 				|| value.proposalNumber === 2 && (!isRecord(value.requests[0]) || !['full', 'feedback_only', 'context_only'].includes(String(value.requests[0].retryMode))
@@ -1544,6 +1550,7 @@ export class Runs {
 				const activeId = id;
 				refresh ||= state.phase === 'waiting';
 				let rebuildInputs = refresh;
+				let requestedFormatFor: string | undefined;
 				try {
 					response = await this.request(memberId, runId, id, 'optimization', signal, async () => {
 						await this.snapshots.waitForSandbox();
@@ -1557,9 +1564,11 @@ export class Runs {
 						if (!input) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
 						images.count = images.base64Bytes = 0;
 						onAttempt(sent!);
+						const key = formatModelKey(sent!.target);
+						requestedFormatFor = progress.omitFormatFor === key || this.jsonObjectRejected.has(key) ? undefined : key;
 						return { model: actual.model, estimated: estimate(packet, input), request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
 							input: this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild), tools,
-							textFormat: progress.objectOnly ? JSON_OBJECT_FORMAT : packet.textFormat,
+							...(requestedFormatFor && { textFormat: packet.textFormat }),
 						} };
 					}, images, (kind, delta, tryNumber) => {
 						if (kind === 'reasoning') this.events.delta({ type: 'run.delta', memberId, runId, requestId: activeId, attempt: tryNumber, kind, delta });
@@ -1570,11 +1579,10 @@ export class Runs {
 					const automaticRetries = [...fallbackIds, id].reduce((count, request) => count + this.requestRetryCount(request), 0);
 					requests[index] = { ...requests[index]!, status: 'failed', reasoning: '', error: errorText(error), automaticRetries,
 						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null };
-					if (!progress.objectOnly && schemaRejected(error)) {
-						const actual = this.db.get<{ provider: string; model: string }>('SELECT provider, model FROM model_requests WHERE request_id = ?', id)!;
-						this.jsonSchemaRejected.add(`${actual.provider}\n${actual.model}`);
+					if (requestedFormatFor && rejectedJsonObject(error)) {
+						this.jsonObjectRejected.add(requestedFormatFor);
 						requests[index] = { ...requests[index]!, retries: [...retries, error.message], formatFallbackRequestIds: [...fallbackIds, id], formatFallbackUsage: [...fallbackUsage, usage ?? {}] };
-						progress = { ...progress, objectOnly: true };
+						progress = { ...progress, omitFormatFor: requestedFormatFor };
 						this.requestTransaction(() => {
 							this.setPhase(runId, 'optimization_prepare', null, state.through);
 							this.saveOptimization(runId, progress);
@@ -1621,7 +1629,7 @@ export class Runs {
 				}
 				requests[index] = { ...requests[index]!, retryMode: retry.mode };
 				progress = { ...progress, proposalNumber: 2, first: { requestId: id, response: { output: response.output, usage: response.usage }, estimated: estimate, sent: previous },
-					returned: undefined, sent: undefined, objectOnly: this.jsonSchemaRejected.has(`${sent!.target.provider}\n${sent!.target.model}`) || progress.objectOnly };
+					returned: undefined, sent: undefined };
 				const state = this.continuation(runId)!;
 				this.requestTransaction(() => {
 					this.setPhase(runId, 'optimization_prepare', null, state.through);
@@ -1749,10 +1757,11 @@ export class Runs {
 				: this.models.resolveCompaction(member.compactionModel, conversation, this.effectiveReasoning(member, conversation.defaultReasoning));
 			compactionModel = prior?.returned ? prior.sent?.target : target && compactionRef(target);
 			const built = this.optimizationInput(member, conversation, context, target, prior);
+			const key = formatModelKey(compactionModel!);
 			const progress: IOptimizationProgress = prior ?? {
 				startedAt, trigger, rounds, groups: [...built.groups].map(([number, units]) => [number, units.flatMap(unit => unit.itemIds)]),
 				carriedNumbers: built.carriedNumbers, partial: built.chunkTokens !== undefined,
-				memoryBefore: built.memoryBefore, requests, proposalNumber: 1, objectOnly: this.jsonSchemaRejected.has(`${compactionModel!.provider}\n${compactionModel!.model}`),
+				memoryBefore: built.memoryBefore, requests, proposalNumber: 1, omitFormatFor: this.jsonObjectRejected.has(key) ? key : null,
 			};
 			const noteAttempt = ({ target, metrics }: IOptimizationAttempt) => {
 				compactionModel = target;
@@ -2303,12 +2312,18 @@ function waitForRetry(at: number, signal: AbortSignal, now: () => number): Promi
 	});
 }
 
-/** 只按结构化参数或协议错误码降级。 */
-function schemaRejected(error: unknown): error is ModelError {
-	if (!(error instanceof ModelError) || error.category !== 'client_error') return false;
-	const { code, parameter, reportedCodes } = error.evidence;
-	const schemaCode = (value: string | undefined) => value === 'unsupported_response_format' || value === 'invalid_json_schema';
-	return schemaCode(code) || reportedCodes?.some(item => schemaCode(item.value)) === true
+function formatModelKey(ref: IModelRef): string {
+	return JSON.stringify([ref.provider, ref.model]);
+}
+
+/** 只为明确的格式拒绝省略 text.format。方案不合规仍按原格式纠错，不根据报错正文猜测。 */
+function rejectedJsonObject(error: unknown): error is ModelError {
+	if (!(error instanceof ModelError) || error.category !== 'client_error' || error.usage) return false;
+	const { code, parameter, reportedCodes, httpStatus, upstreamStatus, retryAllowed, retryAfter } = error.evidence;
+	if (retryAllowed === false || retryAfter) return false;
+	const status = httpStatus !== undefined && httpStatus >= 400 ? httpStatus : upstreamStatus;
+	if (status !== undefined && status !== 400 && status !== 422) return false;
+	return code === 'unsupported_response_format' || reportedCodes?.some(item => item.value === 'unsupported_response_format') === true
 		|| parameter === 'text.format' || parameter === 'text.format.type' || parameter === 'response_format' || parameter === 'response_format.type';
 }
 

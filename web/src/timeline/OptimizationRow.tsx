@@ -253,7 +253,7 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 				</>
 			)}
 			{request.retryMode && <div className="py-0.5 pl-[18px] text-xs text-fg-3">{RETRY_MODE[request.retryMode]}</div>}
-			{request.formatFallbackRequestIds?.length ? <div className="py-0.5 pl-[18px] text-xs text-fg-3">已改用 JSON 对象格式重新请求</div> : null}
+			{request.formatFallbackRequestIds?.length ? <div className="py-0.5 pl-[18px] text-xs text-fg-3">上游拒绝了输出格式，已改用兼容方式重新请求</div> : null}
 		</>
 	);
 }

@@ -115,6 +115,7 @@ for (const trigger of ['manual', 'idle', 'before_request', 'after_run'] as const
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0]!.connection.apiKey, 'cheap-key');
 		assert.equal(calls[0]!.model, 'small');
+		for (const call of calls) assert.deepEqual(call.textFormat, { type: 'json_object' });
 		assert.equal(calls[0]!.maxOutputTokens, 1234);
 		assert.equal(calls[0]!.reasoningEffort, effort);
 		assert.equal(estimate(calls[0]!), record.partialTokens);
@@ -131,19 +132,46 @@ test('专用压缩模型：同一轮降级和纠错沿用首份选择，下一�
 	run.client.reply = req => {
 		if (++attempt === 1) {
 			run.config.compactionModel.enabled = false;
-			throw new ModelError('http_400', 'unsupported json_schema', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
+			throw new ModelError('http_400', 'unsupported json_object', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
 		}
 		return { output: attempt === 2 ? [say('坏方案')] : prune(ids(req).slice(0, 6)), usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 3 } };
 	};
 	await run.optimize();
 	assert.deepEqual(run.requests.slice(1).map(r => [r.model, r.reasoningEffort, r.textFormat?.type]), [
-		['small', 'low', 'json_schema'], ['small', 'low', 'json_object'], ['small', 'low', 'json_object'],
+		['small', 'low', 'json_object'], ['small', 'low', undefined], ['small', 'low', undefined],
 	]);
 	assert.equal(run.records()[0]?.compactionRatio, 1);
 	assert.equal(run.runtime.runs.usage().groups.find(group => group.provider === 'other')?.requests, 2);
 	await run.optimize();
 	assert.deepEqual(run.records()[1]?.compactionModel, { ...conversation, source: 'conversation', reasoning: 'high' });
-	assert.equal(run.requests.at(-1)!.textFormat?.type, 'json_schema');
+	assert.equal(run.requests.at(-1)!.textFormat?.type, 'json_object');
+});
+
+test('只有明确且可重发的格式拒绝才降级，省略格式后再被拒绝不循环请求', async t => {
+	const run = setup(t, {});
+	await run.send(46);
+	const rejected = { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' } as const;
+	const failures = [
+		new ModelError('http_400', 'json_object unsupported', { source: 'sdk.http', httpStatus: 400 }),
+		new ModelError('http_400', 'fixture', { ...rejected, retryAllowed: false }),
+		new ModelError('http_400', 'fixture', rejected, { inputTokens: 1 }),
+		new ModelError('http_400', 'fixture', { ...rejected, code: 'context_length_exceeded' }),
+		new ModelError('http_403', 'fixture', { ...rejected, httpStatus: 403 }),
+	];
+	for (const failure of failures) {
+		const before = run.requests.length;
+		run.client.reply = () => { throw failure; };
+		await run.optimize();
+		assert.equal(run.requests.length, before + 1);
+		assert.deepEqual(run.requests.at(-1)?.textFormat, { type: 'json_object' });
+		assert.equal(run.records().at(-1)?.status, 'failed');
+	}
+	const before = run.requests.length;
+	run.client.reply = () => { throw new ModelError('http_422', 'fixture', { ...rejected, httpStatus: 422, parameter: 'response_format.type' }); };
+	await run.optimize();
+	assert.deepEqual(run.requests.slice(before).map(r => r.textFormat), [{ type: 'json_object' }, undefined]);
+	assert.equal(run.records().at(-1)?.status, 'failed');
+	assert.equal(run.records().at(-1)?.requests[0]?.formatFallbackRequestIds?.length, 1);
 });
 
 for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const) {
@@ -408,7 +436,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	run.client.reply = success;
 	await run.optimize();
 	assert.equal(run.records()[0]?.compactionRatio, 1);
-	run.client.reply = () => { throw new ModelError('stream_error', 'json_schema 请求输入过长', { source: 'event.error', code: 'context_length_exceeded' }); };
+	run.client.reply = () => { throw new ModelError('stream_error', 'json_object 请求输入过长', { source: 'event.error', code: 'context_length_exceeded' }); };
 	await run.optimize();
 	const first = run.records()[1]!;
 	assert.ok(first.partialTokens! > 40_960);
@@ -431,7 +459,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	assert.equal(restored.compactionRatio, 1);
 	await run.optimize();
 	assert.ok(run.records()[5]!.partialTokens! > restored.partialTokens!);
-	assert.ok(run.requests.filter(r => r.textFormat).every(r => r.textFormat?.type === 'json_schema' && r.model === 'small'));
+	assert.ok(run.requests.filter(r => r.textFormat).every(r => r.textFormat?.type === 'json_object' && r.model === 'small'));
 });
 
 test('整份请求超窗也会缩段，改大压缩窗口后解除限制', async t => {
@@ -715,7 +743,7 @@ test('整理缓存对比使用最近一次成功回复，写入量与诊断随�
 	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);
 });
 
-test('不支持比较参数只去掉诊断重试一次，沿用严格格式，后续请求不重复探测', async t => {
+test('不支持比较参数只去掉诊断重试一次，沿用 JSON 对象格式，后续请求不重复探测', async t => {
 	const run = setup(t, {});
 	run.client.reply = req => {
 		if (!req.textFormat) return { output: [say('好')], usage: undefined, responseId: 'resp_a', supportsCacheComparison: true };
@@ -729,7 +757,7 @@ test('不支持比较参数只去掉诊断重试一次，沿用严格格式，�
 	assert.equal(run.records()[0]?.requests[0]?.automaticRetries, 1);
 	assert.deepEqual(run.requests.map(r => r.comparisonResponseId), [undefined, 'resp_a', undefined]);
 	assert.deepEqual(run.requests[2]?.input, run.requests[1]?.input);
-	assert.equal(run.requests[2]?.textFormat?.type, 'json_schema');
+	assert.equal(run.requests[2]?.textFormat?.type, 'json_object');
 	await run.optimize();
 	assert.equal(run.requests.length, 4);
 	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);

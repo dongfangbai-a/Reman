@@ -203,6 +203,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `hasDiagnostics` 标识本次整理是否有可展示的请求明细。`requests` 各项的 `status` 描述模型请求的结果。整理记录中的用量按请求成功与否汇总，与方案是否采用分开判断。格式降级前失败的请求计入步数，其用量不计入合计。
 - `requests` 按首次整理和重新整理的顺序记录，最多两项。格式降级前的失败请求由所在项的 `formatFallbackRequestIds` 关联，逻辑请求总数要计入这些额外的请求。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 是格式降级前失败的请求 ID，`retries` 是兼容字段，接口返回空数组，展示时使用结构化信息。尝试明细从关联 `runId` 查询。`inputTokens`、`cachedTokens`、`outputTokens` 仅显示成功请求报告的用量，失败、停止或没报告该项时为 `null`。
 
+- 整理首问和纠错默认使用 `text.format: { "type": "json_object" }`。服务明确拒绝该格式且未报告用量、未禁止重试时，省略 `text.format` 重新请求同一份方案。格式降级不占用方案重问次数；历史的 `formatFallbackRequestIds` 也可能来自旧版严格 Schema 降为 JSON 对象。输出内容不合规只触发方案校验与纠错，不触发格式降级。
 - 新的整理方案要求 `ops` 和 `memory` 两个数组。`ops` 至少有一项 `summarize` 或 `prune`，每项指定非空 `ids`。`memory` 默认填 `[]`，最多 4 项 `memory_add` 或 `memory_replace`。任一记忆操作无效或整组超限时，跳过整组记忆修改，用可选的 `memorySkipped` 标明。记忆问题不单独触发重问，也不影响压缩方案的采用和回退。没有可用压缩操作时两组都不执行。`output` 始终保留收到的原文，包括不合规输出。历史记录可能只有一个混合的 `ops`，只用于查看。
 - 第一次请求记录的可选 `retryMode` 表示重问时追加的内容。`full` 带回输出和纠正提示，`feedback_only` 只追加提示，`context_only` 用于纯记忆错误，只追加压缩指令并禁止第二份方案修改记忆。普通纠错仍允许提出最多 4 项记忆修改，最终只采用同一份方案。`problems` 按类型汇总，编号问题每类按首次出现顺序去重，最多列出 30 个，并标明总数和未列出的数量。可选的 `problemCount` 给出实际问题数，整体诊断不另计。
 - 每次请求可另带 `retryReason`（合规但预计减少量小的重问提示）和 `error`（该次请求失败时的通用提示）。有备选时，`appliedRequestId` 指明实际采用的请求，`fallbackReason` 说明为何回退。回退时第二份方案整份未执行。历史记录尽量按归属的模型请求核对状态。

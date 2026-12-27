@@ -110,7 +110,10 @@ test('记录限额跨进程轮转，只清理自己的记录；损坏 JSON、超
 	assert.deepEqual(readdirSync(outside), []);
 });
 
-for (const reject of [false, true]) test(`SDK 实际收包 → 手动压缩 → ${reject ? '明确拒绝比较后重试' : '回传诊断'} → CLI 比较`, async t => {
+for (const mode of ['回传诊断', '明确拒绝比较后重试', '非法 JSON 纠错', '明确拒绝 JSON 对象'] as const) test(`SDK 实际收包 → 手动压缩 → ${mode} → CLI 比较`, async t => {
+	const reject = mode === '明确拒绝比较后重试';
+	const correct = mode === '非法 JSON 纠错';
+	const rejectFormat = mode === '明确拒绝 JSON 对象';
 	const bodies: string[] = [];
 	const upstream = createServer(async (req, res) => {
 		const chunks: Buffer[] = [];
@@ -118,16 +121,18 @@ for (const reject of [false, true]) test(`SDK 实际收包 → 手动压缩 → 
 		const raw = Buffer.concat(chunks).toString();
 		bodies.push(raw);
 		const parsed = JSON.parse(raw);
-		if (reject && parsed.prompt_cache_options) {
+		if ((reject && parsed.prompt_cache_options) || (rejectFormat && parsed.text)) {
 			res.writeHead(400, { 'Content-Type': 'application/json' });
-			res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'unsupported_parameter', param: 'prompt_cache_options', message: 'private-upstream-error' } }));
+			const param = rejectFormat ? 'text.format.type' : 'prompt_cache_options';
+			res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'unsupported_parameter', param, message: 'private-upstream-error' } }));
 			return;
 		}
 		const ids = parsed.input.flatMap((item: any) => {
 			const m = /^\[content (\d+)\]/.exec(item.content?.[0]?.text ?? '');
 			return m ? [Number(m[1])] : [];
 		});
-		const text = parsed.text ? JSON.stringify({ ops: [{ op: 'prune', ids: ids.slice(0, 12) }], memory: [] }) : '好';
+		const plan = JSON.stringify({ ops: [{ op: 'prune', ids: ids.slice(0, 12) }], memory: [] });
+		const text = bodies.length === 1 ? '好' : correct && bodies.length === 2 ? '{' : plan;
 		const response = { id: 'resp_previous', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }],
 			usage: { input_tokens: 50000, output_tokens: 17, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } },
 			...(parsed.prompt_cache_options && { prompt_cache_diagnostics: { type: 'cache_miss', reason: 'text_format_changed', cache_missed_tokens: 40000 } }) };
@@ -153,7 +158,7 @@ for (const reject of [false, true]) test(`SDK 实际收包 → 手动压缩 → 
 		await runtime.runs.idle();
 		await debug.flush();
 		const rows = await listAttempts(root);
-		assert.deepEqual(rows.map(r => r.attempt), reject ? [1, 1, 2] : [1, 1]);
+		assert.deepEqual(rows.map(r => r.attempt), reject ? [1, 1, 2] : correct || rejectFormat ? [1, 1, 1] : [1, 1]);
 		assert.equal(rows.length, bodies.length);
 		for (const [i, row] of rows.entries()) {
 			const manifest = json(row.path, 'manifest.json');
@@ -161,7 +166,29 @@ for (const reject of [false, true]) test(`SDK 实际收包 → 手动压缩 → 
 			assert.equal(json(row.path, 'metadata.json').bodyBytes, Buffer.byteLength(bodies[i]!));
 			for (const name of readdirSync(row.path)) assert.doesNotMatch(readFileSync(join(row.path, name), 'utf8'), /resp_previous|api-key-for-test|private-upstream-error/);
 		}
-		assert.equal(JSON.parse(bodies[1]!).prompt_cache_options.comparison_response_id, 'resp_previous');
+		const [ordinary, first, second] = bodies.map(body => JSON.parse(body));
+		assert.equal(ordinary.text, undefined);
+		for (const request of [first, second].filter(Boolean)) {
+			const omitted = rejectFormat && request === second;
+			assert.deepEqual(request.text, omitted ? undefined : { format: { type: 'json_object' } });
+			assert.equal(request.tool_choice, undefined);
+			assert.deepEqual(request.tools, ordinary.tools);
+			assert.equal(request.prompt_cache_key, ordinary.prompt_cache_key);
+		}
+		if (rejectFormat) {
+			const { text: _, ...withoutFormat } = first;
+			assert.deepEqual(second, withoutFormat);
+			const result = runtime.timeline.all(memberId).find(item => item.kind === 'optimization');
+			assert.ok(result?.kind === 'optimization' && result.optimization.status === 'completed');
+			assert.equal(result.optimization.requests.length, 1);
+			assert.deepEqual(result.optimization.requests[0]?.formatFallbackRequestIds, [rows[1]!.requestId]);
+		}
+		if (correct) {
+			assert.deepEqual(second.input.slice(0, first.input.length), first.input);
+			assert.match(second.input.at(-1).content[0].text, /not the required JSON format/);
+			assert.deepEqual(second.prompt_cache_options, first.prompt_cache_options);
+		}
+		assert.equal(first.prompt_cache_options.comparison_response_id, 'resp_previous');
 		assert.equal(json(rows[1]!.path, 'metadata.json').comparisonRequestId, rows[0]!.requestId);
 		const last = json(rows.at(-1)!.path, 'metadata.json');
 		assert.equal(last.status, 'completed');
@@ -173,7 +200,8 @@ for (const reject of [false, true]) test(`SDK 实际收包 → 手动压缩 → 
 		const report = run('--member', memberId);
 		assert.match(report, /对应本地请求 #1/);
 		assert.match(report, /\+prompt_cache_options/);
-		assert.match(report, /\+text/);
+		if (rejectFormat) assert.doesNotMatch(report, /\+text/);
+		else assert.match(report, /\+text/);
 		assert.doesNotMatch(report, /历史内容|resp_previous|api-key-for-test/);
 		if (reject) assert.match(run(`${rows[1]!.requestId}:1`, `${rows[1]!.requestId}:2`), /-prompt_cache_options/);
 	} finally {
