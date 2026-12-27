@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
+import { addAi, isCompaction, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import { choosePosition, type ContextSnapshots } from './snapshots.ts';
 import { ModelError } from '../models/client.ts';
@@ -240,7 +240,7 @@ test('靠前整理可采用工具变动，单独换模型保留前缀并通知�
 	const names = (request: IModelRequest) => request.tools.map(tool => tool.name);
 	// 第二次回复的时候去掉了修改文件（write_file、edit_file），回复报告的输入到了七成，运行结束时马上压缩，删掉第一次的问答。
 	model.script = request => {
-		if (request.textFormat) return [say(JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [] }))];
+		if (isCompaction(request)) return [say(JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [] }))];
 		if (model.requests.length === 1) return [say('你好')];
 		if (model.requests.length > 2) return [];
 		configure([], ['files']);
@@ -251,7 +251,7 @@ test('靠前整理可采用工具变动，单独换模型保留前缀并通知�
 	await send('你好'.repeat(14_000));
 	await send('在吗');
 	assert.ok(names(model.requests[1]!).includes('edit_file'));
-	assert.ok(model.requests[2]!.textFormat);
+	assert.ok(isCompaction(model.requests[2]!));
 	await send('压缩之后');
 	assert.deepEqual(model.requests.at(-1)!.tools, runtime.tools.definitions(host.memberId));
 	assert.ok(!names(model.requests.at(-1)!).includes('edit_file'));

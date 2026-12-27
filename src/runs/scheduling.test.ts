@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Secrets } from '../common/secrets.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
-import { ModelError, type IModelClient, type IModelRequest, type IModelResponse } from '../models/client.ts';
+import { ModelError, requestBody, type IModelClient, type IModelRequest, type IModelResponse } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi } from '../testing.ts';
+import { addAi, isCompaction } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
@@ -207,7 +207,8 @@ for (const action of ['retry', 'resume', 'message', 'none'] as const) test(`历�
 	if (action !== 'none') assert.deepEqual(status(f), ['completed', 'failed']);
 });
 
-for (const objectOnly of [false, true]) test(`旧整理进度 objectOnly=${objectOnly} 重启续发仍用 JSON 对象，不误判为拒绝格式`, async t => {
+const legacyFormats = [{ objectOnly: false }, { objectOnly: true }, { omitFormatFor: null }, { omitFormatFor: JSON.stringify(['a', 'alpha']) }];
+for (const legacy of legacyFormats) test(`旧整理进度 ${JSON.stringify(legacy)} 重启续发不带格式参数`, async t => {
 	const f = fixture(t);
 	await seedCompaction(f);
 	const before = f.requests.length;
@@ -216,25 +217,56 @@ for (const objectOnly of [false, true]) test(`旧整理进度 objectOnly=${objec
 	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
 	const saved = f.runtime.db.get<{ progress: string }>('SELECT progress FROM run_continuations WHERE member_id = ?', f.memberId)!;
 	const progress = JSON.parse(f.secrets.decrypt(saved.progress)!);
-	delete progress.omitFormatFor;
-	progress.objectOnly = objectOnly;
+	assert.ok(!('omitFormatFor' in progress) && !('objectOnly' in progress));
+	Object.assign(progress, legacy);
 	f.runtime.db.run('UPDATE run_continuations SET progress = ? WHERE member_id = ?', f.secrets.encrypt(JSON.stringify(progress)), f.memberId);
 	f.reply = request => prune(request);
 	f.advance(10_000);
 	await f.reopen();
 	await f.runtime.runs.idle();
-	assert.deepEqual(f.requests.slice(before).map(r => r.textFormat), [{ type: 'json_object' }, { type: 'json_object' }]);
+	assert.equal(f.requests.length, before + 2);
+	assert.ok(f.requests.slice(before).every(r => isCompaction(r) && !('text' in requestBody(r))));
 	assert.equal(f.runtime.runs.list(f.memberId)[0]?.status, 'completed');
 });
 
-test('整理格式降级后等待重试，重启换模型时不用上一模型的降级决定', async t => {
+test('旧版已决定格式降级、尚未续发就退出：只续发一次，保留原失败请求关联', async t => {
+	const f = fixture(t);
+	await seedCompaction(f);
+	f.reply = () => { throw wait(8); };
+	f.runtime.runs.optimize(f.memberId);
+	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
+	await f.reopen(false);
+	// 用旧版格式拒绝后的检查点替换等待状态，模拟重启时已有一次失败的首问。
+	const { db } = f.runtime;
+	const saved = db.get<{ requestId: number; progress: string }>('SELECT request_id AS requestId, progress FROM run_continuations WHERE member_id = ?', f.memberId)!;
+	const progress = JSON.parse(f.secrets.decrypt(saved.progress)!);
+	progress.omitFormatFor = JSON.stringify(['a', 'alpha']);
+	Object.assign(progress.requests[0], { status: 'failed', retries: ['格式不支持'], formatFallbackRequestIds: [saved.requestId], formatFallbackUsage: [{}] });
+	db.run("UPDATE model_requests SET status = 'failed', ended_at = ? WHERE request_id = ?", f.now(), saved.requestId);
+	db.run(`UPDATE run_continuations SET phase = 'optimization_prepare', request_id = NULL, next_at = NULL, retry_json = NULL,
+		progress = ? WHERE member_id = ?`, f.secrets.encrypt(JSON.stringify(progress)), f.memberId);
+	const before = f.requests.length;
+	f.reply = request => prune(request);
+	f.runtime.runs.start();
+	await f.runtime.runs.idle();
+	assert.equal(f.requests.length, before + 1);
+	assert.ok(!('text' in requestBody(f.requests.at(-1)!)));
+	const [run] = f.runtime.runs.list(f.memberId);
+	assert.deepEqual([run?.status, run?.requestCount, run?.successfulRequests], ['completed', 2, 1]);
+	const record = f.runtime.timeline.all(f.memberId).find(item => item.kind === 'optimization');
+	assert.ok(record?.kind === 'optimization');
+	assert.equal(record.optimization.requests.length, 1);
+	const [first] = record.optimization.requests;
+	assert.notEqual(first?.requestId, saved.requestId);
+	assert.deepEqual(first?.formatFallbackRequestIds, [saved.requestId]);
+	assert.deepEqual(first?.retries, ['格式不支持']);
+});
+
+test('整理等待重试，重启换模型后仍按提示词输出 JSON', async t => {
 	const f = fixture(t);
 	await seedCompaction(f);
 	const before = f.requests.length;
-	f.reply = request => {
-		if (request.textFormat) throw new ModelError('http_400', 'fixture', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
-		throw wait(8);
-	};
+	f.reply = () => { throw wait(8); };
 	f.runtime.runs.optimize(f.memberId);
 	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
 	f.config.defaultModel = { provider: 'b', model: 'beta' };
@@ -242,13 +274,12 @@ test('整理格式降级后等待重试，重启换模型时不用上一模型�
 	f.advance(10_000);
 	await f.reopen();
 	await f.runtime.runs.idle();
-	assert.deepEqual(f.requests.slice(before).map(r => [r.model, r.textFormat?.type]), [
-		['alpha', 'json_object'], ['alpha', undefined], ['beta', 'json_object'],
-	]);
+	assert.deepEqual(f.requests.slice(before).map(r => r.model), ['alpha', 'beta']);
+	assert.ok(f.requests.slice(before).every(r => isCompaction(r) && !('text' in requestBody(r))));
 	assert.equal(f.runtime.runs.list(f.memberId)[0]?.status, 'completed');
 });
 
-for (const mode of ['first', 'second', 'format', 'before_request'] as const) test(`整理退避重启保留已提交的步骤：${mode}`, async t => {
+for (const mode of ['first', 'second', 'before_request'] as const) test(`整理退避重启保留已提交的步骤：${mode}`, async t => {
 	const f = fixture(t);
 	const prune = (ids: readonly number[]): IModelResponse => {
 		const output: IModelOutputItem = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify({ ops: [{ op: 'prune', ids }], memory: [] }) }] };
@@ -264,11 +295,10 @@ for (const mode of ['first', 'second', 'format', 'before_request'] as const) tes
 	const before = f.requests.length;
 	const beforeRequest = mode === 'before_request';
 	f.reply = request => {
-		if (beforeRequest && !request.textFormat) return success;
+		if (beforeRequest && !isCompaction(request)) return success;
 		const index = f.requests.length - before;
-		assert.deepEqual(request.textFormat, mode === 'format' && index > 1 ? undefined : { type: 'json_object' });
+		assert.ok(!('text' in requestBody(request)));
 		if (index === 1 && mode === 'second') return prune([9999]);
-		if (index === 1 && mode === 'format') throw new ModelError('http_400', 'fixture', { source: 'sdk.http', httpStatus: 400, code: 'unsupported_response_format' });
 		if (index === (mode === 'first' || beforeRequest ? 1 : 2)) throw wait(8);
 		if (!beforeRequest) return prune(targets);
 		const input = request.input.flatMap(item => 'content' in item && Array.isArray(item.content) ? item.content.map(part => String(part?.text ?? '')) : []);
@@ -293,13 +323,12 @@ for (const mode of ['first', 'second', 'format', 'before_request'] as const) tes
 	f.advance(10_000);
 	await f.reopen();
 	await f.runtime.runs.idle();
-	const calls = f.requests.slice(before).filter(call => !beforeRequest || call.textFormat);
+	const calls = f.requests.slice(before).filter(isCompaction);
 	const records = f.runtime.timeline.all(f.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
 	const details = JSON.stringify(records.flatMap(record => record.requests.map(request => request.problems)));
 	assert.equal(calls.length, mode === 'first' || beforeRequest ? 2 : 3, details);
 	assert.match(JSON.stringify(calls.at(-1)?.input), /重启后的整理规则/);
 	assert.doesNotMatch(JSON.stringify(calls.at(-1)?.input), /晚到事件/);
-	if (mode === 'format') assert.deepEqual(calls.map(call => call.textFormat?.['type']), ['json_object', undefined, undefined]);
 	if (mode === 'second') assert.ok(JSON.stringify(calls.at(-1)?.input).includes(compactionPrompt.retryHead), '续发的是第二份方案请求');
 	const run = f.runtime.runs.list(f.memberId)[0]!;
 	assert.deepEqual([run.runId, run.status, run.requestCount, run.automaticRetries], [saved.run_id, 'completed', mode === 'first' ? 1 : 2, 1], `${run.error ?? ''} ${details}`);
@@ -913,7 +942,7 @@ for (const fallback of [false, true]) test(`跨模型重问使用实际候选归
 	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
 	let calls = 0;
 	f.reply = request => {
-		if (!request.textFormat) return success;
+		if (!isCompaction(request)) return success;
 		if (++calls === 2) throw wait(8);
 		if (calls === 1) {
 			const output: IModelOutputItem = { type: 'reasoning', encrypted_content: 'fixture_reasoning_ciphertext', summary: [{ type: 'summary_text', text: '可回放摘要' }] };
@@ -927,7 +956,7 @@ for (const fallback of [false, true]) test(`跨模型重问使用实际候选归
 	f.advance(10_000);
 	t.mock.timers.tick(10_000);
 	await f.runtime.runs.idle();
-	const packets = f.requests.filter(request => request.textFormat);
+	const packets = f.requests.filter(isCompaction);
 	assert.deepEqual(packets.slice(0, 3).map(request => request.model), ['alpha', 'alpha', 'beta']);
 	assert.match(JSON.stringify(packets[1]!.input), /fixture_reasoning_ciphertext/);
 	assert.doesNotMatch(JSON.stringify(packets[2]!.input), /fixture_reasoning_ciphertext/);
@@ -958,7 +987,7 @@ for (const reboot of [false, true]) test(`连压预算覆盖已提交的前一�
 	forceThreshold();
 	let packets = 0;
 	f.reply = request => {
-		if (!request.textFormat) return success;
+		if (!isCompaction(request)) return success;
 		if (++packets === 2) throw wait(8);
 		return prune(request);
 	};
@@ -1018,7 +1047,7 @@ for (const mode of ['online', 'startup', 'cancel-barrier', 'expired-barrier'] as
 	assert.equal(f.runtime.runs.scheduledRetry(f.memberId), null);
 });
 
-for (const mode of ['first', 'reprice', 'second', 'format'] as const) for (const reboot of [false, true]) {
+for (const mode of ['first', 'reprice', 'second'] as const) for (const reboot of [false, true]) {
 	test(`预算变化后原整理决定仍发包：${mode}，重启 ${reboot}`, async t => {
 		const f = fixture(t);
 		await seedCompaction(f);
@@ -1029,9 +1058,6 @@ for (const mode of ['first', 'reprice', 'second', 'format'] as const) for (const
 		f.reply = () => {
 			if (f.requests.length === before + 1 && mode === 'second') {
 				return { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '{"ops":[{"op":"prune","ids":[999995]}],"memory":[]}' }] }], usage: undefined };
-			}
-			if (f.requests.length === before + 1 && mode === 'format') {
-				throw new ModelError('http_400', 'fixture', { source: 'sdk.http', httpStatus: 400, code: 'unsupported_response_format' });
 			}
 			throw wait(8);
 		};
@@ -1062,7 +1088,7 @@ for (const mode of ['first', 'reprice', 'second', 'format'] as const) for (const
 		assert.deepEqual([current.runId, current.through, current.attempts, current.status], [original.runId, original.through, 2, 'completed']);
 		assert.ok(current.started >= retry!.at);
 		const packet = f.requests.at(-1)!;
-		assert.equal(packet.textFormat?.['type'], oldPacket.textFormat?.['type']);
+		assert.ok([oldPacket, packet].every(r => isCompaction(r) && !('text' in requestBody(r))));
 		assert.doesNotMatch(JSON.stringify(packet.input), /晚到不得进入原整理/);
 		if (mode === 'second') assert.match(JSON.stringify(packet.input), /999995/);
 	});

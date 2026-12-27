@@ -7,7 +7,7 @@ import { ModelError, type IModelClient, type IModelRequest, type IModelResponse,
 import type { IMemberDefinition } from '../members/definition.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, memberOfRequest, memoryOf, temporaryDirectory, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
+import { addAi, compactionTaskOf, isCompaction, memberOfRequest, memoryOf, temporaryDirectory, testRuntime, testModels, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
 import { assessReduction, distribute, type Optimizer } from './optimizer.ts';
@@ -780,7 +780,9 @@ function heads(input: readonly object[]): string[] {
 
 /** 压缩请求的任务说明。 */
 function taskOf(request: IModelRequest): string {
-	return String((request.input.find(raw => String((raw as any).content?.[0]?.text ?? '').startsWith('[Context compaction task]')) as any).content[0].text);
+	const task = compactionTaskOf(request);
+	assert.ok(task);
+	return task;
 }
 
 /** 压缩请求里可以处理的编号：任务说明写了「内容编号 N and after it」不能处理时，只到它前面。 */
@@ -806,7 +808,7 @@ test('输入到了七成时压缩：运行结束时马上压缩；编号写在�
 		await runtime.runs.idle();
 	};
 	model.script = (_, index, request) => {
-		if (request.textFormat) return proposal([{ op: 'summarize', ids: ['[content 1]'], summary: '张三让我订周五会议室，我答应了' }]);
+		if (isCompaction(request)) return proposal([{ op: 'summarize', ids: ['[content 1]'], summary: '张三让我订周五会议室，我答应了' }]);
 		// 第二次回复报告的输入到了七成：运行结束时马上压缩。
 		return { output: index === 0 ? [say(ORDER_REPLY)] : index === 1 ? [say('已订好')] : [], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -851,7 +853,7 @@ test('几份摘要各自代替不连续的内容：编号用各自代替的最�
 		await runtime.runs.idle();
 	};
 	model.script = (_, index, request) => {
-		if (request.textFormat) return proposal([{ op: 'summarize', ids: [1, 5], summary: '一和三' }, { op: 'summarize', ids: [3], summary: '二' }]);
+		if (isCompaction(request)) return proposal([{ op: 'summarize', ids: [1, 5], summary: '一和三' }, { op: 'summarize', ids: [3], summary: '二' }]);
 		// 第四次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组（四）不能处理。
 		return { output: index < 4 ? [say(`回复${index}`)] : [], usage: { inputTokens: index === 3 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -885,7 +887,7 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	});
 	const answer = [think('rs_1'), ...proposal([{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室，我答应了' }, { op: 'prune', ids: [3] }])];
 	model.script = (_, index, request) => {
-		if (request.textFormat) return answer;
+		if (isCompaction(request)) return answer;
 		// 第二次回复调用了工具，报告的输入到了七成：下一次请求前先压缩。
 		if (index === 1) return { output: [sendCall('c1', human.memberId, '订好了')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 		return { output: index === 0 ? [say(ORDER_REPLY)] : [], usage: { inputTokens: 1_000, cachedTokens: 0, outputTokens: 10 } };
@@ -894,16 +896,16 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	await fromHuman(LONG_ORDER);
 	await fromHuman('订好了吗');
 
-	const [first, second] = model.requests.filter(request => request.textFormat);
+	const [first, second] = model.requests.filter(isCompaction);
 	assert.ok(taskOf(first!).includes('- Content numbered 3 and after it is recent content and must not be handled this time.'));
 	assert.deepEqual(second!.input, [
 		...first!.input,
 		// 思考和文字一起带回，和平时带回模型的输出一样：思考去掉 id。
 		{ type: 'reasoning', summary: [], encrypted_content: '加密的rs_1' },
 		...answer.slice(1),
-		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'The last attempt did not meet the requirements, and none of it was carried out:\n- Ineligible content numbers in summarize or prune operations (1): 3\n\nOutput the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: `The last attempt did not meet the requirements, and none of it was carried out:\n- Ineligible content numbers in summarize or prune operations (1): 3\n\n${RETRY_TAIL}` }] },
 	]);
-	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
+	assert.equal(model.requests.filter(isCompaction).length, 2);
 	// 编号和先后一致：摘要用代替的最早那条的编号；调用了工具的回复用这次回复第一项输出（调用，4）的编号，不用结果的（5）。
 	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[content 1]', '[content 3]', '[content 4]', '调用:send_message', 'Sent']);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`), ['response/completed/4', 'response/completed/1']);
@@ -952,7 +954,7 @@ test('压缩的输出只有思考、没有文字时，第二次请求不带回�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
 	model.script = (_, index, request) => {
-		if (request.textFormat) return model.requests.filter(item => item.textFormat).length === 1 ? [think('rs_1'), say('')] : proposal([{ op: 'prune', ids: [1] }]);
+		if (isCompaction(request)) return model.requests.filter(isCompaction).length === 1 ? [think('rs_1'), say('')] : proposal([{ op: 'prune', ids: [1] }]);
 		// 第二次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组不能处理。
 		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -962,10 +964,10 @@ test('压缩的输出只有思考、没有文字时，第二次请求不带回�
 		await runtime.runs.idle();
 	}
 
-	const [first, second] = model.requests.filter(request => request.textFormat);
+	const [first, second] = model.requests.filter(isCompaction);
 	assert.deepEqual(second!.input, [
 		...first!.input,
-		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'The previous output is omitted. Regenerate the plan from the original context and the issues below.\nThe last attempt did not meet the requirements, and none of it was carried out:\n- The output is not the required JSON format\n\nOutput the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.' }] },
+		{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: `The previous output is omitted. Regenerate the plan from the original context and the issues below.\nThe last attempt did not meet the requirements, and none of it was carried out:\n- The output is not the required JSON format\n\n${RETRY_TAIL}` }] },
 	]);
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'optimization/visible', 'pruning/visible',
@@ -981,7 +983,7 @@ test('整理收到空列表后重问，拒绝段即使是合法的方案 JSON �
 	const refusal = JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [{ op: 'memory_add', text: '不应写入' }] });
 	let attempts = 0;
 	model.script = (_, index, request) => {
-		if (request.textFormat) return ++attempts === 1 ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] }];
+		if (isCompaction(request)) return ++attempts === 1 ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] }];
 		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
 	runtime.runs.start();
@@ -1013,7 +1015,7 @@ test('压缩时记忆替换失败或超过容量则整组跳过，不重问，�
 	const memorySection = (request: IModelRequest) => memoryOf(request.input);
 
 	model.script = (_, index, request) => {
-		if (request.textFormat) {
+		if (isCompaction(request)) {
 			return proposal([{ op: 'summarize', ids: [1], summary: '张三让我订周五会议室' }], [
 				{ op: 'memory_add', text: '张三开会习惯订周五' },
 				{ op: 'memory_replace', old_text: '张三是设计师', new_text: '张三是产品总监' },
@@ -1029,7 +1031,7 @@ test('压缩时记忆替换失败或超过容量则整组跳过，不重问，�
 	await fromHuman('订好了吗');
 	await fromHuman('还有别的吗');
 
-	const [optimization, retry] = model.requests.filter(request => request.textFormat);
+	const [optimization, retry] = model.requests.filter(isCompaction);
 	assert.equal(memorySection(optimization!), '张三是产品经理');
 	assert.ok(taskOf(optimization!).includes('The current memory is the same as the "# Your memory" section at the start, 7 characters.'));
 	assert.equal(retry, undefined);
@@ -1067,7 +1069,7 @@ test('压缩时记下统计：每条摘要记下代替了什么；删掉的合�
 	let responses = 0;
 	let optimizations = 0;
 	model.script = (_, _index, request) => {
-		if (request.textFormat) {
+		if (isCompaction(request)) {
 			const numbers = processable(request);
 			return proposal(++optimizations === 1
 				? [
@@ -1125,7 +1127,7 @@ test('旧摘要被删掉时，它代替的原文也改为已删除，不再指�
 	let responses = 0;
 	let optimizations = 0;
 	model.script = (_, _index, request) => {
-		if (request.textFormat) {
+		if (isCompaction(request)) {
 			const numbers = processable(request);
 			return proposal(++optimizations === 1 ? [{ op: 'summarize', ids: [numbers[0]], summary: '张三让我订会议室', keywords: [] }] : [{ op: 'prune', ids: [numbers[0]] }]);
 		}
@@ -1150,7 +1152,7 @@ test('压缩请求放不下全部内容时按先后从最早的带：能处理�
 	const host = addAi(runtime, '沈安');
 	const group = runtime.groups.create(human.memberId, '讨论', [host.memberId]);
 	const long = (label: string) => `${label} ${'讨论'.repeat(1000)}`;
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request) }]) : [];
 	runtime.runs.start();
 	// 先看过 30 条长消息，分两批，免得一次没看过的太多。
 	for (const batch of [0, 1]) {
@@ -1166,7 +1168,7 @@ test('压缩请求放不下全部内容时按先后从最早的带：能处理�
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
 
-	const [optimization] = model.requests.filter(request => request.textFormat);
+	const [optimization] = model.requests.filter(isCompaction);
 	const received = describe(optimization!.input).map(text => text.split(' ')[0]);
 	const boundary = /- Content numbered (\d+) and after it/.exec(taskOf(optimization!))?.[1];
 	assert.ok(boundary);
@@ -1196,7 +1198,7 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 		if (count !== stats.at(-1)) stats.push(count);
 	});
 	model.script = (_, index, request) => {
-		if (request.textFormat) return proposal([{ op: 'prune', ids: processable(request) }]);
+		if (isCompaction(request)) return proposal([{ op: 'prune', ids: processable(request) }]);
 		// 第三次调用报告的输入到了七成：下一次请求前压缩。
 		return index < 3 ? { output: [sendCall(`c${index}`, human.memberId, `第${index}步`)], usage: { inputTokens: index === 2 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } } : [];
 	};
@@ -1204,7 +1206,7 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '查一下'.repeat(9_000));
 	await runtime.runs.idle();
 
-	const [optimization] = model.requests.filter(request => request.textFormat);
+	const [optimization] = model.requests.filter(isCompaction);
 	const results = runtime.timeline.all(host.memberId).filter(item => item.kind === 'model_output').map(item => item.itemId);
 	const message = runtime.timeline.all(host.memberId).find(item => item.kind === 'message')!;
 	// 中途压缩的请求也属于这次运行：每完成一次请求（包括压缩请求）推一次统计，所以第五次请求完成时统计里已经有 5 次请求。
@@ -1225,7 +1227,7 @@ test('最近看过的内容按组往前算到上下文长度的 5%，跨过线�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index, request) => {
-		if (request.textFormat) return proposal([{ op: 'prune', ids: processable(request) }]);
+		if (isCompaction(request)) return proposal([{ op: 'prune', ids: processable(request) }]);
 		// 调用工具，再回复一句：回复跟着调用那一组。回复报告的输入到了七成，运行结束时压缩。
 		return index === 0 ? [sendCall('c1', human.memberId, '收到')] : { output: [say('好')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -1236,7 +1238,7 @@ test('最近看过的内容按组往前算到上下文长度的 5%，跨过线�
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
 
-	const [optimization] = model.requests.filter(request => request.textFormat);
+	const [optimization] = model.requests.filter(isCompaction);
 	const messages = runtime.timeline.all(host.memberId).filter(item => item.kind === 'message').map(item => item.itemId);
 	// 往前：调用那一组，第 9、8 条还不到 5000，第 7 条跨过线，整条算进去。
 	assert.deepEqual(processable(optimization!), messages.slice(0, 7));
@@ -1268,7 +1270,7 @@ test('能处理的摘要超过上下文长度的四分之一时必须处理其�
 	// 看长消息的两次运行报告的输入不多；之后两次运行结束时都到了七成，各压缩一次。
 	// 模型报告的数字比估算多（这里是 1.1 到 2 倍），用量以它为准：压缩后按这个比值折算，第二次压缩要删掉第二条摘要
 	// （8,000 字）估算才少到七成以下。报告 75,000 时一轮只少 3,000 左右，还会再压一轮。
-	model.script = (_, _index, request) => request.textFormat
+	model.script = (_, _index, request) => isCompaction(request)
 		? proposal(proposals.shift()!(processable(request)))
 		: { output: [say('好')], usage: { inputTokens: describe(request.input).at(-1)!.includes('讨论') ? 1_000 : 72_000, cachedTokens: 0, outputTokens: 10 } };
 	runtime.runs.start();
@@ -1283,7 +1285,7 @@ test('能处理的摘要超过上下文长度的四分之一时必须处理其�
 		await runtime.runs.idle();
 	}
 
-	const optimizations = model.requests.filter(request => request.textFormat);
+	const optimizations = model.requests.filter(isCompaction);
 	assert.equal(optimizations.length, 4);
 	const problemsOf = (request: IModelRequest) => String((request.input.at(-1) as any).content[0].text);
 	assert.match(problemsOf(optimizations[1]!), /- The summaries in this plan are not substantially shorter than the content they replace and delete/);
@@ -1300,19 +1302,19 @@ test('换了上下文更短的模型、看过的内容本身就放不下时分�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'big', contextWindow: 1_000_000 }, { model: 'small', contextWindow: 100_000 }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request) }]) : [];
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
 	for (let index = 0; index < 60; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `看过${index} ${'讨论'.repeat(1000)}`);
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
-	assert.equal(model.requests.filter(request => request.textFormat).length, 0);
+	assert.equal(model.requests.filter(isCompaction).length, 0);
 
 	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'small' } } });
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '换模型了');
 	await runtime.runs.idle();
 
-	const optimizations = model.requests.filter(request => request.textFormat);
+	const optimizations = model.requests.filter(isCompaction);
 	assert.ok(optimizations.length >= 1);
 	const received = describe(optimizations[0]!.input).map(text => text.split(' ')[0]);
 	assert.match(taskOf(optimizations[0]!), /- The context is too long, so only part of it is provided this time; more content follows it./);
@@ -1362,7 +1364,7 @@ test('没看过的内容超过四成五时从最早的拿出上下文：先拿�
 	const omissions = items.filter(item => item.kind === 'omission');
 	assert.equal(omissions.length, 1);
 	assert.equal(omissions[0]!.kind === 'omission' && omissions[0]!.omission.rangeText, match[2]);
-	assert.equal(model.requests.filter(request => request.textFormat).length, 0);
+	assert.equal(model.requests.filter(isCompaction).length, 0);
 	const context = { memberId: host.memberId, workingDirectory: process.cwd(), signal: new AbortController().signal };
 	const { output } = await runtime.tools.call(context, 'search_history', JSON.stringify({ keywords: ['第0条'] }));
 	assert.ok(output.includes('第0条'), output);
@@ -1401,7 +1403,7 @@ async function switchToSmallModel(t: Parameters<typeof testRuntime>[0], prune: (
 	const runtime = testRuntime(t, { models: testModels([{ model: 'big', contextWindow: 1_000_000 }, { model: 'small', contextWindow: 100_000 }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
-	model.script = (_, _index, request) => request.textFormat
+	model.script = (_, _index, request) => isCompaction(request)
 		? proposal([{ op: 'prune', ids: prune(processable(request)) }])
 		: { output: [], usage: { inputTokens: Math.round(estimateTokens(request.input) * 0.7), cachedTokens: 0, outputTokens: 5 } };
 	runtime.runs.start();
@@ -1414,7 +1416,7 @@ async function switchToSmallModel(t: Parameters<typeof testRuntime>[0], prune: (
 	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'small' } } });
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '换模型了');
 	await runtime.runs.idle();
-	return { runtime, host, optimizations: model.requests.filter(request => request.textFormat) };
+	return { runtime, host, optimizations: model.requests.filter(isCompaction) };
 }
 
 test('实际用量比估算少时，分段压缩前后都按估算比较缩小了多少，一段一段压到低于七成', async t => {
@@ -1452,7 +1454,7 @@ test('两份合规方案都压得少：只执行第二份、停止连压，连�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
 	// 每轮只删最前面的一条短消息，压不到七成以下。
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 1) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 1) }]) : [];
 	runtime.runs.start();
 	const long = (index: number) => `第${index}条 ${'讨论'.repeat(1000)}`;
 	// 先看过 6 条短消息和 22 条长消息，再收到 22 条长消息。
@@ -1483,7 +1485,7 @@ test('两份合规方案都压得少：只执行第二份、停止连压，连�
 		assert.equal(records().at(-1)?.schedule?.shortfalls, count);
 		assert.equal(!!runtime.runs.cooldown(host.memberId), count === 3);
 	}
-	assert.equal(model.requests.filter(request => !request.textFormat).length, 1);
+	assert.equal(model.requests.filter(request => !isCompaction(request)).length, 1);
 	assert.match(taskOf(model.requests[3]!), /The previous compaction reduced/);
 	assert.equal(runtime.timeline.all(host.memberId).filter(item => item.contextState === 'pruned').length, 3);
 	await runtime.close();
@@ -1522,7 +1524,7 @@ for (const mode of ['invalid', 'upstream', 'large', 'enough'] as const) {
 	test(`首份压得少时保留备选，只执行一份方案并收尾请求（${mode}）`, async t => {
 		let calls = 0;
 		const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => {
-			if (!req.textFormat) return [];
+			if (!isCompaction(req)) return [];
 			const ids = processable(req);
 			if (++calls === 1) return [
 				...(mode === 'large' ? [say(' '.repeat(200_000))] : []),
@@ -1538,7 +1540,7 @@ for (const mode of ['invalid', 'upstream', 'large', 'enough'] as const) {
 		assert.equal(!!record!.lowReduction, mode !== 'enough');
 		assert.equal(!!record!.fallbackReason, mode !== 'enough');
 		assert.equal(runtime.memories.read(memberId).includes('第一份记忆'), mode !== 'enough');
-		assert.equal(model.requests.filter(req => !req.textFormat).length, mode === 'enough' ? 2 : 1);
+		assert.equal(model.requests.filter(req => !isCompaction(req)).length, mode === 'enough' ? 2 : 1);
 		assert.equal(runtime.db.get(`SELECT 1 FROM model_requests WHERE status='running'`), undefined);
 		if (mode === 'upstream') {
 			assert.equal(record!.requests[1]!.error, '调用模型出错');
@@ -1552,7 +1554,7 @@ test('手动压缩：不管有没有到七成压一轮；全是最近的内容�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
 	for (let index = 0; index < 33; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
@@ -1567,7 +1569,7 @@ test('手动压缩：不管有没有到七成压一轮；全是最近的内容�
 	runtime.runs.optimize(host.memberId);
 	await runtime.runs.idle();
 
-	const optimizations = model.requests.filter(request => request.textFormat);
+	const optimizations = model.requests.filter(isCompaction);
 	assert.equal(optimizations.length, 1);
 	// 都看过了，最近的约 5% 不能处理。
 	assert.match(taskOf(optimizations[0]!), /and after it is recent content and must not be handled this time/);
@@ -1591,7 +1593,7 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	const target = { kind: 'direct', memberId: host.memberId } as const;
 	const items = [{ text: '订会议室', status: 'completed' }, { text: '发通知', status: 'in_progress' }];
 	const plan = { type: 'function_call', call_id: 'p1', name: 'update_plan', arguments: JSON.stringify({ items }) } as const;
-	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request) }]) : index === 0 ? [plan] : [];
+	model.script = (_, index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request) }]) : index === 0 ? [plan] : [];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, target, '订会议室，再发个通知');
 	await runtime.runs.idle();
@@ -1604,7 +1606,7 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	await runtime.runs.idle();
 
 	// 只有压缩请求，放回的计划说明不唤醒成员。
-	assert.deepEqual(model.requests.slice(requests).map(request => !!request.textFormat), [true]);
+	assert.deepEqual(model.requests.slice(requests).map(isCompaction), [true]);
 	const all = runtime.timeline.all(host.memberId);
 	assert.equal(all.find(item => item.kind === 'model_output' && item.output['call_id'] === 'p1')!.contextState, 'pruned');
 	assert.deepEqual(all.slice(-3).map(item => item.kind), ['optimization', 'pruning', 'plan']);
@@ -1617,36 +1619,28 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	await runtime.close();
 });
 
-test('服务明确拒绝 JSON 对象：同一方案只去掉格式参数重新请求，之后这个模型直接省略格式，任务说明仍要求 JSON', async t => {
-	const model = new FakeModel();
-	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model });
-	const human = runtime.members.createHuman('张三');
-	const host = addAi(runtime, '沈安');
-	const rejected = '模型响应失败：<400> InternalError.Algo.InvalidParameter: This text.format type is unavailable now';
-	model.script = (_, _index, request) => {
-		if (!request.input.some(item => (item as any).content?.[0]?.text?.startsWith('[Context compaction task]'))) return [];
-		if (request.textFormat) throw new ModelError('response_failed', rejected, { source: 'response.failed', upstreamStatus: 400, parameter: 'text.format' });
-		return proposal([{ op: 'prune', ids: processable(request).slice(0, 5) }]);
-	};
-	runtime.runs.start();
-	runtime.runs.pause(host.memberId);
-	for (let index = 0; index < 45; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
-	runtime.runs.resume(host.memberId);
-	await runtime.runs.idle();
-	for (let round = 0; round < 2; round++) {
-		runtime.runs.optimize(host.memberId);
-		await runtime.runs.idle();
+test('整理任务以完整 JSON 示例结尾，替换为可用编号后示例通过方案校验', async t => {
+	const { memberId, build, optimizer } = await calibratedSetup(t, 2, 74_000, 0);
+	const request = build(100_000);
+	const task = compactionTaskOf(request)!;
+	assert.match(task, /one valid JSON object.*ops and memory.*Do not call any tool.*No Markdown/);
+	assert.match(task, /Do not copy these fictional IDs or facts/);
+	const example = JSON.parse(task.trimEnd().split('\n').at(-1)!);
+	assert.deepEqual(Object.keys(example).sort(), ['memory', 'ops']);
+	assert.deepEqual(example.memory, []);
+	const ids = [...request.groups.keys()];
+	const [summary, prune] = example.ops;
+	assert.equal(summary.op, 'summarize');
+	assert.equal(prune.op, 'prune');
+	assert.ok(summary.keywords.length && summary.keywords.every((word: unknown) => typeof word === 'string'));
+	for (const op of example.ops) {
+		assert.ok(op.ids.length && op.ids.every(Number.isSafeInteger));
+		assert.ok(ids.length >= op.ids.length);
+		op.ids = ids.splice(0, op.ids.length);
 	}
-
-	const optimizations = model.requests.slice(1);
-	assert.deepEqual(optimizations.map(request => request.textFormat), [{ type: 'json_object' }, undefined, undefined]);
-	const { textFormat: _, ...withoutFormat } = optimizations[0]!;
-	assert.deepEqual(optimizations[1], withoutFormat);
-	for (const request of optimizations) assert.match(taskOf(request), /Output one JSON object/);
-	const records = runtime.timeline.all(host.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
-	assert.deepEqual(records.map(record => record.requests[0]!.formatFallbackRequestIds?.length), [1, 0]);
-	assert.deepEqual(records.map(record => [record.status, record.requests.length, record.requests[0]!.retries]), [['completed', 1, ['上游拒绝请求（HTTP 400）']], ['completed', 1, []]]);
-	await runtime.close();
+	const result = optimizer.check(memberId, request, [say(JSON.stringify(example))]);
+	assert.deepEqual(result.problems, []);
+	assert.deepEqual(result.context.map(op => op.op), ['summarize', 'prune']);
 });
 
 test('压缩的经过推给网页端、记进压缩记录：只推思考，activity 写第几次请求；自动重试过的错误记下；暂停时记一条停止的，带着推出来的思考', async t => {
@@ -1655,7 +1649,7 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	const client: IModelClient = {
 		async respond(request, signal, onDelta) {
 			await Promise.resolve();
-			if (!request.textFormat) return { output: [], usage: undefined };
+			if (!isCompaction(request)) return { output: [], usage: undefined };
 			// 第一次压缩想到一半，一直等到被暂停。
 			if (++compactions === 1) {
 				onDelta('reasoning', '想到一半');
@@ -1725,7 +1719,7 @@ test('压缩进行中把已完成的请求推给网页端：第二次请求还�
 	const client: IModelClient = {
 		async respond(request, _signal, onDelta) {
 			await Promise.resolve();
-			if (!request.textFormat) return { output: [], usage: undefined };
+			if (!isCompaction(request)) return { output: [], usage: undefined };
 			compactions++;
 			// 第一次的方案指向不存在的内容，带着不合规的地方再请求一次。
 			if (compactions === 1) {
@@ -1871,7 +1865,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	let prune = false;
 	const last = (request: IModelRequest) => timelineOf(request.input).at(-1) as Record<string, any>;
 	model.script = (_, _index, request) => {
-		if (request.textFormat) return proposal([{ op: 'prune', ids: prune ? processable(request) : [9999] }]);
+		if (isCompaction(request)) return proposal([{ op: 'prune', ids: prune ? processable(request) : [9999] }]);
 		// 看到工具结果的那次请求：出错，或者接着做完。
 		if (last(request)['type'] === 'function_call_output') {
 			if (fail) throw new ModelError('server', '模型服务返回 500', false);
@@ -1888,7 +1882,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 		await runtime.runs.idle();
 	};
 	const statuses = () => runtime.runs.list(host.memberId).map(run => run.status).reverse();
-	const lastResponse = () => model.requests.filter(request => !request.textFormat).at(-1)!;
+	const lastResponse = () => model.requests.filter(request => !isCompaction(request)).at(-1)!;
 	runtime.runs.start();
 	await fromHuman('你好'.repeat(14_000));
 	await fromHuman(LONG_ORDER);
@@ -1911,7 +1905,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 	assert.equal(last(lastResponse())['type'], 'function_call_output');
 	// 压缩时停下时的调用和结果没看过，它和前面最近看过的一组（订会议室）不能处理，更早的照常处理。
 	const order = runtime.timeline.all(host.memberId).filter(item => item.kind === 'message')[1]!;
-	assert.ok(taskOf(model.requests.filter(request => request.textFormat).at(-1)!).includes(`- Content numbered ${order.itemId} and after it`));
+	assert.ok(taskOf(model.requests.filter(isCompaction).at(-1)!).includes(`- Content numbered ${order.itemId} and after it`));
 	// 第一次运行请求前的压缩两次都指向不存在的内容，出错后停止：出错的压缩也有记录，排在后来那次成功的前面。
 	assert.deepEqual(runtime.timeline.all(host.memberId).map(item => `${item.kind}/${item.contextState}`), [
 		'message/pruned', 'model_output/pruned', 'message/visible', 'model_output/visible', 'tool_result/visible', 'optimization/visible', 'optimization/visible', 'pruning/visible', 'model_output/unreturned',
@@ -2303,7 +2297,7 @@ test('压缩之后、重启之前没有新的请求：按压缩记录折算，�
 	/** 一大段思考：约 45 万 token 的估算，上游不计。 */
 	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
 	model.script = (_, _index, request) => ({
-		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		output: isCompaction(request) ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
 		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
 	});
 	runtime.runs.start();
@@ -2348,7 +2342,7 @@ test('压缩之后换了模型：不拿旧模型的比值折算，回到全部�
 		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
 	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
 	model.script = (_, _index, request) => ({
-		output: request.textFormat ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
+		output: isCompaction(request) ? proposal([{ op: 'prune', ids: [1, 2, 3, 4, 5] }]) : [bigThink('rs_1'), say('好')],
 		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
 	});
 	runtime.runs.start();
@@ -2383,7 +2377,7 @@ test('分段压缩的记录用带上来的那一份当分母：before 是整份�
 		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
 	const bigThink = (id: string): IModelOutputItem => ({ type: 'reasoning', id, summary: [{ type: 'summary_text', text: '想'.repeat(600_000) }] });
 	model.script = (_, _index, request) => ({
-		output: request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [bigThink('rs_1'), say('好')],
+		output: isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [bigThink('rs_1'), say('好')],
 		usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 },
 	});
 	runtime.runs.start();
@@ -2650,7 +2644,7 @@ test('上下文用量的分类：收到的内容连同它的编号消息一起�
 	await runtime.close();
 });
 
-test('压缩时模型调用了工具：不合规说明写明工具名，第二次请求带回调用和「未执行」的说明并禁止工具，第二次给出合法方案就执行', async t => {
+test('压缩时模型调用了工具：不合规说明写明工具名，第二次请求带回调用和「未执行」的说明并重申禁止工具，第二次给出合法方案就执行', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
 	const human = runtime.members.createHuman('张三');
@@ -2658,7 +2652,7 @@ test('压缩时模型调用了工具：不合规说明写明工具名，第二�
 	// 第一次压缩模型调了工具（还带思考和一段说明文字），第二次才给出合法方案。
 	const firstAnswer = [think('rs_1'), say('我先看看上下文'), sendCall('c1', human.memberId, '订好了')];
 	model.script = (_, index, request) => {
-		if (request.textFormat) return model.requests.filter(item => item.textFormat).length === 1 ? firstAnswer : proposal([{ op: 'prune', ids: [1] }]);
+		if (isCompaction(request)) return model.requests.filter(isCompaction).length === 1 ? firstAnswer : proposal([{ op: 'prune', ids: [1] }]);
 		// 第二次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组不能处理。
 		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -2668,10 +2662,9 @@ test('压缩时模型调用了工具：不合规说明写明工具名，第二�
 		await runtime.runs.idle();
 	}
 
-	const [first, second] = model.requests.filter(request => request.textFormat);
-	assert.equal(model.requests.filter(request => request.textFormat).length, 2);
-	assert.deepEqual(first!.textFormat, { type: 'json_object' });
-	assert.deepEqual(second!.textFormat, first!.textFormat);
+	const [first, second] = model.requests.filter(isCompaction);
+	assert.equal(model.requests.filter(isCompaction).length, 2);
+	assert.equal(taskOf(second!), taskOf(first!));
 	assert.deepEqual(second!.tools, first!.tools);
 	assert.equal(second!.toolChoice, undefined);
 	// 第一次的方案里有工具调用：整份不执行，报的是工具调用那条，写明工具名。
@@ -2700,7 +2693,7 @@ test('压缩时模型调用了工具，第二次仍然调用：整轮失败，�
 	const host = addAi(runtime, '沈安');
 	const call = [sendCall('c1', human.memberId, '订好了')];
 	model.script = (_, index, request) => {
-		if (request.textFormat) return call;
+		if (isCompaction(request)) return call;
 		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
 	runtime.runs.start();
@@ -2733,7 +2726,7 @@ async function idleSetup(t: TestContext, definition: IMemberDefinition = {}) {
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, now: () => now });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 }, ...definition });
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
 	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
@@ -2745,7 +2738,7 @@ async function idleSetup(t: TestContext, definition: IMemberDefinition = {}) {
 		runtime.runs.checkIdleCompaction();
 		await runtime.runs.idle();
 	};
-	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const optimizations = () => model.requests.filter(isCompaction).length;
 	const status = () => runtime.runs.idleCompaction(host.memberId);
 	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
 	return { runtime, human, host, model, advance, check, optimizations, status, runs, now: () => now };
@@ -2784,7 +2777,7 @@ test('缓存过期前整理：停止运行满 K 分钟、输入到了阈值就�
 
 test('缓存过期前整理：整理出错后不再试；手动压缩之后才有新的机会，空闲时间重新算', async t => {
 	const { runtime, host, model, advance, check, optimizations, status, runs } = await idleSetup(t);
-	model.script = (_, _index, request) => request.textFormat ? [say('不知道')] : [];
+	model.script = (_, _index, request) => isCompaction(request) ? [say('不知道')] : [];
 	advance(55 * 60_000);
 	await check();
 	// 两次请求都给不出合规的方案：这次整理出错。
@@ -2802,7 +2795,7 @@ test('缓存过期前整理：整理出错后不再试；手动压缩之后才�
 	assert.equal(optimizations(), 2);
 
 	// 手动压缩算一次运行：新的机会，空闲时间从它结束时重新算。
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
 	runtime.runs.optimize(host.memberId);
 	await runtime.runs.idle();
 	assert.deepEqual([status().chance, status().outcome], [true, null]);
@@ -2826,7 +2819,7 @@ test('缓存过期前整理：到 K 分钟时没开开关或没到阈值，这�
 	const human = runtime.members.createHuman('张三');
 	const off = addAi(runtime, '沈安');
 	const high = addAi(runtime, '陈屿', { idleCompaction: { enabled: true, tokens: 1_000_000, idleMinutes: 55 } });
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
 	runtime.runs.start();
 	for (const member of [off, high]) {
 		runtime.runs.pause(member.memberId);
@@ -2834,7 +2827,7 @@ test('缓存过期前整理：到 K 分钟时没开开关或没到阈值，这�
 		runtime.runs.resume(member.memberId);
 		await runtime.runs.idle();
 	}
-	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const optimizations = () => model.requests.filter(isCompaction).length;
 	const check = async () => {
 		runtime.runs.checkIdleCompaction();
 		await runtime.runs.idle();
@@ -2909,7 +2902,7 @@ test('缓存过期前整理：后台任务在跑不影响计时，从最后一�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, extraTools: [slow], backgroundAfterMs: 10, now: () => now });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } });
-	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+	model.script = (_, index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
 		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [];
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
@@ -2917,7 +2910,7 @@ test('缓存过期前整理：后台任务在跑不影响计时，从最后一�
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
 	const startedAt = now;
-	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const optimizations = () => model.requests.filter(isCompaction).length;
 	const check = async () => {
 		runtime.runs.checkIdleCompaction();
 		await runtime.runs.idle();
@@ -2960,14 +2953,14 @@ test('缓存过期前整理：到点整理时后台任务才结束并唤醒成�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, extraTools: [slow], backgroundAfterMs: 10, now: () => now });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } });
-	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+	model.script = (_, index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
 		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [say('收到结果了')];
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
 	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
-	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const optimizations = () => model.requests.filter(isCompaction).length;
 	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
 	assert.deepEqual(runtime.tasks.list(host.memberId, { runningOnly: true }).map(task => task.status), ['running']);
 
@@ -2986,8 +2979,8 @@ test('缓存过期前整理：到点整理时后台任务才结束并唤醒成�
 	const status = runtime.runs.idleCompaction(host.memberId);
 	assert.deepEqual([status.chance, status.idleSince, status.outcome], [true, now, null]);
 	// 被唤醒的那次请求里：整理删掉的 10 条内容不在了，任务结果在（它在整理之后才到，整理没有动它）。
-	const optimization = model.requests.find(request => request.textFormat)!;
-	const reply = model.requests.filter(request => !request.textFormat).at(-1)!;
+	const optimization = model.requests.find(isCompaction)!;
+	const reply = model.requests.filter(request => !isCompaction(request)).at(-1)!;
 	const numbers = (request: IModelRequest) => heads(request.input).filter(head => /^\[content \d+\]$/.test(head));
 	const pruned = processable(optimization).slice(0, 10).map(number => `[content ${number}]`);
 	const kept = numbers(optimization).filter(head => !pruned.includes(head));
@@ -3009,7 +3002,7 @@ test('缓存过期前整理：后台任务在整理期间结束并唤醒成员�
 		execute: () => new Promise<string>(resolve => release = resolve),
 	};
 	const model = new FakeModel();
-	model.script = (_, index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
+	model.script = (_, index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }])
 		: index === 0 ? [{ type: 'function_call', call_id: 'c1', name: 'slow', arguments: '{}' }] : [say('收到结果了')];
 	// 压缩请求发出后停住，等断言完再放行：任务就在整理进行中结束。
 	let reached = () => {};
@@ -3018,7 +3011,7 @@ test('缓存过期前整理：后台任务在整理期间结束并唤醒成员�
 	const resumed = new Promise<void>(resolve => { resume = resolve; });
 	const client: IModelClient = {
 		async respond(request, signal, onDelta, onOutput) {
-			if (!request.textFormat) return model.respond(request);
+			if (!isCompaction(request)) return model.respond(request);
 			reached();
 			await resumed;
 			return model.respond(request);
@@ -3032,7 +3025,7 @@ test('缓存过期前整理：后台任务在整理期间结束并唤醒成员�
 	for (let index = 0; index < 66; index++) runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, `第${index}条 ${'讨论'.repeat(1000)}`);
 	runtime.runs.resume(host.memberId);
 	await runtime.runs.idle();
-	const optimizations = () => model.requests.filter(request => request.textFormat).length;
+	const optimizations = () => model.requests.filter(isCompaction).length;
 	const runs = () => runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`);
 	assert.deepEqual(runtime.tasks.list(host.memberId, { runningOnly: true }).map(task => task.status), ['running']);
 
@@ -3056,7 +3049,7 @@ test('缓存过期前整理：后台任务在整理期间结束并唤醒成员�
 	await runtime.runs.idle();
 	assert.deepEqual(runs(), ['response/completed/1', 'optimization/completed/1', 'response/completed/2']);
 	assert.equal(optimizations(), 1);
-	const reply = model.requests.filter(request => !request.textFormat).at(-1)!;
+	const reply = model.requests.filter(request => !isCompaction(request)).at(-1)!;
 	assert.ok(JSON.stringify(reply.input).includes('No background tasks remain to wake you again.'), '任务结果里写明了这是最后一次叫醒');
 	const status = runtime.runs.idleCompaction(host.memberId);
 	assert.deepEqual([status.chance, status.idleSince, status.outcome], [true, now, null]);
@@ -3209,7 +3202,7 @@ test('缓存过期前整理：两个成员同时到时间，各自整理，不�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 200_000 }]), modelClient: model, now: () => now });
 	const human = runtime.members.createHuman('张三');
 	const members = [addAi(runtime, '沈安', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } }), addAi(runtime, '陈屿', { idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 } })];
-	model.script = (_, _index, request) => request.textFormat ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
+	model.script = (_, _index, request) => isCompaction(request) ? proposal([{ op: 'prune', ids: processable(request).slice(0, 10) }]) : [];
 	runtime.runs.start();
 	for (const member of members) {
 		runtime.runs.pause(member.memberId);
@@ -3235,7 +3228,7 @@ test('按比例分摊取整后加起来正好等于总数', () => {
 
 test('请求前失败立即拦截，同一批未读跨重启只自动恢复一次，静默内容不会重放', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
-	const { runtime, memberId, model, send, records } = await beforeRequestSetup(t, (_, _i, request) => request.textFormat ? [say('不知道')] : []);
+	const { runtime, memberId, model, send, records } = await beforeRequestSetup(t, (_, _i, request) => isCompaction(request) ? [say('不知道')] : []);
 	const { runs, timeline } = runtime;
 	const events: string[] = [];
 	runtime.events.subscribe(({ event }) => { if (event.type === 'compactionCooldown.changed') events.push(event.memberId); });
@@ -3280,13 +3273,13 @@ test('请求前失败立即拦截，同一批未读跨重启只自动恢复一�
 	timeline.appendChangeNotice(memberId, { text: '仍为静默内容', brief: '静默' });
 	await runs.idle();
 	assert.equal(records().length, 6);
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 1);
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 1);
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
 	send('再次唤醒');
 	await runs.idle();
 	assert.equal(records().length, 7);
 	assert.equal(runs.stopReason(memberId), undefined);
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 2);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 2);
 	assert.equal(runs.hasPendingWake(memberId), false);
 });
 
@@ -3294,7 +3287,7 @@ test('空闲与手动失败合计，低于七成仍可回复，冷却中手动�
 	const { runtime, host, advance, check, model, now } = await idleSetup(t);
 	const { runs } = runtime;
 	const { memberId } = host;
-	model.script = (_, _i, req) => req.textFormat ? [say('无效')] : [];
+	model.script = (_, _i, req) => isCompaction(req) ? [say('无效')] : [];
 	advance(55 * 60_000);
 	await check();
 	for (let i = 0; i < 2; i++) {
@@ -3310,7 +3303,7 @@ test('空闲与手动失败合计，低于七成仍可回复，冷却中手动�
 	runs.optimize(memberId);
 	await runs.idle();
 	assert.equal(runs.cooldown(memberId)?.until, now() + 420_000);
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
 	runs.optimize(memberId);
 	await runs.idle();
 	assert.equal(runs.cooldown(memberId), undefined);
@@ -3318,10 +3311,10 @@ test('空闲与手动失败合计，低于七成仍可回复，冷却中手动�
 });
 
 test('低压缩重问中止不回退，不清除也不增加失败次数，跨重启仍然有效', async t => {
-	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => req.textFormat ? [say('无效')] : []);
+	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req) ? [say('无效')] : []);
 	let asks = 0;
 	model.script = (_, _i, req) => {
-		if (!req.textFormat) return [];
+		if (!isCompaction(req)) return [];
 		if (++asks === 1) return proposal([{ op: 'prune', ids: processable(req).slice(0, 1) }]);
 		runtime.runs.pause(memberId);
 		throw new ModelError('server', '已中止', false);
@@ -3350,7 +3343,7 @@ test('七成线上的工具结果在冷却到期、重启屏障解除后只读�
 	const { runs, timeline } = runtime;
 	let ready = false;
 	model.script = (_, index, request) => {
-		if (request.textFormat) return ready ? proposal([{ op: 'prune', ids: processable(request) }]) : [say('无效')];
+		if (isCompaction(request)) return ready ? proposal([{ op: 'prune', ids: processable(request) }]) : [say('无效')];
 		if (index === 1) return { output: [sendCall('send', human.memberId, '已发')], usage: { inputTokens: 70_000, cachedTokens: 0, outputTokens: 1 } };
 		return [say('收到')];
 	};
@@ -3365,15 +3358,15 @@ test('七成线上的工具结果在冷却到期、重启屏障解除后只读�
 	}
 	assert.ok(runs.cooldown(memberId));
 	assert.equal(runtime.work.snapshot(memberId).state, 'pending');
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 2);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 2);
 	ready = true;
 	runs.beginRestartBarrier('hold', 600_000);
 	t.mock.timers.tick(420_000);
 	await runs.idle();
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 2);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 2);
 	runs.cancelRestartBarrier();
 	await runs.idle();
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 3);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 3);
 	assert.equal((model.requests.at(-1)!.input.at(-1) as any).type, 'function_call_output');
 	assert.equal(timeline.all(memberId).filter(item => item.kind === 'tool_result').length, 1);
 	assert.equal(runs.stopReason(memberId), undefined);
@@ -3382,7 +3375,7 @@ test('七成线上的工具结果在冷却到期、重启屏障解除后只读�
 
 test('第三次失败后手动成功立即解冷却，删除、恢复和旧计时器不重复唤醒', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
-	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => req.textFormat ? [say('无效')] : []);
+	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req) ? [say('无效')] : []);
 	const { runs } = runtime;
 	for (let i = 0; i < 2; i++) {
 		runs.retry(memberId);
@@ -3395,7 +3388,7 @@ test('第三次失败后手动成功立即解冷却，删除、恢复和旧计�
 	await runs.idle();
 	assert.ok(runs.cooldown(memberId));
 	assert.equal(records().length, 3);
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req) }]) : [];
 	runs.optimize(memberId);
 	await runs.idle();
 	assert.equal(runs.cooldown(memberId), undefined);
@@ -3404,13 +3397,13 @@ test('第三次失败后手动成功立即解冷却，删除、恢复和旧计�
 	assert.equal(records().length, 4);
 	t.mock.timers.tick(421_000);
 	await runs.idle();
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 2);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 2);
 });
 
 test('重启校准选回退的第一份请求，下一轮任务收到提示，正常完成后提示消失', async t => {
 	let attempt = 0;
 	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => {
-		if (!req.textFormat) return [];
+		if (!isCompaction(req)) return [];
 		const first = ++attempt === 1;
 		return { output: first ? proposal([{ op: 'prune', ids: processable(req).slice(0, 1) }]) : [say('无效')],
 			usage: { inputTokens: first ? 79_000 : 130_000, cachedTokens: 0, outputTokens: 1 } };
@@ -3421,7 +3414,7 @@ test('重启校准选回退的第一份请求，下一轮任务收到提示，�
 	const record = records()[0]!;
 	const applied = runtime.db.get<{ estimate: number }>('SELECT estimated_input_tokens AS estimate FROM model_requests WHERE request_id = ?', record.appliedRequestId!)!;
 	assert.equal(runtime.runs.contextUsage(memberId).usedTokens, Math.round(79_000 * record.estimate.after! / applied.estimate));
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req).slice(0, 10) }]) : [];
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req).slice(0, 10) }]) : [];
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();
 	assert.match(taskOf(model.requests[3]!), /The previous compaction reduced/);
@@ -3432,7 +3425,7 @@ test('重启校准选回退的第一份请求，下一轮任务收到提示，�
 });
 
 test('整理失败后换大窗口收到新内容，普通模型失败只试一次，不能沿用旧的被拦位置', async t => {
-	const { runtime, memberId, model, send } = await beforeRequestSetup(t, (_, _i, req) => req.textFormat ? [say('无效')] : []);
+	const { runtime, memberId, model, send } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req) ? [say('无效')] : []);
 	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
 	optimizer.inputTokens = () => 50_000;
 	let attempts = 0;
@@ -3473,13 +3466,13 @@ test('到七成只有最近内容允许读取，超过窗口拒绝；变动说�
 });
 
 test('达到非分段三轮上限仍需整理时冷却，已生效的各轮照常保留', async t => {
-	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => req.textFormat ? [say('无效')] : []);
+	const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req) ? [say('无效')] : []);
 	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();
 	assert.equal(records().at(-1)?.schedule?.failures, 2);
 	optimizer.inputTokens = () => 70_000;
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req).slice(0, 5) }]) : [];
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req).slice(0, 5) }]) : [];
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();
 	const completed = records().slice(2);
@@ -3487,7 +3480,7 @@ test('达到非分段三轮上限仍需整理时冷却，已生效的各轮照�
 	assert.ok(completed.every(record => record.status === 'completed' && record.requests.length === 1 && !record.schedule?.failures));
 	assert.deepEqual(completed.map(record => !!record.schedule?.until), [false, false, true]);
 	assert.match(runtime.runs.stopReason(memberId)!.error, /已连续整理 3 轮/);
-	assert.equal(model.requests.filter(req => !req.textFormat).length, 1);
+	assert.equal(model.requests.filter(req => !isCompaction(req)).length, 1);
 });
 
 test('最早一组超过整理预算时不发越限请求，错误写进记录，普通回复也停下', async t => {
@@ -3585,7 +3578,7 @@ for (const scale of [2, 3]) {
 		model.script = () => [say('无效')];
 		runtime.runs.resume(memberId);
 		await runtime.runs.idle();
-		const [first, second] = model.requests.filter(req => req.textFormat);
+		const [first, second] = model.requests.filter(isCompaction);
 		assert.ok(first && second);
 		assert.ok(count(first) <= 80_000);
 		assert.equal(count(first), scale * partial.partialTokens);
@@ -3606,7 +3599,7 @@ for (const errors of [700, 900, 1_250, 2_550]) {
 		});
 		runtime.runs.resume(memberId);
 		await runtime.runs.idle();
-		const requests = model.requests.filter(request => request.textFormat);
+		const requests = model.requests.filter(isCompaction);
 		const first = requests[0]!;
 		assert.ok(count(first) <= 80_000);
 		assert.doesNotMatch(taskOf(first), /only part of it is provided/);
@@ -3623,7 +3616,7 @@ for (const errors of [700, 900, 1_250, 2_550]) {
 		const record = runtime.timeline.all(memberId).find(item => item.kind === 'optimization')!;
 		assert.equal(record.optimization.requests[0]!.problemCount, errors);
 		assert.equal(record.optimization.requests[0]!.retryMode, 'feedback_only');
-		assert.equal(model.requests.filter(request => !request.textFormat).length, 1);
+		assert.equal(model.requests.filter(request => !isCompaction(request)).length, 1);
 	});
 }
 
@@ -3663,10 +3656,10 @@ for (const mode of ['上批已读后静默积压', '上批未读且只追加静�
 		const direct = (text: string) => runtime.messages.send(human.memberId, { kind: 'direct', memberId }, text);
 		const quiet = () => runtime.messages.send(human.memberId, { kind: 'group', groupId }, '讨论'.repeat(1000));
 		const records = () => timeline.all(memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
-		const replies = () => model.requests.filter(req => !req.textFormat).length;
+		const replies = () => model.requests.filter(req => !isCompaction(req)).length;
 		const retry = async () => { runs.retry(memberId); await runs.idle(); };
 		const restart = async () => { await runs.shutdown(); runs.start(); await runs.idle(); };
-		model.script = (_, _index, req) => req.textFormat ? [say('无效')] : [];
+		model.script = (_, _index, req) => isCompaction(req) ? [say('无效')] : [];
 		runs.start();
 		for (let batch = 0; batch < 2; batch++) {
 			runs.pause(memberId);
@@ -3728,13 +3721,13 @@ for (const mode of ['上批已读后静默积压', '上批未读且只追加静�
 
 for (const grow of [true, false]) {
 	test(`两次失败后低压缩生效，${grow ? '新增记忆使上下文变长，保留失败计数' : '上下文变短，清空失败计数'}，重启后再失败`, async t => {
-		const invalid: Script = (_, _index, req) => req.textFormat ? [say('无效')] : [];
+		const invalid: Script = (_, _index, req) => isCompaction(req) ? [say('无效')] : [];
 		const { runtime, memberId, model, records } = await beforeRequestSetup(t, invalid);
 		const { runs } = runtime;
 		runs.retry(memberId);
 		await runs.idle();
 		assert.equal(records().at(-1)!.schedule?.failures, 2);
-		model.script = (_, _index, req) => req.textFormat ? proposal([
+		model.script = (_, _index, req) => isCompaction(req) ? proposal([
 			{ op: 'prune', ids: processable(req).slice(0, 1) },
 		], grow ? [{ op: 'memory_add', text: '新记忆'.repeat(900) }] : []) : [];
 		runs.retry(memberId);
@@ -3766,19 +3759,18 @@ for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记
 		let attempts = 0;
 		const firstPlan = JSON.stringify({ ops: memoryEdits(589) });
 		const { runtime, memberId, model, records } = await beforeRequestSetup(t, (_, _i, req) => {
-			if (!req.textFormat) return [];
+			if (!isCompaction(req)) return [];
 			if (++attempts === 1) return [think('rs_memory_only'), say(firstPlan)];
 			if (mode === '继续纯记忆') return proposal([], memoryEdits(660));
 			return proposal([{ op: 'summarize', ids: processable(req).slice(0, 12), summary: '此前讨论已经结束。', keywords: ['讨论'] }],
 				mode === '附带禁止的记忆' ? memoryEdits(1) : []);
 		});
 		assert.equal(attempts, 2);
-		const [first, second] = model.requests.filter(req => req.textFormat).slice(-2);
+		const [first, second] = model.requests.filter(isCompaction).slice(-2);
 		assert.ok(first && second);
-		assert.deepEqual(first.textFormat, { type: 'json_object' });
 		assert.deepEqual(second.input.slice(0, -1), first.input);
 		assert.deepEqual(second.tools, first.tools);
-		assert.deepEqual(second.textFormat, first.textFormat);
+		assert.equal(taskOf(second), taskOf(first));
 		assert.equal(second.promptCacheKey, first.promptCacheKey);
 		const correction = (second.input.at(-1) as any).content[0].text;
 		assert.match(correction, /589.*summarize.*prune.*Do not modify long-term memory.*"memory": \[\]/);
@@ -3799,12 +3791,12 @@ for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记
 			assert.match(result.error!, /两次方案均只有长期记忆修改/);
 			assert.equal(result.schedule?.failures, 1);
 			assert.match(result.requests[1]!.problems[0]!, /660/);
-			assert.equal(model.requests.filter(r => !r.textFormat).length, 1);
+			assert.equal(model.requests.filter(r => !isCompaction(r)).length, 1);
 			assert.ok(items.every(item => item.kind !== 'summary' && item.contextState !== 'pruned' && item.contextState !== 'summarized'));
 		} else {
 			assert.equal(result.status, 'completed');
 			assert.equal(items.filter(item => item.kind === 'summary').length, 1);
-			assert.equal(model.requests.filter(r => !r.textFormat).length, 2);
+			assert.equal(model.requests.filter(r => !isCompaction(r)).length, 2);
 			assert.equal(result.requests[1]!.problems.length, mode === '附带禁止的记忆' ? 1 : 0);
 			if (mode === '附带禁止的记忆') assert.match(result.requests[1]!.problems[0]!, /Memory edits are disabled/);
 		}
@@ -3813,12 +3805,12 @@ for (const mode of ['改成合法摘要', '继续纯记忆', '附带禁止的记
 
 for (const count of [5, 589]) {
 	test(`有效压缩附带 ${count} 项超限记忆：只请求一次，保留压缩并跳过整组记忆`, async t => {
-		const { runtime, memberId, records, model } = await beforeRequestSetup(t, (_, _i, req) => req.textFormat
+		const { runtime, memberId, records, model } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req)
 			? proposal([{ op: 'prune', ids: processable(req).slice(0, 12) }], memoryEdits(count)) : []);
 		const [result] = records();
 		assert.equal(result!.status, 'completed');
 		assert.deepEqual(result!.schedule, {});
-		assert.equal(model.requests.filter(req => req.textFormat).length, 1);
+		assert.equal(model.requests.filter(isCompaction).length, 1);
 		assert.equal(result!.requests[0]!.retryMode, undefined);
 		assert.equal(result!.requests[0]!.memorySkipped, true);
 		assert.ok(result!.requests[0]!.problems[0]!.includes(`${count} proposed memory edits. The limit is 4`));
@@ -3833,7 +3825,6 @@ for (const count of [5, 589]) {
 test('不依赖上游 Schema：本地严格区分两个数组，旧格式、错位和无效编号不能单独写入记忆', async t => {
 	const { build, optimizer, memberId } = await calibratedSetup(t, 2, 74_000);
 	const request = build(100_000);
-	assert.deepEqual(request.textFormat, { type: 'json_object' });
 	const id = [...request.groups.keys()][0]!;
 	const prune = { op: 'prune', ids: [id] };
 	const check = (plan: unknown) => optimizer.check(memberId, request, [say(JSON.stringify(plan))]);
@@ -3908,7 +3899,7 @@ test('英文任务按实际带入的分组数量说明范围，纯记忆错误�
 		const task = (request.input.at(-1) as any).content[0].text;
 		assert.ok(task.includes(`includes ${included} numbered groups. ${request.groups.size} are eligible`));
 		assert.equal(request.partialTokens !== undefined, window === 100_000);
-		assert.match(task, /Both arrays are required/);
+		assert.match(task, /only top-level fields are the required arrays ops and memory/);
 		assert.match(task, /at most 4 entries in memory/);
 		assert.ok(!task.includes('A summary is memory'));
 		const bad = proposal([], memoryEdits(589));
@@ -3924,7 +3915,7 @@ for (const count of [5, 589]) {
 	test(`普通纠错允许重新提出 4 项记忆，原始 ${count} 项记忆与压缩操作一起回放或一起省略`, async t => {
 		let attempts = 0;
 		const { runtime, memberId, records, model } = await beforeRequestSetup(t, (_, _i, req) => {
-			if (!req.textFormat) return [];
+			if (!isCompaction(req)) return [];
 			const ids = processable(req);
 			if (++attempts === 1) return proposal([{ op: 'prune', ids: [ids[0]] }, { op: 'prune', ids: [99999] }], memoryEdits(count));
 			return proposal([{ op: 'prune', ids: ids.slice(1, 14) }, { op: 'prune', ids: [ids[0], 99999] }], [
@@ -3933,7 +3924,7 @@ for (const count of [5, 589]) {
 			]);
 		});
 		assert.equal(attempts, 2);
-		const [first, second] = model.requests.filter(req => req.textFormat);
+		const [first, second] = model.requests.filter(isCompaction);
 		const result = records()[0]!;
 		const initial = result.requests[0]!;
 		assert.equal(result.status, 'completed');
@@ -3960,7 +3951,7 @@ for (const mode of ['第二份记忆无效', '首份记忆无效后回退', '第
 	test(`低压缩备选只按上下文操作选择，不拼接两份记忆：${mode}`, async t => {
 		let attempts = 0;
 		const { runtime, memberId, records } = await beforeRequestSetup(t, (_, _i, req) => {
-			if (!req.textFormat) return [];
+			if (!isCompaction(req)) return [];
 			const ids = processable(req);
 			if (++attempts === 1) return proposal([{ op: 'prune', ids: ids.slice(0, 1) }],
 				mode === '首份记忆无效后回退' || mode === '第二份可用' ? memoryEdits(5) : [{ op: 'memory_add', text: '首份' }]);
@@ -4050,7 +4041,7 @@ test('校验后记忆被用户改过，应用时替换失败，前面能执行�
 		runtime.memories.write(memberId, '用户刚刚写入', true);
 		return checked;
 	});
-	model.script = (_, _i, req) => req.textFormat ? proposal([{ op: 'prune', ids: processable(req) }], [
+	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req) }], [
 		{ op: 'memory_add', text: '不可单独生效' }, { op: 'memory_replace', old_text: '原有内容', new_text: '替换' },
 	]) : [];
 	runtime.runs.resume(memberId);
@@ -4073,7 +4064,7 @@ test('整理期间用户清空记忆，跳过仍然可以执行的旧新增方�
 	const { runtime, memberId, model } = await calibratedSetup(t, 2, 74_000, 0);
 	runtime.memories.write(memberId, '要清除的旧内容', true);
 	model.script = (_, _i, request) => {
-		if (!request.textFormat) return [];
+		if (!isCompaction(request)) return [];
 		runtime.memories.write(memberId, '', true);
 		return proposal([{ op: 'prune', ids: processable(request) }], [{ op: 'memory_add', text: '来自旧上下文的内容' }]);
 	};

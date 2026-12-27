@@ -7,7 +7,7 @@ import { ModelError, type IModelClient, type IModelRequest, type IModelResponse 
 import { Runtime, type IRuntimeOptions } from '../runtime.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
-import { addAi, temporaryDirectory, testModels } from '../testing.ts';
+import { addAi, isCompaction, temporaryDirectory, testModels } from '../testing.ts';
 import { DEFAULT_QUIET_MS, type IWorkSnapshot } from './work.ts';
 
 /** 假的模型：按脚本返回输出，第一次请求可以拦住不放（用来观察「正在跑」）。 */
@@ -184,7 +184,7 @@ test('整理上下文时 state 是 optimizing，也是 busy', async t => {
 	const client: IModelClient = {
 		async respond(request, signal) {
 			// 普通回复立刻返回；第一次压缩请求卡住，看来得及看状态。
-			if (!request.textFormat) return { output: [say('好')], usage: undefined };
+			if (!isCompaction(request)) return { output: [say('好')], usage: undefined };
 			if (held) return { output: [], usage: undefined };
 			held = true;
 			return await new Promise<IModelResponse>((resolve, reject) => {

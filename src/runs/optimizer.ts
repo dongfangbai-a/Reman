@@ -50,7 +50,6 @@ export interface IOptimizationRequest {
 	/** 首次实际带上的整份输入（含工具和任务说明）的原始估算，以及按校准口径预留的重问空间。 */
 	readonly firstEstimate: number;
 	readonly retryBudget: number;
-	readonly textFormat: { readonly type: 'json_object' };
 	/** 这次可以处理的编号，和每个编号管着的内容，按先后排。 */
 	readonly groups: ReadonlyMap<number, readonly ContextUnit[]>;
 	readonly carriedNumbers: readonly number[];
@@ -501,8 +500,6 @@ export class Optimizer {
 			input: [...prefix, ...carried, task], sharedUnits, memoryBefore,
 			inputTokens, contextWindow, before, compactionWindow, compactionScale: scale, separateCalibration: !!separate, conversationRatio,
 			overBudget: measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
-			// 首问和纠错只指定 JSON 对象。任务说明写明 JSON 和操作格式，方案由 check 校验。
-			textFormat: { type: 'json_object' },
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			carriedNumbers: included.map(group => group.number),
 			numbers: new Set(groups.map(group => group.number)),
@@ -513,7 +510,7 @@ export class Optimizer {
 		};
 	}
 
-	/** 先检查压缩，再试算长期记忆。即使服务仅保证 JSON，也不接受缺少任一数组的旧方案。 */
+	/** 先检查压缩，再试算长期记忆。只接受包含 ops 和 memory 两个数组的 JSON 对象。 */
 	check(memberId: string, request: Pick<IOptimizationRequest, 'groups' | 'numbers' | 'summaryShare' | 'chunkTokens' | 'before' | 'inputTokens' | 'contextWindow'>, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
 		const pr = compactionPrompt.problems;
 		const reject = (message: string): ICheckedProposal => ({ context: [], memory: [], contextInvalid: true, problems: [message] });

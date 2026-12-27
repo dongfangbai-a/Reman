@@ -147,7 +147,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 运行列表与 `activity.run` 使用相同的步数和用量口径。
 
-- `requestCount` 是本次运行的逻辑请求总数，包含进行中的请求。`endedRequests` 是其中已结束的数量，`successfulRequests` 只统计 `completed`。整理重问和格式降级均另计一步。
+- `requestCount` 是本次运行的逻辑请求总数，包含进行中的请求。`endedRequests` 是其中已结束的数量，`successfulRequests` 只统计 `completed`。整理重问另计一步；旧版格式降级产生的请求也计入步数。
 - `automaticRetries` 统计实际开始的自动重试，`responseRetries` 只统计回复请求的自动重试。等待重试时不增加次数，历史记录缺少次数时不补猜。自动重试不增加步数，重试成功只累计最终成功那一次的用量。
 - `inputTokens`、`cachedTokens`、`outputTokens` 分别累计成功请求报告的输入、命中缓存的输入和输出。`inputReports`、`cachedReports`、`outputReports` 分别统计报告该项的成功请求数。明确报告的零也算一次。失败、停止和进行中的请求都不影响合计及完整性判断。
 - `/v1/usage` 和用量看板的合计、分组与趋势点沿用上述规则，成功数为 `requests`，失败和停止按逻辑请求计入 `failedRequests`。判断某一项是否完整时，将该项的报告数与成功数比较。报告数为零表示没有该项数据。输入及缓存都完整且输入合计大于零时，缓存命中率等于缓存合计除以输入合计。成功请求中仅部分返回某项时，已报告的数字仍可相加，显示时应注明是已知合计。
@@ -200,10 +200,10 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `compactionRatio` 是采用的压缩请求报告输入与对应估算的比值。使用专用模型或按图片占位重新估算时，`conversationCalibration` 保存对话侧的 `provider`、`model`、整理后位置 `throughItemId`、校准后输入 `tokens` 和有效时的 `ratio`，整理后原始估算为 `estimate.after`。重启后只用当前对话模型匹配的对话侧比值和最新可见内容估算，缺少可靠依据时使用原始估算。
 - `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一供应商、模型和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
 - `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
-- `hasDiagnostics` 标识本次整理是否有可展示的请求明细。`requests` 各项的 `status` 描述模型请求的结果。整理记录中的用量按请求成功与否汇总，与方案是否采用分开判断。格式降级前失败的请求计入步数，其用量不计入合计。
-- `requests` 按首次整理和重新整理的顺序记录，最多两项。格式降级前的失败请求由所在项的 `formatFallbackRequestIds` 关联，逻辑请求总数要计入这些额外的请求。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 是格式降级前失败的请求 ID，`retries` 是兼容字段，接口返回空数组，展示时使用结构化信息。尝试明细从关联 `runId` 查询。`inputTokens`、`cachedTokens`、`outputTokens` 仅显示成功请求报告的用量，失败、停止或没报告该项时为 `null`。
+- `hasDiagnostics` 标识本次整理是否有可展示的请求明细。`requests` 各项的 `status` 描述模型请求的结果。整理记录中的用量按请求成功与否汇总，与方案是否采用分开判断。旧版格式降级前失败的请求计入步数，其用量不计入合计。
+- `requests` 按首次整理和重新整理的顺序记录，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 保留旧版格式降级前失败的请求 ID，`retries` 是兼容字段，接口返回空数组，展示时使用结构化信息。尝试明细从关联 `runId` 查询。`inputTokens`、`cachedTokens`、`outputTokens` 仅显示成功请求报告的用量，失败、停止或没报告该项时为 `null`。
 
-- 整理首问和纠错默认使用 `text.format: { "type": "json_object" }`。服务明确拒绝该格式且未报告用量、未禁止重试时，省略 `text.format` 重新请求同一份方案。格式降级不占用方案重问次数；历史的 `formatFallbackRequestIds` 也可能来自旧版严格 Schema 降为 JSON 对象。输出内容不合规只触发方案校验与纠错，不触发格式降级。
+- 整理首问和纠错与普通对话一样，不发送 `text.format`，不因上游拒绝输出格式而另发请求。末尾的 `developer` 任务说明规定 JSON 结构并给出完整示例。运行时校验返回的方案，不执行其中的工具调用。输出不是合法 JSON 或试图调用工具时，若预算允许会附上校验反馈重问一次。
 - 新的整理方案要求 `ops` 和 `memory` 两个数组。`ops` 至少有一项 `summarize` 或 `prune`，每项指定非空 `ids`。`memory` 默认填 `[]`，最多 4 项 `memory_add` 或 `memory_replace`。任一记忆操作无效或整组超限时，跳过整组记忆修改，用可选的 `memorySkipped` 标明。记忆问题不单独触发重问，也不影响压缩方案的采用和回退。没有可用压缩操作时两组都不执行。`output` 始终保留收到的原文，包括不合规输出。历史记录可能只有一个混合的 `ops`，只用于查看。
 - 第一次请求记录的可选 `retryMode` 表示重问时追加的内容。`full` 带回输出和纠正提示，`feedback_only` 只追加提示，`context_only` 用于纯记忆错误，只追加压缩指令并禁止第二份方案修改记忆。普通纠错仍允许提出最多 4 项记忆修改，最终只采用同一份方案。`problems` 按类型汇总，编号问题每类按首次出现顺序去重，最多列出 30 个，并标明总数和未列出的数量。可选的 `problemCount` 给出实际问题数，整体诊断不另计。
 - 每次请求可另带 `retryReason`（合规但预计减少量小的重问提示）和 `error`（该次请求失败时的通用提示）。有备选时，`appliedRequestId` 指明实际采用的请求，`fallbackReason` 说明为何回退。回退时第二份方案整份未执行。历史记录尽量按归属的模型请求核对状态。

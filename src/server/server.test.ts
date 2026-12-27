@@ -12,7 +12,7 @@ import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import type { ContextSnapshots } from '../runs/snapshots.ts';
-import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, isCompaction, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -230,7 +230,7 @@ test('暂停的成员手动压缩时，成员状态按运行中报并带着整�
 	const client: IModelClient = {
 		async respond(request, signal) {
 			// 普通回复立刻返回；压缩请求卡住，看运行中的状态。
-			if (!request.textFormat) return { output: [], usage: undefined };
+			if (!isCompaction(request)) return { output: [], usage: undefined };
 			return await new Promise<IModelResponse>((resolve, reject) => {
 				release = () => resolve({ output: [], usage: undefined });
 				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -1952,7 +1952,7 @@ test('磁盘重启恢复冷却，成员状态保留 pending，运行重试报错
 		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => now,
 		models: testModels([{ model: 'fake', contextWindow: 100_000 }]),
 		modelClient: { async respond(request) {
-			if (request.textFormat) proposals++;
+			if (isCompaction(request)) proposals++;
 			else replies++;
 			return { output: [], usage: undefined };
 		} },

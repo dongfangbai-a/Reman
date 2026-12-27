@@ -6,10 +6,10 @@ import { runtimeDirectories } from '../dataDirectory.ts';
 import { Secrets } from '../common/secrets.ts';
 import type { IMemberDefinition } from '../members/definition.ts';
 import { PendingFileOperationError } from '../members/fileOperations.ts';
-import { ModelError, type IModelRequest, type IModelResponse } from '../models/client.ts';
+import { ModelError, requestBody, type IModelRequest, type IModelResponse } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, temporaryDirectory } from '../testing.ts';
+import { addAi, isCompaction, temporaryDirectory } from '../testing.ts';
 import { readRunDiagnostics } from './requestDiagnostics.ts';
 import { estimateTokens } from './tokens.ts';
 
@@ -45,7 +45,7 @@ function setup(t: TestContext, definition: IMemberDefinition, chatWindow = 200_0
 	};
 	const requests: IModelRequest[] = [];
 	const client = {
-		reply: (request: IModelRequest): IModelResponse => ({ output: request.textFormat ? prune(ids(request).slice(0, 10)) : [say('好')], usage: undefined }),
+		reply: (request: IModelRequest): IModelResponse => ({ output: isCompaction(request) ? prune(ids(request).slice(0, 10)) : [say('好')], usage: undefined }),
 		async respond(request: IModelRequest) {
 			requests.push(request);
 			return this.reply(request);
@@ -92,7 +92,7 @@ for (const trigger of ['manual', 'idle', 'before_request', 'after_run'] as const
 			idleCompaction: { enabled: true, tokens: 80_000, idleMinutes: 55 },
 		}, auto ? 100_000 : 200_000);
 		if (trigger === 'after_run') run.client.reply = req => ({
-			output: req.textFormat ? prune(ids(req).slice(0, 10)) : [say('A'.repeat(50_000))], usage: undefined,
+			output: isCompaction(req) ? prune(ids(req).slice(0, 10)) : [say('A'.repeat(50_000))], usage: undefined,
 		});
 		if (auto) {
 			await run.send(22);
@@ -111,48 +111,46 @@ for (const trigger of ['manual', 'idle', 'before_request', 'after_run'] as const
 		assert.equal(run.runtime.runs.contextUsage(run.memberId).contextWindow, auto ? 100_000 : 200_000);
 		const effort = trigger === 'manual' ? null : 'low';
 		assert.deepEqual(record.compactionModel, { ...cheap, source: trigger === 'manual' ? 'custom' : 'global', reasoning: effort });
-		const calls = run.requests.filter(request => request.textFormat);
+		const calls = run.requests.filter(isCompaction);
 		assert.equal(calls.length, 1);
 		assert.equal(calls[0]!.connection.apiKey, 'cheap-key');
 		assert.equal(calls[0]!.model, 'small');
-		for (const call of calls) assert.deepEqual(call.textFormat, { type: 'json_object' });
+		assert.ok(!('text' in requestBody(calls[0]!)));
 		assert.equal(calls[0]!.maxOutputTokens, 1234);
 		assert.equal(calls[0]!.reasoningEffort, effort);
 		assert.equal(estimate(calls[0]!), record.partialTokens);
 		assert.ok(estimate(calls[0]!) <= 51_200);
-		assert.ok(run.requests.filter(req => !req.textFormat).every(req => req.model === 'large' && req.reasoningEffort === 'high'));
+		assert.ok(run.requests.filter(req => !isCompaction(req)).every(req => req.model === 'large' && req.reasoningEffort === 'high'));
 		if (trigger === 'before_request') assert.equal(run.requests.at(-1)!.model, 'large');
 	});
 }
 
-test('专用压缩模型：同一轮降级和纠错沿用首份选择，下一轮读取新设置，用量按实际供应商记账', async t => {
+test('专用压缩模型：同一轮纠错沿用首份选择，下一轮读取新设置，用量按实际供应商记账', async t => {
 	const run = setup(t, { compactionModel: globalChoice }, 200_000, 140_000);
 	await run.send(46);
 	let attempt = 0;
 	run.client.reply = req => {
-		if (++attempt === 1) {
-			run.config.compactionModel.enabled = false;
-			throw new ModelError('http_400', 'unsupported json_object', { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' });
-		}
-		return { output: attempt === 2 ? [say('坏方案')] : prune(ids(req).slice(0, 6)), usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 3 } };
+		if (++attempt === 1) run.config.compactionModel.enabled = false;
+		return { output: attempt === 1 ? [say('坏方案')] : prune(ids(req).slice(0, 6)), usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 3 } };
 	};
 	await run.optimize();
-	assert.deepEqual(run.requests.slice(1).map(r => [r.model, r.reasoningEffort, r.textFormat?.type]), [
-		['small', 'low', 'json_object'], ['small', 'low', undefined], ['small', 'low', undefined],
-	]);
+	assert.deepEqual(run.requests.slice(1).map(r => [r.model, r.reasoningEffort]), [['small', 'low'], ['small', 'low']]);
+	assert.ok(run.requests.slice(1).every(r => isCompaction(r) && !('text' in requestBody(r))));
 	assert.equal(run.records()[0]?.compactionRatio, 1);
 	assert.equal(run.runtime.runs.usage().groups.find(group => group.provider === 'other')?.requests, 2);
 	await run.optimize();
 	assert.deepEqual(run.records()[1]?.compactionModel, { ...conversation, source: 'conversation', reasoning: 'high' });
-	assert.equal(run.requests.at(-1)!.textFormat?.type, 'json_object');
+	assert.ok(isCompaction(run.requests.at(-1)!));
 });
 
-test('只有明确且可重发的格式拒绝才降级，省略格式后再被拒绝不循环请求', async t => {
+test('没有指定输出格式，上游即使报格式错误也不再额外请求或消耗纠错机会', async t => {
 	const run = setup(t, {});
 	await run.send(46);
 	const rejected = { source: 'sdk.http', httpStatus: 400, parameter: 'text.format' } as const;
 	const failures = [
-		new ModelError('http_400', 'json_object unsupported', { source: 'sdk.http', httpStatus: 400 }),
+		new ModelError('http_400', 'fixture', rejected),
+		new ModelError('http_422', 'fixture', { ...rejected, httpStatus: 422, parameter: 'response_format.type' }),
+		new ModelError('response_failed', 'fixture', { source: 'response.failed', upstreamStatus: 400, code: 'unsupported_response_format' }),
 		new ModelError('http_400', 'fixture', { ...rejected, retryAllowed: false }),
 		new ModelError('http_400', 'fixture', rejected, { inputTokens: 1 }),
 		new ModelError('http_400', 'fixture', { ...rejected, code: 'context_length_exceeded' }),
@@ -163,15 +161,11 @@ test('只有明确且可重发的格式拒绝才降级，省略格式后再被�
 		run.client.reply = () => { throw failure; };
 		await run.optimize();
 		assert.equal(run.requests.length, before + 1);
-		assert.deepEqual(run.requests.at(-1)?.textFormat, { type: 'json_object' });
+		assert.ok(!('text' in requestBody(run.requests.at(-1)!)));
+		assert.equal(run.records().at(-1)?.requests.length, 1);
+		assert.deepEqual(run.records().at(-1)?.requests[0]?.formatFallbackRequestIds, []);
 		assert.equal(run.records().at(-1)?.status, 'failed');
 	}
-	const before = run.requests.length;
-	run.client.reply = () => { throw new ModelError('http_422', 'fixture', { ...rejected, httpStatus: 422, parameter: 'response_format.type' }); };
-	await run.optimize();
-	assert.deepEqual(run.requests.slice(before).map(r => r.textFormat), [{ type: 'json_object' }, undefined]);
-	assert.equal(run.records().at(-1)?.status, 'failed');
-	assert.equal(run.records().at(-1)?.requests[0]?.formatFallbackRequestIds?.length, 1);
 });
 
 for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const) {
@@ -179,7 +173,7 @@ for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const)
 		const run = setup(t, { compactionModel: globalChoice }, 100_000, failure === '窗口过小' ? 1000 : 100_000);
 		if (failure === '引用丢失') run.config.providers.pop();
 		run.client.reply = req => {
-			if (req.textFormat) throw new ModelError('server', '服务停止', false);
+			if (isCompaction(req)) throw new ModelError('server', '服务停止', false);
 			return { output: [say('好')], usage: undefined };
 		};
 		await run.send(22);
@@ -190,7 +184,7 @@ for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const)
 		assert.equal(record?.status, 'failed');
 		assert.match(record.error!, failure === '引用丢失' ? /压缩模型.*不可用.*设置 → 模型/ : failure === '窗口过小' ? /压缩模型上限 1000/ : /调用模型出错/);
 		assert.equal(record.requests.length, failure === '上游出错' ? 1 : 0);
-		assert.equal(run.requests.filter(r => r.textFormat && r.model === 'large').length, 0);
+		assert.equal(run.requests.filter(r => isCompaction(r) && r.model === 'large').length, 0);
 		assert.ok(run.runtime.runs.hasPendingWake(run.memberId));
 	});
 }
@@ -198,11 +192,11 @@ for (const failure of ['引用丢失', '窗口过小', '上游出错'] as const)
 test('跨模型整理后重开 SQLite，沿用对话校准和后续变化，不误触发七成整理，也不拿压缩用量校准新对话模型', async t => {
 	const run = setup(t, { compactionModel: custom }, 200_000, 350_000);
 	run.client.reply = req => ({
-		output: req.textFormat ? prune(ids(req).slice(0, 5)) : [
+		output: isCompaction(req) ? prune(ids(req).slice(0, 5)) : [
 			{ type: 'reasoning', summary: [{ type: 'summary_text', text: '想'.repeat(70_000) }] }, say('好'),
 		],
 		usage: {
-			inputTokens: req.textFormat ? estimate(req) : estimateTokens([...req.tools, ...req.input].filter(item => !('type' in item) || item.type !== 'reasoning')),
+			inputTokens: isCompaction(req) ? estimate(req) : estimateTokens([...req.tools, ...req.input].filter(item => !('type' in item) || item.type !== 'reasoning')),
 			cachedTokens: 0, outputTokens: 1,
 		},
 	});
@@ -242,7 +236,7 @@ for (const interruption of ['提交前', '替换前', '替换后'] as const) {
 		const path = join(runtime.memberFolders.directory, runtime.members.requireAi(memberId).name, 'memory.md');
 		runtime.memories.write(memberId, '初始记忆', true);
 		run.client.reply = req => ({
-			output: req.textFormat ? [say(JSON.stringify({ ops: [{ op: 'prune', ids: ids(req).slice(0, 20) }],
+			output: isCompaction(req) ? [say(JSON.stringify({ ops: [{ op: 'prune', ids: ids(req).slice(0, 20) }],
 				memory: [{ op: 'memory_add', text: '整理所得' }] }))] : [say('好')],
 			usage: undefined,
 		});
@@ -281,7 +275,7 @@ test('连续跨模型整理重启后沿用已缩短的范围，新普通回复�
 	const run = setup(t, { compactionModel: custom }, 200_000, 200_000);
 	await run.send(42);
 	const response = run.requests.length;
-	run.client.reply = req => ({ output: req.textFormat ? prune(ids(req).slice(10, 20)) : [say('好')], usage: undefined });
+	run.client.reply = req => ({ output: isCompaction(req) ? prune(ids(req).slice(10, 20)) : [say('好')], usage: undefined });
 	await run.optimize();
 	const first = run.records()[0]!;
 	assert.equal(first.status, 'completed');
@@ -291,9 +285,9 @@ test('连续跨模型整理重启后沿用已缩短的范围，新普通回复�
 	const second = run.records()[1]!;
 	assert.equal(second.status, 'completed');
 	assert.deepEqual(second.reuse, first.reuse);
-	assert.ok(run.requests.slice(response).every(request => request.textFormat));
+	assert.ok(run.requests.slice(response).every(isCompaction));
 	await run.send(22);
-	run.client.reply = req => ({ output: req.textFormat ? prune(ids(req).slice(14, 24)) : [say('好')], usage: undefined });
+	run.client.reply = req => ({ output: isCompaction(req) ? prune(ids(req).slice(14, 24)) : [say('好')], usage: undefined });
 	await run.optimize();
 	const third = run.records()[2]!;
 	assert.equal(third.status, 'completed');
@@ -319,7 +313,7 @@ test('重启后同模型整理实际发送更长的原样前缀，可以扩展�
 	assert.equal(second.reuse?.units, 14);
 	assert.equal(second.reuse?.responseRequestId, first.reuse?.responseRequestId);
 	assert.equal(second.reuse?.requestId, second.requests[0]?.requestId);
-	assert.ok(run.requests.slice(response).every(request => request.textFormat));
+	assert.ok(run.requests.slice(response).every(isCompaction));
 	assert.equal(run.requests.at(-1)?.model, conversation.model);
 });
 
@@ -328,7 +322,7 @@ test('跨供应商同名模型：去掉外来加密思考，保留摘要，图�
 	run.config.compactionModel.model = 'large';
 	run.config.providers[1]!.models[0]!.model = 'large';
 	run.client.reply = req => ({
-		output: req.textFormat ? prune(ids(req).slice(0, 6)) : [
+		output: isCompaction(req) ? prune(ids(req).slice(0, 6)) : [
 			{ type: 'reasoning', encrypted_content: 'private-replay', summary: [{ type: 'summary_text', text: '保留思考摘要' }] }, say('回复'),
 		],
 		usage: { inputTokens: estimate(req), cachedTokens: 0, outputTokens: 1 },
@@ -357,7 +351,7 @@ for (const withImage of [false, true]) {
 		assert.ok('vision' in model);
 		model.vision = !withImage;
 		run.client.reply = req => ({
-			output: req.textFormat ? prune(ids(req).slice(0, 14)) : [say('好')],
+			output: isCompaction(req) ? prune(ids(req).slice(0, 14)) : [say('好')],
 			usage: { inputTokens: estimate(req) * 2, cachedTokens: 0, outputTokens: 1 },
 		});
 		await run.send(30);
@@ -368,7 +362,7 @@ for (const withImage of [false, true]) {
 		}
 		await run.send(24);
 		const [record] = run.records();
-		const first = run.requests.find(req => req.textFormat)!;
+		const first = run.requests.find(isCompaction)!;
 		assert.equal(record?.status, 'completed', record?.error ?? '');
 		assert.equal(record.trigger, 'before_request');
 		// 对话锚点的分母按原图估算，分子按实际发送的占位文字计数，因此有图时倍率略低于 2。
@@ -426,7 +420,7 @@ test('上游首次拒绝过长输入，重启后按被拒分段缩小，恢复�
 	assert.ok(recovered.compactionRatio! >= 1.9);
 	await run.optimize();
 	assert.ok(run.records()[2]!.partialTokens! * recovered.compactionRatio! <= 51_200);
-	assert.deepEqual(run.requests.filter(req => req.textFormat).map(req => req.model), ['small', 'small', 'small']);
+	assert.deepEqual(run.requests.filter(isCompaction).map(req => req.model), ['small', 'small', 'small']);
 });
 
 test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误，成功后解除限制', async t => {
@@ -436,7 +430,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	run.client.reply = success;
 	await run.optimize();
 	assert.equal(run.records()[0]?.compactionRatio, 1);
-	run.client.reply = () => { throw new ModelError('stream_error', 'json_object 请求输入过长', { source: 'event.error', code: 'context_length_exceeded' }); };
+	run.client.reply = () => { throw new ModelError('stream_error', '整理请求输入过长', { source: 'event.error', code: 'context_length_exceeded' }); };
 	await run.optimize();
 	const first = run.records()[1]!;
 	assert.ok(first.partialTokens! > 40_960);
@@ -459,7 +453,7 @@ test('旧倍率偏低，连续超窗逐次缩段，忽略中间的普通错误�
 	assert.equal(restored.compactionRatio, 1);
 	await run.optimize();
 	assert.ok(run.records()[5]!.partialTokens! > restored.partialTokens!);
-	assert.ok(run.requests.filter(r => r.textFormat).every(r => r.textFormat?.type === 'json_object' && r.model === 'small'));
+	assert.ok(run.requests.filter(isCompaction).every(r => !('text' in requestBody(r)) && r.model === 'small'));
 });
 
 test('整份请求超窗也会缩段，改大压缩窗口后解除限制', async t => {
@@ -526,8 +520,8 @@ test('反复超窗缩到最早一组也放不下时停止发请求，不切换�
 			assert.match(record.error!, /最早一组.*请更换窗口更大的压缩模型/);
 			assert.equal(record.compactionOverflow, undefined);
 			assert.ok(i > 0);
-			assert.equal(run.requests.filter(req => req.textFormat).length, i);
-			assert.ok(run.requests.filter(req => req.textFormat).every(req => req.model === 'small'));
+			assert.equal(run.requests.filter(isCompaction).length, i);
+			assert.ok(run.requests.filter(isCompaction).every(req => req.model === 'small'));
 			return;
 		}
 		assert.equal(record.requests.length, 1);
@@ -538,8 +532,8 @@ test('反复超窗缩到最早一组也放不下时停止发请求，不切换�
 test('压缩预算独立校准，重启后仍按目标模型的倍率和窗口分段，压缩的大用量不改变对话校准', async t => {
 	const run = setup(t, { compactionModel: custom }, 200_000, 100_000);
 	run.client.reply = req => ({
-		output: req.textFormat ? prune(ids(req).slice(0, 3)) : [say('好')],
-		usage: { inputTokens: estimate(req) * (req.textFormat ? 2 : 1), cachedTokens: 0, outputTokens: 2 },
+		output: isCompaction(req) ? prune(ids(req).slice(0, 3)) : [say('好')],
+		usage: { inputTokens: estimate(req) * (isCompaction(req) ? 2 : 1), cachedTokens: 0, outputTokens: 2 },
 	});
 	await run.send(42);
 	await run.optimize();
@@ -556,7 +550,7 @@ test('压缩预算独立校准，重启后仍按目标模型的倍率和窗口�
 test('对话窗口较小，宽窗口压缩模型仍按对话窗口判断低压缩并重问，回退只采用第一份用量', async t => {
 	const run = setup(t, { compactionModel: globalChoice }, 100_000, 300_000);
 	let count = 0;
-	run.client.reply = req => req.textFormat ? {
+	run.client.reply = req => isCompaction(req) ? {
 		output: ++count === 1 ? prune(ids(req).slice(0, 1)) : [say('无效')],
 		usage: { inputTokens: estimate(req) * count, cachedTokens: 0, outputTokens: 5 },
 	} : { output: [say('好')], usage: undefined };
@@ -574,8 +568,8 @@ test('同模型单独降低强度时保留缓存前缀，压缩用量独立，�
 	const run = setup(t, { compactionModel: { mode: 'custom', ...conversation, reasoning: 'low' } });
 	run.config.compactionModel.enabled = false;
 	run.client.reply = req => ({
-		output: req.textFormat ? prune(ids(req).slice(0, 5)) : [{ type: 'reasoning', encrypted_content: 'same-model' }, say('好')],
-		usage: { inputTokens: estimate(req) * (req.textFormat ? 2 : 1), cachedTokens: 0, outputTokens: 2 },
+		output: isCompaction(req) ? prune(ids(req).slice(0, 5)) : [{ type: 'reasoning', encrypted_content: 'same-model' }, say('好')],
+		usage: { inputTokens: estimate(req) * (isCompaction(req) ? 2 : 1), cachedTokens: 0, outputTokens: 2 },
 	});
 	await run.send(40);
 	await run.optimize();
@@ -604,7 +598,7 @@ test('跟随对话的整理用成员的实际思考强度：成员没设置时�
 	run.runtime.runs.optimize(other.memberId);
 	await run.runtime.runs.idle();
 	const compact = run.requests.at(-1)!;
-	assert.ok(compact.textFormat);
+	assert.ok(isCompaction(compact));
 	assert.equal(compact.reasoningEffort, 'medium');
 });
 
@@ -614,7 +608,7 @@ test('默认思考强度不作用于专用压缩模型，跟随对话时成员�
 	await run.send(40);
 	await run.optimize();
 	const dedicated = run.requests.at(-1)!;
-	assert.ok(dedicated.textFormat);
+	assert.ok(isCompaction(dedicated));
 	assert.equal(dedicated.reasoningEffort, null);
 	assert.equal(run.requests[0]!.reasoningEffort, 'high');
 
@@ -627,7 +621,7 @@ test('默认思考强度不作用于专用压缩模型，跟随对话时成员�
 	run.runtime.runs.optimize(own.memberId);
 	await run.runtime.runs.idle();
 	const follow = run.requests.at(-1)!;
-	assert.ok(follow.textFormat);
+	assert.ok(isCompaction(follow));
 	assert.equal(follow.reasoningEffort, 'low');
 });
 
@@ -639,7 +633,7 @@ test('默认思考强度不作用于全局专用压缩模型', async t => {
 	await run.send(40);
 	await run.optimize();
 	const compact = run.requests.at(-1)!;
-	assert.ok(compact.textFormat);
+	assert.ok(isCompaction(compact));
 	assert.equal(compact.reasoningEffort, null);
 	assert.equal(compact.connection.apiKey, 'cheap-key');
 	assert.equal(run.records()[0]?.compactionModel?.source, 'global');
@@ -684,7 +678,7 @@ test('自动整理期间修改对话模型和压缩设置，同轮重问沿用�
 	await run.send(22);
 	let asked = 0;
 	run.client.reply = req => {
-		if (!req.textFormat) return { output: [say('继续回复')], usage: undefined };
+		if (!isCompaction(req)) return { output: [say('继续回复')], usage: undefined };
 		if (++asked === 1) {
 			run.runtime.memberFolders.update(run.memberId, { definition: { model: { provider: 'other', name: 'small' }, reasoning: 'medium' } });
 			return { output: [say('无效')], usage: undefined };
@@ -692,7 +686,7 @@ test('自动整理期间修改对话模型和压缩设置，同轮重问沿用�
 		return { output: prune(ids(req).slice(0, 10)), usage: undefined };
 	};
 	await run.send(22);
-	assert.deepEqual(run.requests.map(req => [req.model, req.reasoningEffort, !!req.textFormat]), [
+	assert.deepEqual(run.requests.map(req => [req.model, req.reasoningEffort, isCompaction(req)]), [
 		['large', 'high', false], ['small', 'low', true], ['small', 'low', true], ['small', 'medium', false],
 	]);
 	assert.equal(run.runtime.runs.contextUsage(run.memberId).contextWindow, 120_000);
@@ -722,7 +716,7 @@ test('整理失败原记录保留上游报告，运行统计和看板排除失�
 test('整理缓存对比使用最近一次成功回复，写入量与诊断随方案保留，响应 ID 不写入时间线或跨重启沿用', async t => {
 	const run = setup(t, {});
 	let i = 0;
-	run.client.reply = req => req.textFormat ? {
+	run.client.reply = req => isCompaction(req) ? {
 		output: prune(ids(req).slice(0, 4)), usage: { inputTokens: 80000, cachedTokens: 70000, cacheWriteTokens: 8000, cacheWrite30mTokens: 6000, cacheWrite12hTokens: 2000 },
 		cacheDiagnostic: { type: 'cache_miss', reason: 'text_format_changed', missedTokens: 540, reusableTokens: 70540 },
 	} : { output: [say('好')], usage: undefined, supportsCacheComparison: true, responseId: `resp_private_${++i}` };
@@ -743,10 +737,10 @@ test('整理缓存对比使用最近一次成功回复，写入量与诊断随�
 	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);
 });
 
-test('不支持比较参数只去掉诊断重试一次，沿用 JSON 对象格式，后续请求不重复探测', async t => {
+test('不支持比较参数只去掉诊断重试一次，后续请求不重复探测', async t => {
 	const run = setup(t, {});
 	run.client.reply = req => {
-		if (!req.textFormat) return { output: [say('好')], usage: undefined, responseId: 'resp_a', supportsCacheComparison: true };
+		if (!isCompaction(req)) return { output: [say('好')], usage: undefined, responseId: 'resp_a', supportsCacheComparison: true };
 		if (req.comparisonResponseId) throw new ModelError('http_400', '拒绝诊断', { source: 'sdk.http', httpStatus: 400, parameter: 'prompt_cache_options' });
 		return { output: prune(ids(req).slice(0, 4)), usage: { cacheWriteTokens: 0 } };
 	};
@@ -756,8 +750,8 @@ test('不支持比较参数只去掉诊断重试一次，沿用 JSON 对象格�
 	assert.equal(run.records()[0]?.requests[0]?.cacheDiagnostic?.type, 'unsupported');
 	assert.equal(run.records()[0]?.requests[0]?.automaticRetries, 1);
 	assert.deepEqual(run.requests.map(r => r.comparisonResponseId), [undefined, 'resp_a', undefined]);
-	assert.deepEqual(run.requests[2]?.input, run.requests[1]?.input);
-	assert.equal(run.requests[2]?.textFormat?.type, 'json_object');
+	const { comparisonResponseId: _, ...withoutComparison } = run.requests[1]!;
+	assert.deepEqual(run.requests[2], withoutComparison);
 	await run.optimize();
 	assert.equal(run.requests.length, 4);
 	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);

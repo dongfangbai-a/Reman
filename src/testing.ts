@@ -8,6 +8,7 @@ import type { IMember } from './members/members.ts';
 import { cacheKeyFor } from './models/cacheKey.ts';
 import type { IModelRequest } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
+import { compactionPrompt } from './runs/compactionPrompt.ts';
 import { Runtime, type IRuntimeOptions } from './runtime.ts';
 
 /** 测试结束时删掉的临时目录。 */
@@ -78,6 +79,20 @@ export function memberOfRequest(request: IModelRequest): string {
 	const memberId = cacheKeyOwners.get(request.promptCacheKey);
 	if (memberId === undefined) throw new Error(`没登记过这个 prompt_cache_key 属于哪个成员：${request.promptCacheKey}`);
 	return memberId;
+}
+
+/** 假模型按 developer 任务说明区分整理和对话。纠错时任务说明仍在，末尾另有校验反馈。 */
+export function compactionTaskOf(request: Pick<IModelRequest, 'input'>): string | undefined {
+	for (const item of request.input) {
+		if (!('role' in item) || item.role !== 'developer' || !('content' in item) || !Array.isArray(item.content)) continue;
+		const text = item.content[0]?.text;
+		if (typeof text === 'string' && text.startsWith(compactionPrompt.taskHead)) return text;
+	}
+	return undefined;
+}
+
+export function isCompaction(request: IModelRequest): boolean {
+	return compactionTaskOf(request) !== undefined;
 }
 
 /** 测试用的模型配置：一个供应商 test，默认用第一个模型。 */

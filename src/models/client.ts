@@ -58,9 +58,7 @@ export interface IModelRequest {
 	readonly comparisonResponseId?: string;
 	readonly input: readonly object[];
 	readonly tools: readonly IFunctionTool[];
-	/** 压缩请求用：不让模型调用工具，并用 JSON 格式约束输出。 */
 	readonly toolChoice?: 'none';
-	readonly textFormat?: Record<string, unknown>;
 }
 
 export interface IModelUsage extends ICacheUsage {
@@ -242,7 +240,6 @@ export function requestBody(request: IModelRequest): Record<string, unknown> {
 		...(request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
 		...(request.reasoningEffort ? { reasoning: { effort: request.reasoningEffort, summary: 'concise' } } : {}),
 		...(request.toolChoice ? { tool_choice: request.toolChoice } : {}),
-		...(request.textFormat ? { text: { format: request.textFormat } } : {}),
 	};
 }
 
