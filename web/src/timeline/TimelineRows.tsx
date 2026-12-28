@@ -419,17 +419,18 @@ export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStat
 	const retries = request?.retry || (request?.attempt ?? 0) > 1 && !request?.discard ? '' : retryCountText(run.automaticRetries);
 	return (
 		<div title={`开始于 ${fullTime(run.startedAt)}`} className="@container py-1 text-xs text-fg-3">
-			<RunLine><span className="shimmer-text">{status ?? '运行中'}</span><span>{elapsedText(elapsed)} · {run.requestCount} 步</span>
+			<RunLine shimmer>
+				<span>{status ?? '运行中'}</span><span>{elapsedText(elapsed)} · {run.requestCount} 步</span>
 				{retries && <span>{retries}</span>}{usage && <span>{usage}</span>}
 			</RunLine>
 		</div>
 	);
 }
 
-function RunLine({ children }: { children: ReactNode }) {
+function RunLine({ children, shimmer = false }: { children: ReactNode; shimmer?: boolean }) {
 	return (
 		<div className="flex min-h-[17px] items-center gap-2 before:h-px before:min-w-1 before:flex-1 before:bg-line after:h-px after:min-w-1 after:flex-1 after:bg-line">
-			<div className="flex min-w-0 flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-center">{children}</div>
+			<div className={clsx('flex min-w-0 flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-center', shimmer && 'shimmer-text')}>{children}</div>
 		</div>
 	);
 }
