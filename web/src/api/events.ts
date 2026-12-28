@@ -2,6 +2,7 @@ import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import { create } from 'zustand';
 import { queryKeys, refKey } from './keys.ts';
 import { clearStream, clearStreams, flushDeltas, patchTimeline, queueDelta, useStreams } from './member.ts';
+import { patchMemberState, refreshMemberStates } from './memberStates.ts';
 import { patchMemberOverview } from './queries.ts';
 import { applyPortableGitProgress, emitTerminalOutput } from './system.ts';
 import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
@@ -22,7 +23,7 @@ const RECONNECT_MS = 3000;
 
 /**
  * 订阅运行时的事件流，按事件让对应的查询失效。断开后自动重连，运行时从最后收到的事件接着补发；
- * 运行时重启过（epoch 变了）或补不回来时，运行时发 resync，这时才重新拉取；上下文预览是固定快照，不跟着重新取。
+ * 运行时重启过（epoch 变了）或补不回来时发 resync，重新拉取；上下文预览是固定快照，不跟着重新取。
  * 增量不补发，重连时另外处理：成员在做的事和流式输出，运行时连上时先发一遍现在的（流式输出是到目前为止的全部），所以先清掉已有的流式内容再接；
  * 下载进度、执行中命令的输出重新取（见 reconnected）；终端画面自己看连接状态，重连后重新取快照。
  */
@@ -35,8 +36,9 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 	const open = () => {
 		source = new EventSource(lastEventId ? `/v1/events?after=${encodeURIComponent(lastEventId)}` : '/v1/events');
 		source.onopen = () => {
-			// 模式查询可能早于事件流建立，补上两者之间的切换。
+			// 状态查询可能早于事件流建立，补上两者之间的切换。
 			if (useConnection.getState().connected) {
+				refreshMemberStates(queryClient, true);
 				refreshMode(queryClient, queryKeys.unattended);
 				refreshMode(queryClient, queryKeys.modelRequestDebug);
 			} else {
@@ -52,7 +54,7 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 				timer = window.setTimeout(open, RECONNECT_MS);
 			}
 		};
-		source.addEventListener('resync', () => invalidateAllExceptContextPreview(queryClient));
+		source.addEventListener('resync', () => refreshRemainingQueries(queryClient));
 		source.addEventListener('run.delta', message => {
 			const event = JSON.parse(message.data) as IRunDeltaEvent;
 			queueDelta(event, queryClient.getQueryData<Map<string, IMemberState>>(queryKeys.memberStates)?.get(event.memberId)?.activity);
@@ -87,37 +89,37 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 }
 
 /**
- * 重连上了：有编号的事件运行时会补发，不用重新拉取；只处理只靠增量推送、断开期间补不回来的。
+ * 重连上了：有编号的事件运行时会补发。结束时的空活动不会补发，重取成员状态以校正断开前的缓存。
  * 流式内容清掉，运行时连上时会先发一遍到目前为止的全部；下载进度、执行中命令的输出重新取。
  * resumed 是重连时说了收到哪里：还没收到过有编号的事件就断了时说不了，运行时不补发也不发 resync，只能重新拉取；上下文预览仍然不重新取。
  */
 export function reconnected(queryClient: QueryClient, resumed: boolean): void {
 	clearStreams();
+	refreshMemberStates(queryClient, true);
 	if (resumed) {
 		invalidate(queryClient, queryKeys.portableGit, ['callOutput']);
 	} else {
-		invalidateAllExceptContextPreview(queryClient);
+		refreshRemainingQueries(queryClient);
 	}
 }
 
-/** 成员换了一步：直接改状态里的 activity，不重新拉取。还没有这个成员的状态时等运行开始的事件去拉。 */
+/** 活动和工作快照共用成员状态，重试和丢弃输出时还要清掉对应的流式内容。 */
 function applyActivity(queryClient: QueryClient, event: IMemberActivityEvent): void {
 	const request = event.activity?.request;
 	if (event.activity && (request?.retry || request?.discard)) clearStream(event.memberId, event.activity.run.runId);
-	queryClient.setQueryData<Map<string, IMemberState>>(queryKeys.memberStates, states => {
-		const state = states?.get(event.memberId);
-		if (!states || !state) return states;
-		return new Map(states).set(event.memberId, { ...state, activity: event.activity });
-	});
+	patchMemberState(queryClient, event);
 }
 
-/** 全部重新拉取，除了上下文预览：它是固定快照，只有整页刷新或预览里的刷新按钮才重新取。 */
-function invalidateAllExceptContextPreview(queryClient: QueryClient): void {
-	void queryClient.invalidateQueries({ predicate: query => query.queryKey[0] !== 'contextPreview' });
+/** 成员状态已在事件流建立时校正；上下文预览是固定快照，不跟随重连刷新。 */
+function refreshRemainingQueries(queryClient: QueryClient): void {
+	void queryClient.invalidateQueries({ predicate: query => query.queryKey[0] !== 'contextPreview' && query.queryKey[0] !== queryKeys.memberStates[0] });
 }
 
 function invalidate(queryClient: QueryClient, ...keys: QueryKey[]): void {
-	for (const queryKey of keys) void queryClient.invalidateQueries({ queryKey });
+	for (const queryKey of keys) {
+		if (queryKey === queryKeys.memberStates) refreshMemberStates(queryClient);
+		else void queryClient.invalidateQueries({ queryKey });
+	}
 }
 
 /** 切换时若首次查询还在路上，单纯 invalidate 会复用它，可能把旧状态一直留在页面上。 */
@@ -127,14 +129,7 @@ function refreshMode(queryClient: QueryClient, queryKey: QueryKey): void {
 
 /** 每种有编号的事件怎么处理。按事件类型列全，运行时加了新事件这里没写会编译报错。 */
 const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryClient, event: Extract<RuntimeEvent, { type: Type }>) => void } = {
-	// 成员的工作状态变了：直接改状态里的 state，不重新拉取（和 member.activity 改 activity 一个模式：带的就是完整快照）。
-	'work.changed': (queryClient, event) => {
-		queryClient.setQueryData<Map<string, IMemberState>>(queryKeys.memberStates, states => {
-			const state = states?.get(event.memberId);
-			if (!states || !state) return states;
-			return new Map(states).set(event.memberId, { ...state, state: event.work.state });
-		});
-	},
+	'work.changed': patchMemberState,
 	'member.changed': (queryClient, event) => {
 		invalidate(
 			queryClient, queryKeys.members, queryKeys.memberStates, queryKeys.idleCompaction(event.memberId),

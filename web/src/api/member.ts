@@ -3,7 +3,8 @@ import { useCallback } from 'react';
 import { create } from 'zustand';
 import { api, ApiError } from './client.ts';
 import { queryKeys } from './keys.ts';
-import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IIdleCompactionStatus, IMemberActivity, IMemberState, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
+import { fetchMemberStates } from './memberStates.ts';
+import type { IApproval, ICodeCall, IContextPreview, IContextUsageInfo, IIdleCompactionStatus, IMemberActivity, IPlan, IRun, IRunDeltaEvent, ITask, TimelineEntry } from './types.ts';
 
 const TIMELINE_PAGE = 100;
 /** 刷新时一次往后取多少条。 */
@@ -12,7 +13,7 @@ const REFRESH_CHUNK = 500;
 export function useMemberStates() {
 	return useQuery({
 		queryKey: queryKeys.memberStates,
-		queryFn: async () => new Map((await api<{ states: IMemberState[] }>('GET', '/v1/member-states')).states.map(state => [state.memberId, state])),
+		queryFn: fetchMemberStates,
 	});
 }
 
