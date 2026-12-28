@@ -808,7 +808,7 @@ test('输入到了七成时压缩：运行结束时马上压缩；编号写在�
 		await runtime.runs.idle();
 	};
 	model.script = (_, index, request) => {
-		if (isCompaction(request)) return proposal([{ op: 'summarize', ids: ['[content 1]'], summary: '张三让我订周五会议室，我答应了' }]);
+		if (isCompaction(request)) return proposal([{ op: 'summarize', ids: ['1'], summary: '张三让我订周五会议室，我答应了' }]);
 		// 第二次回复报告的输入到了七成：运行结束时马上压缩。
 		return { output: index === 0 ? [say(ORDER_REPLY)] : index === 1 ? [say('已订好')] : [], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -3842,6 +3842,29 @@ test('不依赖上游 Schema：本地严格区分两个数组，旧格式、错�
 	assert.equal(misplaced.problems.length, 2);
 	assert.equal(check({ ops: [prune], memory: memoryEdits(4) }).memory.length, 4);
 	assert.equal(check({ ops: [prune], memory: memoryEdits(5) }).memory.length, 0);
+});
+
+test('整理只兼容纯正整数字符串，任一编号无效就跳过整项，不占用同项的有效编号', async t => {
+	const { build, optimizer, memberId } = await calibratedSetup(t, 2, 74_000, 0);
+	const request = build(100_000);
+	const [a, b] = request.groups.keys();
+	assert.ok(a && b);
+	const valid = { op: 'prune', ids: [a, '  ' + b + ' ', String(a)] };
+	const result = optimizer.check(memberId, request, proposal([valid]));
+	assert.deepEqual(result.problems, []);
+	assert.deepEqual(result.context, [{ op: 'prune', numbers: [a, b] }]);
+
+	// 夹杂字符的数字恰好指向可处理的内容，不能靠范围校验兜底。
+	for (const id of ['-' + a, '+' + a, '0' + a, 'ID' + a, a + 'a', '#' + a, '[content ' + a + ']', 'I2D1', 'AAA',
+		'1.0', '1e0', '1 2', '', ' ', '0', 0, -1, 1.5, null, true, [a], { id: a }, Number.MAX_SAFE_INTEGER + 1, '9007199254740992']) {
+		const checked = optimizer.check(memberId, request, proposal([
+			{ op: 'summarize', ids: [b, id], summary: '不应摘要' },
+			{ op: 'prune', ids: [id, b] },
+			{ op: 'prune', ids: [b] },
+		]));
+		assert.deepEqual(checked.context, [{ op: 'prune', numbers: [b] }], JSON.stringify(id));
+		assert.deepEqual(checked.problems, [compactionPrompt.problems.idsNeedNumbers(2)], JSON.stringify(id));
+	}
 });
 
 test('普通纠错按校准后 5% 和 8192 token 限制回放，合法备选仍按剩余窗口判断', async t => {

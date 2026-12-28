@@ -553,8 +553,8 @@ export class Optimizer {
 				problems.count('invalidOps');
 				continue;
 			}
-			const numbers = Array.isArray(op['ids']) ? [...new Set(op['ids'].map(toNumber))] : [];
-			if (!numbers.length || numbers.some(number => !Number.isSafeInteger(number))) {
+			const numbers = readContentNumbers(op['ids']);
+			if (!numbers) {
 				problems.count('idsNeedNumbers');
 				continue;
 			}
@@ -1040,11 +1040,17 @@ function readKeywords(value: unknown): string[] {
 	return keywords;
 }
 
-/** 编号可以写成数字，也可以写成「内容编号 1234」「#1234」这样的文字，取里面的数字。 */
-function toNumber(id: unknown): number {
-	if (typeof id === 'number') return id;
-	const digits = typeof id === 'string' ? /^\D*(\d+)\D*$/.exec(id.trim())?.[1] : undefined;
-	return digits === undefined ? NaN : Number(digits);
+/** 只兼容纯正整数字符串，不从其他文字中猜编号。任一编号无效就拒绝整项。 */
+function readContentNumbers(ids: unknown): number[] | undefined {
+	if (!Array.isArray(ids) || !ids.length) return undefined;
+	const numbers = new Set<number>();
+	for (const id of ids) {
+		const value = typeof id === 'string' ? id.trim() : id;
+		const number = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value;
+		if (!Number.isSafeInteger(number) || number <= 0) return undefined;
+		numbers.add(number);
+	}
+	return [...numbers];
 }
 
 /** 给用户看的思考：每段用摘要，没有摘要时用原文；加密的内容不要。 */
