@@ -59,25 +59,31 @@ For each matter, first identify what you will need to answer questions, make dec
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
 	/*
-	只输出一个合法的 JSON 对象，顶层只能有 ops 和 memory 两个数组，都必填。不要调用任何工具，不要用 Markdown 代码块，不要写解释。
-	ops 中只允许 summarize 和 prune。每项的 ids 都是非空的整数数组。summarize 还须包含非空字符串 summary 和字符串数组 keywords。
-	仅当确需维护长期记忆时，才在 memory 中填写以下操作：
-	- {"op": "memory_add", "text": "添加的内容"}
-	- {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}
-	不要把历史、工作进度、日志或一次性结论逐条写进记忆。
-	输出前检查 ops 非空、每项有可处理的编号、摘要合计显著缩短。逐组复核准备 prune 的内容，尤其是 ops 全为 prune 时。确认整份方案生效后，每条仍有用的信息在上下文中都有保留。若会丢失，改用 summarize 或保留原文。确认没有遗漏时，允许零摘要。
-	完整格式示例（编号和内容均为虚构，不要照抄；按需选择操作，不要求两种都有）：
-	{"ops":[{"op":"summarize","ids":[90171,90176],"summary":"我删除了 report.csv 中的重复行。","keywords":["report.csv"]},{"op":"prune","ids":[90183]}],"memory":[]}
+	输出类型定义（所有字段均必填，不加其他字段）：Plan 的 ops 由 Summarize 或 Prune 组成，memory 由 MemoryAdd 或 MemoryReplace 组成。各项字段类型见下文。
+	ops、每个 ids 数组和每条 summary 都非空。不要把记忆当日志。逐组复核准备 prune 的内容。若整份方案生效后会丢失仍有用的信息，改用 summarize 或保留原文。确认没有遗漏时，允许零摘要。
+	示例仅说明结构。示例中 ids 里的 AAA、BBB 等表示内容编号。实际方案中，ids 里的值是本次上下文中真实存在且允许处理的内容编号，类型为正整数。操作数量和每项涉及的内容数量由实际内容决定，与示例无关。
+	{"ops":[
+	{"op":"summarize","ids":[AAA,BBB],"summary":"用户要求 CSV 采用不带 BOM 的 UTF-8。","keywords":["CSV","BOM"]},
+	{"op":"summarize","ids":[CCC,DDD,EEE],"summary":"我修复了 client.ts 的超时问题。测试通过，尚未部署。","keywords":["client.ts"]},
+	{"op":"prune","ids":[FFF,GGG]}
+	],"memory":[]}
+	只输出一个合法的 JSON 对象，顶层只能有 ops 和 memory 两个数组，都必填。不要调用任何工具，不要用 Markdown，不要写解释。
 	**/
-	output: `Output only one valid JSON object. Its only top-level fields are the required arrays ops and memory. Do not call any tool. No Markdown fences or explanations.
-Only summarize and prune belong in ops. Each requires a nonempty array of integers in ids. For summarize, also include a nonempty string in summary and an array of strings in keywords.
-Only if long-term memory needs updating, put these operations in memory:
-- {"op": "memory_add", "text": "content to add"}
-- {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}
-Never turn history, work progress, logs or one-off conclusions into a series of memory edits.
-Check that ops is nonempty, each operation targets eligible numbers and the summaries substantially reduce the total. Review each group marked for prune, especially if ops contains only prune operations. Verify that each useful fact will remain in context after the whole plan takes effect. If any would be lost, use summarize or keep the original. Zero summaries are fine if nothing useful is lost.
-Complete example for format only. Do not copy these fictional IDs or facts. Use only the operations you need:
-{"ops":[{"op":"summarize","ids":[90171,90176],"summary":"I removed duplicate rows from report.csv.","keywords":["report.csv"]},{"op":"prune","ids":[90183]}],"memory":[]}`,
+	output: `Schema (all fields required, no extras):
+Plan = {"ops": (Summarize | Prune)[], "memory": (MemoryAdd | MemoryReplace)[]}
+Summarize = {"op": "summarize", "ids": integer[], "summary": string, "keywords": string[]}
+Prune = {"op": "prune", "ids": integer[]}
+MemoryAdd = {"op": "memory_add", "text": string}
+MemoryReplace = {"op": "memory_replace", "old_text": string, "new_text": string}
+ops, ids and summary must be nonempty. Never use memory as a log. Review each prune. Keep or summarize useful facts the plan would lose. Zero summaries are fine if nothing useful is lost.
+
+Example (structure only). AAA, BBB, etc. in ids represent content numbers. Actual ids are positive integers from eligible content-number messages in this context. Operation counts and group sizes depend on the content, not the example.
+{"ops":[
+{"op":"summarize","ids":[AAA,BBB],"summary":"The user wants CSV in UTF-8 without a BOM.","keywords":["CSV","BOM"]},
+{"op":"summarize","ids":[CCC,DDD,EEE],"summary":"I fixed a timeout in client.ts. Tests passed; deployment is pending.","keywords":["client.ts"]},
+{"op":"prune","ids":[FFF,GGG]}
+],"memory":[]}
+Return only one valid JSON object. Its only top-level fields are the required arrays ops and memory. Do not call any tool. No Markdown or explanations.`,
 
 	toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
 	lowReduction: (freed: number, after: number) => `Your proposal would reduce the context by only about ${freed}%, leaving it at about ${after}% of the window. Much of the eligible content remains untouched. The proposal is on hold. Compact more old summaries of completed work, old tool output and content no longer needed verbatim.`,

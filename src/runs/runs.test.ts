@@ -1619,28 +1619,40 @@ test('压缩处理掉了没做完的计划：放回计划说明，排在这次�
 	await runtime.close();
 });
 
-test('整理任务以完整 JSON 示例结尾，替换为可用编号后示例通过方案校验', async t => {
+test('整理任务末尾用类型定义和字母编号示意分事项摘要，实际方案须为合法 JSON', async t => {
 	const { memberId, build, optimizer } = await calibratedSetup(t, 2, 74_000, 0);
 	const request = build(100_000);
 	const task = compactionTaskOf(request)!;
-	assert.match(task, /one valid JSON object.*ops and memory.*Do not call any tool.*No Markdown/);
-	assert.match(task, /Do not copy these fictional IDs or facts/);
-	const example = JSON.parse(task.trimEnd().split('\n').at(-1)!);
-	assert.deepEqual(Object.keys(example).sort(), ['memory', 'ops']);
-	assert.deepEqual(example.memory, []);
-	const ids = [...request.groups.keys()];
-	const [summary, prune] = example.ops;
-	assert.equal(summary.op, 'summarize');
-	assert.equal(prune.op, 'prune');
-	assert.ok(summary.keywords.length && summary.keywords.every((word: unknown) => typeof word === 'string'));
-	for (const op of example.ops) {
-		assert.ok(op.ids.length && op.ids.every(Number.isSafeInteger));
-		assert.ok(ids.length >= op.ids.length);
-		op.ids = ids.splice(0, op.ids.length);
-	}
-	const result = optimizer.check(memberId, request, [say(JSON.stringify(example))]);
+	assert.match(task, /Return only one valid JSON object.*ops and memory.*Do not call any tool.*No Markdown.*$/);
+	assert.match(task, /Plan = .*"ops": \(Summarize \| Prune\)\[\].*"memory": \(MemoryAdd \| MemoryReplace\)\[\]/);
+	assert.match(task, /Summarize = .*"ids": integer\[\].*"summary": string, "keywords": string\[\]/);
+	assert.match(task, /Prune = .*"ids": integer\[\]/);
+	assert.match(task, /MemoryAdd = .*"text": string/);
+	assert.match(task, /MemoryReplace = .*"old_text": string, "new_text": string/);
+	assert.match(task, /AAA, BBB, etc\. in ids represent content numbers.*positive integers.*eligible content-number messages.*depend on the content, not the example/);
+	assert.doesNotMatch(task.slice(task.lastIndexOf('Example (structure only)')), /\b(replace|substitute|fill in)\b/i);
+
+	const structure = task.slice(task.lastIndexOf('{"ops":['), task.lastIndexOf('\n'));
+	assert.deepEqual(optimizer.check(memberId, request, [say(structure)]).problems, [compactionPrompt.problems.invalidJson]);
+	// 只有测试把字母映射到本次可用的编号，确认示例的其余结构能通过真实校验。
+	const ids = request.groups.keys();
+	const labels = new Set<string>();
+	const plan = structure.replace(/"ids":\[([^\]]*)\]/g, (_, list: string) => {
+		const group = list.split(',').map(label => {
+			assert.match(label, /^[A-Z]+$/);
+			assert.ok(!labels.has(label));
+			labels.add(label);
+			return ids.next().value;
+		});
+		return '"ids":' + JSON.stringify(group);
+	});
+	const result = optimizer.check(memberId, request, [say(plan)]);
 	assert.deepEqual(result.problems, []);
-	assert.deepEqual(result.context.map(op => op.op), ['summarize', 'prune']);
+	assert.deepEqual(result.memory, []);
+	assert.deepEqual(result.context.map(op => op.op), ['summarize', 'summarize', 'prune']);
+	const summaries = result.context.filter(op => op.op === 'summarize');
+	assert.notEqual(summaries[0]!.numbers.length, summaries[1]!.numbers.length);
+	assert.ok(summaries.every(op => op.keywords.length > 0));
 });
 
 test('压缩的经过推给网页端、记进压缩记录：只推思考，activity 写第几次请求；自动重试过的错误记下；暂停时记一条停止的，带着推出来的思考', async t => {
