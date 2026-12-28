@@ -81,6 +81,17 @@ export function attemptFacts(evidence: IRequestAttempt['evidence']) {
 	if (evidence.upstreamStatus && evidence.upstreamStatus >= 400 && evidence.upstreamStatus !== evidence.httpStatus) facts.push(['上游报告', `HTTP ${evidence.upstreamStatus}`]);
 	if (evidence.code) facts.push(['错误码', evidence.code]);
 	if (evidence.type && evidence.type !== evidence.code) facts.push(['错误类型', evidence.type]);
+	const trace = evidence.transport;
+	if (trace && (trace.recoveredAfterCompleted || ['sdk.connection', 'sdk.timeout', 'stream.interrupted'].includes(evidence.source))) {
+		if (trace.recoveredAfterCompleted) facts.push(['传输收尾', '断开前已收到完整响应']);
+		if (trace.transportErrorCode) facts.push(['网络错误码', trace.transportErrorCode]);
+		const phase = trace.completedReceived ? '收到完成事件' : trace.outputStarted ? '已开始输出'
+			: trace.firstEventReceived ? '已收到流事件' : trace.responseHeadersReceived ? '已收到响应头'
+			: trace.requestBodySent ? '已发完请求正文' : trace.connectionEstablished ? '已建立连接' : undefined;
+		if (phase) facts.push(['最后观测阶段', phase]);
+		if (trace.connectionReused !== undefined) facts.push(['连接', trace.connectionReused ? '复用' : '新建']);
+		if (trace.firstResponseMs !== undefined) facts.push(['收到响应头用时', `${trace.firstResponseMs} ms`]);
+	}
 	if (evidence.requestId) copyOnly.push(['服务商请求 ID', evidence.requestId]);
 	if (evidence.responseId) copyOnly.push(['服务商响应 ID', evidence.responseId]);
 	return { facts, copyOnly };

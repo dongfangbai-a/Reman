@@ -1,10 +1,11 @@
 import { mkdirSync, statSync, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
 import winston from 'winston';
-import { safeIdentifier } from '../models/failures.ts';
+import { safeIdentifier, TRANSPORT_FLAGS } from '../models/failures.ts';
 
 const MODEL_IDS = ['memberId', 'runId', 'requestId', 'attempt'] as const;
-const MODEL_FAILURE = [...MODEL_IDS, 'category', 'code', 'status', 'upstreamStatus', 'decision', 'waitMs', 'elapsedMs'] as const;
+const TRANSPORT = [...TRANSPORT_FLAGS, 'transportErrorCode', 'firstResponseMs'] as const;
+const MODEL_FAILURE = [...MODEL_IDS, ...TRANSPORT, 'category', 'code', 'status', 'upstreamStatus', 'decision', 'waitMs', 'elapsedMs'] as const;
 const EVENTS = {
 	'runtime.started': ['info', ['port']],
 	'runtime.closed': ['info', []],
@@ -19,7 +20,7 @@ const EVENTS = {
 	'model.request.stopped': ['info', MODEL_FAILURE],
 	'model.diagnostics.write_failed': ['warn', ['requestId']],
 	'model.request_debug.skipped': ['warn', ['requestId', 'attempt']],
-	'model.response': ['info', [...MODEL_IDS, 'completed', 'doneItems', 'finalItems', 'messages', 'reasoning', 'calls', 'refusals', 'textLength', 'inputTokens', 'cachedTokens', 'outputTokens']],
+	'model.response': ['info', [...MODEL_IDS, ...TRANSPORT, 'completed', 'doneItems', 'finalItems', 'messages', 'reasoning', 'calls', 'refusals', 'textLength', 'inputTokens', 'cachedTokens', 'outputTokens']],
 	'files.operation.failed': ['warn', ['operationId']],
 	'files.staging.cleanup_failed': ['warn', []],
 	'terminal.start_failed': ['warn', ['terminalId', 'memberId']],

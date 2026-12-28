@@ -28,6 +28,8 @@ npm test
 
 检查静默结束、拒绝或逐项与最终列表数量不符的请求时，在实例的 `logs/runtime.log` 查找 `model.response`。模型失败及重试记录为 `model.request.failed`、`model.request.retry`，可用 `requestId` 同 `model_requests` 对照。只有异常或发生过重试的请求保存 `model_request_attempts`。比较统计时用独立数据目录和模拟端点。单独运行时可用 `npm --prefix desktop run stage -- <新的输出目录>` 将 Windows 运行时组装到忽略的目录。`--shutdown-on-stdin` 是桌面壳使用的退出约定，关闭管道后等待退出再检查文件句柄、日志及数据目录锁。`src/common/runtimeLog.test.ts` 用较小阈值验证同一实例停顿后的轮转及跨重启保留，并注入文件错误验证降级。`model.diagnostics.write_failed` 表示可选尝试明细的 SQLite 约束失败。主请求、正式输出和已读仍按主事务提交。
 
+`src/models/transport.test.ts` 用回环服务和模拟流覆盖连接拒绝、复用、并发归属、终态前后断开及用户取消。网络异常时在尝试的 `evidence.transport` 或已开启的请求记录 `metadata.json` 的 `transport` 中查看各阶段；运行时日志使用同名扁平字段。成功终态后断连且校验通过时查 `model.response` 的 `recoveredAfterCompleted`，首试成功仍不新增尝试行。`UNDICI_EOF` 指 Node 24 的 Undici 在 HTTP 收尾时报告无错误码、无剩余数据的解析器异常，区别于 SSE 解析错误。诊断只记录已知枚举和数值，不记录异常原文、地址或 socket；连接及发送事件缺失时不要据此判断上游是否执行。
+
 ## 比较模型请求
 
 本机「设置 → 模型」最下方开启[模型请求记录](CONFIG.md#模型请求记录)。从下一次 SDK `fetch` 收到的字符串请求体取样，不使用配置对象、预览或重建的历史替代；观测点在网关转换**之前**。想查压缩缓存，先录一轮成功的普通对话和紧随其后的压缩。一般先用摘要；要定位到字段和文本行，两次都需开启详细。

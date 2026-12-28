@@ -2,7 +2,7 @@ import { cacheUsage, type ICacheUsage } from '../models/promptCache.ts';
 import { notFound } from '../common/errors.ts';
 import type { Database } from '../database/database.ts';
 import { isRecord } from '../common/json.ts';
-import { FAILURE_LABELS, failureSummary, readFailureCategory, safeHttpStatus, safeIdentifier, type FailureCategory, type FailureEvidence, type RetryDecision, type RetryReason } from '../models/failures.ts';
+import { FAILURE_LABELS, failureSummary, readFailureCategory, safeHttpStatus, safeIdentifier, safeTransport, type FailureCategory, type FailureEvidence, type RetryDecision, type RetryReason } from '../models/failures.ts';
 import type { IOptimization, IOptimizationRequestRecord } from '../timeline/timeline.ts';
 import type { RunKind, RunStatus } from './runs.ts';
 
@@ -222,7 +222,7 @@ function readEvidence(json: string | null): IRequestAttempt['evidence'] {
 		return value === undefined ? undefined : { value, source };
 	};
 	return {
-		source: data.source as FailureEvidence['source'],
+		source: data.source as FailureEvidence['source'], transport: safeTransport(data.transport),
 		httpStatus: safeHttpStatus(data.httpStatus), upstreamStatus: safeHttpStatus(data.upstreamStatus),
 		code: safeIdentifier(data.code), type: safeIdentifier(data.type), parameter: safeIdentifier(data.parameter),
 		codeSource: safeIdentifier(data.codeSource), typeSource: safeIdentifier(data.typeSource),

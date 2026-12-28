@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { RuntimeLog } from '../common/runtimeLog.ts';
 import { ModelError, OpenAIModelClient } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
+import { listAttempts } from '../models/requestArchive.ts';
 import { RuntimeServer } from '../server/server.ts';
 import { addAi, temporaryDirectory, testRuntime } from '../testing.ts';
 import { readRunDiagnostics, type IRunDiagnostics } from './requestDiagnostics.ts';
@@ -347,6 +348,82 @@ for (const [status, type, usage, expected] of [
 		assert.equal(runtime.timeline.all(memberId).some(item => item.kind === 'tool_result' || item.kind === 'model_output'), false);
 	});
 }
+
+test('响应头前断开仍重试，第二次完成后断开不再重发；诊断写入日志、请求记录和失败尝试', { timeout: 10000 }, async t => {
+	const directory = temporaryDirectory(t);
+	const log = new RuntimeLog(directory);
+	const key = 'syntheticTransportKey';
+	const { runtime, memberId, bytes, waits, wait } = await setup(t, (res, attempt) => {
+		if (attempt === 1) { res.socket?.end(); return; }
+		res.writeHead(200, { ...SSE, 'x-request-id': `req_${key}` });
+		event(res, 'response.completed', { response: { status: 'completed', id: 'resp_private',
+			output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '仅此一条' }] }],
+			usage: { input_tokens: 100, output_tokens: 17, input_tokens_details: { cached_tokens: 45 } } } });
+		res.socket?.end();
+	}, undefined, { log, key });
+	const debug = runtime.requestDebug;
+	debug.change('summary', debug.state.version);
+	t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+	t.mock.method(Math, 'random', () => 0);
+	const waiting = wait();
+	runtime.timeline.appendUserInput(memberId, { text: '模拟重试' });
+	await waiting;
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.equal(waits[0]!.at - Date.now(), 4000);
+	const repeated = wait().then(() => assert.fail('已收到成功终态却再次计划重试'));
+	t.mock.timers.tick(4000);
+	await Promise.race([runtime.runs.idle(), repeated]);
+	const run = runtime.runs.list(memberId)[0]!;
+	assert.deepEqual([bytes.length, waits.length, run.status, run.automaticRetries, run.inputTokens, run.cachedTokens, run.outputTokens],
+		[2, 1, 'completed', 1, 100, 45, 17]);
+	assert.equal(runtime.timeline.all(memberId).filter(item => item.kind === 'model_output').length, 1);
+	const diagnostic = () => readRunDiagnostics(runtime.db, memberId, run.runId, {}).requests[0]!;
+	const first = diagnostic().attempts[0]!;
+	assert.equal(first.evidence?.transport?.transportErrorCode, 'UND_ERR_SOCKET');
+	assert.equal(first.evidence.transport.requestBodySent, true);
+	assert.equal(first.evidence.transport.responseHeadersReceived, false);
+	assert.equal(first.decision?.reason, 'retry');
+	await debug.flush();
+	const paths = await listAttempts(debug.state.directory!);
+	const metadata = paths.map(row => JSON.parse(readFileSync(join(row.path, 'metadata.json'), 'utf8')));
+	assert.deepEqual(metadata[0].transport, first.evidence.transport);
+	assert.equal(metadata[1].transport.recoveredAfterCompleted, true);
+	assert.deepEqual(diagnostic().attempts[1]?.evidence?.transport, metadata[1].transport);
+	assert.equal(diagnostic().attempts[1]?.evidence?.requestId, undefined);
+	await log.close();
+	const logs = readFileSync(join(directory, 'logs/runtime.log'), 'utf8');
+	assert.match(logs, /"transportErrorCode":"UND_ERR_SOCKET"/);
+	assert.match(logs, /"recoveredAfterCompleted":true/);
+	assert.doesNotMatch(logs + JSON.stringify(metadata) + JSON.stringify(diagnostic()), /仅此一条|syntheticTransportKey|resp_private|127\.0\.0\.1/);
+	// 读取历史诊断时也要重新过滤，不信任手工修改或旧版写入的字段。
+	runtime.db.run('UPDATE model_request_attempts SET evidence_json=? WHERE request_id=? AND attempt=1', JSON.stringify({
+		source: 'sdk.connection', transport: { requestBodySent: true, transportErrorCode: 'PRIVATE', raw: REPORT, firstResponseMs: -1, outputStarted: 'yes' },
+	}), diagnostic().requestId);
+	assert.deepEqual(diagnostic().attempts[0]?.evidence?.transport, { requestBodySent: true });
+});
+
+test('首次完成后断开：运行时只交付一次工具调用，后续请求是返回工具结果而非重试', { timeout: 8000 }, async t => {
+	const { runtime, memberId, bytes, waits } = await setup(t, (res, attempt) => {
+		res.writeHead(200, SSE);
+		if (attempt === 1) {
+			const item = { type: 'function_call', call_id: 'call1', name: 'send_message', arguments: JSON.stringify({ target: peer.memberId, text: '仅发送一次' }) };
+			event(res, 'response.output_item.done', { output_index: 0, item });
+			event(res, 'response.completed', { response: { status: 'completed', output: [item], usage: { input_tokens: 50, output_tokens: 7 } } });
+			res.socket?.end();
+		} else {
+			event(res, 'response.completed', { response: { status: 'completed', output: [], usage: ZERO } });
+			res.end();
+		}
+	});
+	const peer = runtime.members.createHuman('伙伴');
+	runtime.messages.send(peer.memberId, { kind: 'direct', memberId }, '请汇报');
+	await runtime.runs.idle();
+	const run = runtime.runs.list(memberId)[0]!;
+	assert.deepEqual([bytes.length, waits.length, run.status, run.requestCount, run.inputTokens, run.outputTokens], [2, 0, 'completed', 2, 50, 7]);
+	assert.equal(runtime.timeline.all(memberId).filter(item => item.kind === 'tool_result').length, 1);
+	assert.equal(runtime.db.get<{ n: number }>('SELECT COUNT(*) n FROM messages WHERE sender_member_id = ?', memberId)?.n, 1);
+	assert.equal(runtime.db.get('SELECT 1 FROM model_request_attempts'), undefined);
+});
 
 test('已知凭据回显从所有协议标识、诊断返回和日志里移除', async t => {
 	const directory = temporaryDirectory(t);

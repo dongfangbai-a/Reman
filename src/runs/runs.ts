@@ -18,7 +18,7 @@ import type { IMember, Members } from '../members/members.ts';
 import { cacheKeyFor } from '../models/cacheKey.ts';
 import { ModelError, type IModelClient, type IModelResponse, type IModelRequest, type IModelUsage, type ModelOutputStart } from '../models/client.ts';
 import type { IModelRef, IResolvedModel, ModelConfig } from '../models/config.ts';
-import { decideRetry, diagnosticEvidence, failureSummary, MAX_AUTOMATIC_RETRIES, type FailureCategory, type RetryReason } from '../models/failures.ts';
+import { decideRetry, diagnosticEvidence, failureSummary, MAX_AUTOMATIC_RETRIES, safeTransport, type FailureCategory, type RetryReason } from '../models/failures.ts';
 import { DETAIL_CANDIDATE, EXCEPTIONAL_REQUEST, LAST_REQUEST_ISSUE, RECOVERED_OPTIMIZATION, presentOptimizationRequest, readLocalRunFailure, recoverRequestAttempts, requestIssue, runIssueText, runRetryAfter, type IRequestActivity, type IRequestIssueRow, type IRunIssue, type LocalRunFailure } from './requestDiagnostics.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import type { Resources } from '../resources/resources.ts';
@@ -2053,7 +2053,11 @@ export class Runs {
 		this.db.transaction(() => {
 			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ? WHERE request_id = ?`,
 				...usageValues(response.usage), ended, requestId);
-			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ? WHERE request_id = ? AND status = 'running'`, ended, requestId));
+			// 只补齐已有的重试行。一次成功仍只更新主表，不保存比较用的响应 ID。
+			const evidence = response.transport?.completedReceived ? JSON.stringify({ source: 'response.completed',
+				requestId: response.providerRequestId, transport: safeTransport(response.transport) }) : null;
+			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ?, evidence_json = ?
+				WHERE request_id = ? AND status = 'running'`, ended, evidence, requestId));
 		});
 	}
 
@@ -2165,12 +2169,12 @@ export class Runs {
 				// 可选参数被明确拒绝也走持久化重试路径，真实调用次数和中断恢复与普通请求一致。
 				const fallback = !stopped && attempt <= MAX_AUTOMATIC_RETRIES && !error.evidence.retryAfter
 					&& this.comparisons.rejectedParameter(provider, request, error);
+				const evidence = diagnosticEvidence(error.evidence, request.connection.apiKey);
 				finishCapture?.({ status: stopped ? 'stopped' : 'failed', endedAt: ended, usage: error.usage,
-					httpStatus: error.evidence.httpStatus, ...(fallback && { comparisonRejected: true }) });
+					httpStatus: evidence.httpStatus, transport: evidence.transport, ...(fallback && { comparisonRejected: true }) });
 				const decision = fallback ? { reason: 'retry' as const, nextAt: ended, waitMs: 0, maxRetries: attempt } : ordinary;
 				const category = stopped ? 'stopped' : error.category;
 				const summary = failureSummary(error.evidence, category);
-				const evidence = diagnosticEvidence(error.evidence, request.connection.apiKey);
 				const final = decision.nextAt === undefined;
 				const detail = decision.reason === 'wait_too_long' ? `${summary}，已停止自动等待`
 					: decision.reason === 'input_limit' || decision.reason === 'quota' ? `${summary}，已停止自动重发` : summary;
@@ -2191,7 +2195,7 @@ export class Runs {
 				});
 				this.log?.write(stopped ? 'model.request.stopped' : final ? 'model.request.failed' : 'model.request.retry', {
 					memberId, runId, requestId, attempt, category, code: evidence.code, status: evidence.httpStatus, upstreamStatus: evidence.upstreamStatus,
-					decision: decision.reason, waitMs: decision.waitMs, elapsedMs: ended - started,
+					decision: decision.reason, waitMs: decision.waitMs, elapsedMs: ended - started, ...evidence.transport,
 				});
 				if (final) {
 					this.requestActivity(memberId, { requestId, attempt, discard: true });
@@ -2212,10 +2216,11 @@ export class Runs {
 				if (comparisonResponseId) response = { ...response, cacheDiagnostic: { type: 'not_reported' } };
 				else if (this.comparisons.unsupported(provider, request)) response = { ...response, cacheDiagnostic: { type: 'unsupported' } };
 			}
-			finishCapture?.({ status: 'completed', endedAt: this.now(), usage: response.usage, cacheDiagnostic: response.cacheDiagnostic });
+			const transport = safeTransport(response.transport);
+			finishCapture?.({ status: 'completed', endedAt: this.now(), usage: response.usage, cacheDiagnostic: response.cacheDiagnostic, transport });
 			const info = response.diagnostics;
-			if (info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
-				this.log?.write('model.response', { memberId, runId, requestId, attempt, ...info, ...response.usage });
+			if (transport?.recoveredAfterCompleted || info && ((!info.textLength && !info.calls) || info.refusals || (info.doneItems && info.finalItems !== null && info.doneItems !== info.finalItems))) {
+				this.log?.write('model.response', { memberId, runId, requestId, attempt, ...info, ...response.usage, ...transport });
 			}
 			return response;
 		}

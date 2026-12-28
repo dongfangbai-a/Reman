@@ -1,7 +1,8 @@
 import { cacheDiagnostic, cacheUsage, reportedTokens, type ICacheDiagnostic, type ICacheUsage } from './promptCache.ts';
 import type OpenAI from 'openai';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { classifyFailure, failureSummary, safeHttpStatus, safeIdentifier, type FailureCategory, type FailureEvidence, type FailureSource, type RetryDecision } from './failures.ts';
+import { classifyFailure, failureSummary, safeHttpStatus, safeIdentifier, type FailureCategory, type FailureEvidence, type FailureSource, type RetryDecision, type TransportDiagnostics } from './failures.ts';
+import { networkCode, observeFetch } from './transport.ts';
 import { hasRefusal, messageText } from './messageContent.ts';
 import { apiEndpoint, type EndpointMode } from './endpoint.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
@@ -68,6 +69,9 @@ export interface IModelUsage extends ICacheUsage {
 }
 
 export interface IModelResponse {
+	readonly transport?: TransportDiagnostics;
+	/** 成功重试的尝试详情可用它与网关核对，绝不是用来比较缓存的响应 ID。 */
+	readonly providerRequestId?: string;
 	/** 仅供运行时在内存中关联同一成员的压缩请求，不进入日志或时间线。 */
 	readonly responseId?: string;
 	readonly supportsCacheComparison?: boolean;
@@ -106,7 +110,7 @@ export interface IModelClient {
 /** 通过 openai SDK 调 Responses API，流式、不在服务端保存（store=false）。 */
 export class OpenAIModelClient implements IModelClient {
 	private cached: { key: string; client: OpenAI } | undefined;
-	private readonly bodyObserver = new AsyncLocalStorage<BodyObserver>();
+	private readonly attempt = new AsyncLocalStorage<{ observe?: BodyObserver; trace: TransportDiagnostics }>();
 
 	private readonly timeout: number | undefined;
 
@@ -127,12 +131,25 @@ export class OpenAIModelClient implements IModelClient {
 		/** 流已经开始读了：这之后 SDK 抛出来的不是 APIError 的错（如连接中途断开时 undici 的 terminated）都是读流时的连接问题。 */
 		let transport: Omit<FailureEvidence, 'source'> = {};
 		let reading = false;
+		let afterCompleted = false;
+		let recoveredCode: string | undefined;
+		const trace: TransportDiagnostics = { responseHeadersReceived: false, firstEventReceived: false, outputStarted: false, completedReceived: false };
+		const failure = (error: unknown) => {
+			const normalized = normalizeError(sdk, error, signal, reading, transport);
+			if (signal.aborted || !(normalized instanceof ModelError)) return normalized;
+			// APIError.code 是服务商报告的业务码，不能混入网络证据。
+			const cause = error instanceof sdk.APIConnectionError ? error.cause : error instanceof sdk.APIError || error instanceof ModelError ? undefined : error;
+			const evidence = { ...normalized.evidence, transport: { ...trace, transportErrorCode: networkCode(cause) ?? trace.transportErrorCode } };
+			return remoteError(normalized.code, evidence, normalized.usage);
+		};
 		try {
 			const send = () => client.responses.create(params, { signal, path: endpoint, __streamMode: 'events', __synthesizeEventData: true }).withResponse();
-			const { data: stream, response } = await (onBodyBytes ? this.bodyObserver.run(onBodyBytes, send) : send());
+			const { data: stream, response } = await this.attempt.run({ observe: onBodyBytes, trace }, send);
 			transport = transportEvidence(response.status, response.headers);
 			reading = true;
 			for await (const raw of stream) {
+				trace.firstEventReceived = true;
+				if (completed) afterCompleted = true;
 				const envelope = raw as unknown as { event?: string; data?: unknown };
 				const data = recordOf(envelope.data);
 				const dataType = typeof data['type'] === 'string' ? data['type'] : undefined;
@@ -142,7 +159,10 @@ export class OpenAIModelClient implements IModelClient {
 					const response = responseData(data);
 					throw remoteError('stream_error', withTransport(transport, streamEvidence('event.error', data, response)), responseUsage(response?.['usage']));
 				}
-				if ('output_index' in event && !started.has(event.output_index)) started.set(event.output_index, undefined);
+				if ('output_index' in event) {
+					trace.outputStarted = true;
+					if (!started.has(event.output_index)) started.set(event.output_index, undefined);
+				}
 				switch (event.type) {
 					case 'response.output_item.added': {
 						const item = event.item;
@@ -176,22 +196,32 @@ export class OpenAIModelClient implements IModelClient {
 					case 'response.completed':
 					case 'response.failed':
 					case 'response.incomplete':
+						if (event.type === 'response.completed') trace.completedReceived = true;
 						checkResponse(event, data, transport);
 						completed = event.response;
+						if (Array.isArray(completed.output) && completed.output.length) trace.outputStarted = true;
 						break;
 				}
 			}
 		} catch (error) {
-			throw normalizeError(sdk, error, signal, reading, transport);
+			// 只容忍已明确成功后的读流断连。不能靠宽泛的 stream.interrupted、
+			// 诊断通道或错误文案判成功：解析失败、后续事件、用户取消仍按原路径处理。
+			if (signal.aborted || completed?.status !== 'completed' || afterCompleted || (!outputs.size && !Array.isArray(completed.output))
+				|| error instanceof sdk.APIError || error instanceof ModelError) throw failure(error);
+			recoveredCode = networkCode(error);
+			if (!recoveredCode || !streamDisconnects.has(recoveredCode)) throw failure(error);
+			trace.transportErrorCode = recoveredCode;
 		}
 		// SDK 遇到中止时不报错，只是结束流：已经输出完的几项不能当作完整的回复。
 		signal.throwIfAborted();
 		let output: IModelOutputItem[];
 		try { output = completeOutput(started, streamedContent, outputs, completed); }
-		catch (error) { throw normalizeError(sdk, error, signal, reading, transport); }
+		catch (error) { throw failure(error); }
+		if (recoveredCode) trace.recoveredAfterCompleted = true;
 		const messages = output.filter(item => item.type === 'message');
 		return {
-			output,
+			output, transport: { ...trace },
+			providerRequestId: transport.requestId && !transport.requestId.includes(request.connection.apiKey) ? transport.requestId : undefined,
 			diagnostics: {
 				completed: !!completed, doneItems: outputs.size, finalItems: completed?.output?.length ?? null,
 				messages: messages.length, reasoning: output.filter(item => item.type === 'reasoning').length,
@@ -212,11 +242,13 @@ export class OpenAIModelClient implements IModelClient {
 			// baseURL 只用来兜底：每次请求都传完整的绝对地址（path），这里取源站就够了。
 			this.cached = { key, client: new sdk({ baseURL: new URL(endpoint).origin, apiKey, maxRetries: 0, logLevel: 'off', timeout: this.timeout,
 				fetch: (input, init) => {
-					const observe = this.bodyObserver.getStore();
+					const current = this.attempt.getStore();
+					const observe = current?.observe;
 					if (observe && typeof init?.body === 'string') {
 						try { observe(Buffer.byteLength(init.body, 'utf8'), init.body); } catch { /* 诊断采集不影响发送。 */ }
 					}
-					return globalThis.fetch(input, init);
+					const send = () => globalThis.fetch(input, init);
+					return current ? observeFetch(current.trace, send) : send();
 				},
 			}) };
 		}
@@ -325,6 +357,10 @@ function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal, 
 	}
 	return reading ? remoteError('stream_incomplete', { ...transport, source: 'stream.interrupted' }) : remoteError('unknown', { source: 'local' });
 }
+
+const streamDisconnects = new Set(['UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'HPE_INVALID_EOF_STATE', 'UNDICI_EOF',
+	'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE',
+	'ENETDOWN', 'ENETRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'ERR_STREAM_PREMATURE_CLOSE']);
 
 type EndEvent = OpenAI.Responses.ResponseCompletedEvent | OpenAI.Responses.ResponseFailedEvent | OpenAI.Responses.ResponseIncompleteEvent;
 

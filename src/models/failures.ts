@@ -4,8 +4,40 @@ export type FailureCategory = 'stopped' | 'input_limit' | 'quota' | 'rate_limit'
 interface ReportedIdentifier { readonly value: string; readonly source: string }
 interface ReportedRetry { readonly allowed: boolean; readonly source: string }
 
+// 仅用于诊断，不作为上游错误码或重试依据。缺失表示当前传输未提供该信号。
+export const TRANSPORT_FLAGS = ['connectionEstablished', 'connectionReused', 'requestBodySent', 'responseHeadersReceived',
+	'firstEventReceived', 'outputStarted', 'completedReceived', 'recoveredAfterCompleted'] as const;
+export type TransportDiagnostics = Partial<Record<typeof TRANSPORT_FLAGS[number], boolean>> & {
+	firstResponseMs?: number;
+	transportErrorCode?: string;
+};
+
+const transportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE',
+	'ENETDOWN', 'ENETRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'ERR_STREAM_PREMATURE_CLOSE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+	'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+	'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+	'HPE_INVALID_EOF_STATE', 'UNDICI_EOF']);
+
+export function transportCode(value: unknown): string | undefined {
+	return typeof value === 'string' && transportCodes.has(value) ? value : undefined;
+}
+
+/** 存入诊断、从旧库读取时都只接受已知布尔量、计时和错误枚举。 */
+export function safeTransport(value: unknown): TransportDiagnostics | undefined {
+	if (!value || typeof value !== 'object') return undefined;
+	const raw = value as Record<string, unknown>;
+	const result: TransportDiagnostics = {};
+	for (const flag of TRANSPORT_FLAGS) if (typeof raw[flag] === 'boolean') result[flag] = raw[flag];
+	const ms = raw.firstResponseMs;
+	if (typeof ms === 'number' && Number.isSafeInteger(ms) && ms >= 0) result.firstResponseMs = ms;
+	const code = transportCode(raw.transportErrorCode);
+	if (code) result.transportErrorCode = code;
+	return Object.keys(result).length ? result : undefined;
+}
+
 export interface FailureEvidence {
 	readonly source: FailureSource;
+	readonly transport?: TransportDiagnostics;
 	readonly httpStatus?: number;
 	readonly upstreamStatus?: number;
 	readonly code?: string;
@@ -187,7 +219,7 @@ export function failureSummary(evidence: FailureEvidence, category = classifyFai
 export function diagnosticEvidence(evidence: FailureEvidence, apiKey: string): Omit<FailureEvidence, 'retryAfter'> {
 	const { retryAfter: _, ...safe } = evidence;
 	const filtered = (value: string | undefined) => value && (!apiKey || !value.includes(apiKey)) ? value : undefined;
-	return { ...safe,
+	return { ...safe, transport: safeTransport(safe.transport),
 		code: filtered(safe.code), type: filtered(safe.type), parameter: filtered(safe.parameter),
 		requestId: filtered(safe.requestId), responseId: filtered(safe.responseId),
 		reportedCodes: safe.reportedCodes?.filter(({ value }) => filtered(value)),

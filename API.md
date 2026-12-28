@@ -174,6 +174,8 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 诊断详情中的 `step` 是该请求在本次运行中的实际步骤序号，从 1 开始，筛选和分页不会重新编号。每项还给出请求的供应商、模型、起止时间、`attemptCount`、配置窗口 `contextWindow`、`estimatedInputTokens` 和已实际发送的 `bodyBytes`、`imageCount`、`imageBase64Bytes`。JSON 字节用 UTF-8 计算，不含 HTTP 头。Base64 按实际输入中的图片重复次数累计。逻辑请求的 `inputTokens`、`cachedTokens`、`outputTokens` 分别记录最终响应实际报告的字段，失败终态也保留，缺失为 `null`。`attemptCount: null` 表示旧记录未知，`0` 表示准备阶段已结束而未调用客户端。尝试行包含起止时间、状态、结构化分类及来源、脱敏摘要和保存的重试决定。`interrupted` 表示运行时重启时发现尝试尚无终态，结束时间保持未知。恢复收尾的逻辑请求以 `retryReason: "runtime_interrupted"` 标记。尝试各自返回实际调用的 `provider` 和 `model`，旧记录未知时为 `null`。请求主表的归属取最后一次实际调用，成功用量只计入成功尝试的模型。
 
+尝试的 `evidence.transport` 可带 `connectionEstablished`、`connectionReused`、`requestBodySent`、`responseHeadersReceived`、`firstEventReceived`、`outputStarted`、`completedReceived`（是否观测到对应阶段），以及 `firstResponseMs`（从发起 fetch 到收到响应头）、`transportErrorCode`（白名单内的底层错误标识）。字段缺失表示未知，不从耗时猜测。`requestBodySent` 只说明客户端发完正文，不代表上游确认；`completedReceived` 只表示收到完成事件，不代表内容校验通过。重试成功时若有完成事件，可在已有尝试行中看到对应证据；`recoveredAfterCompleted: true` 表示在完整终态后断开，校验通过并保留了结果。网络错误码与服务商提供的 `evidence.code` 分开，不参与重试分类。
+
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
 - `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（包括尝试尚未确认上游结果）；后两种 `error` 提供安全的原因概述，有结构化依据时同时返回 `issue`。重试资格以 `retry` 为准。

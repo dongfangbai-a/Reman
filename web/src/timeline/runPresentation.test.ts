@@ -61,6 +61,14 @@ test('服务商请求和响应编号仅供复制，保留可见的响应状态�
 	});
 });
 
+test('网络异常只显示已观测到的阶段，不把发送完成当作上游执行或对缺失字段作推断', () => {
+	assert.deepEqual(attemptFacts({ source: 'sdk.connection', transport: { requestBodySent: true, transportErrorCode: 'ECONNRESET' } }).facts,
+		[['网络错误码', 'ECONNRESET'], ['最后观测阶段', '已发完请求正文']]);
+	assert.deepEqual(attemptFacts({ source: 'stream.interrupted', requestId: 'req_one', transport: {
+		connectionReused: true, outputStarted: true, responseHeadersReceived: true, firstResponseMs: 0,
+	} }), { facts: [['最后观测阶段', '已开始输出'], ['连接', '复用'], ['收到响应头用时', '0 ms']], copyOnly: [['服务商请求 ID', 'req_one']] });
+});
+
 test('仅有服务商编号时没有展示字段，缺失的编号不补值', () => {
 	assert.deepEqual(attemptFacts({ source: 'sdk.http', requestId: 'req_one' }), { facts: [], copyOnly: [['服务商请求 ID', 'req_one']] });
 	assert.deepEqual(attemptFacts({ source: 'response.failed', responseId: 'resp_only' }), { facts: [], copyOnly: [['服务商响应 ID', 'resp_only']] });

@@ -4,6 +4,7 @@ import type { EventHub } from '../common/events.ts';
 import type { IRequestDebugState, RequestDebugMode } from '../common/modelRequestDebug.ts';
 import type { RuntimeLog } from '../common/runtimeLog.ts';
 import type { IModelUsage } from './client.ts';
+import type { TransportDiagnostics } from './failures.ts';
 import type { ICacheDiagnostic } from './promptCache.ts';
 import { archiveAttempt, REQUEST_ARCHIVE_FORMAT, REQUEST_ARCHIVE_LIMIT } from './requestArchive.ts';
 import { redactText, requestFiles } from './requestManifest.ts';
@@ -25,6 +26,7 @@ interface IResult {
 	usage?: IModelUsage;
 	cacheDiagnostic?: ICacheDiagnostic;
 	httpStatus?: number;
+	transport?: TransportDiagnostics;
 	comparisonRejected?: boolean;
 }
 export type FinishCapture = (result: IResult) => void;
