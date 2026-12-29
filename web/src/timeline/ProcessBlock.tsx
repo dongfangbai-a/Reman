@@ -162,7 +162,7 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 	const text = String(args['text'] ?? '');
 	const meta = info.status === 'success' ? undefined : STATUS[info.status];
 	const label = info.status === 'running' ? '发送中' : info.status === 'skipped' ? '未发送' : meta?.label;
-	const targetLabel = target ? <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} /></> : <>发送消息</>;
+	const targetLabel = target ? <>{target.startsWith('G_') ? '发送到 ' : '发送给 '}<ConversationName id={target} supplied={args['target_name']} /></> : <>发送消息</>;
 	return (
 		<Dim state={info.contextState} copyable>
 			<div className="border-l-2 border-source-out pl-3">

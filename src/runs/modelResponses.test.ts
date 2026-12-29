@@ -21,7 +21,7 @@ test('私聊已发送后静默结束，运行中新到的消息单独处理，�
 		request.setEncoding('utf8');
 		for await (const part of request) body += part;
 		inputs.push(JSON.parse(body).input);
-		const call = { type: 'function_call', call_id: 'c1', name: 'send_message', arguments: JSON.stringify({ target: peer.memberId, text: '私聊汇报' }) };
+		const call = { type: 'function_call', call_id: 'c1', name: 'send_message', arguments: JSON.stringify({ target_name: peer.name, target: peer.memberId, text: '私聊汇报' }) };
 		if (inputs.length === 2) send('后续问题');
 		const output = inputs.length === 1 ? [thought, call] : inputs.length === 2 ? [thought] : inputs.length === 3 ? [refusal] : [];
 		const events = [

@@ -1,6 +1,7 @@
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import { forbidden, invalid, notFound } from '../../common/errors.ts';
+import { memberDescriptionProblem } from '../../common/names.ts';
 import type { Database } from '../../database/database.ts';
 import { DEFINITION_FILE, parseDefinition, ruleNames, type IMemberDefinition, type MemberRuleDefinition } from '../../members/definition.ts';
 import { PendingFileOperationError, type MemberFileOperations } from '../../members/fileOperations.ts';
@@ -18,6 +19,7 @@ export const SUB_MEMBERS = 'sub_members';
 const EXCLUDED_TOOLS = new Set([SUB_MEMBERS, 'manage_group']);
 const ACTIONS = ['catalog', 'list', 'get', 'create', 'update', 'delete'] as const;
 const EDITABLE = ['description', 'prompt', 'subdirectory', 'tools', 'skills', 'model', 'reasoning'] as const;
+const REASONING_VALUES = [...REASONING_LEVELS, null] as const;
 const STRICTNESS: Record<ToolPolicy, number> = { allow: 0, auto: 1, ask: 2 };
 type Action = typeof ACTIONS[number];
 
@@ -47,7 +49,7 @@ interface IArguments {
 	readonly tools?: string[];
 	readonly skills?: string[];
 	readonly model?: IModelRef;
-	readonly reasoning?: typeof REASONING_LEVELS[number];
+	readonly reasoning?: typeof REASONING_VALUES[number];
 }
 
 export function createSubMembersTool(deps: ISubMembers): ITool {
@@ -116,6 +118,10 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 	});
 	const validate = (ownerId: string, raw: Record<string, unknown>) => {
 		const args = readArguments(raw);
+		if (args.description !== undefined) {
+			const problem = memberDescriptionProblem(args.description.trim());
+			if (problem) throw invalid(`description：${problem}。请将备注精简为一行，详细职责写入 prompt。`);
+		}
 		const owner = requireEnabled(ownerId);
 		const target = args.member_id === undefined ? undefined : requireOwner(ownerId, args.member_id);
 		if (target?.deleted && args.action !== 'get') throw invalid(`Member ${target.name} is deleted.`);
@@ -146,7 +152,7 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 			type: 'object', additionalProperties: false, required: ['action'], properties: {
 				action: { type: 'string', enum: ACTIONS, description: 'catalog, list, get, create, update, or delete (soft delete)' },
 				member_id: { type: 'string', description: 'Required for get, update, and delete. Use the actual member_id returned by create.' },
-				description: { type: 'string', description: "Short summary of the member's responsibilities for create or update. Do not use it as a name." },
+				description: { type: 'string', description: "A brief, single-line summary of the member's responsibilities. Maximum 120 weighted units (printable ASCII: 1 each, others: 4 each; up to 30 Chinese characters). Put detailed responsibilities in prompt. Do not use this as a name." },
 				prompt: { type: 'string', description: "Long-term responsibilities, area of expertise, and working style for create or update. The runtime supplies the member's name, ID, and identity. Do not name the member or redefine its identity here. Send temporary assignments with send_message." },
 				subdirectory: { type: 'string', description: "Use . for your current working directory or give a relative path to an existing subdirectory. Omit to use your current working directory on create or keep the member's directory on update." },
 				tools: { type: 'array', items: { type: 'string' }, description: 'Tool or group names from catalog. On create, [] assigns no configurable tools. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing tools outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
@@ -155,7 +161,7 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 					provider: { type: 'string', description: 'Provider ID from catalog.' },
 					model: { type: 'string', description: 'Exact model name from catalog.' },
 				}, description: 'Authorized model for create or update. Omit to use the subordinate default on create or keep the current model on update.' },
-				reasoning: { type: 'string', enum: REASONING_LEVELS, description: 'Reasoning effort for create or update. Omit to follow the global default on create or keep the current setting on update.' },
+				reasoning: { type: ['string', 'null'], enum: REASONING_VALUES, description: 'Set reasoning effort or pass null to follow the global default. Omit on create to follow the global default; omit on update to keep the current setting.' },
 			},
 		},
 		returns: 'any',
@@ -211,7 +217,7 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 						...(nextTools !== undefined && { tools: nextTools }),
 						...(nextSkills !== undefined && { skills: nextSkills }),
 						...(model && { model: { provider: model.provider, name: model.model } }),
-						...(args.reasoning !== undefined && { reasoning: args.reasoning }),
+						...(args.reasoning !== undefined && { reasoning: args.reasoning ?? undefined }),
 					};
 					const files: IMemberFiles = { ...(Object.keys(args).some(key => key !== 'prompt' && EDITABLE.includes(key as typeof EDITABLE[number])) || !target ? { definition } : {}), prompt: args.prompt };
 					const pin = (member: IMember) => {
@@ -281,8 +287,8 @@ function readArguments(raw: Record<string, unknown>): IArguments {
 		if (key in raw && (!Array.isArray(value) || !value.every(name => typeof name === 'string' && name.length > 0))) throw invalid(`${key} must be an array of names.`);
 	}
 	if ('model' in raw && !isModelRef(raw['model'])) throw invalid('model must contain exactly a non-empty provider ID and model name: { provider, model }.');
-	if ('reasoning' in raw && !(REASONING_LEVELS as readonly unknown[]).includes(raw['reasoning'])) {
-		throw invalid(`reasoning must be one of: ${REASONING_LEVELS.join(', ')}.`);
+	if ('reasoning' in raw && !(REASONING_VALUES as readonly unknown[]).includes(raw['reasoning'])) {
+		throw invalid(`reasoning must be one of: ${REASONING_LEVELS.join(', ')}, or null to follow the global default.`);
 	}
 	return raw as unknown as IArguments;
 }

@@ -407,7 +407,7 @@ test('首次完成后断开：运行时只交付一次工具调用，后续请�
 	const { runtime, memberId, bytes, waits } = await setup(t, (res, attempt) => {
 		res.writeHead(200, SSE);
 		if (attempt === 1) {
-			const item = { type: 'function_call', call_id: 'call1', name: 'send_message', arguments: JSON.stringify({ target: peer.memberId, text: '仅发送一次' }) };
+			const item = { type: 'function_call', call_id: 'call1', name: 'send_message', arguments: JSON.stringify({ target_name: peer.name, target: peer.memberId, text: '仅发送一次' }) };
 			event(res, 'response.output_item.done', { output_index: 0, item });
 			event(res, 'response.completed', { response: { status: 'completed', output: [item], usage: { input_tokens: 50, output_tokens: 7 } } });
 			res.socket?.end();

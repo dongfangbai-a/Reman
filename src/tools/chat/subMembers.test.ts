@@ -204,16 +204,22 @@ test('已有成员看到一次下属身份规则的更新说明，describe 返�
 
 	assert.ok(schema);
 	const parameters = JSON.parse(schema.split('\n\nReturn type in run_tool_script:')[0]!) as {
-		additionalProperties: boolean; properties: Record<string, { description: string; additionalProperties?: boolean; required?: string[]; enum?: string[] }>;
+		additionalProperties: boolean; properties: Record<string, { type: string | string[]; description: string; additionalProperties?: boolean; required?: string[]; enum?: (string | null)[] }>;
 	};
 	assert.equal(parameters.additionalProperties, false);
 	assert.equal(Object.hasOwn(parameters.properties, 'name'), false);
 	const { member_id, description, prompt, subdirectory, model, reasoning } = parameters.properties;
 	assert.equal(model?.additionalProperties, false);
 	assert.deepEqual(model?.required, ['provider', 'model']);
-	assert.deepEqual(reasoning?.enum, ['low', 'medium', 'high', 'xhigh', 'max']);
+	assert.deepEqual(reasoning?.type, ['string', 'null']);
+	assert.deepEqual(reasoning?.enum, ['low', 'medium', 'high', 'xhigh', 'max', null]);
+	assert.match(reasoning!.description, /null to follow the global default/i);
+	assert.match(reasoning!.description, /omit on update to keep the current setting/i);
 	assert.match(member_id!.description, /\bmember_id returned by create\b/i);
 	assert.match(description!.description, /\bresponsibilities\b.*\bDo not\b[^.]*\bas a name\b/i);
+	assert.match(description!.description, /single-line.*120 weighted units.*printable ASCII: 1 each.*others: 4 each.*30 Chinese characters/i);
+	assert.match(description!.description, /detailed responsibilities in prompt/i);
+	assert.doesNotMatch(description!.description, /\bexample\b|e\.g\./i);
 	assert.match(prompt!.description, /\blong-term responsibilities\b.*\bexpertise\b.*\bworking style\b/i);
 	assert.match(prompt!.description, /\bruntime\b[^.]*\bname, ID, and identity\b/i);
 	assert.match(prompt!.description, /\bDo not\b[^.]*\bname the member\b[^.]*\bredefine its identity\b/i);
@@ -221,6 +227,68 @@ test('已有成员看到一次下属身份规则的更新说明，describe 返�
 	assert.doesNotMatch(prompt!.description, /\breturned by create\b/i);
 	assert.match(subdirectory!.description, /\bcurrent working directory\b.*\brelative path\b.*\bexisting subdirectory\b/i);
 	assert.match(subdirectory!.description, /\bomit\b[^.]*\bcurrent working directory on create\b[^.]*\bkeep\b[^.]*\bon update\b/i);
+});
+
+test('下属备注按去除首尾空白后的权重校验，创建和更新都接受边界值，空串可清除', async t => {
+	const runtime = testRuntime(t, { models: testSubMemberModels() });
+	t.after(() => runtime.close());
+	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const call = (args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+		memberId: owner.memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, args);
+	const chinese = '中'.repeat(30);
+	const created = await call({ action: 'create', description: `  ${chinese}\n` });
+	assert.equal(created.result.isError, false, created.result.output);
+	const { member_id } = created.value as { member_id: string };
+	const child = () => runtime.members.requireAi(member_id);
+	assert.equal(child().description, chinese);
+	for (const description of ['A'.repeat(120), '中'.repeat(29) + 'A B!', '🙂'.repeat(30), '']) {
+		const updated = await call({ action: 'update', member_id, description });
+		assert.equal(updated.result.isError, false, updated.result.output);
+		assert.equal(child().description, description);
+	}
+	for (const description of ['A'.repeat(121), chinese + 'A', '一\r二', '一\n二']) {
+		const rejected = await call({ action: 'update', member_id, description, prompt: '不能写入' });
+		assert.equal(rejected.result.isError, true);
+		assert.match(rejected.result.output, /description.*备注.*精简为一行.*prompt/);
+		assert.equal(child().description, '');
+		assert.equal(child().prompt, '');
+	}
+});
+
+test('more_tools 创建或更新下属时，超长和换行备注在审批前被拒绝，不写入其他字段', async t => {
+	const calls: Record<string, unknown>[] = [{ action: 'create', description: '中'.repeat(31) }];
+	let index = 0;
+	const client: IModelClient = { async respond() {
+		const args = calls[index++];
+		return { output: args ? [{ type: 'function_call', name: 'more_tools', call_id: `note-${index}`,
+			arguments: JSON.stringify({ action: 'call', tool_name: SUB_MEMBERS, arguments: args }) }] : [], usage: undefined };
+	} };
+	const runtime = testRuntime(t, { models: testSubMemberModels(), modelClient: client });
+	t.after(() => runtime.close());
+	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const created = await runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+		memberId: owner.memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, { action: 'create', description: '原备注', prompt: '原职责' });
+	assert.equal(created.result.isError, false, created.result.output);
+	const { member_id } = created.value as { member_id: string };
+	calls.push({ action: 'update', member_id, description: '一\r\n二', prompt: '不能写入' });
+	// 如果校验回退到审批之后，也要让测试结束并明确报出多余的审批。
+	runtime.events.subscribe(({ event }) => {
+		if (event.type === 'approval.changed' && runtime.approvals.list({ pendingOnly: true }).some(item => item.approvalId === event.approvalId)) {
+			runtime.approvals.approve(event.approvalId);
+		}
+	});
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(owner.memberId, { text: '检查下属备注' });
+	await runtime.runs.idle();
+	assert.deepEqual(runtime.approvals.list(), []);
+	const history = JSON.stringify(runtime.timeline.all(owner.memberId));
+	assert.match(history, /备注过长[^。]*。请将备注精简为一行，详细职责写入 prompt/);
+	assert.match(history, /备注不能换行。请将备注精简为一行，详细职责写入 prompt/);
+	assert.equal(runtime.members.list().length, 2);
+	const child = runtime.members.requireAi(member_id);
+	assert.deepEqual([child.description, child.prompt], ['原备注', '原职责']);
 });
 
 test('more_tools 转发下属工具，审批期间撤权后不执行写入', async t => {
@@ -536,7 +604,7 @@ test('下属创建固定模型，撤权不影响已配置成员或局部更新�
 	assert.deepEqual((await succeeds({ action: 'update', ...target, description: '局部更新' })).model, firstModel);
 	assert.equal(runtime.models.resolve(runtime.members.requireAi(child.member_id).model).provider.id, firstModel.provider);
 	const old = saved();
-	for (const args of [{ model: firstModel, prompt: '不能写入' }, { model: deniedModel, reasoning: 'max' }, { model: secondModel, reasoning: null }]) {
+	for (const args of [{ model: firstModel, prompt: '不能写入' }, { model: deniedModel, reasoning: 'max' }, { model: secondModel, reasoning: 'null' }, { model: null, reasoning: null }]) {
 		assert.equal((await call({ action: 'update', ...target, ...args })).result.isError, true);
 		assert.deepEqual(saved(), old);
 		assert.equal((await get()).prompt, '原职责');
@@ -550,6 +618,8 @@ test('下属创建固定模型，撤权不影响已配置成员或局部更新�
 		assert.deepEqual([changed.model, changed.reasoning, changed.effective_reasoning], [firstModel, reasoning, reasoning]);
 		assert.equal(saved()['reasoning'], reasoning);
 	}
+	assert.equal((await call({ action: 'update', ...target, model: deniedModel, reasoning: null })).result.isError, true);
+	assert.equal(saved()['reasoning'], 'max');
 	assert.equal((await succeeds({ action: 'update', ...target, model: secondModel })).reasoning, 'max');
 	assert.deepEqual(saved()['model'], { provider: secondModel.provider, name: secondModel.model });
 	config.update({ ...revoked, defaultSubMemberModel: null, defaultReasoning: null });
@@ -559,6 +629,41 @@ test('下属创建固定模型，撤权不影响已配置成员或局部更新�
 	assert.deepEqual([noEffort.reasoning, noEffort.effective_reasoning], [null, null]);
 });
 
+test('下属 reasoning: null 清除单独设置并持续跟随全局，保留已撤权的原模型', async t => {
+	const { base, config } = allocationFixture();
+	const runtime = testRuntime(t, { models: config });
+	t.after(() => runtime.close());
+	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const call = async (args: Record<string, unknown>) => {
+		const result = await runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+			memberId: owner.memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+		}, args);
+		assert.equal(result.result.isError, false, result.result.output);
+		return result.value as { member_id: string; name: string; model: unknown; reasoning: unknown; effective_reasoning: unknown };
+	};
+	const child = await call({ action: 'create', model: firstModel, reasoning: null });
+	const path = join(runtime.memberFolders.directory, child.name, 'member.json');
+	const saved = () => JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+	const target = { member_id: child.member_id };
+	assert.deepEqual([child.reasoning, child.effective_reasoning], [null, 'medium']);
+	assert.equal(Object.hasOwn(saved(), 'reasoning'), false);
+	await call({ action: 'update', ...target, reasoning: 'max' });
+	const before = saved();
+	assert.equal(before.reasoning, 'max');
+	const revoked = { ...base, providers: base.providers.map(provider => ({ ...provider,
+		models: provider.models.map(entry => ({ ...entry, allowMemberAllocation: false })),
+	})) };
+	config.update(revoked);
+	const reset = await call({ action: 'update', ...target, reasoning: null });
+	assert.deepEqual([reset.model, reset.reasoning, reset.effective_reasoning], [firstModel, null, 'medium']);
+	delete before.reasoning;
+	assert.deepEqual(saved(), before);
+	for (const defaultReasoning of ['high', null]) {
+		config.update({ ...revoked, defaultReasoning });
+		const fetched = await call({ action: 'get', ...target });
+		assert.deepEqual([fetched.model, fetched.reasoning, fetched.effective_reasoning], [firstModel, null, defaultReasoning]);
+	}
+});
 
 for (const action of ['create', 'update'] as const) {
 	test(`下属 ${action} 审批期间${action === 'create' ? '切换默认模型' : '删除显式模型供应商'}时不写入`, async t => {

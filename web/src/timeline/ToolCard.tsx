@@ -18,7 +18,7 @@ import { ToolFileLink } from '../workbench/FileLink.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
 import { taskStatusMeta } from '../tasks/status.tsx';
 import { FADED } from './faded.ts';
-import { conversationLabel } from './labels.ts';
+import { conversationLabel, mentionLabel } from './labels.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 
 export { isRecord, unwrapCall } from '../lib/toolCall.ts';
@@ -187,7 +187,7 @@ export function CallSummary({ memberId, name, args }: { memberId: string; name: 
 	const record = isRecord(args) ? args : {};
 	switch (name) {
 		case 'send_message':
-			return <><SendTarget target={String(record['target'] ?? '')} />：{String(record['text'] ?? '')}</>;
+			return <><SendTarget target={String(record['target'] ?? '')} supplied={record['target_name']} />：{String(record['text'] ?? '')}</>;
 		case 'shell':
 			return <Mono>$ {String(record['command'] ?? '')}</Mono>;
 		case 'terminal':
@@ -338,16 +338,16 @@ function ReminderCall({ args }: { args: Record<string, unknown> }) {
 	}
 }
 
-function SendTarget({ target }: { target: string }) {
+function SendTarget({ target, supplied }: { target: string; supplied: unknown }) {
 	// 和时间线里收到的消息标法一样：私聊写「私聊 张三」，群聊写「群聊「X」」。
-	return <>{!target.startsWith('G_') && '私聊 '}<ConversationName id={target} /></>;
+	return <>{!target.startsWith('G_') && '私聊 '}<ConversationName id={target} supplied={supplied} /></>;
 }
 
 /** 成员 ID 写名字，群聊 ID 写「群聊「X」」；找不到时写 ID。 */
-export function ConversationName({ id }: { id: string }) {
+export function ConversationName({ id, supplied }: { id: string; supplied?: unknown }) {
 	const members = useMembers();
 	const group = useGroup(id.startsWith('G_') ? id : undefined);
-	return <>{conversationLabel(id, members.data?.find(member => member.memberId === id)?.name, group.data?.name)}</>;
+	return <>{conversationLabel(id, members.data?.find(member => member.memberId === id)?.name, group.data?.name, supplied)}</>;
 }
 
 /** 展开后的内容：只放第一行没有的信息，每个工具单独定；出错时总是显示错误。 */
@@ -439,7 +439,7 @@ export function MessageExtras({ args }: { args: Record<string, unknown> }) {
 	const attachments = Array.isArray(args['attachments']) ? args['attachments'] : [];
 	return (
 		<>
-			{mentions.length > 0 && <div className="text-xs text-fg-2">点名：<MentionNames ids={mentions.map(String)} /></div>}
+			{mentions.length > 0 && <div className="text-xs text-fg-2">点名：<MentionNames mentions={mentions} /></div>}
 			{attachments.length > 0 && (
 				<div className="text-xs text-fg-2" title={attachments.join('\n')}>
 					附件：{attachmentLabel(attachments.map(path => attachmentKindOfPath(String(path))))}
@@ -511,9 +511,10 @@ function extensionOf(id: string): string {
 	return dot <= id.lastIndexOf('/') ? '' : id.slice(dot);
 }
 
-function MentionNames({ ids }: { ids: readonly string[] }) {
+function MentionNames({ mentions }: { mentions: readonly unknown[] }) {
 	const members = useMembers();
-	return <>{ids.map(id => id === 'all' ? '所有人' : members.data?.find(member => member.memberId === id)?.name ?? id).join('、')}</>;
+	const nameOf = (id: string) => members.data?.find(member => member.memberId === id)?.name;
+	return <>{mentions.map(item => mentionLabel(item, nameOf)).join('、')}</>;
 }
 
 /** 结果的文字和图片。title 是 null 时不写标题；出错时总写「出错」。 */

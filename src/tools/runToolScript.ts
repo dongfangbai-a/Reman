@@ -181,8 +181,9 @@ function describeScript({ scripts, progressive }: Pick<IToolListing, 'scripts' |
 /** JSON Schema 写成 TypeScript 类型；comments 为 true 时字段的 description 写成注释。 */
 export function declareType(schema: unknown, depth: number, comments = true): string {
 	if (typeof schema !== 'object' || schema === null) return 'unknown';
-	const { type, enum: values, items, properties, required } = schema as Record<string, unknown>;
+	const { type, enum: values, anyOf, items, minItems, maxItems, properties, required } = schema as Record<string, unknown>;
 	if (Array.isArray(values)) return values.map(value => JSON.stringify(value)).join(' | ');
+	if (Array.isArray(anyOf) && anyOf.length) return anyOf.map(item => declareType(item, depth, comments)).join(' | ');
 	if (Array.isArray(type)) return type.map(item => declareType({ ...schema, type: item }, depth, comments)).join(' | ');
 	switch (type) {
 		case 'string': return 'string';
@@ -190,7 +191,10 @@ export function declareType(schema: unknown, depth: number, comments = true): st
 		case 'number': return 'number';
 		case 'boolean': return 'boolean';
 		case 'null': return 'null';
-		case 'array': return `Array<${declareType(items, depth, comments)}>`;
+		case 'array': {
+			const item = declareType(items, depth, comments);
+			return minItems === 1 && maxItems === 1 ? `[${item}]` : `Array<${item}>`;
+		}
 		case 'object': {
 			if (typeof properties !== 'object' || properties === null) return 'Record<string, unknown>';
 			const requiredNames = new Set(Array.isArray(required) ? required : []);

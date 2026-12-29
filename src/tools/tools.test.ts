@@ -1476,7 +1476,7 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 		[call('c5', 'shell', { command: `rm -rf "${memberFolder}"` })],
 		[call('c6', 'run_tool_script', { script: `await tools.write_file(${skillFile('SKILL.md')}); await tools.write_file(${skillFile('more.md')}); return 'ok';` })],
 		// 附件会复制一份到资源目录，副本谁都能读，所以发敏感文件和读它一样要审批。
-		[call('c7', 'send_message', { target: human.memberId, text: '', attachments: [join(data, 'members', 'INDEX.md'), join(data, 'secret-key')] })],
+		[call('c7', 'send_message', { target_name: human.name, target: human.memberId, text: '', attachments: [join(data, 'members', 'INDEX.md'), join(data, 'secret-key')] })],
 	];
 	runtime.runs.start();
 	send('改文件');
@@ -1955,7 +1955,7 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	const human = runtime.members.findByName('张三')!;
 	mkdirSync(workspace, { recursive: true });
 	writeFileSync(join(workspace, 'report.md'), '# 报告');
-	model.script = [[call('c1', 'send_message', { target: human.memberId, text: '', attachments: ['report.md'] })]];
+	model.script = [[call('c1', 'send_message', { target_name: human.name, target: human.memberId, text: '', attachments: ['report.md'] })]];
 	const image = runtime.attachments.save('C:\\图片\\a.png', PNG);
 	const file = runtime.attachments.save('doc.pdf', pdf(['Hello']));
 	assert.deepEqual([image.kind, image.name, file.kind, file.mimeType], ['image', 'a.png', 'file', 'application/pdf']);
@@ -2040,7 +2040,7 @@ test('查历史不查上下文里看得到的内容：自己发的消息按发�
 	const model = new FakeModel();
 	const { runtime, human, ai } = setup(t, model, {});
 	const image = runtime.attachments.save('cat.png', PNG);
-	model.script = [[call('c1', 'send_message', { target: human.memberId, text: '会议纪要发你了' })]];
+	model.script = [[call('c1', 'send_message', { target_name: human.name, target: human.memberId, text: '会议纪要发你了' })]];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '看看这张图', [], [image.attachmentId]);
 	await runtime.runs.idle();

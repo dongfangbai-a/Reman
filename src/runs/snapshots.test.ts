@@ -254,6 +254,29 @@ test('上下文预览不生成、不存下快照：之后改了工具，下一�
 	await runtime.close();
 });
 
+test('旧会话升级 send_message：直接调用和脚本声明同时要求名称与 ID，接受结构化点名或单独 all', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	t.after(() => runtime.close());
+	const host = addAi(runtime, '明月', { tools: ['run_tool_script'] });
+	const available = runtime.tools.available.bind(runtime.tools);
+	const legacy = t.mock.method(runtime.tools, 'available', (id: string) => available(id).map(tool => tool.name === 'send_message'
+		? { ...tool, parameters: { type: 'object', required: ['target', 'text'], properties: {
+			target: { type: 'string' }, text: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } },
+		} } } : tool));
+	const old = snapshotsOf(runtime).prepare(host).tools;
+	assert.doesNotMatch(JSON.stringify(old), /target_name/);
+	legacy.mock.restore();
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(host.memberId, { text: '继续' });
+	await runtime.runs.idle();
+	const tools = model.requests[0]!.tools;
+	assert.deepEqual(tools, runtime.tools.definitions(host.memberId));
+	assert.deepEqual(tools.find(tool => tool.name === 'send_message')!.parameters.required, ['target_name', 'target', 'text']);
+	assert.match(tools.find(tool => tool.name === 'run_tool_script')!.description,
+		/send_message\(args: \{\s*target_name: string;\s*target: string;\s*text: string;\s*mentions\?: Array<\{\s*name: string;\s*id: string;\s*\}> \| \["all"\]/);
+});
+
 test('升级旧工具清单时直接提供 view_image，并补上旧配置关闭的 search_history', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels(), modelClient: model });

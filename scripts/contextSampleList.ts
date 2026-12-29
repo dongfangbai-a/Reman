@@ -79,7 +79,9 @@ export function call(name: string, args: object = {}): IModelOutputItem {
 /** 用 send_message 发消息；mentions 只用于群聊。 */
 export function send(to: IMember | IGroup, text: string, mentions?: readonly IMember[] | 'all'): IModelOutputItem {
 	const target = 'groupId' in to ? to.groupId : to.memberId;
-	return call('send_message', { target, text, ...mentions ? { mentions: mentions === 'all' ? ['all'] : mentions.map(member => member.memberId) } : {} });
+	return call('send_message', { target_name: to.name, target, text,
+		...(mentions && { mentions: mentions === 'all' ? ['all'] : mentions.map(member => ({ name: member.name, id: member.memberId })) }),
+	});
 }
 
 /** 直接输出的文字。 */

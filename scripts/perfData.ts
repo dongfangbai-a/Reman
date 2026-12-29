@@ -88,7 +88,7 @@ log(`建了 ${humans.length} 个真人、${ais.length} 个 AI 成员、${bigGrou
 
 // 一次运行：建运行和请求的记录，追加思考、工具调用和结果，最后发一条消息。
 let callNumber = 0;
-const work = (memberId: string, target: { kind: 'direct'; memberId: string } | { kind: 'group'; groupId: string }) => {
+const work = (memberId: string, target: { kind: 'direct'; memberId: string; name: string } | { kind: 'group'; groupId: string; name: string }) => {
 	const runId = db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', ?)`, memberId, clock).lastId;
 	// 一次请求：和运行时一样，发出时给看到的收到的内容记上位置，完成后记下输出、标成看过。
 	const request = (round: number, outputs: readonly IModelOutputItem[]) => {
@@ -112,7 +112,7 @@ const work = (memberId: string, target: { kind: 'direct'; memberId: string } | {
 		const requestId = request(round, [
 			reasoning(),
 			last
-				? { type: 'function_call', call_id: callId, name: 'send_message', arguments: JSON.stringify({ target: target.kind === 'direct' ? target.memberId : target.groupId, text: sentence(40) }) }
+				? { type: 'function_call', call_id: callId, name: 'send_message', arguments: JSON.stringify({ target_name: target.name, target: target.kind === 'direct' ? target.memberId : target.groupId, text: sentence(40) }) }
 				: { type: 'function_call', call_id: callId, name: 'shell', arguments: JSON.stringify({ command: `npm test -- ${pick(WORDS)}` }) },
 		]);
 		if (last) {
@@ -199,7 +199,8 @@ for (let day = 0; day < DAYS; day++) {
 	ais.forEach((ai, index) => db.transaction(() => {
 		for (let run = share(`runs-${ai.memberId}`, count(index === 0 ? HEAVY_RUNS : RUNS)); run > 0; run--) {
 			const groups = normalGroups.filter(group => group.members.some(membership => membership.memberId === ai.memberId));
-			work(ai.memberId, groups.length > 0 && random() < 0.5 ? { kind: 'group', groupId: pick(groups).groupId } : { kind: 'direct', memberId: owner.memberId });
+			const group = groups.length > 0 && random() < 0.5 ? pick(groups) : undefined;
+			work(ai.memberId, group ? { kind: 'group', groupId: group.groupId, name: group.name } : { kind: 'direct', memberId: owner.memberId, name: owner.name });
 		}
 		compact(ai.memberId);
 	}));

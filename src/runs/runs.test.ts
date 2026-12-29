@@ -36,8 +36,8 @@ class FakeModel implements IModelClient {
 	}
 }
 
-function sendCall(callId: string, target: string, text: string): IModelOutputItem {
-	return { type: 'function_call', call_id: callId, name: 'send_message', arguments: JSON.stringify({ target, text }) };
+function sendCall(callId: string, peer: { memberId: string; name: string }, text: string): IModelOutputItem {
+	return { type: 'function_call', call_id: callId, name: 'send_message', arguments: JSON.stringify({ target_name: peer.name, target: peer.memberId, text }) };
 }
 
 function say(text: string): IModelOutputItem {
@@ -76,7 +76,7 @@ test('唤醒后发消息，运行中收到的消息在下一次请求带上，�
 		switch (index) {
 			case 0:
 				fromHuman('带上电脑');
-				return [sendCall('c1', alice.memberId, '下午开会')];
+				return [sendCall('c1', alice, '下午开会')];
 			case 1:
 				fromHuman('谢谢');
 				return [say('已通知')];
@@ -509,7 +509,7 @@ test('运行合计各次请求的 token；有请求报告缓存时合计缓存�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index) => index === 0
-		? { output: [sendCall('c1', human.memberId, '好')], usage: { inputTokens: 1000, cachedTokens: 0, outputTokens: 30 } }
+		? { output: [sendCall('c1', human, '好')], usage: { inputTokens: 1000, cachedTokens: 0, outputTokens: 30 } }
 		: { output: [], usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(host.memberId, { text: '回个好' });
@@ -534,7 +534,7 @@ test('运行合计各次请求的 token；有请求报告缓存时合计缓存�
 
 test('运行中每次回复请求完成后推送这次运行的统计；进行中的运行不在按结束时间取的列表里', async t => {
 	let index = 0;
-	let human = '';
+	let human: { memberId: string; name: string };
 	let requested = () => {};
 	let release = () => {};
 	const reached = new Promise<void>(resolve => { requested = resolve; });
@@ -551,7 +551,7 @@ test('运行中每次回复请求完成后推送这次运行的统计；进行�
 		},
 	};
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
-	human = runtime.members.createHuman('张三').memberId;
+	human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	/** 统计没变就不记：换步骤、开始输出另一项也带着同一份统计。 */
 	const stats: (string | null)[] = [];
@@ -600,7 +600,7 @@ test('用量接口：按模型合计上游返回的 token，可以只看一个�
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	const other = addAi(runtime, '陈屿', { directMessage: 'all' });
 	model.script = (_, index) => index === 0
-		? { output: [sendCall('c1', human.memberId, '好')], usage: { inputTokens: 1000, cachedTokens: 200, outputTokens: 30 } }
+		? { output: [sendCall('c1', human, '好')], usage: { inputTokens: 1000, cachedTokens: 200, outputTokens: 30 } }
 		: { output: [], usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(host.memberId, { text: '回个好' });
@@ -680,7 +680,7 @@ test('运行中推送正在做什么：请求模型、执行工具（参数截�
 		steps.push(activity ? `${activity.phase}:${activity.calls.map(call => `${call.name}/${(call.args as { text: string }).text.length}`).join(',')}` : 'null');
 		if (activity) assert.equal(runtime.runs.activity(host.memberId), activity);
 	});
-	model.script = (_, index) => index === 0 ? [sendCall('c1', human.memberId, '长'.repeat(500))] : [];
+	model.script = (_, index) => index === 0 ? [sendCall('c1', human, '长'.repeat(500))] : [];
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(host.memberId, { text: '说点长的' });
 	await runtime.runs.idle();
@@ -693,7 +693,7 @@ test('运行中推送正在做什么：请求模型、执行工具（参数截�
 
 test('请求模型时推送模型正在输出哪一项：开始输出另一项不算换了一步，同样的不重复推送；重试时回到 null', async t => {
 	let attempts = 0;
-	let human = '';
+	let human: { memberId: string; name: string };
 	const client: IModelClient = {
 		async respond(_request, _signal, onDelta, onOutput) {
 			await Promise.resolve();
@@ -712,7 +712,7 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 		},
 	};
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
-	human = runtime.members.createHuman('张三').memberId;
+	human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	const steps: string[] = [];
 	const since: number[] = [];
@@ -904,7 +904,7 @@ test('请求前压缩时最近的内容不能处理：没看过的结果和最�
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return answer;
 		// 第二次回复调用了工具，报告的输入到了七成：下一次请求前先压缩。
-		if (index === 1) return { output: [sendCall('c1', human.memberId, '订好了')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
+		if (index === 1) return { output: [sendCall('c1', human, '订好了')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 		return { output: index === 0 ? [say(ORDER_REPLY)] : [], usage: { inputTokens: 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
 	runtime.runs.start();
@@ -959,7 +959,7 @@ test('调用了工具的回复：编号消息排在这次请求的思考之前�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
-	model.script = (_, index) => (index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '订好了')] : []);
+	model.script = (_, index) => (index === 0 ? [think('rs_1'), sendCall('c1', human, '订好了')] : []);
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '订会议室');
 	await runtime.runs.idle();
@@ -1086,7 +1086,7 @@ test('压缩时记下统计：每条摘要记下代替了什么；删掉的合�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
 	const long = (label: string) => `${label}${'讨论'.repeat(14_000)}`;
-	const replies = [[think('rs_1'), say(ORDER_REPLY)], [say(''), sendCall('c1', human.memberId, '收到')], [], [say('还在订')], [say('订好了')]];
+	const replies = [[think('rs_1'), say(ORDER_REPLY)], [say(''), sendCall('c1', human, '收到')], [], [say('还在订')], [say('订好了')]];
 	let responses = 0;
 	let optimizations = 0;
 	model.script = (_, _index, request) => {
@@ -1221,7 +1221,7 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return { output: proposal([{ op: 'prune', ids: processable(request) }]), outputDurationMs: 3000, usage: { outputTokens: 150 } };
 		// 第三次调用报告的输入到了七成：下一次请求前压缩。
-		return index < 3 ? { outputDurationMs: 200, output: [sendCall(`c${index}`, human.memberId, `第${index}步`)], usage: { inputTokens: index === 2 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } } : [];
+		return index < 3 ? { outputDurationMs: 200, output: [sendCall(`c${index}`, human, `第${index}步`)], usage: { inputTokens: index === 2 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } } : [];
 	};
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '查一下'.repeat(9_000));
@@ -1253,7 +1253,7 @@ test('最近看过的内容按组往前算到上下文长度的 5%，跨过线�
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return proposal([{ op: 'prune', ids: processable(request) }]);
 		// 调用工具，再回复一句：回复跟着调用那一组。回复报告的输入到了七成，运行结束时压缩。
-		return index === 0 ? [sendCall('c1', human.memberId, '收到')] : { output: [say('好')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
+		return index === 0 ? [sendCall('c1', human, '收到')] : { output: [say('好')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 	};
 	runtime.runs.start();
 	runtime.runs.pause(host.memberId);
@@ -1846,9 +1846,9 @@ test('换了模型：别的模型的思考去掉加密，有明文带明文、�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index) => [
-		[{ type: 'reasoning', id: 'rs_0', summary: [{ type: 'summary_text', text: '先回复张三' }], encrypted_content: '加密a0' }, sendCall('c0', human.memberId, '收到')],
-		[{ type: 'reasoning', id: 'rs_1', summary: [], content: [{ type: 'reasoning_text', text: '再补充一句' }], encrypted_content: '加密a1' }, sendCall('c1', human.memberId, '补充')],
-		[sendCall('c2', human.memberId, '最后一句')],
+		[{ type: 'reasoning', id: 'rs_0', summary: [{ type: 'summary_text', text: '先回复张三' }], encrypted_content: '加密a0' }, sendCall('c0', human, '收到')],
+		[{ type: 'reasoning', id: 'rs_1', summary: [], content: [{ type: 'reasoning_text', text: '再补充一句' }], encrypted_content: '加密a1' }, sendCall('c1', human, '补充')],
+		[sendCall('c2', human, '最后一句')],
 		[],
 		[{ type: 'reasoning', id: 'rs_4', summary: [], encrypted_content: '加密b4' }, say('好')],
 	][index] ?? [];
@@ -1888,7 +1888,7 @@ test('运行中途改了模型，从下一次请求开始用新的', async t => 
 	model.script = (_, index) => {
 		if (index > 0) return [];
 		runtime.memberFolders.setModel(host.memberId, { provider: 'test', name: 'b' }, null);
-		return [sendCall('c0', human.memberId, '收到')];
+		return [sendCall('c0', human, '收到')];
 	};
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
@@ -1917,7 +1917,7 @@ test('停在工具结果上时，重试、恢复不需要新内容就接着运�
 		}
 		// 订会议室：调用工具，报告的输入到了七成，下一次请求前要压缩。
 		if (String(last(request)['content'][0].text).includes(ORDER)) {
-			return { output: [sendCall('c1', human.memberId, '订好了')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
+			return { output: [sendCall('c1', human, '订好了')], usage: { inputTokens: 75_000, cachedTokens: 0, outputTokens: 10 } };
 		}
 		return { output: [say('你好呀')], usage: { inputTokens: 1_000, cachedTokens: 0, outputTokens: 10 } };
 	};
@@ -1984,7 +1984,7 @@ test('读取工具结果的请求已开始：重启标记结果未知，用户�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index) => {
-		if (index === 0) return [sendCall('c1', human.memberId, '收到')];
+		if (index === 0) return [sendCall('c1', human, '收到')];
 		if (index === 1) {
 			// 看到工具结果的那次请求时运行时退出。
 			void runtime.runs.shutdown();
@@ -2017,7 +2017,7 @@ test('多个工具的结果全部到齐后才继续，正常运行时不会多�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index) => index === 0
-		? [sendCall('c1', human.memberId, '一'), sendCall('c2', human.memberId, '二')]
+		? [sendCall('c1', human, '一'), sendCall('c2', human, '二')]
 		: [say('都好了')];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '做两件事');
@@ -2036,7 +2036,7 @@ test('补齐缺失的工具结果时，已读结果并失败的请求保持停�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
 	model.script = (_, index) => {
-		if (index === 0) return [sendCall('c1', human.memberId, '一'), sendCall('c2', human.memberId, '二')];
+		if (index === 0) return [sendCall('c1', human, '一'), sendCall('c2', human, '二')];
 		if (index === 1) throw new ModelError('server', '模型服务返回 500', false);
 		return [];
 	};
@@ -2548,7 +2548,7 @@ test('按形状取用量和拼一遍上下文结果一致；缓存只读新增�
 	const clearCache = () => context['unitCaches'].delete(host.memberId);
 	const cacheSize = () => context['unitCaches'].get(host.memberId)?.units.size ?? 0;
 
-	model.script = (_, index) => index === 0 ? [think('rs_1'), sendCall('c1', human.memberId, '好')] : [say('好')];
+	model.script = (_, index) => index === 0 ? [think('rs_1'), sendCall('c1', human, '好')] : [say('好')];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '在吗');
 	await runtime.runs.idle();
@@ -2640,7 +2640,7 @@ test('工具结果到达、组内替换、坏输出或回滚不得套用旧单�
 	const request = db.run(
 		"INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at) VALUES (?, 'response', 'test', 'fake', 0, 'running', 0)", run,
 	).lastId;
-	const ids = timeline.appendModelOutputs(memberId, request, [think('a'), say('短'), say('长'.repeat(100)), sendCall('x', memberId, '测试')]);
+	const ids = timeline.appendModelOutputs(memberId, request, [think('a'), say('短'), say('长'.repeat(100)), sendCall('x', { memberId, name: '沈安' }, '测试')]);
 	const build = () => context.build(memberId).units;
 	const pending = build()[0]!;
 	assert.equal((pending.input.at(-1) as { output: string }).output, TOOL_NO_RESULT);
@@ -2743,7 +2743,7 @@ test('压缩时模型调用了工具：不合规说明写明工具名，第二�
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
 	// 第一次压缩模型调了工具（还带思考和一段说明文字），第二次才给出合法方案。
-	const firstAnswer = [think('rs_1'), say('我先看看上下文'), sendCall('c1', human.memberId, '订好了')];
+	const firstAnswer = [think('rs_1'), say('我先看看上下文'), sendCall('c1', human, '订好了')];
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return model.requests.filter(isCompaction).length === 1 ? firstAnswer : proposal([{ op: 'prune', ids: [1] }]);
 		// 第二次回复报告的输入到了七成：运行结束时马上压缩，最近看过的一组不能处理。
@@ -2784,7 +2784,7 @@ test('压缩时模型调用了工具，第二次仍然调用：整轮失败，�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安');
-	const call = [sendCall('c1', human.memberId, '订好了')];
+	const call = [sendCall('c1', human, '订好了')];
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return call;
 		return { output: [say(ORDER_REPLY)], usage: { inputTokens: index === 1 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } };
@@ -3437,7 +3437,7 @@ test('七成线上的工具结果在冷却到期、重启屏障解除后只读�
 	let ready = false;
 	model.script = (_, index, request) => {
 		if (isCompaction(request)) return ready ? proposal([{ op: 'prune', ids: processable(request) }]) : [say('无效')];
-		if (index === 1) return { output: [sendCall('send', human.memberId, '已发')], usage: { inputTokens: 70_000, cachedTokens: 0, outputTokens: 1 } };
+		if (index === 1) return { output: [sendCall('send', human, '已发')], usage: { inputTokens: 70_000, cachedTokens: 0, outputTokens: 1 } };
 		return [say('收到')];
 	};
 	runs.start();
@@ -4007,7 +4007,7 @@ test('重问按类别合并错误，保留完整纠正要求。工具调用过�
 	assert.ok(checked.problems.some(line => line.includes('Ineligible content numbers')));
 	assert.ok(checked.problems.some(line => line.includes('Content numbers repeated across operations')));
 	assert.equal(optimizer.retryInput(request, many, checked)?.mode, 'feedback_only');
-	const output = [think('rs_1'), sendCall('c1', '测试', '过长'.repeat(10_000))];
+	const output = [think('rs_1'), sendCall('c1', { memberId: 'M_TEST', name: '测试' }, '过长'.repeat(10_000))];
 	const retry = optimizer.retryInput(request, output, { problems: ['长'.repeat(4_000)] })!;
 	assert.equal(retry.mode, 'feedback_only');
 	assert.deepEqual(retry.input.slice(0, -1), request.input);

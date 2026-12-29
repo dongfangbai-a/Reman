@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { IMember } from '../api/types.ts';
 import { collectMarkers, MARKER_HOVER_WIDTH, MARKER_LADDER_WIDTHS, MARKER_WIDTH, markerContentHeight, markerLadderWidth, markerY, nearestMarker } from './markers.ts';
 import type { Row } from './rows.ts';
+import { mentionLabel, sentHeading } from './labels.ts';
 
 const owner = { memberId: 'M_OWNER', name: '沈安' } as IMember;
 const members = new Map<string, IMember>([
@@ -23,6 +24,18 @@ function sentRow(key: string, target: string | undefined, createdAt = 1000, extr
 		result: extra.result,
 	} as unknown as Row;
 }
+
+test('发送记录兼容旧点名 ID 和新名称配对；错配时显示两者，不把对象转成字符串', () => {
+	const nameOf = (id: string) => members.get(id)?.name;
+	assert.equal(mentionLabel('all', nameOf), '所有人');
+	assert.equal(mentionLabel('M_PEER', nameOf), '安澜');
+	assert.equal(mentionLabel({ name: '安澜', id: 'M_PEER' }, nameOf), '安澜');
+	assert.equal(mentionLabel({ name: '其他', id: 'M_PEER' }, nameOf), '其他（M_PEER 对应 安澜）');
+	assert.equal(mentionLabel({ name: '原名', id: 'M_GONE' }, nameOf), '原名（M_GONE）');
+	assert.equal(mentionLabel({ name: '安澜' }, nameOf), '无效点名');
+	assert.equal(sentHeading('G_ONE', { groupName: '研发群', supplied: '其他群' }), '发送到 群聊「其他群（G_ONE 对应 研发群）」');
+	assert.equal(sentHeading('M_PEER', { memberName: '安澜', supplied: '安澜' }), '发送给 安澜');
+});
 
 test('定位刻度：只挑有颜色边的顶层行，颜色、tip 文案和摘要对得上', () => {
 	const rows: Row[] = [
