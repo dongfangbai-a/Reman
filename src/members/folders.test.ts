@@ -438,3 +438,18 @@ test('更新模型引用警告时保留其他警告和成员文件，模型恢�
 	assert.deepEqual(rt.members.requireAi(memberId).compactionModel, compactionModel);
 	assert.equal(readFileSync(path, 'utf8'), before);
 });
+
+test('只切快速模式不覆盖成员配置；缺少 member.json 时拒绝保存，不重建文件', t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const folders = runtime.memberFolders;
+	const before = addAi(runtime, '沈安', { description: '保留原备注', model: { provider: 'fixture', name: 'missing' }, reasoning: 'high', compactionModel: { mode: 'global' }, tools: ['shell'], skills: [] });
+	const file = join(folders.directory, before.name, 'member.json');
+	const enabled = folders.setModel(before.memberId, undefined, undefined, true);
+	for (const key of ['description', 'model', 'reasoningEffort', 'compactionModel', 'tools', 'skills'] as const) assert.deepEqual(enabled[key], before[key]);
+	assert.equal(enabled.fastMode, true);
+	rmSync(file);
+	assert.throws(() => folders.setModel(before.memberId, undefined, undefined, false), /缺少 member.json/);
+	assert.equal(existsSync(file), false);
+	assert.deepEqual(runtime.members.requireAi(before.memberId), enabled);
+});

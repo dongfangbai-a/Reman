@@ -913,7 +913,7 @@ export class Runs {
 		const requestBase = model ? this.requestBase(member, model) : {
 			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: this.effectiveReasoning(member, this.models.defaultReasoning()),
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
-			...(member.fastMode && { serviceTier: 'priority' as const }),
+			...serviceTierOption(member),
 		};
 		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
 		const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
@@ -2144,6 +2144,7 @@ export class Runs {
 			reasoningEffort: this.effectiveReasoning(member, model.defaultReasoning),
 			maxOutputTokens: model.entry.maxOutputTokens,
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
+			...serviceTierOption(member),
 		};
 	}
 
@@ -2246,7 +2247,7 @@ export class Runs {
 			const { model, estimated } = prepared;
 			const provider = model.provider.id;
 			// 每次真正发送前读成员的最新开关；包括整理和自动重试，不改正在发送的尝试。
-			const serviceTier = this.members.requireAi(memberId).fastMode ? 'priority' : undefined;
+			const { serviceTier } = serviceTierOption(this.members.requireAi(memberId));
 			const gradedRequest: IModelRequest = { ...prepared.request, serviceTier };
 			const comparisonResponseId = kind === 'optimization' ? this.comparisons.comparison(memberId, provider, gradedRequest) : undefined;
 			const request = comparisonResponseId ? { ...gradedRequest, comparisonResponseId } : gradedRequest;
@@ -2522,6 +2523,10 @@ function optimizationAttempt(target: ICompactionTarget, conversation: IResolvedM
 }
 
 /** 模型的上下文长度，models.json 没写时按默认长度算。 */
+function serviceTierOption(member: IMember): Pick<IModelRequest, 'serviceTier'> {
+	return member.fastMode ? { serviceTier: 'priority' } : {};
+}
+
 function windowOf(model: IResolvedModel): number {
 	return model.entry.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }

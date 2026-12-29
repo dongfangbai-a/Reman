@@ -36,7 +36,7 @@ export function ModelPill({ member, tall = false, side = 'bottom' }: { member: I
 		setError(undefined);
 		try {
 			const [provider, name] = nextModel.split('\n');
-			await api('PUT', `/v1/members/${member.memberId}/model`, { model: nextModel ? { provider, name } : null, reasoning: nextReasoning || null, fastMode: nextFastMode });
+			await api('PUT', `/v1/members/${member.memberId}/model`, nextFastMode !== undefined ? { fastMode: nextFastMode } : { model: nextModel ? { provider, name } : null, reasoning: nextReasoning || null });
 			await queryClient.invalidateQueries({ queryKey: queryKeys.members });
 		} catch (caught) {
 			setError(errorMessage(caught));

@@ -143,6 +143,7 @@ test('成员快速模式在同一请求的下次发送生效，换模型不重�
 	assert.equal(f.runtime.memberFolders.setModel(f.memberId, { provider: 'b', name: 'beta' }, 'high').fastMode, true);
 	assert.throws(() => f.runtime.memberFolders.setModel(f.memberId, null, null, 'true'), /fastMode 必须是布尔值/);
 	assert.equal(member().model?.model, 'beta');
+	assert.equal((await f.runtime.runs.contextPreview(f.memberId)).params.service_tier, 'priority');
 	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
 	t.mock.method(Math, 'random', () => 0);
 	f.reply = () => {
@@ -155,6 +156,7 @@ test('成员快速模式在同一请求的下次发送生效，换模型不重�
 	const { requestId: id, retry } = f.runtime.runs.activity(f.memberId)!.request!;
 	const delay = retry!.at - f.now();
 	assert.equal(f.runtime.memberFolders.setModel(f.memberId, { provider: 'a', name: 'alpha' }, 'high', false).fastMode, undefined);
+	assert.ok(!('service_tier' in (await f.runtime.runs.contextPreview(f.memberId)).params));
 	await immediate();
 	f.advance(delay);
 	t.mock.timers.tick(delay);

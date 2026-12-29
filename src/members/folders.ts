@@ -243,17 +243,20 @@ export class MemberFolders {
 	 */
 	setModel(memberId: string, model: unknown, reasoning: unknown, fastMode?: unknown): IMember {
 		const member = this.members.requireAi(memberId);
-		const current = parseDefinition(readOptional(join(this.directory, member.name, DEFINITION_FILE)) ?? '{}');
+		const text = readOptional(join(this.directory, member.name, DEFINITION_FILE));
+		if (text === undefined) throw notFound(`成员文件夹「${member.name}」缺少 ${DEFINITION_FILE}，或文件无法读取`);
+		const current = parseDefinition(text);
 		if (current.issues) throw invalid(`成员配置有误，请先在成员设置中修正：${current.issues.join('；')}`);
 		const next = parseDefinition(JSON.stringify({
-			...current.definition, model: undefined, reasoning: undefined,
-			...model === null ? {} : { model }, ...reasoning === null ? {} : { reasoning },
+			...current.definition,
+			...(model !== undefined && { model: model === null ? undefined : model }),
+			...(reasoning !== undefined && { reasoning: reasoning === null ? undefined : reasoning }),
 			...(fastMode !== undefined && { fastMode }),
 		}));
 		if (next.issues) throw invalid(next.issues.join('；'));
 		// 文件里写了不可用的模型只算警告；这里是用户在选，不可用的直接拒绝。
 		const chosen = next.definition.model;
-		const problem = chosen && this.checks.modelProblem({ provider: chosen.provider, model: chosen.name });
+		const problem = model !== undefined && chosen && this.checks.modelProblem({ provider: chosen.provider, model: chosen.name });
 		if (problem) throw invalid(problem);
 		return this.update(memberId, { definition: next.definition });
 	}
