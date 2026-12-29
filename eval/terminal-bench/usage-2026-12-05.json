@@ -1,0 +1,110 @@
+[
+	{
+		"run": "reman-1204-0831-adaptive-rejection-sampler",
+		"trial": "adaptive-rejection-sampler__xjuP3Za",
+		"completed": 42,
+		"unreported": 1,
+		"hit": 2429952,
+		"miss": 98314,
+		"output": 78710
+	},
+	{
+		"run": "reman-1204-0901-make-doom-for-mips",
+		"trial": "make-doom-for-mips__ECrY4sP",
+		"completed": 83,
+		"unreported": 1,
+		"hit": 6620416,
+		"miss": 291448,
+		"output": 77929
+	},
+	{
+		"run": "reman-1204-0958-filter-js-from-html",
+		"trial": "filter-js-from-html__d4BoyC5",
+		"completed": 129,
+		"unreported": 0,
+		"hit": 16592896,
+		"miss": 230184,
+		"output": 151093
+	},
+	{
+		"run": "reman-1204-1251-adaptive-rejection-sampler",
+		"trial": "adaptive-rejection-sampler__PGHuwzV",
+		"completed": 62,
+		"unreported": 1,
+		"hit": 4101888,
+		"miss": 107774,
+		"output": 74136
+	},
+	{
+		"run": "reman-1204-1259-make-doom-for-mips",
+		"trial": "make-doom-for-mips__4o7oDm3",
+		"completed": 102,
+		"unreported": 1,
+		"hit": 13442432,
+		"miss": 218946,
+		"output": 159629
+	},
+	{
+		"run": "reman-1204-1653-model-extraction-relu-logits",
+		"trial": "model-extraction-relu-logits__fjoWe3K",
+		"completed": 92,
+		"unreported": 0,
+		"hit": 11899520,
+		"miss": 206778,
+		"output": 154736
+	},
+	{
+		"run": "reman-1204-1709-gcode-to-text",
+		"trial": "gcode-to-text__cRdeKs7",
+		"completed": 75,
+		"unreported": 1,
+		"hit": 4541184,
+		"miss": 177158,
+		"output": 86068
+	},
+	{
+		"run": "reman-1204-1732-adaptive-rejection-sampler",
+		"trial": "adaptive-rejection-sampler__tUZRHRV",
+		"completed": 69,
+		"unreported": 1,
+		"hit": 7597824,
+		"miss": 37694,
+		"output": 126087
+	},
+	{
+		"run": "reman-1204-1832-make-doom-for-mips",
+		"trial": "make-doom-for-mips__76ByTud",
+		"completed": 111,
+		"unreported": 1,
+		"hit": 15370624,
+		"miss": 203948,
+		"output": 153207
+	},
+	{
+		"run": "reman-1204-1849-schemelike-metacircular-eval",
+		"trial": "schemelike-metacircular-eval__mv6MBBd",
+		"completed": 173,
+		"unreported": 0,
+		"hit": 28914944,
+		"miss": 217983,
+		"output": 204780
+	},
+	{
+		"run": "reman-1204-2052-adaptive-rejection-sampler",
+		"trial": "adaptive-rejection-sampler__FgJbpsz",
+		"completed": 31,
+		"unreported": 0,
+		"hit": 2395392,
+		"miss": 26548,
+		"output": 84919
+	},
+	{
+		"run": "reman-1204-2055-make-doom-for-mips",
+		"trial": "make-doom-for-mips__rwY6ffa",
+		"completed": 45,
+		"unreported": 1,
+		"hit": 3200256,
+		"miss": 142030,
+		"output": 91542
+	}
+]

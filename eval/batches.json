@@ -1,0 +1,32 @@
+{
+	"2026-11": {
+		"mode": "first-run",
+		"counts": { "terminal-bench": 23, "programbench": 13 },
+		"source": "terminal-bench",
+		"model": "deepseek-flash",
+		"reasoning": "high",
+		"pricePerMillion": { "currency": "CNY", "hit": 0.02, "miss": 1, "output": 4 },
+		"usageSha256": "8ea085911984b5c698d6c12065908f3eae6b0ddc7ec73d42c6f4810a7e6da282",
+		"extraTasks": ["wal-recovery-ordering"],
+		"retests": [
+			"1115-0041-reman-go-critic__go-critic.9aea378",
+			"1115-0230-reman-go-critic__go-critic.9aea378",
+			"1115-0826-reman-go-critic__go-critic.9aea378",
+			"1115-0721-reman-typst__typst.88356d0",
+			"cc-1115-0150",
+			"dsh-1115-0157"
+		]
+	},
+	"2026-12-05": {
+		"mode": "repeated",
+		"counts": { "terminal-bench": 248 },
+		"source": "frontier-harness-eval",
+		"model": "deepseek-v4.1-flash",
+		"reasoning": "max",
+		"pricePerMillion": { "currency": "USD", "hit": 0.007, "miss": 0.3, "output": 1.2 },
+		"attempts": 4,
+		"usageSha256": "3baa9a7700fd69098762f9f32c6069dbfc41950ee79505bb0d5d81e8539dd9d7",
+		"timeoutUsage": "terminal-bench/usage-2026-12-05.json",
+		"report": "terminal-bench/RESULTS-frontier-harness-v1.1-deepseek-v4.1-flash.md"
+	}
+}

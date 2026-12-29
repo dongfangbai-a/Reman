@@ -1,12 +1,7 @@
 """把运行时装进任务容器里跑：一次试次一个 AI 成员，跑完把数据目录放到 /logs/artifacts。
 
 Harbor 调用的顺序是 setup() 一次（装环境）、run() 一次（给任务说明、等它干完）。
-完成判定不能只看「这一次运行结束了」：成员可能把长命令丢到后台，运行结束了任务还在跑。
-所以三个条件都满足、并且连续一段时间不变，才算停下：
-  1) 成员状态是 idle（不是 running / waiting_approval / paused）；
-  2) /v1/members/<id>/tasks 里没有还在跑的后台任务；
-  3) /v1/state 的 revision 连续若干秒没变（后台任务结束时会给成员补一条新内容、再起一轮运行，
-     这一条同时挡住那段空档）。
+用运行时 work/wait 判断 quiescent 或 stopReason；主成员正常收工后还要确认协作者不忙。
 """
 from __future__ import annotations
 
@@ -30,7 +25,6 @@ NODE = "/opt/reman/node/bin/node"
 APP_DIR = "/opt/reman/app"
 DATA_DIR = "/opt/reman/data"
 PROBE = "/opt/reman/probe.mjs"
-NETCHECK = "/opt/reman/netcheck.mjs"
 INSTRUCTION = "/opt/reman/instruction.txt"
 LOG = "/opt/reman/runtime.log"
 PORT = "6100"
@@ -196,8 +190,6 @@ class RemanRuntimeAgent(BaseAgent):
 
         probe_local = Path(__file__).resolve().parent / "container" / "probe.mjs"
         await environment.upload_file(probe_local, PROBE)
-        netcheck_local = Path(__file__).resolve().parent / "container" / "netcheck.mjs"
-        await environment.upload_file(netcheck_local, NETCHECK)
 
         with tempfile.TemporaryDirectory(prefix="reman-eval-") as temp_dir:
             models = Path(temp_dir) / "models.json"
@@ -306,11 +298,6 @@ class RemanRuntimeAgent(BaseAgent):
             user=agent_user,
         )
         await self._wait_ready(environment)
-        # 出网检查：只应有模型网关通、外部网站不通（任务容器开了 allowlist）。
-        check = await environment.exec(
-            command=f"{NODE} {NETCHECK} 2>&1 | head -6", timeout_sec=90, user=agent_user or "root",
-        )
-        self._log(f"出网检查：{(check.stdout or check.stderr or '').strip()[:300]}")
 
         tools_json = json.dumps([*tools_list(), *(f"mcp:{server.name}" for server in self.mcp_servers)])
         workdir = await self._working_directory(environment)
@@ -322,7 +309,6 @@ class RemanRuntimeAgent(BaseAgent):
         ai_id = init["aiId"]
         self._log(f"成员 {ai_id}，工作目录 {workdir}，思考强度 {self._reasoning}")
 
-        Path(tempfile.gettempdir(), "instruction.txt")
         with tempfile.TemporaryDirectory(prefix="reman-eval-") as temp_dir:
             local = Path(temp_dir) / "instruction.txt"
             local.write_text(instruction, encoding="utf-8")
@@ -330,25 +316,29 @@ class RemanRuntimeAgent(BaseAgent):
         if agent_user:
             await environment.exec(command=f"chown {agent_user} {INSTRUCTION}", timeout_sec=30, user="root")
 
+        sent_at = time.monotonic()
         sent = await self._probe(environment, "send", ai_id, INSTRUCTION, timeout_sec=60)
         if not sent.get("ok"):
             raise RuntimeError(f"发任务说明失败：{sent.get('error')}")
 
         outcome, polls = await self._wait_done(environment, ai_id, started)
+        finished_at = time.monotonic()
         self._log(f"结束：{outcome}，用时 {time.monotonic() - started:.0f} 秒，查了 {polls} 次")
 
+        # 补充适配器内部阶段，不替换 Harbor 的正式 agent_execution。用量查询失败也保留时间。
+        context.metadata = {
+            "outcome": outcome, "polls": polls,
+            "wallSeconds": round(finished_at - started, 3),
+            "prepareSeconds": round(sent_at - started, 3),
+            "agentSeconds": round(finished_at - sent_at, 3),
+        }
         usage = await self._probe(environment, "usage", timeout_sec=60)
         if usage.get("ok"):
             totals = usage["usage"]
             context.n_input_tokens = totals.get("inputTokens")
             context.n_cache_tokens = totals.get("cachedTokens")
             context.n_output_tokens = totals.get("outputTokens")
-            context.metadata = {
-                "outcome": outcome,
-                "wallSeconds": round(time.monotonic() - started, 1),
-                "polls": polls,
-                "failedRequests": totals.get("failedRequests"),
-            }
+            context.metadata["failedRequests"] = totals.get("failedRequests")
             self._log(
                 f"token：输入 {totals.get('inputTokens')}（缓存 {totals.get('cachedTokens')}）"
                 f"输出 {totals.get('outputTokens')}，失败请求 {totals.get('failedRequests')}"
@@ -360,9 +350,10 @@ class RemanRuntimeAgent(BaseAgent):
 
         await self._stop(environment, agent_user)
         await self._collect(environment, outcome)
-        # 超时不抛异常：让验证照常跑，试次记成没做出来（reward 0），比整场异常更好比较。
+        context.metadata["collectSeconds"] = round(time.monotonic() - finished_at, 3)
+        # 超时仍然交给 verifier；部分任务在触及限时前已经完成。
         if outcome == "timeout":
-            self._log(f"超时：成员 {self._timeout_sec:.0f} 秒内没有停下，按没做出来算")
+            self._log(f"超时：成员 {self._timeout_sec:.0f} 秒内没有停下，以 verifier 判分为准")
 
     async def _working_directory(self, environment: BaseEnvironment) -> str:
         # 任务的工作目录：优先 /app、/workspace、/repo；都没有就用镜像的 WORKDIR（Science 题是 /root）。

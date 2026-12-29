@@ -1,5 +1,7 @@
 # ProgramBench：Reman / Claude Code / dsh
 
+> 2026-11 历史记录，保留当时的实验条件和选题依据。现行运行说明见 [README.md](README.md)，完整批次见 [BENCHMARKS.md](../../BENCHMARKS.md)。
+
 同一道题、同一个模型，换不同 agent 脚手架，比**做没做出来**、**用时**和**花费**。
 
 选题见 [TASKS.md](TASKS.md)，跑法与记录口径见 [README.md](README.md)。
@@ -9,8 +11,8 @@
 | 指标 | 定义 |
 |---|---|
 | 结果 | `programbench eval` 给出的**通过率**（通过用例 / 总用例，跳过算未通过）与**是否解出**（全部用例通过） |
-| 用时 | **agent 自己干活的那一段**：`run.json` 的 `elapsed_seconds`，从题面发出到 agent 收工，不含装脚手架、建成员、判分 |
-| 花费 | token 用量乘 DeepSeek 官方价（`eval/pricing.json`：命中 0.02 / 未命中 1 / 输出 4 元每百万），分三段 |
+| 用时 | 沿用历史 `run.json` 的 `elapsed_seconds`，不含判分。脚本正常路径还计入环境准备、启动和产物收集，不等于纯 agent 执行时间；补收尾时可能按文件时间估算。 |
+| 花费 | token 用量乘 DeepSeek 官方价（[2026-11 价格快照](../batches.json)：命中 0.02 / 未命中 1 / 输出 4 元每百万），分三段 |
 | 压缩次数 | 上下文被压缩几次：按「上下文比上一条少 40% 以上且少 5 万 token」的断崖数，与各家自报的压缩事件互证 |
 
 ## 统一设置

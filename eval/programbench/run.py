@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """ProgramBench 单场：起任务容器 → 让 agent 从零重建程序 → 收代码库打成 submission.tar.gz。
 
-    python eval/programbench/run.py --task sitkevij__hex.61ae69b --agent cc
-    python eval/programbench/run.py --task sitkevij__hex.61ae69b --agent dsh --timeout 7200
-    python eval/programbench/run.py --task sitkevij__hex.61ae69b --agent cc --dry-run   # 只打印 docker 命令
+    python eval/programbench/run.py --task rs__jplot.2a54bcc --agent cc
+    python eval/programbench/run.py --task rs__jplot.2a54bcc --agent dsh --timeout 7200
+    python eval/programbench/run.py --task rs__jplot.2a54bcc --agent cc --dry-run   # 只打印非敏感执行配置
 
 三个 agent 里 cc 和 dsh 都能在容器里直接当命令行工具跑；reman 是 HTTP 服务形态，要走
-`eval/terminal-bench/reman_agent.py` 那套「起服务 + 建成员 + 发消息」的流程，这里先留桩。
+`eval/terminal-bench/reman_agent.py` 那套「起服务 + 建成员 + 发消息」的流程。
 
-出网怎么做（见 README 和 proxy.mjs）：
-  1. `docker network create --internal pb-net`：这个网络没有默认网关，容器出不去；
-  2. `pb-proxy` 容器同时接 pb-net 和默认 bridge，跑白名单代理，只放行 host.docker.internal（宿主机 3425 的模型网关）；
-  3. 任务容器只接 pb-net，`HTTP(S)_PROXY` 指向 pb-proxy，所以除了模型 API 什么都连不上。
+任务容器使用内部网络和按主机名放行的代理，见 README.md。
 """
 from __future__ import annotations
 
@@ -22,41 +19,55 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
-from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parent))
+from launch import dsh_input, dsh_patch, dsh_usage, settings
 BUILD = HERE.parents[1] / "eval" / ".cache" / "build"
 RUNS = HERE.parent / "evidence" / "programbench"
 
 NET = "pb-net"
 PROXY = "pb-proxy"
 PROXY_PORT = 3128
-# 白名单：只放行宿主机网关（容器里的 host.docker.internal），其他一律拒。
-PROXY_ALLOW = "host.docker.internal"
-NODE_IMAGE = "node:24"
-# 模型口径：本机 3425 网关的 magpie 路由组 auto/deepseek-v4.1-flash
-# （实际 DeepSeek-V4.1-Flash-1214），思考 max，窗口 1M，不设输出上限。
-# 容器在 pb-net 内网里出不去，唯一出口是 pb-proxy：它同时接 bridge，能到宿主机的 host.docker.internal:3425。
-GATEWAY = "http://host.docker.internal:3425"
+NODE_IMAGE = 'node:24'
+DEFAULT_GATEWAY = 'http://host.docker.internal:3425'
 MODEL = "auto/deepseek-v4.1-flash"     # Claude Code 发给网关的完整模型名（路由组）
-MODEL_ID = "deepseek-v4.1-flash"       # dsh / reman 的模型名：网关按它路由到同一个模型（/v1/magpie/trace 可查）
 REASONING = "max"
 
 # 三家窗口都 1M。输出上限不设：cc 不传 CLAUDE_CODE_MAX_OUTPUT_TOKENS；reman 不写 maxOutputTokens；
 # dsh 不写模型条目的 maxTokens → 走它自己的默认（llm-deepseek 的 connection.maxTokens = 256000，每次请求带 max_tokens=256000）。
 # 这时 dsh 的压缩点 = min(1M×0.8, 1M−256000−65536) = 727,040（约 69%）；reman 是窗口 0.7 = 734,003；cc 是 80% = 838,861。
-PARAMS = {
-	"reman": {"window": 1_048_576, "output": None},
-	"dsh": {"window": 1_048_576, "output": None},
-	"cc": {"window": 1_048_576, "output": None, "compact_pct": 80},
-}
+DEFAULT_WINDOW = 1_048_576
 
-# 选题见 TASKS.md：官方榜单里 100% 解出、调用最少的三道，语言不重样。
+
+@dataclass
+class Timing:
+	# 启动/安装和日志/作品收集都在 agent 区间之外。判分由 eval.py 单独计时。
+	start: float
+	agent_start: float = 0
+	agent_end: float = 0
+	outcome: str = 'unknown'
+
+	def finish(self, run_dir: Path, outcome: str) -> None:
+		self.agent_end = time.monotonic()
+		self.outcome = outcome
+		write_json(run_dir / 'agent-timing.json', self.phases())
+
+	def phases(self, end: float | None = None) -> dict:
+		return {
+			'source': 'monotonic', 'outcome': self.outcome,
+			'prepare_seconds': round(self.agent_start - self.start, 3),
+			'agent_seconds': round(self.agent_end - self.agent_start, 3),
+			'collect_seconds': round(end - self.agent_end, 3) if end is not None else None,
+		}
+
+# 已提供原文题面和镜像名称的实例，不等同于正式成绩清单。
 TASKS = {
 	"rs__jplot.2a54bcc": "programbench/rs_1776_jplot.2a54bcc:task_cleanroom_v6",
 	"go-critic__go-critic.9aea378": "programbench/go-critic_1776_go-critic.9aea378:task_cleanroom_v6",
@@ -65,9 +76,6 @@ TASKS = {
 	"gromacs__gromacs.665ea4c": "programbench/gromacs_1776_gromacs.665ea4c:task_cleanroom_v6",
 	"tstack__lnav.ee34494": "programbench/tstack_1776_lnav.ee34494:task_cleanroom_v6",
 }
-
-# 题面取自官方适配器的 programbench.yaml（mini-swe-agent），只保留会影响结果的部分：
-# 不许查源码/不许包装原程序、要有 compile.sh、要提交、可以用原程序做实验。
 
 # 日志要能长期留着，回显命令时把密钥换成占位符。
 SECRET = re.compile(r"sk-[A-Za-z0-9]{16,}")
@@ -84,83 +92,75 @@ def printable(command: list[str]) -> str:
 	return " ".join(shlex.quote(mask(part)) for part in command)
 
 
-def sh(command: list[str], *, dry: bool, check: bool = True, capture: bool = True) -> str:
-	"""跑一条 docker 命令（dry 时只打印）。"""
-	print("$ " + printable(command), flush=True)
-	if dry:
-		return ""
-	done = subprocess.run(command, text=True, capture_output=capture)
-	if check and done.returncode != 0:
-		raise RuntimeError(f"命令失败（{done.returncode}）：{' '.join(command)}\n{done.stderr[-2000:]}")
-	return (done.stdout or "") if capture else ""
+def sh(command: list[str], *, env=None) -> str:
+	print('$ ' + printable(command), flush=True)
+	done = subprocess.run(command, text=True, capture_output=True, env=env)
+	if done.returncode:
+		raise RuntimeError(f'命令失败（{done.returncode}）：{printable(command)}')
+	return done.stdout or ''
 
 
-def ensure_network(dry: bool) -> None:
-	if dry:
-		sh(["docker", "network", "create", "--internal", NET], dry=True, check=False)
-		return
-	listed = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"], text=True, capture_output=True)
-	if NET not in listed.stdout.split():
-		sh(["docker", "network", "create", "--internal", NET], dry=dry)
-		print(f"建好内网 {NET}（没有默认网关，容器出不去）", flush=True)
+def ensure_network() -> None:
+	listed = sh(['docker', 'network', 'ls', '--format', '{{.Name}}'])
+	if NET not in listed.split():
+		sh(['docker', 'network', 'create', '--internal', NET])
+	if sh(['docker', 'network', 'inspect', '--format', '{{.Internal}}', NET]).strip() != 'true':
+		raise RuntimeError('pb-net 不是内网，拒绝运行')
 
 
-def ensure_proxy(dry: bool) -> None:
-	"""白名单代理：接 pb-net（给任务容器用）和默认 bridge（自己出网）。
+def gateway_url() -> str:
+	# 代理仅限制主机名，不支持携带账号、查询参数或路径的接入地址。
+	address = os.environ.get('PB_GATEWAY', DEFAULT_GATEWAY).rstrip('/')
+	try:
+		url = urlsplit(address)
+		if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None or url.port == 0
+				or not re.fullmatch(r'[A-Za-z0-9.-]+(?::[0-9]+)?', url.netloc) or url.path or url.query or url.fragment):
+			raise ValueError
+	except ValueError:
+		raise SystemExit('PB_GATEWAY 须为不含凭据、路径或参数的 http(s)://主机[:端口]')
+	return address
 
-	已存在就复用，不能重建：三家并行时每个 run.py 都会走这里，
-	重建会把别的 agent 正在跑的模型请求掐断（2026-11-14 就是这么让 reman 一场 36 秒就报 terminated 的）。
-	"""
-	running = ""
-	if not dry:
-		done = subprocess.run(["docker", "ps", "--filter", f"name=^{PROXY}$", "--format", "{{.Names}}"],
-			text=True, capture_output=True)
-		running = done.stdout.strip()
-		if running == PROXY:
-			env = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", PROXY],
-				text=True, capture_output=True).stdout
-			if f'"ALLOW={PROXY_ALLOW}"' not in env:
-				print(f"代理的白名单还是旧的（不是 {PROXY_ALLOW}），重建", flush=True)
-				running = ""
-	if running != PROXY:
-		sh(["docker", "rm", "-f", PROXY], dry=dry, check=False)
+
+def ensure_proxy(gateway: str) -> None:
+	"""复用共享代理；不因并行启动或配置不符而删除别的试次正在用的容器。"""
+	allowed = urlsplit(gateway).hostname
+	names = sh(['docker', 'ps', '-a', '--format', '{{.Names}}']).split()
+	if PROXY not in names:
 		sh([
-			"docker", "run", "-d", "--name", PROXY, "--network", "bridge", "--restart", "unless-stopped",
-			"-v", f"{HERE / 'proxy.mjs'}:/proxy.mjs:ro",
-			"-e", f"PORT={PROXY_PORT}", "-e", f"ALLOW={PROXY_ALLOW}",
-			NODE_IMAGE, "node", "/proxy.mjs",
-		], dry=dry, check=False)
-	else:
-		print(f"代理已在跑，直接用：{PROXY}", flush=True)
-	sh(["docker", "network", "connect", NET, PROXY], dry=dry, check=False)
+			'docker', 'run', '-d', '--name', PROXY, '--network', 'bridge', '--restart', 'unless-stopped',
+			'-v', f"{HERE / 'proxy.mjs'}:/proxy.mjs:ro",
+			'-e', f'PORT={PROXY_PORT}', '-e', f'ALLOW={allowed}', NODE_IMAGE, 'node', '/proxy.mjs',
+		])
+	info = json.loads(sh(['docker', 'inspect', PROXY]))[0]
+	if not info['State']['Running'] or f'ALLOW={allowed}' not in info['Config']['Env']:
+		raise RuntimeError('共享代理未运行或白名单不符，请先检查，不自动重建')
+	if NET not in info['NetworkSettings']['Networks']:
+		sh(['docker', 'network', 'connect', NET, PROXY])
 
 
-def agent_env(agent: str, key: str) -> list[str]:
+def agent_env(agent: str, params: dict) -> list[str]:
 	"""按 agent 给出窗口 / 输出上限 / 压缩百分比，还有连模型要用的地址和 key。"""
-	params = PARAMS[agent]
-	# 密钥只放进本进程的环境：docker 用 -e NAME（不带值）从环境里取。
+	# 只给 docker run 子进程传入环境：docker 用 -e NAME（不带值）从环境里取。
 	# 写成 -e NAME=值 的话，命令行会连同日志、进程列表一起把明文带出去。
 	if agent == "cc":
-		# Claude Code 走 Anthropic 兼容协议，端点指向宿主机 3425 网关（经 pb-proxy 白名单）。
-		os.environ["ANTHROPIC_API_KEY"] = key
+		# Claude Code 使用网关的 Anthropic 兼容协议。
 		env = [
-			"-e", f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={params['window']}",
+			"-e", f"CLAUDE_CODE_MAX_CONTEXT_TOKENS={params['context']}",
 			"-e", f"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={params['compact_pct']}",
-			"-e", f"ANTHROPIC_BASE_URL={GATEWAY}",
+			"-e", f"ANTHROPIC_BASE_URL={params['gateway']}",
 			"-e", "ANTHROPIC_API_KEY",
-			"-e", f"ANTHROPIC_MODEL={MODEL}",
-			"-e", f"CLAUDE_CODE_EFFORT_LEVEL={REASONING}",
+			"-e", f"ANTHROPIC_MODEL={params['model']}",
+			"-e", f"CLAUDE_CODE_EFFORT_LEVEL={params['reasoning']}",
 		]
-		if params.get("output"):
-			env += ["-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={params['output']}"]
+		if params.get("max_output"):
+			env += ["-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={params['max_output']}"]
 		return env
 	if agent == "dsh":
-		os.environ["DEEPSEEK_API_KEY"] = key
 		return [
-			"-e", f"DSH_EVAL_CONTEXT_WINDOW={params['window']}",
-			"-e", f"DSH_EVAL_MAX_TOKENS={params['output']}",
+			"-e", f"DSH_EVAL_CONTEXT_WINDOW={params['context']}",
+			*(["-e", f"DSH_EVAL_MAX_TOKENS={params['max_output']}"] if params['max_output'] else []),
 			"-e", "DEEPSEEK_API_KEY",
-			"-e", f"DEEPSEEK_BASE_URL={GATEWAY}",
+			"-e", f"DEEPSEEK_BASE_URL={params['gateway']}",
 		]
 	if agent == "reman":
 		return [
@@ -178,8 +178,9 @@ PERSIST = {
 }
 
 
-def start_container(name: str, image: str, agent: str, key: str, run_dir: Path, dry: bool) -> None:
-	sh(["docker", "rm", "-f", name], dry=dry, check=False)
+def start_container(name: str, image: str, agent: str, params: dict, run_dir: Path, key: str) -> None:
+	secret = {'cc': 'ANTHROPIC_API_KEY', 'dsh': 'DEEPSEEK_API_KEY'}.get(agent)
+	env = {**os.environ, secret: key} if secret else None
 	remote, local = PERSIST[agent]
 	mounted = run_dir / local
 	mounted.mkdir(parents=True, exist_ok=True)
@@ -187,7 +188,8 @@ def start_container(name: str, image: str, agent: str, key: str, run_dir: Path, 
 		# dsh / cc 的目录归镜像里的用户，宿主目录要放开写权限，否则容器里的进程写不进来。
 		os.chmod(mounted, 0o777)
 	sh([
-		"docker", "run", "-d", "--name", name, "--network", NET,
+		"docker", "run", "-d", "--init", "--name", name, "--network", NET,
+		"--label", f"reman.programbench.run={run_dir.name}",
 		"--cpus", "4", "--memory", "8g",
 		"--entrypoint", "/bin/sh", "-w", "/workspace",
 		"-v", f"{mounted}:{remote}",
@@ -196,44 +198,47 @@ def start_container(name: str, image: str, agent: str, key: str, run_dir: Path, 
 		"-e", f"http_proxy=http://{PROXY}:{PROXY_PORT}",
 		"-e", f"https_proxy=http://{PROXY}:{PROXY_PORT}",
 		"-e", "NO_PROXY=localhost,127.0.0.1",
-		*agent_env(agent, key),
+		*agent_env(agent, params),
 		image, "-c", "sleep infinity",
-	], dry=dry)
+	], env=env)
 
 
 def api_key() -> str:
-	"""模型的 key：优先用环境变量，没有就从本机运行时的数据目录里解。"""
-	key = os.environ.get("DEEPSEEK_API_KEY")
-	if key:
-		return key
-	key_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Reman"
-	done = subprocess.run(["node", "eval/decrypt-key.mjs", str(key_dir), "deepseek"],
-		text=True, capture_output=True, cwd=ROOT)
-	if done.returncode != 0 or not done.stdout.strip():
-		raise SystemExit("要设 DEEPSEEK_API_KEY，或者能跑 node eval/decrypt-key.mjs 取到 key")
-	return done.stdout.strip()
+	key = os.environ.get('PB_API_KEY') or os.environ.get('DEEPSEEK_API_KEY')
+	if not key:
+		raise SystemExit('请显式设置 PB_API_KEY 或 DEEPSEEK_API_KEY')
+	return key
 
 
-def exec_in(name: str, command: str, *, dry: bool, timeout: int | None = None,
-		run_as: str | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess | None:
+def exec_in(name: str, command: str, *, timeout: int | None = None,
+		run_as: str | None = None, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
 	as_user = ["-u", run_as] if run_as else []
 	extra: list[str] = []
 	for key, value in (env or {}).items():
 		extra += ["-e", f"{key}={value}"]
 	print(f"$ docker exec {name} {shlex.quote(command[:120])}", flush=True)
-	if dry:
-		return None
-	return subprocess.run(["docker", "exec", *as_user, *extra, name, "sh", "-lc", command], text=True,
+	done = subprocess.run(["docker", "exec", *as_user, *extra, name, "sh", "-lc", command], text=True,
 		capture_output=True, timeout=timeout)
+	if check and done.returncode:
+		raise RuntimeError(f'容器准备或收集命令失败（{done.returncode}）')
+	return done
 
 
-def bootstrap_cc(name: str, prompt_file: Path, run_dir: Path, dry: bool, *, timeout: int) -> dict:
+def run_cli(name: str, run: str, timeout: int, run_dir: Path, timing: Timing, **options) -> str:
+	command = f"timeout -k 15 -s TERM {timeout} sh -lc {shlex.quote(run)}"
+	timing.agent_start = time.monotonic()
+	done = exec_in(name, command, check=False, **options)
+	timing.finish(run_dir, 'timeout' if done.returncode == 124 else 'failed' if done.returncode else 'done')
+	log = (done.stdout or '') + (done.stderr or '')
+	(run_dir / 'agent.log').write_text(log, encoding='utf-8')
+	return log
+
+
+def bootstrap_cc(name: str, prompt_file: Path, run_dir: Path, params: dict, timing: Timing) -> dict:
 	"""Claude Code：传离线包（原生二进制），用 -p 一口气跑到完。"""
 	bundle = BUILD / "claude-bundle.tar.gz"
-	if not bundle.exists():
-		raise RuntimeError(f"缺少 Claude Code 离线包：{bundle}（先跑 node eval/terminal-bench/claude-bundle.mjs）")
-	sh(["docker", "cp", str(bundle), f"{name}:/tmp/claude-bundle.tar.gz"], dry=dry)
-	sh(["docker", "cp", str(prompt_file), f"{name}:/tmp/prompt.txt"], dry=dry)
+	sh(["docker", "cp", str(bundle), f"{name}:/tmp/claude-bundle.tar.gz"])
+	sh(["docker", "cp", str(prompt_file), f"{name}:/tmp/prompt.txt"])
 	# Claude Code 拒绝在 root 下跑 --dangerously-skip-permissions，所以以镜像里的 agent 用户跑：
 	# 解包仍然用 root，然后交给 agent（连同 HOME、git 身份一起准备好）。
 	install = (
@@ -242,41 +247,35 @@ def bootstrap_cc(name: str, prompt_file: Path, run_dir: Path, dry: bool, *, time
 		"chmod -R a+rX /opt/claude && chmod -R a+rx /opt/claude/bin && "
 		"ln -sf /opt/claude/bin/claude /usr/local/bin/claude && "
 		"mkdir -p /home/agent && chown agent /home/agent && "
-		"git config --system --add safe.directory /workspace 2>/dev/null || true; "
+		"git config --system --add safe.directory /workspace && "
 		"claude --version"
 	)
-	exec_in(name, install, dry=dry)
+	exec_in(name, install)
 	# 任务要求提交改动，先给 agent 用户配好 git 身份。
 	exec_in(
 		name,
 		"git config --global user.name 'Claude Code' && git config --global user.email 'cc@example.invalid'",
-		dry=dry, run_as="agent", env={"HOME": "/home/agent"},
+		run_as="agent", env={"HOME": "/home/agent"},
 	)
 	# -p 一次性跑完；权限全放开（容器是一次性的，题目本身要求它自由改文件）。
 	# 必须显式给 --model：不给的话 cc 会按自己的默认模型去连 api.anthropic.com（白名单里没有，直接被拦）。
 	run = (
-		"cd /workspace && claude -p \"$(cat /tmp/prompt.txt)\" --model " + shlex.quote(MODEL) + " "
+		"cd /workspace && claude -p \"$(cat /tmp/prompt.txt)\" --model " + shlex.quote(params['model']) + " "
+		f"--effort {params['reasoning']} "
 		"--dangerously-skip-permissions --output-format stream-json --verbose"
 	)
-	# 限时 2 小时：容器里套一层 timeout，到点发 TERM，agent 退出后照常收尾。
-	run = f"timeout -s TERM {timeout} sh -lc {shlex.quote(run)}"
-	done = exec_in(name, run, dry=dry, timeout=None, run_as="agent", env={"HOME": "/home/agent"})
-	if done is not None and done.returncode == 124:
-		print(f"到 {timeout} 秒上限，已停掉 agent（outcome=timeout）", flush=True)
-	log = "" if done is None else (done.stdout or "") + (done.stderr or "")
-	(run_dir / "agent.log").write_text(log, encoding="utf-8")
+	log = run_cli(name, run, params['timeout'], run_dir, timing, run_as='agent', env={'HOME': '/home/agent'})
 	# cc 自己的会话记录：用量和「上下文什么时候断崖」都从这里算，留在运行目录里。
 	exec_in(name, "cat /home/agent/.claude/projects/-workspace/*.jsonl > /tmp/cc-transcript.jsonl 2>/dev/null || true",
-		dry=dry, run_as="root")
-	if not dry:
-		subprocess.run(["docker", "cp", f"{name}:/tmp/cc-transcript.jsonl", str(run_dir / "cc-transcript.jsonl")],
-			capture_output=True)
+		run_as="root")
+	subprocess.run(["docker", "cp", f"{name}:/tmp/cc-transcript.jsonl", str(run_dir / "cc-transcript.jsonl")],
+		capture_output=True)
 	return parse_cc_usage(log)
 
 
 def parse_cc_usage(log: str) -> dict:
-	"""从 cc 的 stream-json 里取用量：最后一条 result / assistant 事件带的是累计值。"""
-	usage = {"input": 0, "cacheRead": 0, "output": 0}
+	"""只认整场 result，不把超时前最后一次 assistant 的用量当合计。"""
+	usage = {"input": None, "cacheRead": None, "output": None}
 	for line in log.splitlines():
 		line = line.strip()
 		if not line.startswith("{"):
@@ -287,48 +286,20 @@ def parse_cc_usage(log: str) -> dict:
 			continue
 		if not isinstance(event, dict):  # 有些行解析出来是字符串/数组，不是事件
 			continue
-		msg = event.get("message")
-		found = event.get("usage") or (msg.get("usage") if isinstance(msg, dict) else None)
-		if isinstance(found, dict) and event.get("type") in {"result", "assistant"}:
-			usage = {
-				"input": found.get("input_tokens", usage["input"]),
-				"cacheRead": found.get("cache_read_input_tokens", usage["cacheRead"]),
-				"output": found.get("output_tokens", usage["output"]),
-			}
+		found = event.get('usage')
+		if isinstance(found, dict) and event.get('type') == 'result':
+			usage = {'input': found.get('input_tokens'), 'cacheRead': found.get('cache_read_input_tokens'),
+				'output': found.get('output_tokens')}
 	return usage
 
 
-def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, context: int, max_tokens: int | None, reasoning: str, timeout: int) -> dict:
-	"""DeepSeek Harness：传离线包（node + dsh），headless 模式吃 stdin，NDJSON 里带 usage。"""
-	bundle = BUILD / "dsh-bundle.tar.gz"
-	if not bundle.exists():
-		raise RuntimeError(f"缺少 dsh 离线包：{bundle}（先跑 node eval/terminal-bench/dsh-bundle.mjs）")
-	sh(["docker", "cp", str(bundle), f"{name}:/tmp/dsh-bundle.tar.gz"], dry=dry)
-	sh(["docker", "cp", str(prompt_file), f"{name}:/tmp/prompt.txt"], dry=dry)
-	# 注意：dsh 的 --patch 要求顶层是 YAML 数组（每条是一个 loader 覆盖项），少了 "- " 会直接报错。
-	# max_tokens 不给（None）就不写 maxTokens，走 dsh 默认的 connection.maxTokens = 256000。
-	patch_lines = [
-		"- id: llm-deepseek\n",
-		"  config:\n",
-		f"    reasoningEffort: {reasoning}\n",
-		"    models:\n",
-		"      - id: " + MODEL_ID + "\n",
-		"        name: DeepSeek-V4.1-Flash\n",
-		f"        contextWindow: {context}\n",
-	]
-	if max_tokens is not None:
-		patch_lines.append(f"        maxTokens: {max_tokens}\n")
-	patch_lines += [
-		"        inputModalities: [text, image]\n",
-		"        systemPromptUpdate: in-history\n",
-		"        toolUpdate: addition-only\n",
-		# 默认模型也要改：dsh-base 里默认是 deepseek-official / deepseek-flash（网关不认识这个 id）。
-		"- id: agent-default-model\n",
-		"  config:\n",
-		"    provider: deepseek-official\n",
-		"    model: " + MODEL_ID + "\n",
-	]
-	patch = "".join(patch_lines)
+def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, params: dict, timing: Timing) -> dict:
+	"""模型目录和默认模型共用一份计划。"""
+	bundle = BUILD / 'dsh-bundle.tar.gz'
+	sh(['docker', 'cp', str(bundle), f'{name}:/tmp/dsh-bundle.tar.gz'])
+	sh(['docker', 'cp', str(prompt_file), f'{name}:/tmp/prompt.txt'])
+	model = params['model'].split('/', 1)[1]
+	patch = dsh_patch(model, params['context'], params['max_output'], params['reasoning'])
 	# dsh 以 root 跑，而 /workspace 属于镜像里的 agent：不放开 safe.directory 的话 git 会说 dubious ownership。
 	install = (
 		"set -e && git config --global --add safe.directory '*' && "
@@ -336,54 +307,29 @@ def bootstrap_dsh(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, con
 		f"printf '%s' {shlex.quote(patch)} > /opt/dsh/patch.yml && "
 		"/opt/dsh/node/bin/node /opt/dsh/app/node_modules/@deepseek-ai/dsh/lib/bin.js --version"
 	)
-	exec_in(name, install, dry=dry)
-	# patch 有没有生效、窗口和输出上限对不对：先 dump 一遍配置，不对就别开跑。
-	if not dry:
-		check = subprocess.run(
-			["docker", "exec", name, "sh", "-lc",
-			 "/opt/dsh/node/bin/node /opt/dsh/app/node_modules/@deepseek-ai/dsh/lib/bin.js "
-			 "--profile headless --patch /opt/dsh/patch.yml --dump-config 2>&1 | grep -E "
-			 f"'contextWindow|maxTokens|reasoningEffort' | head -20"],
-			text=True, capture_output=True,
-		)
-		dumped = check.stdout or ""
-		print("dsh 配置检查：\n" + dumped.strip(), flush=True)
-		if str(context) not in dumped or (max_tokens is not None and str(max_tokens) not in dumped):
-			raise RuntimeError(f"dsh 的 patch 没生效（窗口 {context} / 输出 {max_tokens} 没出现在配置里）：{dumped[:500]}")
+	exec_in(name, install)
+	# 只验证字段，不打印可能包含服务配置的 dump。
+	check = exec_in(name, 'DSH_HOME=/root/.dsh /opt/dsh/node/bin/node '
+		'/opt/dsh/app/node_modules/@deepseek-ai/dsh/lib/bin.js --profile headless --patch /opt/dsh/patch.yml --dump-config')
+	expected = {'model': model, 'contextWindow': params['context'], 'reasoningEffort': params['reasoning']}
+	if params['max_output'] is not None:
+		expected['maxTokens'] = params['max_output']
+	for field, value in expected.items():
+		if not re.search(rf'''(?m)^\s*{field}:\s*['"]?{re.escape(str(value))}['"]?\s*$''', check.stdout):
+			raise RuntimeError(f'dsh 未确认配置字段：{field}')
 	run = (
 		"cd /workspace && DSH_HOME=/root/.dsh /opt/dsh/node/bin/node "
 		"/opt/dsh/app/node_modules/@deepseek-ai/dsh/lib/bin.js "
 		"--profile headless --patch /opt/dsh/patch.yml "
 		"--permission-mode danger-full-access --json - < /tmp/prompt.txt"
 	)
-	run = f"timeout -s TERM {timeout} sh -lc {shlex.quote(run)}"
-	done = exec_in(name, run, dry=dry, timeout=None)
-	if done is not None and done.returncode == 124:
-		print(f"到 {timeout} 秒上限，已停掉 agent（outcome=timeout）", flush=True)
-	log = "" if done is None else (done.stdout or "") + (done.stderr or "")
-	(run_dir / "agent.log").write_text(log, encoding="utf-8")
+	log = run_cli(name, run, params['timeout'], run_dir, timing)
 	return parse_dsh_usage(log)
 
 
 def parse_dsh_usage(log: str) -> dict:
-	"""dsh 的用量在 {"type":"status","phase":"step_end","usage":{...}} 里，按 turn:step 去重累加。"""
-	totals: Counter = Counter()
-	for line in log.splitlines():
-		line = line.strip()
-		if not line.startswith("{"):
-			continue
-		try:
-			event = json.loads(line)
-		except json.JSONDecodeError:
-			continue
-		if not isinstance(event, dict):  # 有些行解析出来不是对象，跳过
-			continue
-		if event.get("phase") == "step_end" and isinstance(event.get("usage"), dict):
-			found = event["usage"]
-			totals["input"] += found.get("inputTokens", 0)
-			totals["cacheRead"] += found.get("cacheReadTokens", 0)
-			totals["output"] += found.get("outputTokens", 0)
-	return {"input": totals["input"], "cacheRead": totals["cacheRead"], "output": totals["output"]}
+	u = dsh_usage(log.splitlines())
+	return dict(input=dsh_input(u, include_cache=False), cacheRead=u['cacheReadTokens'], output=u['outputTokens'])
 
 
 REMAN_NODE = "/opt/reman/node/bin/node"
@@ -414,21 +360,52 @@ def reman_probe(name: str, *args: object, timeout: float = 120) -> dict:
 	return json.loads(lines[-1])
 
 
-def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, context: int, max_tokens: int, reasoning: str, timeout: int) -> dict:
-	"""reman 是 HTTP 服务：解包 → 起运行时 → 建成员 → 发题面 → 等它停下来 → 收用量。"""
-	bundle = BUILD / "reman-bundle.tar.gz"
-	if not bundle.exists():
-		raise RuntimeError(f"缺少 reman 离线包：{bundle}（先跑 node eval/terminal-bench/bundle.mjs）")
+def wait_for_members(name: str, ai_id: str, deadline: float) -> str:
+	# 主、子成员共享同一个截止时间。每次长轮询之前重新计算剩余时间。
+	def probe(action, *args):
+		remaining = deadline - time.monotonic()
+		if remaining <= 0:
+			raise TimeoutError
+		if action == 'wait':
+			args = (*args, 0, min(REMAN_WAIT_TIMEOUT_MS, max(1, int(remaining * 1000))))
+		result = reman_probe(name, action, *args, timeout=min(remaining, 90))
+		if time.monotonic() >= deadline:
+			raise TimeoutError
+		if not result.get('ok'):
+			raise RuntimeError(f'probe {action} 失败')
+		return result
+
+	try:
+		while True:
+			probe('approve', 'run')
+			work = probe('wait', ai_id)
+			if work.get('stopReason'):
+				return work['stopReason']
+			if work.get('quiescent'):
+				busy = probe('busy', ai_id).get('busy') or []
+				if not busy:
+					return 'done'
+				probe('wait', busy[0])
+	except (TimeoutError, subprocess.TimeoutExpired):
+		if time.monotonic() < deadline:
+			raise
+		return 'timeout'
+
+
+def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, params: dict, timing: Timing, key: str) -> dict:
+	bundle = BUILD / 'reman-bundle.tar.gz'
+	provider, model = params['model'].split('/', 1)
+	context, max_tokens = params['context'], params['max_output']
 	models = {
-		"defaultModel": {"provider": "auto", "model": MODEL_ID},
+		"defaultModel": {"provider": provider, "model": model},
 		"providers": [{
-			"id": "auto",
-			"name": "auto",
-			"baseUrl": GATEWAY,
-			"apiKey": api_key(),
+			"id": provider,
+			"name": provider,
+			"baseUrl": params["gateway"],
+			"apiKey": key,
 			"models": [{
-				"model": MODEL_ID,
-				"displayName": "DeepSeek-V4.1-Flash-1214",
+				"model": model,
+				"displayName": model,
 				# 这个值决定压缩时机：运行时的触发点是窗口的 0.7；max_tokens 为空时不写 maxOutputTokens（不设上限）。
 				"contextWindow": context,
 				**({"maxOutputTokens": max_tokens} if max_tokens else {}),
@@ -436,33 +413,24 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 			}],
 		}],
 	}
-	# models.json 是数据目录里的一个文件，只写进容器的数据目录；运行目录靠拷回来的 reman-data/ 留证，
-	# 里面那份的 key 在 collect() 之后抹掉（见 scrub_secrets）。
-	local_models = Path(tempfile.mkdtemp(prefix="pb-reman-")) / "models.json"
-	local_models.write_text(json.dumps(models, ensure_ascii=False, indent="\t"), encoding="utf-8")
-
 	# 先解包、再往 /opt/reman 下拷东西：目录不存在时 docker cp 会直接失败。
-	sh(["docker", "cp", str(bundle), f"{name}:/tmp/reman-bundle.tar.gz"], dry=dry)
-	if not dry:
-		exec_in(name, (
-			"set -e && mkdir -p /opt/reman " + REMAN_DATA + " && "
-			"tar -xzf /tmp/reman-bundle.tar.gz -C /opt/reman && chmod +x " + REMAN_NODE + " && "
-			"chmod -R a+rwX /opt/reman"
-		), dry=False)
-	sh(["docker", "cp", str(HERE.parent / "terminal-bench" / "container" / "probe.mjs"), f"{name}:{REMAN_PROBE}"], dry=dry)
-	sh(["docker", "cp", str(prompt_file), f"{name}:/opt/reman/instruction.txt"], dry=dry)
-	sh(["docker", "cp", str(local_models), f"{name}:{REMAN_DATA}/models.json"], dry=dry)
-	if dry:
-		print(f"$ docker exec {name} 'cd {REMAN_APP} && REMAN_AUTO_APPROVE=1 nohup {REMAN_NODE} src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 &'")
-		print("$ # 等 /v1/state → probe init → probe send → probe wait 循环（quiescent / stopReason）→ probe usage → stop")
-		return {}
-
-	exec_in(name, f"set -e && touch {REMAN_LOG} && chmod a+rw {REMAN_LOG} && ls /opt/reman", dry=False)
+	sh(["docker", "cp", str(bundle), f"{name}:/tmp/reman-bundle.tar.gz"])
+	exec_in(name, (
+		"set -e && mkdir -p /opt/reman " + REMAN_DATA + " && "
+		"tar -xzf /tmp/reman-bundle.tar.gz -C /opt/reman && chmod +x " + REMAN_NODE + " && "
+		"chmod -R a+rwX /opt/reman"
+	))
+	sh(["docker", "cp", str(HERE.parent / "terminal-bench" / "container" / "probe.mjs"), f"{name}:{REMAN_PROBE}"])
+	sh(["docker", "cp", str(prompt_file), f"{name}:/opt/reman/instruction.txt"])
+	# 通过 stdin 传入，不给宿主临时目录或命令行留下明文副本。
+	subprocess.run(['docker', 'exec', '-i', name, 'sh', '-c', f'umask 077; cat > {REMAN_DATA}/models.json'],
+		input=json.dumps(models).encode(), check=True)
+	exec_in(name, f"set -e && touch {REMAN_LOG} && chmod a+rw {REMAN_LOG} && ls /opt/reman")
 	# 无人值守：启动时带 REMAN_AUTO_APPROVE=1（工具策略已在 probe init 里全设 allow，受保护的调用也直接执行）。
 	exec_in(name, (
-		f"cd {REMAN_APP} && REMAN_AUTO_APPROVE=1 nohup {REMAN_NODE} --disable-warning=ExperimentalWarning "
-		f"src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 & echo started"
-	), dry=False)
+		f"set -e; cd {REMAN_APP}; REMAN_AUTO_APPROVE=1 nohup {REMAN_NODE} --disable-warning=ExperimentalWarning "
+		f"src/main.ts --data-dir {REMAN_DATA} --port {REMAN_PORT} > {REMAN_LOG} 2>&1 </dev/null & echo $! > /opt/reman/runtime.pid"
+	))
 
 	started = time.monotonic()
 	while time.monotonic() - started < REMAN_READY_TIMEOUT_SEC:
@@ -474,68 +442,39 @@ def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, *, dry: bool, c
 			pass
 		time.sleep(1.0)
 	else:
-		tail = exec_in(name, f"tail -40 {REMAN_LOG} 2>/dev/null || true", dry=False)
-		raise RuntimeError(f"运行时没能起来：{((tail.stdout or '') if tail else '').strip()[-800:]}")
+		raise RuntimeError('运行时启动超时，请在本地检查容器日志（可能含访问令牌）')
 
-	init = reman_probe(name, "init", "auto", MODEL_ID, json.dumps(REMAN_TOOLS), "/workspace", reasoning)
+	init = reman_probe(name, "init", provider, model, json.dumps(REMAN_TOOLS), "/workspace", params['reasoning'])
 	if not init.get("ok"):
 		raise RuntimeError(f"建成员失败：{init.get('error')}")
 	ai_id = init["aiId"]
 	print(f"成员 {ai_id}，工作目录 /workspace", flush=True)
 
-	sent = reman_probe(name, "send", ai_id, "/opt/reman/instruction.txt", timeout=60)
-	if not sent.get("ok"):
-		raise RuntimeError(f"发题面失败：{sent.get('error')}")
-
-	started = time.monotonic()
-	outcome = "done"
-	while True:
-		# 无人值守：万一还有待审批的（环境变量没生效等），每轮放行一次。
-		try:
-			approved = reman_probe(name, "approve", "run", timeout=60).get("approved") or []
-			if approved:
-				print(f"自动放行了 {len(approved)} 个待审批的调用", flush=True)
-		except Exception as error:  # noqa: BLE001 - 审批接口出错不中断这一场
-			print(f"（自动放行审批出错，继续等）：{str(error)[:200]}", flush=True)
-		# 停轮 = quiescent（没有运行、没有整理、没有后台任务、没有待处理内容），不用再等静默窗口；
-		# 没在运行且有 stopReason（failed / interrupted / paused）时 wait 立即返回，按停止原因收尾。
-		work = reman_probe(name, "wait", ai_id, 0, REMAN_WAIT_TIMEOUT_MS,
-			timeout=REMAN_WAIT_TIMEOUT_MS / 1000 + 30)
-		stop_reason = work.get("stopReason")
-		if stop_reason:
-			outcome = stop_reason
-			print(f"成员停下来了（stopReason={stop_reason}），不再等", flush=True)
-			break
-		if work.get("quiescent"):
-			# 主成员停下了，但它建出来的子成员（其他 AI 成员）可能还在跑：等它们也停下来。
-			others = reman_probe(name, "busy", ai_id, timeout=60)
-			busy = (others.get("busy") or []) if others.get("ok") else []
-			if busy:
-				print(f"主成员停下了，还有 {len(busy)} 个其他成员在忙，等它们", flush=True)
-				reman_probe(name, "wait", busy[0], 0, REMAN_WAIT_TIMEOUT_MS, timeout=REMAN_WAIT_TIMEOUT_MS / 1000 + 30)
-				continue
-			outcome = "done"
-			break
-		if time.monotonic() - started > timeout:
-			outcome = "timeout"
-			print(f"到 {timeout} 秒上限，停掉成员（outcome=timeout）", flush=True)
-			break
-		print(f"  {time.monotonic() - started:.0f} 秒：还在跑", flush=True)
-	usage = reman_probe(name, "usage", timeout=60).get("usage", {})
-	reman_probe(name, "stop", timeout=60)
-	elapsed = time.monotonic() - started
-	print(f"结束：{outcome}，用时 {elapsed:.0f} 秒", flush=True)
+	timing.agent_start = time.monotonic()
+	sent = reman_probe(name, 'send', ai_id, '/opt/reman/instruction.txt', timeout=min(params['timeout'], 60))
+	if not sent.get('ok'):
+		raise RuntimeError('发题面失败')
+	outcome = wait_for_members(name, ai_id, timing.agent_start + params['timeout'])
+	timing.finish(run_dir, outcome)
+	elapsed = timing.agent_end - timing.agent_start
+	usage = reman_probe(name, 'usage', timeout=60).get('usage') or {}
+	# 只停止本次启动的运行时，确认停机后才打包工作区。
+	stop = exec_in(name, 'pid=$(cat /opt/reman/runtime.pid) || exit 1; '
+		'case "$pid" in ""|*[!0-9]*|0|1) exit 1;; esac; '
+		'kill -TERM "$pid" || exit 1; for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.5; done; exit 1',
+		timeout=25, check=False)
+	if stop.returncode:
+		raise RuntimeError('评测运行时未确认停止，不能收集仍在变化的作品')
 	(run_dir / "agent.log").write_text(
 		json.dumps({"outcome": outcome, "seconds": round(elapsed, 1), "usage": usage}, ensure_ascii=False, indent="\t"),
 		encoding="utf-8",
 	)
 	# 运行时的 inputTokens 是**含缓存命中**的整个提示词长度，要减掉 cachedTokens 才是未命中的部分。
-	total_input = usage.get("inputTokens", 0)
-	cached = usage.get("cachedTokens", 0)
+	total_input = usage.get('inputTokens')
+	cached = usage.get('cachedTokens')
 	return {
-		"input": max(0, total_input - cached),
-		"cacheRead": cached,
-		"output": usage.get("outputTokens", 0),
+		'input': total_input - cached if total_input is not None and cached is not None else None,
+		'cacheRead': cached, 'output': usage.get('outputTokens'),
 	}
 
 
@@ -548,7 +487,7 @@ ARTIFACTS = [
 ]
 
 
-def collect(name: str, run_dir: Path, task: str, dry: bool, agent: str = '') -> Path | None:
+def collect(name: str, run_dir: Path, task: str, agent: str) -> Path:
 	"""把 /workspace 打成 submission.tar.gz（不带参考程序和 .git）。
 
 	programbench 的判分要求 <运行目录>/<实例 id>/submission.tar.gz 这种结构，所以按实例 id 放。
@@ -560,23 +499,19 @@ def collect(name: str, run_dir: Path, task: str, dry: bool, agent: str = '') -> 
 		"--exclude=./executable --exclude=./.git --exclude=./submission.tar.gz . && "
 		"ls -l /tmp/submission.tar.gz"
 	)
-	exec_in(name, pack, dry=dry)
-	if dry:
-		return None
-	sh(["docker", "cp", f"{name}:/tmp/submission.tar.gz", str(archive)], dry=dry)
+	exec_in(name, pack)
+	sh(["docker", "cp", f"{name}:/tmp/submission.tar.gz", str(archive)])
 	# 证据要落盘：容器删掉，里面的对话记录就永远没了（踩过一次）。
 	# reman 的对话全在运行时的数据库里；cc / dsh 的 stdout 已经由 bootstrap 写进 agent.log。
-	if not dry:
-		mounted_remote = PERSIST[agent][0] if agent in PERSIST else None
-		for remote, local in ARTIFACTS:
-			if remote == mounted_remote:
-				print(f"{local} 挂在宿主上，不用再拷", flush=True)
-				continue
-			try:
-				sh(["docker", "cp", f"{name}:{remote}", str(run_dir / local)], dry=False)
-			except (RuntimeError, subprocess.CalledProcessError):
-				print(f"（没拷到 {remote}，跳过）", flush=True)
-		scrub_secrets(run_dir)
+	mounted_remote = PERSIST[agent][0] if agent in PERSIST else None
+	for remote, local in ARTIFACTS:
+		if remote == mounted_remote:
+			print(f"{local} 挂在宿主上，不用再拷", flush=True)
+			continue
+		try:
+			sh(["docker", "cp", f"{name}:{remote}", str(run_dir / local)])
+		except (RuntimeError, subprocess.CalledProcessError):
+			print(f"（没拷到 {remote}，跳过）", flush=True)
 	return archive
 
 
@@ -612,129 +547,159 @@ def finish_run(raw_dir: str) -> int:
 	task = name_dir.split(f"-{agent}-", 1)[1]
 	if task not in TASKS:
 		raise SystemExit(f"题目不在 TASKS 表里：{task}")
-	container = f"pb-{agent}-{task.split('.')[0]}".replace("__", "-")
+	if (run_dir / 'run.json').exists() or (run_dir / task / 'submission.tar.gz').exists():
+		raise SystemExit('已有成绩或作品，拒绝覆盖')
+	launch = run_dir / 'launch.json'
+	meta = json.loads(launch.read_text(encoding='utf-8')) if launch.exists() else {}
+	container = f"pb-{agent}-{task.split('.')[0]}".replace('__', '-')
+	if launch.exists():
+		if (meta.get('task'), meta.get('agent'), meta.get('container')) != (task, agent, f'pb-{name_dir}'):
+			raise SystemExit('启动记录和目录不符')
+		container = meta['container']
 	log_file = run_dir / "agent.log"
 	if not log_file.exists():
 		raise SystemExit(f"缺 agent.log，没法补：{log_file}")
 	log = log_file.read_text(encoding="utf-8", errors="ignore")
 	usage = parse_cc_usage(log) if agent == "cc" else parse_dsh_usage(log)
 
-	prompt_file = run_dir / "prompt.txt"
-	started = prompt_file.stat().st_mtime if prompt_file.exists() else log_file.stat().st_mtime
-	elapsed = round(log_file.stat().st_mtime - started)
-	archive = collect(container, run_dir, task, False, agent)
-	meta = {
-		"task": task, "agent": agent, "image": TASKS[task], "container": container,
-		"started": datetime.fromtimestamp(started).isoformat(timespec="seconds"),
-		"elapsed_seconds": elapsed, "timeout": PARAMS.get("_timeout", 7200),
-		"context": PARAMS[agent]["window"], "max_output": PARAMS[agent]["output"], "reasoning": REASONING,
-		"usage": usage, "submission": str(archive) if archive else None,
-		"dry_run": False, "finished_late": True,
-	}
-	(run_dir / "run.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-	print(f"补收尾完成：用时 {elapsed} 秒（按 prompt.txt → agent.log 的落盘时间估的），用量 {usage}", flush=True)
-	sh(["docker", "stop", container], dry=False, check=False)
+	prompt_file = run_dir / 'prompt.txt'
+	stamp = prompt_file.stat().st_mtime if prompt_file.exists() else None
+	elapsed = log_file.stat().st_mtime - stamp if stamp is not None else None
+	if elapsed is not None and elapsed < 0:
+		elapsed = None
+	clock = run_dir / 'agent-timing.json'
+	timing = json.loads(clock.read_text(encoding='utf-8')) if clock.exists() else {'source': 'unknown', 'agent_seconds': None}
+	if not launch.exists():
+		meta = dict(task=task, agent=agent, container=container, image=None, started=None,
+			model=None, context=None, reasoning=None, max_output=None, timeout=None)
+	# 同一旧容器名可能被不同场次复用，不能仅凭 agent 和题名停止它。
+	info = json.loads(sh(['docker', 'inspect', container]))[0]
+	remote, local = PERSIST[agent]
+	mounts = [m for m in info.get('Mounts', []) if m.get('Destination') == remote and m.get('Type') == 'bind']
+	source = mounts[0]['Source'] if len(mounts) == 1 else ''
+	if os.name == 'nt':
+		# Docker Desktop 可能返回 Linux VM 内的盘符映射，而不是原始的 X:/...。
+		source = re.sub(r'^/(?:run/desktop/mnt/host|host_mnt)/([a-zA-Z])/', r'\1:/', source)
+	if not source or Path(source) != run_dir / local:
+		raise SystemExit('挂载目录与本次试次不符，拒绝收尾')
+	# 新版异常退出会停止但保留容器。仅恢复本场带标记的 sleep 容器以便取作品，不重跑 agent。
+	if launch.exists():
+		config = info['Config']
+		if ((config.get('Labels') or {}).get('reman.programbench.run') != name_dir
+				or config.get('Entrypoint') != ['/bin/sh'] or config.get('Cmd') != ['-c', 'sleep infinity']):
+			raise SystemExit('容器不是本场启动的保留容器')
+		if not info['State']['Running']:
+			sh(['docker', 'start', container])
+	try:
+		archive = collect(container, run_dir, task, agent)
+	finally:
+		sh(['docker', 'stop', container])
+	meta.update(elapsed_seconds=round(elapsed) if elapsed is not None else None, elapsed_source='estimated_prompt_to_log' if elapsed is not None else 'unknown',
+		timing=timing, usage=usage, submission=str(archive), dry_run=False, finished_late=True)
+	write_json(run_dir / 'run.json', meta)
+	print(f"补收尾完成，估算总时长 {meta['elapsed_seconds']} 秒，agent 实测 {timing['agent_seconds']} 秒")
 	return 0
 
 
-def main() -> int:
-	parser = argparse.ArgumentParser(description="ProgramBench 单场运行")
+def write_json(path: Path, value: dict) -> None:
+	with path.open('x', encoding='utf-8') as stream:
+		json.dump(value, stream, ensure_ascii=False, indent=2)
+
+
+def main(argv=None) -> int:
+	parser = argparse.ArgumentParser(description="ProgramBench 单场运行", allow_abbrev=False)
 	parser.add_argument("--task", choices=sorted(TASKS), help="实例名（见 TASKS.md）")
 	parser.add_argument("--agent", choices=["cc", "dsh", "reman"])
-	parser.add_argument("--timeout", type=int, default=7200, help="agent 最长运行秒数（默认 2 小时）")
-	parser.add_argument("--context", type=int, default=None, help="覆盖窗口（默认按 agent 各自的窗口）")
-	parser.add_argument("--reasoning", default=REASONING, help="dsh / reman 的思考强度（默认 max）")
+	parser.add_argument('--timeout', default=7200, help='agent 最长运行秒数，默认 7200')
+	parser.add_argument('--context', default=DEFAULT_WINDOW, help='三家窗口默认 1048576')
+	parser.add_argument('--reasoning', '--effort', default=REASONING, help='三家思考强度，默认 max')
+	parser.add_argument('--max-output', '--max-output-tokens', help='输出上限；默认不额外设置')
+	parser.add_argument('--model', default=MODEL, help='本机路由组/模型，默认 auto/deepseek-v4.1-flash')
 	parser.add_argument("--rm-container", action="store_true", help="跑完直接删容器（默认只停不删）")
 	parser.add_argument("--prune", action="store_true", help="清理已停止的 pb-* 容器，然后退出")
-	parser.add_argument("--dry-run", action="store_true", help="只打印 docker 命令，不动容器")
+	parser.add_argument("--dry-run", action="store_true", help="只打印非敏感配置，不访问凭据、Docker 或运行目录")
 	parser.add_argument("--finish", help="给一个已跑完但没收尾的运行目录，补写 run.json、抽 submission、停容器")
-	args = parser.parse_args()
-	if args.finish:
+	args = parser.parse_args(argv)
+	if args.dry_run and (args.finish is not None or args.prune or args.rm_container):
+		parser.error('--dry-run 不能与收尾或删除操作混用')
+	if args.finish is not None or args.prune:
+		if args.agent or args.task or args.rm_container or (args.finish is not None and args.prune):
+			parser.error('收尾、清理和运行是互斥的操作')
+	if args.finish is not None:
+		if not args.finish:
+			parser.error('收尾目录不能为空')
 		return finish_run(args.finish)
 	if args.prune:
-		listed = subprocess.run(["docker", "ps", "-a", "--filter", "name=pb-", "--format", "{{.Names}} {{.Status}}"],
-			text=True, capture_output=True).stdout.strip().splitlines()
-		stopped = [line.split()[0] for line in listed if "Up " not in line and "pb-proxy" not in line]
+		listed = sh(['docker', 'ps', '-a', '--filter', 'status=exited', '--format', '{{.Names}}']).splitlines()
+		stopped = [name for name in listed if re.fullmatch(r'pb-(?:\d{4}-\d{4}-)?(?:reman|dsh|cc)-[\w.-]+', name)]
 		for container in stopped:
-			sh(["docker", "rm", "-f", container], dry=False, check=False)
+			sh(["docker", "rm", container])
 		print(f"清理了 {len(stopped)} 个已停止的容器：{'、'.join(stopped) or '无'}")
 		print("（pb-proxy 一直留着，它是白名单代理）")
 		return 0
 	if not args.task or not args.agent:
 		parser.error("要么给 --task 和 --agent，要么用 --prune")
 
-	stamp = datetime.now().strftime("%m%d-%H%M")
-	run_dir = RUNS / f"{stamp}-{args.agent}-{args.task}"
-	run_dir.mkdir(parents=True, exist_ok=True)
-	official = HERE / "prompts" / f"{args.task}.md"
-	if not official.exists():
-		raise SystemExit(f"缺官方题面：{official}（必须逐字用官方 instruction.md，不许自己写）")
-	prompt_file = run_dir / "prompt.txt"
-	prompt_file.write_bytes(official.read_bytes())
-
+	try:
+		params = settings(args.agent, args.model, args.context, args.max_output, args.reasoning, args.timeout)
+	except ValueError as error:
+		parser.error(str(error))
+	gateway = gateway_url()
 	image = TASKS[args.task]
-	name = f"pb-{args.agent}-{args.task.split('.')[0]}".replace("__", "-")
-	dry = args.dry_run
-	print(f"题目 {args.task}\n镜像 {image}\nagent {args.agent}\n产物 {run_dir}", flush=True)
+	client_model = params['model'] if args.agent == 'cc' else params['model'].split('/', 1)[1]
+	meta = dict(task=args.task, agent=args.agent, image=image, **params, client_model=client_model, dry_run=args.dry_run)
+	print(json.dumps(meta, ensure_ascii=False), flush=True)
+	if args.dry_run:
+		return 0
 
-	started = time.time()
-	ensure_network(dry)
-	ensure_proxy(dry)
+	official = HERE / 'prompts' / f'{args.task}.md'
+	bundle = BUILD / (('claude' if args.agent == 'cc' else args.agent) + '-bundle.tar.gz')
+	if not official.is_file() or not bundle.is_file():
+		raise SystemExit('缺少官方题面或对应离线包')
+	stamp = datetime.now().strftime('%m%d-%H%M')
+	run_dir = RUNS / f'{stamp}-{args.agent}-{args.task}'
+	name = 'pb-' + run_dir.name
+	if run_dir.exists():
+		raise SystemExit('同名试次已存在，拒绝复用或覆盖')
+	params['gateway'] = gateway
 	key = api_key()
-	# 本地已经有这个镜像就不联网拉了：题目镜像一旦拉好就不会变，registry 有时还连不上。
-	if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode != 0:
-		sh(["docker", "pull", image], dry=dry)
-	else:
-		print(f"镜像已在本地：{image}", flush=True)
-	start_container(name, image, args.agent, key, run_dir, dry)
-	exec_in(name, "ls -la /workspace | head -30", dry=dry)
-
-	params = PARAMS[args.agent]
-	if args.context:
-		params = {**params, "window": args.context}
-	if args.agent == "cc":
-		usage = bootstrap_cc(name, prompt_file, run_dir, dry, timeout=args.timeout)
-	elif args.agent == "dsh":
-		usage = bootstrap_dsh(name, prompt_file, run_dir, dry=dry,
-			context=PARAMS["dsh"]["window"], max_tokens=PARAMS["dsh"]["output"], reasoning=args.reasoning,
-			timeout=args.timeout)
-	else:
-		usage = bootstrap_reman(name, prompt_file, run_dir, dry=dry,
-			context=PARAMS["reman"]["window"], max_tokens=PARAMS["reman"]["output"], reasoning=args.reasoning,
-			timeout=args.timeout)
-
-	archive = collect(name, run_dir, args.task, dry, args.agent)
-	elapsed = round(time.time() - started)
-	meta = {
-		"task": args.task, "agent": args.agent, "image": image, "container": name,
-		"started": datetime.fromtimestamp(started).isoformat(timespec="seconds"),
-		"elapsed_seconds": elapsed, "timeout": args.timeout,
-		"context": params["window"], "max_output": params["output"], "reasoning": args.reasoning,
-		"usage": usage, "submission": str(archive) if archive else None,
-		"dry_run": dry,
-	}
-	(run_dir / "run.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-	# 证据不全就别当成一场有效数据：过程、产物、判分原始结果三样缺一不可。
-	if not dry:
-		missing = [name for name in ("agent.log", "prompt.txt", "run.json") if not (run_dir / name).exists()]
-		if archive is None or not archive.exists():
-			missing.append("submission.tar.gz")
-		if args.agent == "reman" and not (run_dir / "reman-data").exists():
-			missing.append("reman-data/")
-		if missing:
-			print(f"⚠️ 证据不全，缺 {missing}：这场不能当有效数据", flush=True)
+	run_dir.mkdir(parents=True, exist_ok=False)
+	prompt_file = run_dir / 'prompt.txt'
+	prompt_file.write_bytes(official.read_bytes())
+	meta.update(started=datetime.now().astimezone().isoformat(timespec='seconds'), container=name)
+	write_json(run_dir / 'launch.json', meta)
+	timing = Timing(time.monotonic())
+	ensure_network()
+	ensure_proxy(params['gateway'])
+	if subprocess.run(['docker', 'image', 'inspect', image], capture_output=True).returncode != 0:
+		sh(['docker', 'pull', image])
+	start_container(name, image, args.agent, params, run_dir, key)
+	try:
+		if args.agent == 'reman':
+			usage = bootstrap_reman(name, prompt_file, run_dir, params, timing, key)
 		else:
-			print("证据齐：agent.log、prompt.txt、submission.tar.gz、run.json" + ("、reman-data/" if args.agent == "reman" else ""), flush=True)
-	print(f"用时 {elapsed} 秒，用量 {usage}", flush=True)
-	# 默认只停不删：判分要能重跑、证据要能对账，容器留着（磁盘占用比丢数据便宜）。
-	# 确认没问题后用 --prune 或 docker rm -f 清理。
-	if not dry:
-		if args.rm_container:
-			print(f"容器已删除：{name}", flush=True)
-			sh(["docker", "rm", "-f", name], dry=dry, check=False)
-		else:
-			print(f"容器只停止不删除：{name}（清理：python eval/programbench/run.py --prune）", flush=True)
-			sh(["docker", "stop", name], dry=dry, check=False)
+			bootstrap = bootstrap_cc if args.agent == 'cc' else bootstrap_dsh
+			usage = bootstrap(name, prompt_file, run_dir, params, timing)
+		archive = collect(name, run_dir, args.task, args.agent)
+		end = time.monotonic()
+		if args.agent == 'reman' and not (run_dir / 'reman-data' / 'runtime.sqlite').is_file():
+			raise RuntimeError('缺少 reman 评测库，不能登记成绩')
+		if not archive or not archive.is_file() or not (run_dir / 'agent.log').is_file():
+			raise RuntimeError('缺少作品或 agent.log，不能登记成绩')
+		meta.update(elapsed_seconds=round(end - timing.start), elapsed_source='prepare_to_collection',
+			timing=timing.phases(end), usage=usage, submission=str(archive))
+		write_json(run_dir / 'run.json', meta)
+		print(f"运行目录 {run_dir}，分段计时 {meta['timing']}，用量 {usage}", flush=True)
+	finally:
+		try:
+			sh(['docker', 'stop', name])
+		finally:
+			if args.agent == 'reman':
+				scrub_secrets(run_dir)
+	if timing.outcome not in ('done', 'timeout'):
+		return 1
+	if args.rm_container:
+		sh(['docker', 'rm', name])
 	return 0
 
 

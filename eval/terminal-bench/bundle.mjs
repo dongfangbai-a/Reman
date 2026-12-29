@@ -1,14 +1,16 @@
 // 打一个能在 Linux 容器里直接跑的运行时包：node 二进制 + 代码 + node_modules（在 node:24 镜像里装，原生模块才是 Linux 的）。
 // 用法：node eval/terminal-bench/bundle.mjs [--force]
-// 产物：eval/build/reman-bundle.tar.gz（解压后是 node/bin/node 和 app/），以及 eval/build/bundle.json（大小和哈希）。
+// 产物：eval/.cache/build/reman-bundle.tar.gz（解压后是 node/bin/node 和 app/），以及 eval/.cache/build/bundle.json（大小和哈希）。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+import { proxyArgs } from './build-options.mjs';
+
 const NODE_VERSION = '24.17.0';
 const ROOT = resolve(import.meta.dirname, '..', '..');
-// 产物放 eval/.cache/build：run.py 和 compare.sh 从这里读，.gitignore 也忽略的是这里（原来多跳了一层，写到了仓库根的 .cache）。
+// TB、PB 共用离线包。
 const BUILD = resolve(import.meta.dirname, '..', '.cache', 'build');
 const PKG = join(BUILD, 'pkg');
 const APP = join(PKG, 'app');
@@ -20,6 +22,7 @@ const run = (command, args, options = {}) => {
 	execFileSync(command, args, { stdio: 'inherit', ...options });
 };
 
+const proxy = proxyArgs();
 if (existsSync(BUNDLE) && !process.argv.includes('--force')) {
 	console.log(`已经有 ${BUNDLE}，要重打加 --force`);
 	process.exit(0);
@@ -48,7 +51,7 @@ if (!installed) {
 	run('docker', [
 		'run', '--rm',
 		'-v', `${APP.replaceAll('\\', '/')}:/app`,
-		'-w', '/app',
+		'-w', '/app', ...proxy,
 		'node:' + NODE_VERSION.split('.')[0],
 		'bash', '-lc', 'npm ci --omit=dev --no-audit --no-fund',
 	]);

@@ -1,5 +1,7 @@
 # FrontierHarness Eval v1.1：reman + DeepSeek-V4.1-Flash
 
+> 2026-12-05 历史实验。下文为当时的环境和结果，当前执行入口见 [README.md](README.md)。
+
 数据集：`frontier-harness-eval/frontier-harness-eval@v1.1.0`（62 道），用本地 `harbor download` 拉到
 `eval/.cache/datasets/frontier-v1.1/frontier-harness-eval`。
 
@@ -344,4 +346,4 @@
 | `2026-12-05-terminal-bench.tar.gz` | 1.7M | `ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98` | `result.json`、判分输出、日志 |
 | `2026-12-05-artifacts.tar.gz` | 190.7M | `6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0` | `artifacts/`：`runtime.sqlite`、轨迹产物、题目产物 |
 
-解压到 `eval/evidence/` 即可复核（`tar -xzf <附件> -C .`）；索引与全部批次的下载链接见 [EVIDENCE.md](../../EVIDENCE.md)。
+以上为历史附件，不要覆盖现有现场或转发旧包。复核成绩只需结果和[超时用量补录](usage-2026-12-05.json)，无需 artifacts；新核验包则已包含补录。见[历史索引](../EVIDENCE.md)与[批次核验步骤](../README.md#按批次核验)。

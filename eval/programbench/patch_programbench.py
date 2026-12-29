@@ -1,19 +1,7 @@
 #!/usr/bin/env python3
-"""修 programbench 在这台机器上跑判分会踩的几个问题（幂等，重复跑没事）。
+"""仅用于旧版 ProgramBench 的 Windows 文件句柄和可选代理兼容。
 
-1. 把还开着的 `NamedTemporaryFile` 交给 `docker cp` → Windows 上报
-   `being used by another process`，整场判 0。
-2. `tempfile.mkstemp()` 的 fd 没关 → 收 results.xml 时 `PermissionError: WinError 32`。
-3. 评测容器要装 `pytest-timeout` / `pytest-rerunfailures`，但容器出网只放行模型 API
-   （pypi 走不出去）→ 装插件这步必失败。这里改成：跑测试前把 `run.sh` 里的
-   `--timeout` / `--timeout-method` / `-p pytest_timeout` 去掉，让 pytest 不因未知参数退出。
-   **这会让判分少一层超时保护**，结果表里要注明。
-4. 评测容器没有代理：`PROGRAMBENCH_CONTAINER_PROXY` 设了就会注入 HTTP(S)_PROXY（有外网时用得上）。
-
-改完是改 site-packages 里的文件，**重新装 programbench 之后要再跑一次**。
-
-    python eval/programbench/patch_programbench.py
-    python eval/programbench/patch_programbench.py --check
+默认只检查。--apply 仅在虚拟环境中使用；不移除或缩短官方判分的超时保护。
 """
 from __future__ import annotations
 
@@ -54,18 +42,6 @@ MKSTEMP_NEW = "\n".join([
 	'        host_tmp = Path(host_tmp_name)',
 ])
 
-TIMEOUT_OLD = '            run_cmd = "chmod +x ./eval/run.sh && ./eval/run.sh"'
-
-TIMEOUT_NEW = "\n".join([
-	'            run_cmd = "chmod +x ./eval/run.sh && ./eval/run.sh"',
-	'            # 容器里装不上 pytest-timeout（出网只放行模型 API）：去掉 run.sh 里的超时参数和插件，',
-	'            # 免得 pytest 因为不认识的 --timeout 直接退出、results.xml 生成不出来。',
-	'            run_cmd = (',
-	'                "sed -i -E \'s/--timeout=[^ ]+//g; s/--timeout-method=[^ ]+//g; s/-p ?pytest_timeout//g\' ./eval/run.sh; "',
-	'                + run_cmd',
-	'            )',
-])
-
 PROXY_OLD = "\n".join([
 	'        addopts = "--max-worker-restart=4"',
 	'        env = {"PYTEST_ADDOPTS": addopts}',
@@ -84,7 +60,6 @@ PROXY_NEW = "\n".join([
 PATCHES: list[tuple[str, str, str]] = [
 	("临时文件还开着就 docker cp", PLUGIN_OLD, PLUGIN_NEW),
 	("mkstemp 的 fd 没关", MKSTEMP_OLD, MKSTEMP_NEW),
-	("装不上 pytest-timeout 时去掉超时参数", TIMEOUT_OLD, TIMEOUT_NEW),
 	("评测容器没有代理", PROXY_OLD, PROXY_NEW),
 ]
 
@@ -93,32 +68,38 @@ def find_eval_module() -> Path:
 	try:
 		import programbench.eval.eval as module  # noqa: PLC0415 - 要在运行时定位安装位置
 	except ImportError:
-		raise SystemExit("没装 programbench：先 pip install --user programbench")
+		raise SystemExit("没装 programbench：请在独立虚拟环境安装 programbench")
 	return Path(module.__file__)
 
 
-def main() -> int:
-	parser = argparse.ArgumentParser(description="修 programbench 在这台机器跑判分的问题")
-	parser.add_argument("--check", action="store_true", help="只检查，不改文件")
-	args = parser.parse_args()
-
+def main(argv=None) -> int:
+	parser = argparse.ArgumentParser(description='检查旧版 ProgramBench 的 Windows 兼容补丁', allow_abbrev=False)
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument('--check', action='store_true', help='只检查（默认）')
+	mode.add_argument('--apply', action='store_true', help='修改当前独立虚拟环境里的兼容版本')
+	args = parser.parse_args(argv)
 	path = find_eval_module()
 	text = path.read_text(encoding="utf-8")
+	if 's/--timeout=' in text or 's/--timeout-method=' in text:
+		raise SystemExit('检测到旧版去除判分超时的改动，请用干净的独立环境重新安装官方 CLI')
 	pending = [(name, old, new) for name, old, new in PATCHES if new not in text]
 	if not pending:
 		print(f"补丁都在：{path}")
 		return 0
-	if args.check:
+	if not args.apply:
 		print(f"还有 {len(pending)} 处没打：" + "、".join(name for name, _, _ in pending))
 		return 1
 
-	missing = [name for name, old, _ in pending if old not in text]
+	if sys.prefix == sys.base_prefix or not path.resolve().is_relative_to(Path(sys.prefix).resolve()):
+		raise SystemExit('拒绝修改非当前独立虚拟环境里的文件')
+	missing = [name for name, old, _ in pending if text.count(old) != 1]
 	if missing:
 		print(f"找不到要改的代码（programbench 可能改版了）：{'、'.join(missing)}", file=sys.stderr)
 		return 1
 
 	for _, old, new in pending:
 		text = text.replace(old, new, 1)
+	compile(text, str(path), 'exec')
 	path.write_text(text, encoding="utf-8")
 	print(f"打好补丁（{len(pending)} 处）：" + "、".join(name for name, _, _ in pending))
 	return 0

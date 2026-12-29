@@ -1,5 +1,7 @@
 # 加测：DeepSeek Harness / Claude Code / Reman
 
+> 2026-11 历史记录，保留当时的实验条件和选题依据。现行运行说明见 [README.md](README.md)，完整批次见 [BENCHMARKS.md](../../BENCHMARKS.md)。
+
 这批加测和之前跑过的九场不是同一套设置，所以单独一份文档。比较的东西和以前一样：**同一批任务、同一个模型，
 换不同 agent 脚手架，比用时和花费**。
 
@@ -8,7 +10,7 @@
 | 指标 | 定义 |
 |---|---|
 | 用时 | Harbor 记的 `agent_execution`（started_at → finished_at）：agent 在任务容器里干活的那一段，不含装包、建成员、判分准备 |
-| 花费 | token 用量乘 DeepSeek 官方价（`eval/pricing.json`：命中 0.02 / 未命中 1 / 输出 4 元每百万），分三段列出 |
+| 花费 | token 用量乘 DeepSeek 官方价（[2026-11 价格快照](../batches.json)：命中 0.02 / 未命中 1 / 输出 4 元每百万），分三段列出 |
 | 缓存命中率 | 命中输入 token ÷ 总输入 token |
 | 结果 | 判分 reward（0–1）。只用来确认「这道题是不是做出来了」，不做平均 |
 | 压缩 | 上下文被压缩几次 |

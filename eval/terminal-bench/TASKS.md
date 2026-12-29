@@ -1,5 +1,7 @@
 # Terminal-Bench 4.0 的 66 道题
 
+> 2026-11 历史记录，保留当时的实验条件和选题依据。现行运行说明见 [README.md](README.md)，完整批次见 [BENCHMARKS.md](../../BENCHMARKS.md)。
+
 用来挑子集的清单。数据来源：`eval/.cache/datasets/terminal-bench` 里每道题的 `task.toml`（分类、专家时间、
 GPU、容器数量、MCP）和题面；「CC 用时 / CC 通过」来自 Opus 5 + Claude Code 的公开结果（5 次里通过几次）。
 

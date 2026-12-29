@@ -1,24 +1,18 @@
-# 基准测试的原始证据
+# 基准测试的核验证据
 
-仓库里不放原始证据：`eval/evidence/` 有一个多 G，还都是日志和产物，放进 git 历史会让仓库永远这么大。
-证据按批次打包放在 GitHub Release 里，仓库里只留脚本、`eval/results.json`、结果文档和这份索引。
+新生成的[最小核验包](README.md#生成最小核验包)只含结构化成绩和独立清单，不含数据库、凭据文件、原始日志、题面或作品。下表是历史发布索引，不代表这些旧附件已经替换。
 
 ## 怎么用
 
-```bash
-# 1. 从下表对应批次的 Release 下载包，放到仓库根目录
-# 2. 解压，会在 eval/evidence/ 下展开成原来的目录结构
-tar -xzf 2026-12-05-artifacts.tar.gz -C .
+优先用仓库自带的首批核验命令 `node eval/verify-benchmarks.mjs`，或使用可信来源提供的 [V2 核验包](README.md#生成最小核验包)。以下旧附件不是 V2 格式，不能直接交给 `--check`。
 
-# 3. 核对：文档里的数字能从这里重算出来
-node eval/terminal-bench/tools/verify-benchmarks.mjs
-node eval/terminal-bench/tools/verify-usage.mjs
-node eval/collect-results.mjs
-```
+确需从历史包复算时，按[批次核验说明](README.md#按批次核验)选择结果包，先核对下表 SHA-256。只在独立目录提取所需的普通 JSON：TB 为试次 `result.json`，PB 为 `run.json` 和任务 `.eval.json`。不要提取数据库、凭据、链接、可执行文件或 artifacts，不覆盖已有现场。旧包本身按敏感资料处理，不直接运行或转发。
 
-## 批次
+## 历史批次
 
-| 批次 | 包 | 大小 | sha256 | 文件数 | 覆盖的运行 | 打包时的代码提交 |
+下表运行数是整批数量，不是每个文件的独立覆盖数。旧版 11 月 PB 包及两批 artifacts 包包含运行数据库、配置及本地凭据文件；历史文本替换不能证明这些文件适合公开。不要重新分发历史包。
+
+| 批次 | 包 | 大小 | sha256 | 文件数 | 整批运行 | 打包时的代码提交 |
 |---|---|---|---|---|---|---|
 | 2026-11 | [`2026-11-artifacts.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.0/2026-11-artifacts.tar.gz) | 697.2M | `4254f9658f1c90c0787ee2ad41583629595eb4ddd5489019b54e239e4b9f8440` | — | 36 个 | `7215c37` |
 | 2026-11 | [`2026-11-programbench.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.0/2026-11-programbench.tar.gz) | 81.1M | `e45c7c0cb65fca8217f00d6dbc6a82a1ac758617f2dd69edc591c2b39a3b6acd` | — | 36 个 | `7215c37` |
@@ -26,9 +20,9 @@ node eval/collect-results.mjs
 | 2026-12-05 | [`2026-12-05-artifacts.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.1/2026-12-05-artifacts.tar.gz) | 190.7M | `6158dc6c41de06b547f80c7f40f6bec904c361ac5120ea37a8fb7305dfcbd5a0` | 4949 | 248 个 | `b158ca5` |
 | 2026-12-05 | [`2026-12-05-terminal-bench.tar.gz`](https://github.com/dongfangbai-a/Reman/releases/download/v0.1.1/2026-12-05-terminal-bench.tar.gz) | 1.7M | `ea399c22eff096069167a1c6f9d4ddd031695a732537602a20a4cc7fdd893f98` | 3032 | 248 个 | `b158ca5` |
 
-## 打过的码
+## 历史打包器的文本替换范围
 
-打包时把这些内容换成了占位符（原始证据不动）：
+以下是旧脚本尝试替换的模式，非完整性保证；旧脚本跳过超过 64 MiB 的文件：
 
 - API 密钥：`sk-<redacted>`
 - Bearer 令牌：`Bearer <redacted>`
