@@ -118,9 +118,9 @@ function OptimizationDetails({ record, memberId, conversation, totals }: {
 	return (
 		<div className="text-xs" onClick={event => event.stopPropagation()}>
 			<DetailToggle open={open} controls={id} onClick={() => setOpen(value => !value)}>请求详情</DetailToggle>
-			<div id={id} hidden={!open}>
+			<div id={id} hidden={!open} className="space-y-2 border-l border-line py-1 pl-3 text-fg-2">
 				{open && <>
-					<dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 border-l border-line py-1 pl-3 text-fg-2 tabular-nums">
+					<dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 tabular-nums">
 						<DetailLine label="触发时机" values={[timing, reason]} />
 						{before && <DetailLine label="整理前预计" values={[
 							`${tokenCount(before.estimatedTokens)} / ${tokenCount(before.window)}`, `${before.provider} / ${before.model}`,
@@ -149,7 +149,7 @@ function OptimizationDetails({ record, memberId, conversation, totals }: {
 							]} />
 						))}
 					</dl>
-					{hasDiagnostics && runId !== undefined && <RunDiagnostics memberId={memberId} runId={runId} kind="optimization"
+					{hasDiagnostics && runId !== undefined && <RunDiagnostics embedded memberId={memberId} runId={runId} kind="optimization"
 						requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />}
 				</>}
 			</div>

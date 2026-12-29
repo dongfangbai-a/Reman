@@ -30,8 +30,8 @@ export function DetailToggle({ children, open, controls, onClick, className }: {
 	</button>;
 }
 
-export function RunDiagnostics({ memberId, runId, kind, requestIds, recovered = false }: {
-	memberId: string; runId: number; kind: 'response' | 'optimization'; requestIds?: readonly number[]; recovered?: boolean;
+export function RunDiagnostics({ memberId, runId, kind, requestIds, recovered = false, embedded = false }: {
+	memberId: string; runId: number; kind: 'response' | 'optimization'; requestIds?: readonly number[]; recovered?: boolean; embedded?: boolean;
 }) {
 	const query = useInfiniteQuery({
 		queryKey: ['runDiagnostics', memberId, runId, kind, requestIds, recovered],
@@ -46,10 +46,12 @@ export function RunDiagnostics({ memberId, runId, kind, requestIds, recovered = 
 	});
 	const requests = query.data?.pages.flatMap(page => page.requests) ?? [];
 	if (!requests.length && !query.isPending && !query.isError) return null;
+	// 诊断接口只返回异常请求；是否有多步要看整轮整理的请求（含格式降级），而不是本页条数。
+	const showStep = !embedded || requestIds?.length !== 1;
 	return (
-		<div className="run-detail space-y-3">
+		<div className={clsx('space-y-3', !embedded && 'run-detail')}>
 			{query.isPending && <div role="status">正在读取请求明细</div>}
-			{requests.map(request => <RequestDetails key={request.requestId} request={request} />)}
+			{requests.map(request => <RequestDetails key={request.requestId} request={request} embedded={embedded} showStep={showStep} />)}
 			{query.isError && !query.isFetchNextPageError && <TextButton onClick={() => void query.refetch()}>读取失败，重新读取</TextButton>}
 			{query.hasNextPage && <TextButton problem={query.isFetchingNextPage && '正在读取'} onClick={() => void query.fetchNextPage()}>
 				{query.isFetchNextPageError ? '读取失败，重试载入' : '载入更多'}
@@ -67,7 +69,7 @@ function modelLabel(provider: string | null, model: string | null): string | und
 	return safe(provider) && safe(model) ? `${provider} / ${model}` : undefined;
 }
 
-function RequestDetails({ request }: { request: IRequestDiagnostic }) {
+function RequestDetails({ request, embedded, showStep }: { request: IRequestDiagnostic; embedded: boolean; showStep: boolean }) {
 	const { attempts } = request;
 	const multiple = (request.attemptCount ?? 0) > 1;
 	const interrupted = request.retryReason === 'runtime_interrupted' || attempts.some(attempt => attempt.status === 'interrupted');
@@ -114,30 +116,32 @@ function RequestDetails({ request }: { request: IRequestDiagnostic }) {
 	const canCopy = hasTechnical || attemptHistory || byAttempt.some(item => item.copyOnly.length > 0);
 	if (model && !changedModel) technical.unshift(['模型', model]);
 	const heading = `第 ${request.step} 步 · ${type}${result ? ` · ${result}` : ''}`;
+	const title = showStep ? heading : result;
 	const copied = [`${heading} · ${fullTime(request.startedAt)}`, ...technical.map(factLine), ...byAttempt.flatMap(({ attempt, facts, copyOnly, model }) => [
 		...(attemptHistory ? [`${fullTime(attempt.startedAt)} · ${attemptLabel(attempt)} · ${attemptResult(attempt)}${attempt.endedAt === null ? '' : ` · ${elapsedText(attempt.endedAt - attempt.startedAt)}`}${model ? ` · ${model}` : ''}`] : []),
 		...facts.map(factLine), ...copyOnly.map(factLine),
 	])].join('\n');
 	return (
 		<section className="min-w-0 space-y-1.5">
-			<h3 className="break-words font-medium text-fg">{heading}</h3>
+			{title && <h3 className="break-words font-medium text-fg">{title}</h3>}
 			{notSent && <p>{request.attemptCount === 0 ? '请求未发出。' : '本次重试的请求未发出。'}</p>}
 			{interrupted && <p>{outcomeUnknown ? '上次请求结果未确认，重试可能重复发送。' : '运行时退出，自动重试已停止。'}</p>}
 			{request.retryReason === 'wait_too_long' && <p>{retryAfterHint(request.retryAfterAt)}</p>}
 			{attemptHistory && (
-				<ol className="grid grid-cols-[auto_auto_minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1.5 tabular-nums @max-[24rem]:gap-x-1.5">
+				<ol className={clsx('grid grid-cols-[auto_auto_minmax(0,1fr)_auto] items-baseline gap-x-3 tabular-nums @max-[24rem]:gap-x-1.5',
+					embedded ? 'w-fit max-w-full gap-y-1' : 'gap-y-1.5')}>
 					{byAttempt.map(({ attempt }) => (
 						<li key={attempt.attempt} className="col-span-full grid grid-cols-subgrid items-baseline">
 							<time className="text-fg-3 @max-[24rem]:max-w-[6em]" title={fullTime(attempt.startedAt)}>{shortTime(attempt.startedAt, request.startedAt)}</time>
 							<span>{attemptLabel(attempt)}</span>
 							<span className="[overflow-wrap:anywhere]">{attemptResult(attempt)}</span>
-							{attempt.endedAt !== null && <span className="text-right text-fg-3">{elapsedText(attempt.endedAt - attempt.startedAt)}</span>}
+							{attempt.endedAt !== null && <span className={clsx('text-fg-3', !embedded && 'text-right')}>{elapsedText(attempt.endedAt - attempt.startedAt)}</span>}
 						</li>
 					))}
 				</ol>
 			)}
 			{multiple && (request.attemptCount ?? 0) > attempts.length && <p className="text-fg-3">{attemptHistory ? '仅列出已记录的尝试。' : '缺少尝试记录。'}</p>}
-			{hasTechnical ? <TechnicalInfo technical={technical} attempts={byAttempt} multiple={multiple} copied={copied} collapsible={attemptHistory} />
+			{hasTechnical ? <TechnicalInfo technical={technical} attempts={byAttempt} multiple={multiple} copied={copied} collapsible={attemptHistory} embedded={embedded} />
 				: canCopy && <CopyDiagnostics text={copied} />}
 		</section>
 	);
@@ -152,15 +156,15 @@ function CopyDiagnostics({ text }: { text: string }) {
 	return <TextButton className="mt-1" onClick={() => copy(text)}>{state === 'copied' ? '已复制' : state === 'failed' ? '复制失败' : '复制排查信息'}</TextButton>;
 }
 
-function TechnicalInfo({ technical, attempts, multiple, copied, collapsible }: {
+function TechnicalInfo({ technical, attempts, multiple, copied, collapsible, embedded }: {
 	technical: readonly Fact[]; attempts: readonly { attempt: IRequestAttempt; facts: readonly Fact[]; model?: string }[];
-	multiple: boolean; copied: string; collapsible: boolean;
+	multiple: boolean; copied: string; collapsible: boolean; embedded: boolean;
 }) {
 	const [open, setOpen] = useState(false);
 	const id = useId();
 	return (
-		<div className={collapsible ? 'border-t border-line pt-1' : undefined}>
-			{collapsible && <DetailToggle open={open} controls={id} onClick={() => setOpen(value => !value)}>技术信息</DetailToggle>}
+		<div className={collapsible && !embedded ? 'border-t border-line pt-1' : undefined}>
+			{collapsible && <DetailToggle className={embedded ? '-ml-1' : undefined} open={open} controls={id} onClick={() => setOpen(value => !value)}>技术信息</DetailToggle>}
 			<div id={id} hidden={collapsible && !open}>
 				<Facts facts={technical} />
 				{attempts.map(({ attempt, facts, model }) => (model || facts.length > 0) && <div key={attempt.attempt} className="mt-1">
