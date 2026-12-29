@@ -23,11 +23,14 @@ import { suggestProviderId } from './providerId.ts';
 import { SettingsPage } from './SettingsPage.tsx';
 
 type IProviderView = IModelList['providers'][number];
-type IProviderInput = Omit<IProviderView, 'apiKey'> & { readonly apiKey?: string };
+type IModelInput = Omit<IModelEntry, 'allowMemberAllocation'> & { readonly allowMemberAllocation?: boolean };
+type IProviderInput = Omit<IProviderView, 'apiKey' | 'models'> & { readonly apiKey?: string; readonly models: readonly IModelInput[] };
 /** 写回 models.json 的内容。供应商不带 apiKey 时运行时沿用原来的 key。 */
 interface IModelsInput {
 	readonly compactionModel?: IModelList['compactionModel'];
 	readonly defaultModel: IModelRef | undefined;
+	/** null 清除；不提交时由运行时保留或清理失效的选择。 */
+	readonly defaultSubMemberModel?: IModelRef | null;
 	/** null 表示不指定默认思考强度；不给时运行时保留原来的设置。 */
 	readonly defaultReasoning?: string | null;
 	readonly providers: readonly IProviderInput[];
@@ -83,6 +86,8 @@ export function ModelsSettings() {
 	const dialogModel = dialog?.kind === 'editModel' ? dialogProvider?.models.find(model => model.model === dialog.model) : undefined;
 	const isDefault = (providerId: string, model?: string) =>
 		list?.defaultModel?.provider === providerId && (model === undefined || list.defaultModel.model === model);
+	const isSubMemberDefault = (providerId: string, model?: string) =>
+		list?.defaultSubMemberModel?.provider === providerId && (model === undefined || list.defaultSubMemberModel.model === model);
 
 	return (
 		<SettingsPage wide>
@@ -103,6 +108,7 @@ export function ModelsSettings() {
 			{list && !list.error && (
 				<div className="space-y-3">
 					<DefaultModel list={list} />
+					<DefaultSubMemberModel list={list} />
 					{list.providers.length === 0 && (
 						<div className="rounded-xl border border-line bg-raised px-4 py-6 text-center text-[13px] text-fg-3">暂无供应商。请新建供应商，填写地址和 key 后再添加模型。</div>
 					)}
@@ -123,12 +129,14 @@ export function ModelsSettings() {
 			{dialog?.kind === 'newProvider' && <ProviderDialog onClose={close} />}
 			{dialog?.kind === 'editProvider' && dialogProvider && <ProviderDialog provider={dialogProvider} onClose={close} />}
 			{dialog?.kind === 'addModels' && dialogProvider && <AddModelsDialog provider={dialogProvider} onClose={close} />}
-			{dialogProvider && dialogModel && <ModelDialog provider={dialogProvider} entry={dialogModel} onClose={close} />}
+			{dialogProvider && dialogModel && <ModelDialog provider={dialogProvider} entry={dialogModel}
+				isSubMemberDefault={isSubMemberDefault(dialogProvider.id, dialogModel.model)} onClose={close} />}
 			{dialog?.kind === 'deleteProvider' && (
 				<DeleteDialog
 					title={`删除供应商「${dialogProvider?.name ?? dialog.providerId}」？`}
 					users={users(dialog.providerId)}
 					compaction={selectedForCompaction(dialog.providerId)}
+					isSubMemberDefault={isSubMemberDefault(dialog.providerId)}
 					usedText="该供应商的模型将一并删除，正在使用这些模型的成员将运行失败。"
 					unusedText="该供应商的模型将一并删除。"
 					note={customToolsUsing(dialog.providerId)}
@@ -141,6 +149,7 @@ export function ModelsSettings() {
 					title={`删除模型「${dialog.model}」？`}
 					users={users(dialog.providerId, dialog.model)}
 					compaction={selectedForCompaction(dialog.providerId, dialog.model)}
+					isSubMemberDefault={isSubMemberDefault(dialog.providerId, dialog.model)}
 					usedText="删除后，正在使用该模型的成员将运行失败。"
 					unusedText="删除后成员将无法再选用该模型。"
 					change={input => updateProvider(input, dialog.providerId, item => ({ ...item, models: item.models.filter(model => model.model !== dialog.model) }))}
@@ -301,6 +310,48 @@ function DefaultModel({ list }: { list: IModelList }) {
 	);
 }
 
+function DefaultSubMemberModel({ list }: { list: IModelList }) {
+	const save = useSaveModels();
+	const [error, setError] = useState<string>();
+	const [busy, setBusy] = useState(false);
+	const selected = list.defaultSubMemberModel;
+	const options = list.providers.flatMap(provider => provider.models.flatMap(entry => {
+		const ref: IModelRef = { provider: provider.id, model: entry.model };
+		const isSelected = selected?.provider === ref.provider && selected.model === ref.model;
+		return entry.allowMemberAllocation && entry.model === entry.model.trim() && (!provider.apiKey.undecryptable || isSelected)
+			? [{ ref, value: modelKey(ref), label: `${entry.model} · ${provider.id}` }] : [];
+	}));
+	const choose = async (value: string) => {
+		const option = options.find(item => item.value === value);
+		if (value && !option) return;
+		setBusy(true);
+		setError(undefined);
+		try {
+			await save(input => ({ ...input, defaultSubMemberModel: option?.ref ?? null }));
+		} catch (caught) {
+			setError(errorMessage(caught));
+		} finally {
+			setBusy(false);
+		}
+	};
+	const label = '新建下属成员的默认模型';
+	return (
+		<section className="space-y-1.5 rounded-xl border border-line bg-raised px-4 py-2.5">
+			<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+				<h2 className="text-[13px] font-semibold">{label}</h2>
+				<Select label={label} value={selected ? modelKey(selected) : ''} disabled={busy || options.length === 0}
+					onChange={value => void choose(value)} className="w-64 max-w-full"
+					options={[{ value: '', label: '不设置' }, ...options]} />
+			</div>
+			<p className="text-xs leading-5 text-fg-3">仅用于成员通过 sub_members 新建下属时省略模型的情况；所选模型会写入下属配置，不随此设置变化。不设置时，成员必须显式选用获授权的模型。</p>
+			{options.length === 0 && <p className="text-xs text-fg-3">请先编辑一个可用的模型，开启「允许成员自主分配」。</p>}
+			{selected && list.providers.some(provider => provider.id === selected.provider && provider.apiKey.undecryptable) &&
+				<p className="text-xs text-warning">当前下属默认模型不可用，请重新填写供应商的 key 或选择其他模型。</p>}
+			{error && <div role="alert" className="text-xs text-danger">保存失败：{error}</div>}
+		</section>
+	);
+}
+
 /** 一个供应商：头部一行（名字、标识、地址、key 和操作），下面每个模型一行。 */
 function ProviderCard({ provider, defaultModel, users, onDialog, onDeleteProvider, onDeleteModel }: {
 	provider: IProviderView;
@@ -368,6 +419,7 @@ function ModelRow({ providerId, model, isDefault, using, onEdit, onDelete }: {
 					<span className="truncate">{model.displayName}</span>
 					{model.displayName !== model.model && <span className="hidden truncate font-mono text-xs text-fg-3 sm:inline">{model.model}</span>}
 					{isDefault && <span className="shrink-0 rounded bg-accent-soft px-1.5 text-[11px] leading-4 text-accent">默认</span>}
+					{model.allowMemberAllocation && <span className="shrink-0 rounded bg-selected px-1.5 text-[11px] leading-4 text-fg-2" title="允许成员自主分配">可分配</span>}
 				</div>
 				{tested && <ModelTestStatus result={tested} className="hidden sm:inline" />}
 				<span className="flex w-8 shrink-0 items-center justify-end gap-0.5 text-xs text-fg-2" title={using.length > 0 ? `正在使用：${using.map(member => member.name).join('、')}` : undefined}>
@@ -534,9 +586,9 @@ function AddModelsDialog({ provider, onClose }: { provider: IProviderView; onClo
 			...listed.filter(model => selected.includes(model.model)).map(model => ({
 				model: model.model, displayName: model.model, contextWindow: model.contextWindow,
 				// 上游列表不带输出上限，添加后可以在编辑对话框里填。
-				maxOutputTokens: undefined, vision: model.vision ?? false,
+				maxOutputTokens: undefined, vision: model.vision ?? false, allowMemberAllocation: false,
 			})),
-			...manual.map(model => ({ model, displayName: model, contextWindow: undefined, maxOutputTokens: undefined, vision: false })),
+			...manual.map(model => ({ model, displayName: model, contextWindow: undefined, maxOutputTokens: undefined, vision: false, allowMemberAllocation: false })),
 		];
 		action.run(() => save(input => updateProvider(input, provider.id, item => ({ ...item, models: [...item.models, ...entries] }))));
 	};
@@ -649,25 +701,30 @@ function Presets({ value, presets, onPick }: { value: string; presets: readonly 
 	);
 }
 
-/** 编辑模型：显示名、上下文长度、输出上限、视觉。 */
-function ModelDialog({ provider, entry, onClose }: { provider: IProviderView; entry: IModelEntry; onClose: () => void }) {
+/** 编辑模型：显示名、上下文长度、输出上限、视觉、自主分配权限。 */
+function ModelDialog({ provider, entry, isSubMemberDefault, onClose }: {
+	provider: IProviderView; entry: IModelEntry; isSubMemberDefault: boolean; onClose: () => void;
+}) {
 	const save = useSaveModels();
 	const action = useAction(onClose);
 	const [displayName, setDisplayName] = useState(entry.displayName !== entry.model ? entry.displayName : '');
 	const [contextWindow, setContextWindow] = useState(entry.contextWindow?.toString() ?? '');
 	const [maxOutputTokens, setMaxOutputTokens] = useState(entry.maxOutputTokens?.toString() ?? '');
 	const [vision, setVision] = useState(entry.vision);
+	const [allocationOverride, setAllocationOverride] = useState<boolean>();
+	const allowMemberAllocation = allocationOverride ?? entry.allowMemberAllocation ?? false;
 	const submit = (event: FormEvent) => {
 		event.preventDefault();
 		const size = contextWindow.trim();
 		if (size && !/^[1-9]\d*$/.test(size)) return action.fail('上下文长度须为正整数（token 数），或留空');
 		const output = maxOutputTokens.trim();
 		if (output && !/^[1-9]\d*$/.test(output)) return action.fail('输出上限须为正整数（token 数），或留空');
-		const next: IModelEntry = {
+		const next: IModelInput = {
 			model: entry.model, displayName: displayName.trim() || entry.model,
 			contextWindow: size ? Number(size) : undefined,
 			maxOutputTokens: output ? Number(output) : undefined,
 			vision,
+			...(allocationOverride !== undefined && { allowMemberAllocation: allocationOverride }),
 		};
 		action.run(() => save(input => updateProvider(input, provider.id, item => ({
 			...item, models: item.models.map(old => old.model === entry.model ? next : old),
@@ -700,6 +757,14 @@ function ModelDialog({ provider, entry, onClose }: { provider: IProviderView; en
 					</div>
 					<Switch checked={vision} label="视觉" onChange={setVision} />
 				</div>
+				<div className="flex items-center gap-4">
+					<div className="min-w-0 flex-1">
+						<div className="text-[13px] font-medium">允许成员自主分配</div>
+						<div className="text-xs text-fg-3">仅授权成员通过 sub_members 将此供应商的这条模型分配给直属下属。关闭后不影响已使用此模型的成员或用户手动配置。</div>
+						{isSubMemberDefault && !allowMemberAllocation && <div className="mt-1 text-xs text-warning">保存后会清除「新建下属成员的默认模型」。</div>}
+					</div>
+					<Switch checked={allowMemberAllocation} label="允许成员自主分配" onChange={setAllocationOverride} />
+				</div>
 				{action.error && <div className="text-[13px] text-danger">{action.error}</div>}
 				<div className="flex justify-end">
 					<Button type="submit" variant="primary" disabled={action.busy}>保存</Button>
@@ -710,8 +775,9 @@ function ModelDialog({ provider, entry, onClose }: { provider: IProviderView; en
 }
 
 /** note：删除供应商时，选了它的自定义工具配置的说明。 */
-function DeleteDialog({ title, users, compaction, usedText, unusedText, note, change, onClose }: {
+function DeleteDialog({ title, users, compaction, isSubMemberDefault, usedText, unusedText, note, change, onClose }: {
 	compaction: { dedicated: readonly IMember[]; global: IModelList['compactionModel'] };
+	isSubMemberDefault: boolean;
 	title: string;
 	users: readonly IMember[];
 	usedText: string;
@@ -727,6 +793,7 @@ function DeleteDialog({ title, users, compaction, usedText, unusedText, note, ch
 			<p>{users.length > 0 ? usedText : unusedText}</p>
 			{note && <p className="mt-2">{note}</p>}
 			<UsedBy members={users} />
+			{isSubMemberDefault && <p className="mt-2">将同时清除「新建下属成员的默认模型」，不会给现有成员自动换模型。</p>}
 			{compaction.global && <p className="mt-2">将同时清除全局压缩模型关闭前保留的选择。</p>}
 			{compaction.dedicated.length > 0 && (
 				<div className="mt-2 break-words text-warning">
@@ -756,7 +823,13 @@ function useSaveModels(): (change: (input: IModelsInput) => IModelsInput) => Pro
 	return async change => {
 		const current = queryClient.getQueryData<IModelList>(queryKeys.models);
 		if (!current || current.error) throw new Error('模型配置尚未读取');
-		const input: IModelsInput = { defaultModel: current.defaultModel, defaultReasoning: current.defaultReasoning, compactionModel: current.compactionModel, providers: current.providers.map(({ apiKey: _, ...provider }) => provider) };
+		const input: IModelsInput = {
+			defaultModel: current.defaultModel, defaultReasoning: current.defaultReasoning, compactionModel: current.compactionModel,
+			// 不回传未修改的授权，由服务端沿用同一模型当前保存的值，避免无关保存覆盖撤权。
+			providers: current.providers.map(({ apiKey: _, models, ...provider }) => ({
+				...provider, models: models.map(({ allowMemberAllocation: _allocation, ...entry }) => entry),
+			})),
+		};
 		queryClient.setQueryData(queryKeys.models, await api<IModelList>('PUT', '/v1/models', change(input)));
 	};
 }

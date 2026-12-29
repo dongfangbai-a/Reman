@@ -19,6 +19,8 @@ export interface IModelEntry {
 	readonly maxOutputTokens: number | undefined;
 	/** 能不能看图；不能时上下文里的图片换成一句说明。 */
 	readonly vision: boolean;
+	/** 仅允许 sub_members 将这一条供应商/模型组合分配给直属下属。 */
+	readonly allowMemberAllocation: boolean;
 }
 
 export interface IProvider {
@@ -38,6 +40,22 @@ export interface IModelRef {
 	readonly model: string;
 }
 
+export function isModelRef(value: unknown): value is IModelRef {
+	return isRecord(value) && Object.keys(value).length === 2 && ['provider', 'model'].every(key => {
+		const text = value[key];
+		return Object.hasOwn(value, key) && typeof text === 'string' && text.trim() !== '';
+	});
+}
+
+export function sameModel(left: IModelRef | null | undefined, right: IModelRef | null | undefined): boolean {
+	return left?.provider === right?.provider && left?.model === right?.model;
+}
+
+interface ISubMemberModel extends IModelRef {
+	readonly context_window: number | null;
+	readonly vision: boolean;
+}
+
 /** key 能用的供应商。 */
 export interface IUsableProvider extends IProvider {
 	readonly apiKey: string;
@@ -53,6 +71,7 @@ export interface IResolvedModel {
 /** 给前端看的配置：key 不给原文，只给末几位（key 短时不给）；undecryptable 是加密保存的值解不开。 */
 export interface IModelList {
 	readonly compactionModel?: IGlobalCompactionModel;
+	readonly defaultSubMemberModel?: IModelRef;
 	readonly defaultModel: IModelRef | undefined;
 	/** 成员没指定思考强度时用的默认值；没设置时是 undefined。 */
 	readonly defaultReasoning: string | undefined;
@@ -65,14 +84,15 @@ type StoredProvider = Omit<IProvider, 'apiKey'> & { readonly apiKey: string };
 
 interface IModelsFile<P> {
 	readonly compactionModel?: IGlobalCompactionModel;
+	readonly defaultSubMemberModel?: IModelRef;
 	readonly defaultModel: IModelRef | undefined;
 	readonly defaultReasoning: string | undefined;
 	readonly providers: readonly P[];
 }
 
-const TOP_FIELDS = ['defaultModel', 'defaultReasoning', 'providers', 'compactionModel'];
+const TOP_FIELDS = ['defaultModel', 'defaultReasoning', 'providers', 'compactionModel', 'defaultSubMemberModel'];
 const PROVIDER_FIELDS = ['id', 'name', 'baseUrl', 'endpointMode', 'apiKey', 'models'];
-const MODEL_FIELDS = ['model', 'displayName', 'contextWindow', 'maxOutputTokens', 'vision'];
+const MODEL_FIELDS = ['model', 'displayName', 'contextWindow', 'maxOutputTokens', 'vision', 'allowMemberAllocation'];
 const PROVIDER_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 /**
@@ -152,11 +172,27 @@ export class ModelConfig {
 
 	list(): IModelList {
 		try {
-			const parsed = this.parse(true);
-			return { ...parsed, providers: parsed.providers.map(publicProvider), error: undefined };
+			const { defaultSubMemberModel, ...parsed } = this.parse(true);
+			return { ...parsed, ...(defaultSubMemberModel && isAllocatable(parsed.providers, defaultSubMemberModel) && { defaultSubMemberModel }),
+				providers: parsed.providers.map(publicProvider), error: undefined };
 		} catch (error) {
 			return { defaultModel: undefined, defaultReasoning: undefined, providers: [], error: errorMessage(error) };
 		}
+	}
+
+	/** 给 sub_members 使用的最小目录，不交出供应商对象、未授权模型或原始配置错误。 */
+	subMemberModels(): { models: ISubMemberModel[]; default_model: IModelRef | null } {
+		let parsed: IModelsFile<IProvider>;
+		try {
+			parsed = this.parse();
+		} catch {
+			return { models: [], default_model: null };
+		}
+		const models = parsed.providers.flatMap(provider => provider.apiKey === null ? [] : provider.models
+			.filter(allocatableEntry)
+			.map(entry => ({ provider: provider.id, model: entry.model, context_window: entry.contextWindow ?? null, vision: entry.vision })));
+		const preferred = parsed.defaultSubMemberModel;
+		return { models, default_model: preferred && models.some(entry => sameModel(entry, preferred)) ? preferred : null };
 	}
 
 	/** 成员没指定思考强度时用的默认值；没设置或配置读不出来时是 undefined。 */
@@ -207,20 +243,32 @@ export class ModelConfig {
 		if (!isRecord(value) || !Array.isArray(value['providers'])) throw invalid('模型配置必须是对象，且 providers 必须是数组');
 		const providers = value['providers'].map((provider: unknown) => {
 			if (!isRecord(provider)) return provider;
-			const apiKey = provider['apiKey'];
-			if (apiKey !== undefined) return typeof apiKey === 'string' && this.secrets ? { ...provider, apiKey: this.secrets.encrypt(apiKey) } : provider;
 			const previous = current?.providers.find(item => item.id === provider['id']);
-			return previous ? { ...provider, apiKey: previous.apiKey } : provider;
+			const apiKey = provider['apiKey'];
+			const savedKey = apiKey === undefined ? previous?.apiKey : typeof apiKey === 'string' && this.secrets ? this.secrets.encrypt(apiKey) : apiKey;
+			// 旧客户端不发送授权；仅沿用完全相同的供应商 ID 与模型名，新条目不获得授权。
+			const granted = new Set(previous?.models.filter(entry => entry.allowMemberAllocation).map(entry => entry.model));
+			const models = Array.isArray(provider.models) && granted.size > 0 ? provider.models.map((entry: unknown) =>
+				isRecord(entry) && entry.allowMemberAllocation === undefined && typeof entry.model === 'string' && granted.has(entry.model)
+					? { ...entry, allowMemberAllocation: true } : entry) : provider.models;
+			return { ...provider, apiKey: savedKey, models };
 		});
-		// 旧客户端更新供应商时不带新字段，沿用原设置，避免静默关闭专用模型或默认思考强度。
+		// 旧客户端更新供应商时不带新字段，保留有效的原设置。
+		const requestedDefault = value['defaultSubMemberModel'];
+		if (requestedDefault !== undefined && requestedDefault !== null && !isModelRef(requestedDefault)) {
+			throw invalid('defaultSubMemberModel 必须是 { "provider": "供应商 id", "model": "模型名" } 或 null');
+		}
+		const previousDefault = current?.defaultSubMemberModel;
 		const next = {
+			...(current && previousDefault && isAllocatable(current.providers, previousDefault) && { defaultSubMemberModel: previousDefault }),
 			...(current?.defaultReasoning !== undefined ? { defaultReasoning: current.defaultReasoning } : {}),
 			...(current?.compactionModel ? { compactionModel: current.compactionModel } : {}),
 			...value,
 			providers,
 		};
-		// 提交 null 表示不指定默认思考强度。
+		// 提交 null 清除可选默认值。
 		if (value['defaultReasoning'] === null) delete next.defaultReasoning;
+		if (requestedDefault === null) delete next.defaultSubMemberModel;
 		let parsed: IModelsFile<StoredProvider>;
 		try {
 			parsed = parseFile(next);
@@ -230,6 +278,14 @@ export class ModelConfig {
 		const fallback = parsed.defaultModel;
 		if (fallback && !parsed.providers.some(provider => provider.id === fallback.provider && provider.models.some(model => model.model === fallback.model))) {
 			throw invalid(`默认模型不存在：供应商 ${fallback.provider} 的 ${fallback.model}`);
+		}
+		const subordinateDefault = parsed.defaultSubMemberModel;
+		if (subordinateDefault && !isAllocatable(parsed.providers, subordinateDefault)) {
+			// 撤权或删除时可随同保存回传原选择；但不能新选未授权项。
+			if (requestedDefault !== undefined && !sameModel(subordinateDefault, previousDefault)) {
+				throw invalid('新建下属成员的默认模型必须存在且已开启「允许成员自主分配」');
+			}
+			delete next.defaultSubMemberModel;
 		}
 		const selection = parsed.compactionModel;
 		if (selection && !parsed.providers.some(provider => provider.id === selection.provider && provider.models.some(entry => entry.model === selection.model))) {
@@ -304,10 +360,15 @@ function parseFile(value: unknown, includeCompaction = true): IModelsFile<Stored
 		if (!(REASONING_LEVELS as readonly unknown[]).includes(effort)) throw configError(`defaultReasoning 只能是 ${REASONING_LEVELS.join('、')} 之一`);
 		defaultReasoning = effort as string;
 	}
-	if (!includeCompaction || value.compactionModel === undefined) return { defaultModel, defaultReasoning, providers };
+	// 文件里的下属默认是非必要设置：外部手改错误时按未设置处理，不影响普通模型请求。
+	const defaultSubMemberModel = value['defaultSubMemberModel'];
+	const parsed = { defaultModel, defaultReasoning, providers, ...(isModelRef(defaultSubMemberModel) && {
+		defaultSubMemberModel: { provider: defaultSubMemberModel.provider, model: defaultSubMemberModel.model },
+	}) };
+	if (!includeCompaction || value.compactionModel === undefined) return parsed;
 	const problem = selectionProblem(value.compactionModel, 'global');
 	if (problem) throw configError(problem);
-	return { defaultModel, defaultReasoning, providers, compactionModel: value.compactionModel as IGlobalCompactionModel };
+	return { ...parsed, compactionModel: value.compactionModel as IGlobalCompactionModel };
 }
 
 function parseProvider(value: unknown, path: string): StoredProvider {
@@ -332,7 +393,7 @@ function parseProvider(value: unknown, path: string): StoredProvider {
 function parseModel(value: unknown, path: string): IModelEntry {
 	if (!isRecord(value)) throw configError(`${path} 必须是对象`);
 	unknownFields(value, MODEL_FIELDS, `${path}.`);
-	const { model, displayName, contextWindow, maxOutputTokens, vision } = value;
+	const { model, displayName, contextWindow, maxOutputTokens, vision, allowMemberAllocation } = value;
 	if (typeof model !== 'string' || !model.trim()) throw configError(`${path}.model 必须是非空字符串`);
 	if (displayName !== undefined && typeof displayName !== 'string') throw configError(`${path}.displayName 必须是字符串`);
 	if (contextWindow !== undefined && !(typeof contextWindow === 'number' && Number.isSafeInteger(contextWindow) && contextWindow > 0)) {
@@ -342,12 +403,22 @@ function parseModel(value: unknown, path: string): IModelEntry {
 		throw configError(`${path}.maxOutputTokens 必须是正整数`);
 	}
 	if (vision !== undefined && typeof vision !== 'boolean') throw configError(`${path}.vision 必须是 true 或 false`);
+	if (allowMemberAllocation !== undefined && typeof allowMemberAllocation !== 'boolean') throw configError(`${path}.allowMemberAllocation 必须是 true 或 false`);
 	return {
 		model, displayName: displayName || model,
 		contextWindow: contextWindow as number | undefined,
 		maxOutputTokens: maxOutputTokens as number | undefined,
-		vision: vision ?? false,
+		vision: vision ?? false, allowMemberAllocation: allowMemberAllocation ?? false,
 	};
+}
+
+function allocatableEntry(entry: IModelEntry): boolean {
+	// member.json 会裁掉模型名首尾空白，不能把一个获授权的名字写成另一个名字。
+	return entry.allowMemberAllocation && entry.model === entry.model.trim();
+}
+
+function isAllocatable(providers: readonly IProvider[], ref: IModelRef): boolean {
+	return providers.some(provider => provider.id === ref.provider && provider.models.some(entry => entry.model === ref.model && allocatableEntry(entry)));
 }
 
 function unknownFields(value: Record<string, unknown>, fields: readonly string[], path: string): void {

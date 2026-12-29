@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, isolateHome, realPath, testModels } from '../testing.ts';
+import { addAi, isolateHome, realPath, testModels, testSubMemberModels } from '../testing.ts';
 import type { IModelRequest } from '../models/client.ts';
 import type { ContextSnapshots } from '../runs/snapshots.ts';
 import { ShellLocator } from '../shells/shells.ts';
@@ -17,12 +17,12 @@ import { killPty } from './terminals.ts';
 
 const isBash = new ShellLocator(() => undefined).current().kind === 'bash';
 
-function setup(t: TestContext, limits?: { maxAiTerminals: number }) {
+function setup(t: TestContext, limits?: { maxAiTerminals: number }, models?: ReturnType<typeof testModels>) {
 	isolateHome(t);
 	const directory = mkdtempSync(join(tmpdir(), 'reman-runtime-terminal-'));
 	const terminalSettingsPath = join(directory, 'terminals.json');
 	if (limits) writeFileSync(terminalSettingsPath, `${JSON.stringify(limits)}\n`);
-	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath });
+	const runtime = new Runtime(':memory:', { dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, terminalSettingsPath, ...(models && { models }) });
 	t.after(async () => {
 		await runtime.close();
 		await removeDirectory(directory);
@@ -169,7 +169,7 @@ test('创建真实终端后模型再次请求前进程崩溃，重启只向创�
 });
 
 test('下属彻底删除且同名重建后，旧终端的迟到退出不复活数据', async t => {
-	const { runtime, directory } = setup(t);
+	const { runtime, directory } = setup(t, undefined, testSubMemberModels());
 	const history = process.env['NODE_REPL_HISTORY'];
 	process.env['NODE_REPL_HISTORY'] = '';
 	t.after(() => {
