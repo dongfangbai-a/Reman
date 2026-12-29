@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { BookOpen, ChartColumn, CircleAlert, Cloud, Cpu, Globe, Hammer, Inbox, Palette, Plug, SquareTerminal, Wrench } from 'lucide-react';
+import { BookOpen, Bug, ChartColumn, CircleAlert, Cloud, Cpu, Globe, Hammer, Inbox, Palette, Plug, SquareTerminal, Wrench } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router';
 import { useRequestDebug } from '../api/modelRequestDebug.ts';
@@ -26,7 +26,6 @@ export function SettingsList() {
 			</header>
 			<nav className="py-1">
 				<Item to="/settings/models" icon={<Cpu size={16} />} label="模型">
-					{debug && debug.mode !== 'off' && <span className="text-xs text-danger">记录中</span>}
 					{models.data?.error && <CircleAlert size={14} className="text-danger" aria-label="模型配置有误" />}
 				</Item>
 				<Item to="/settings/usage" icon={<ChartColumn size={16} />} label="用量" />
@@ -47,6 +46,9 @@ export function SettingsList() {
 				<Item to="/settings/browser" icon={<Globe size={16} />} label="浏览器" />
 				<Item to="/settings/remote" icon={<Cloud size={16} />} label="公网访问" />
 				<Item to="/settings/general" icon={<Palette size={16} />} label="外观和通知" />
+				<Item to="/settings/developer" icon={<Bug size={16} />} label="开发调试">
+					{debug && debug.mode !== 'off' && <span className="size-2 shrink-0 rounded-full bg-danger" role="img" aria-label="有调试功能已开启" title="有调试功能已开启" />}
+				</Item>
 			</nav>
 		</aside>
 	);

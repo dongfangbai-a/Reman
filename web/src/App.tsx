@@ -20,6 +20,7 @@ import { RemoteSettings } from './settings/RemoteSettings.tsx';
 import { ExternalSettings } from './settings/ExternalSettings.tsx';
 import { GeneralSettings } from './settings/GeneralSettings.tsx';
 import { CustomToolsSettings } from './settings/CustomToolsSettings.tsx';
+import { DeveloperSettings } from './settings/DeveloperSettings.tsx';
 import { McpSettings } from './settings/McpSettings.tsx';
 import { ModelsSettings } from './settings/ModelsSettings.tsx';
 import { ShellSettings } from './settings/ShellSettings.tsx';
@@ -115,6 +116,7 @@ function Connected() {
 				<Route path="settings/remote" element={<RemoteSettings />} />
 				<Route path="settings/shell" element={<ShellSettings />} />
 				<Route path="settings/general" element={<GeneralSettings />} />
+				<Route path="settings/developer" element={<DeveloperSettings />} />
 				<Route path="*" element={<Navigate to="/" replace />} />
 			</Route>
 		</Routes>

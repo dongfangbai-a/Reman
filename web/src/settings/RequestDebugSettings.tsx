@@ -35,7 +35,7 @@ function ModeControl({ state }: { state: IRequestDebugState }) {
 	return (
 		<>
 			<div className="flex items-center justify-between gap-3">
-				<h2 className="flex items-center gap-2 font-semibold"><Bug size={15} className="text-fg-3" />模型请求记录<span className="text-xs font-normal text-fg-3">开发</span></h2>
+				<h2 className="flex items-center gap-2 font-semibold"><Bug size={15} className="text-fg-3" />模型请求记录</h2>
 				<Select label="模型请求记录" size="sm" value={mode} options={MODES} className="w-24 shrink-0" disabled={!directory || update.isPending}
 					onChange={value => { if (value === 'full') { update.reset(); setConfirm(true); } else if (value === 'off' || value === 'summary') change(value); }} />
 			</div>
