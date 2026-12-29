@@ -16,6 +16,7 @@ interface IRequestInput {
 	readonly input?: number;
 	readonly cached?: number;
 	readonly output?: number;
+	readonly duration?: number;
 	readonly startedAt: number;
 }
 
@@ -26,13 +27,13 @@ function insertRequest(runtime: Runtime, input: IRequestInput): void {
 		input.memberId, kind, input.startedAt, input.startedAt + 1,
 	).lastId;
 	runtime.db.run(
-		`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, cached_tokens, output_tokens, started_at, ended_at)
-		 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, cached_tokens, output_tokens, output_duration_ms, started_at, ended_at)
+		 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
 		runId, kind, input.provider, input.model, input.status,
 		input.status === 'completed' ? input.input ?? 0 : null,
 		input.status === 'completed' ? input.cached ?? 0 : null,
 		input.status === 'completed' ? input.output ?? 0 : null,
-		input.startedAt, input.startedAt + 1,
+		input.duration ?? null, input.startedAt, input.startedAt + 1,
 	);
 }
 
@@ -239,6 +240,59 @@ test('用量看板：空库 all 返回空趋势、day 和两项全零的 byKind'
 	assert.deepEqual(overview.byKind.map(item => item.key), ['response', 'optimization']);
 	assert.deepEqual(overview.models, []);
 	assert.deepEqual(overview.members, []);
+});
+
+test('模型速度复用原排行查询，不增加分桶或分组查询，不改变时间索引和排序计划', t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const groups = t.mock.method(runtime.db, 'all');
+	const ranges = t.mock.method(runtime.db, 'get');
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	const queries = groups.mock.calls.map(call => call.arguments[0]);
+	assert.equal(queries.length, 2);
+	assert.equal(ranges.mock.callCount(), overview.series.length + 1); // 另一次为上一周期
+	assert.ok(ranges.mock.calls.every(call => call.arguments[0] === USAGE_RANGE_SQL));
+	const model = queries.find(sql => sql.includes('output_duration_ms'))!;
+	assert.match(model, /GROUP BY request.provider, request.model/);
+	assert.equal(queries.filter(sql => sql.includes('output_duration_ms')).length, 1);
+	runtime.runs.usage({ since: overview.since!, until: overview.until! });
+	const ordinary = groups.mock.calls[2]!.arguments[0];
+	assert.doesNotMatch(ordinary, /output_duration_ms/);
+	const plan = (sql: string) => runtime.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, overview.since, overview.until).map(row => row.detail);
+	assert.deepEqual(plan(model), plan(ordinary));
+});
+
+test('输出速度只随看板的模型排行返回，按供应商和模型汇总同一批有效成功请求', t => {
+	const now = Date.UTC(2026, 11, 23, 12);
+	const runtime = testRuntime(t, { now: () => now });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const base = { memberId, provider: 'a', model: 'm', startedAt: now - 1000, status: 'completed', output: 100, duration: 500 } as const;
+	insertRequest(runtime, base);
+	insertRequest(runtime, { ...base, memberId: addAi(runtime, '陈屿').memberId, kind: 'optimization', output: 10000, duration: 100000 });
+	insertRequest(runtime, { ...base, output: 0 });
+	insertRequest(runtime, { ...base, duration: 0 });
+	insertRequest(runtime, { ...base, duration: undefined });
+	insertRequest(runtime, { ...base, provider: 'b', duration: 2000 });
+	insertRequest(runtime, { ...base, model: 'old', duration: undefined });
+	insertRequest(runtime, { ...base, startedAt: now - 86400000 });
+	insertRequest(runtime, { ...base, startedAt: now });
+	for (const status of ['failed', 'running', 'stopped'] as const) insertRequest(runtime, { ...base, status });
+	// 即使异常记录带了输出和耗时，也不应纳入样本。
+	runtime.db.run("UPDATE model_requests SET output_tokens = 999 WHERE status <> 'completed'");
+
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	const groups = new Map(overview.models.map(group => [group.key, group]));
+	const model = groups.get('a/m')!;
+	assert.equal(model.requests, 5);
+	assert.equal(model.outputTokens, 10300);
+	assert.deepEqual(model.outputSpeed, { outputTokens: 10100, durationMs: 100500, requests: 2 });
+	assert.deepEqual(groups.get('b/m')?.outputSpeed, { outputTokens: 100, durationMs: 2000, requests: 1 });
+	assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).models.find(m => m.key === 'a/m')?.outputSpeed?.requests, 4);
+	for (const row of [groups.get('a/old')!, overview.totals, overview.previous!, ...overview.members, ...overview.byKind, ...overview.series,
+		...runtime.runs.usage().groups, ...runtime.runs.usage({ memberId }).groups]) {
+		assert.ok(!('outputSpeed' in row));
+	}
 });
 
 test('缓存写入按成功请求和字段独立统计，旧数据不参与普通输入差值，分组与趋势结果一致', async t => {

@@ -3,7 +3,7 @@ import type { CacheTotals } from '../../../src/runs/cacheUsage.ts';
 import type { IRequestAttempt, IRunIssue } from '../../../src/runs/requestDiagnostics.ts';
 import { runIssueText } from '../../../src/runs/requestDiagnostics.ts';
 import type { IOptimization, IOptimizationRequestRecord, IRunStats } from '../api/types.ts';
-import { formatTokens, shortTime } from '../lib/format.ts';
+import { formatTokens, outputSpeedInfo, shortTime } from '../lib/format.ts';
 
 export type ReportedUsage = Pick<IRunStats, 'successfulRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports' | 'outputSpeed'>;
 
@@ -33,17 +33,11 @@ function usageAmounts(usage: ReportedUsage, exact: boolean): UsageMetric[] {
 	return metrics;
 }
 
-function timedOutput({ successfulRequests, outputSpeed }: ReportedUsage) {
-	return outputSpeed && outputSpeed.requests > 0 && outputSpeed.requests <= successfulRequests && outputSpeed.durationMs > 0 && outputSpeed.outputTokens > 0 ? outputSpeed : undefined;
-}
-
 export function usageMetrics(usage: ReportedUsage): UsageMetric[] {
 	const metrics = usageAmounts(usage, false);
-	const outputSpeed = timedOutput(usage);
+	const outputSpeed = outputSpeedInfo(usage.outputSpeed, usage.successfulRequests);
 	if (outputSpeed) {
-		const { outputTokens: tokens, durationMs, requests } = outputSpeed;
-		const rate = tokens * 1000 / durationMs;
-		const text = `${rate < 0.05 ? '<0.1' : rate.toFixed(1)} t/s`;
+		const { outputTokens: tokens, durationMs, requests, text } = outputSpeed;
 		metrics.push({ kind: 'speed', text, title: `平均输出速度 ${text}（含思考） · ${requests}/${usage.successfulRequests} 次成功请求 · ${tokenCount(tokens)} tokens / ${durationMs / 1000} 秒` });
 	}
 	return metrics;
@@ -63,7 +57,7 @@ export function usageDetails(run: ReportedUsage & CacheTotals) {
 	const extra: UsageMetric[] = [];
 	const n = run.successfulRequests;
 	const coverage = (count: number) => count < n ? `（${count}/${n} 次）` : '';
-	const speed = timedOutput(run);
+	const speed = outputSpeedInfo(run.outputSpeed, n);
 	if (speed) {
 		const text = `${speed.durationMs / 1000} 秒${coverage(speed.requests)}`;
 		extra.push({ kind: 'duration', text, title: `输出耗时 ${text} · 计时输出 ${tokenCount(speed.outputTokens)} tokens（含思考）` });

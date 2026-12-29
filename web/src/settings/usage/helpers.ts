@@ -1,5 +1,5 @@
-import type { IUsageSummary, IUsageTotals, UsageGranularity, UsageRange } from '../../api/types.ts';
-import { formatPercent, formatTokens } from '../../lib/format.ts';
+import type { IUsageGroup, IUsageSummary, IUsageTotals, UsageGranularity, UsageRange } from '../../api/types.ts';
+import { formatPercent, formatTokens, outputSpeedInfo } from '../../lib/format.ts';
 
 export const USAGE_RANGES: readonly { readonly key: UsageRange; readonly label: string }[] = [
 	{ key: 'today', label: '今天' },
@@ -59,6 +59,22 @@ export function outputShare(usage: Pick<IUsageTotals, 'inputTokens' | 'outputTok
 export function tokenShare(group: Pick<IUsageTotals, 'inputTokens' | 'outputTokens'>, totals: Pick<IUsageTotals, 'inputTokens' | 'outputTokens'>): number {
 	const total = totalTokens(totals);
 	return total > 0 ? totalTokens(group) / total : 0;
+}
+
+/** 模型速度图与用量表共用同一份数据，不改变原顺序；没有有效样本的模型排在最后。 */
+export function modelSpeedRows(groups: readonly IUsageGroup[]) {
+	const rows = groups.map(group => ({ group, speed: outputSpeedInfo(group.outputSpeed, group.requests) }));
+	rows.sort((a, b) => (b.speed?.rate ?? 0) - (a.speed?.rate ?? 0) || a.group.key.localeCompare(b.group.key));
+	const max = rows[0]?.speed?.rate;
+	return rows.map(({ group, speed }) => ({ group, speed, fraction: speed && max ? speed.rate / max : 0 }));
+}
+
+/** 很多请求只有极少数计时（或缺报）时，保留不为零和未完全覆盖的区别。 */
+export function timingCoverage(timed: number, requests: number): string {
+	const ratio = timed / requests;
+	if (timed > 0 && ratio < 0.0001) return '<0.01%';
+	if (timed < requests && ratio > 0.9999) return '>99.99%';
+	return formatPercent(ratio);
 }
 
 export function percentDelta(current: number, previous: number): number | null {

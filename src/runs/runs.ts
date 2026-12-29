@@ -109,6 +109,8 @@ export type UsageGroupBy = 'model' | 'member';
 
 /** 分组之后的一项：按模型时带 provider 和 model，按成员时带 memberId；key 是这一项的标识。 */
 export interface IUsageGroup extends IUsageTotals {
+	/** 仅用量看板的模型分组返回，与运行记录采用相同的有效计时口径。 */
+	readonly outputSpeed?: IRunStats['outputSpeed'];
 	readonly key: string;
 	readonly provider?: string;
 	readonly model?: string;

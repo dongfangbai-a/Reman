@@ -320,8 +320,13 @@ function usageConditions(memberId?: string, since?: number, until?: number): { r
 	return { range: conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '', params };
 }
 
-/** 只算成功的请求，按模型或按成员分组，默认按输入 token 从多到少。 */
-export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, memberId?: string, since?: number, until?: number): IUsageGroup[] {
+// 已由分组查询限定 completed。三个聚合必须使用同一批样本，不能把缺少计时的输出计入分子。
+const TIMED_OUTPUT = 'FILTER (WHERE request.output_duration_ms > 0 AND request.output_tokens > 0)';
+const MODEL_SPEED_SQL = `, SUM(request.output_tokens) ${TIMED_OUTPUT} AS timedTokens,
+	SUM(request.output_duration_ms) ${TIMED_OUTPUT} AS timedMs, COUNT(*) ${TIMED_OUTPUT} AS timedRequests`;
+
+/** 只算成功的请求。仅看板的模型排行在原查询中附带输出速度，成员和通用用量查询不读计时列。 */
+export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy | 'modelWithSpeed', memberId?: string, since?: number, until?: number): IUsageGroup[] {
 	const { range, params } = usageConditions(memberId, since, until);
 	const groupColumns = groupBy === 'member'
 		? 'run.member_id AS member_id'
@@ -331,6 +336,7 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 		: 'model_requests request';
 	const rows = reader.all<CacheRow & {
 		member_id: string | null; provider: string | null; model: string | null;
+		timedTokens?: number | null; timedMs?: number | null; timedRequests?: number;
 		requests: number; input_tokens: number; cached_tokens: number; output_tokens: number;
 		inputReports: number; cachedReports: number; outputReports: number;
 	}>(`
@@ -338,7 +344,7 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 			COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(request.cached_tokens), 0) AS cached_tokens,
 			COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
-			COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports
+			COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports${groupBy === 'modelWithSpeed' ? MODEL_SPEED_SQL : ''}
 		FROM ${from}
 		WHERE request.status = 'completed'${range}
 		GROUP BY ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
@@ -346,6 +352,7 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 	`, ...params);
 	return rows.map(row => ({
 		...cacheTotals(row, ''),
+		...(row.timedRequests && row.timedTokens && row.timedMs && { outputSpeed: { outputTokens: row.timedTokens, durationMs: row.timedMs, requests: row.timedRequests } }),
 		requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
 		inputReports: row.inputReports, cachedReports: row.cachedReports, outputReports: row.outputReports,
 		...groupBy === 'member'
@@ -415,7 +422,7 @@ export function readUsageOverview(
 		since: window.since, until: window.until, previousSince: window.previousSince, previousUntil: window.previousUntil,
 		totals, previous, granularity, series,
 		byKind: USAGE_KINDS.map(kind => byKind[kind]),
-		models: usageGroups(reader, 'model', undefined, since, until),
+		models: usageGroups(reader, 'modelWithSpeed', undefined, since, until),
 		members: usageGroups(reader, 'member', undefined, since, until),
 	};
 }

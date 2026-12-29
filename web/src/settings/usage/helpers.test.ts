@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-	averageTokens, bucketClock, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, outputShare, percentDelta, pointsDelta,
-	successRate, tokenShare, totalTokens, totalUsageValue, trendAxisLabels, uncachedInput, weekdayNameOf,
+	averageTokens, bucketClock, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, modelSpeedRows, outputShare, percentDelta, pointsDelta,
+	successRate, timingCoverage, tokenShare, totalTokens, totalUsageValue, trendAxisLabels, uncachedInput, weekdayNameOf,
 } from './helpers.ts';
 
 test('用量文案计算：合计、命中率、成功率、占比和平均，分母为 0 返回 null', () => {
@@ -24,6 +24,38 @@ test('用量文案计算：合计、命中率、成功率、占比和平均，�
 	assert.equal(averageTokens(0, 0), null);
 	assert.equal(outputShare({ inputTokens: 0, outputTokens: 0 }), null);
 	assert.equal(tokenShare({ inputTokens: 10, outputTokens: 0 }, { inputTokens: 0, outputTokens: 0 }), 0);
+});
+
+test('模型输出速度只算有效输出，按未舍入的速率降序排列，横条以最快模型为准', () => {
+	const group = { model: 'm', requests: 10, inputTokens: 2000, cachedTokens: 500, outputTokens: 20000, inputReports: 10, cachedReports: 10, outputReports: 10 };
+	const sample = { requests: 3, durationMs: 100000, outputTokens: 10000 };
+	const groups = [
+		{ ...group, key: 'a/m', provider: 'a', outputSpeed: sample },
+		{ ...group, key: 'old/m', provider: 'old' },
+		{ ...group, key: 'b/m', provider: 'b', outputSpeed: { ...sample, outputTokens: 10001 } },
+		{ ...group, key: 'slow/m', provider: 'slow', outputSpeed: { ...sample, outputTokens: 1 } },
+	];
+	const rows = modelSpeedRows(groups);
+	assert.deepEqual(rows.map(row => row.group.key), ['b/m', 'a/m', 'slow/m', 'old/m']);
+	assert.deepEqual(rows.map(row => row.speed?.text), ['100.0 t/s', '100.0 t/s', '<0.1 t/s', undefined]);
+	assert.equal(rows[0]?.fraction, 1);
+	assert.equal(rows[1]?.fraction, 100 / 100.01);
+	assert.equal(rows[1]?.speed?.requests, 3);
+	assert.equal(rows[3]?.fraction, 0);
+	assert.equal(groups[0]?.key, 'a/m');
+	assert.deepEqual(modelSpeedRows([]), []);
+	for (const invalid of [{ durationMs: 0 }, { requests: 0 }, { requests: 11 }, { outputTokens: 0 }]) {
+		const [row] = modelSpeedRows([{ ...group, key: 'a/m', outputSpeed: { ...sample, ...invalid } }]);
+		assert.equal(row?.speed, undefined);
+		assert.equal(row?.fraction, 0);
+	}
+});
+
+test('极少量计时或缺报也不把部分覆盖显示成零或全部', () => {
+	assert.equal(timingCoverage(1, 50000), '<0.01%');
+	assert.equal(timingCoverage(49999, 50000), '>99.99%');
+	assert.equal(timingCoverage(1286, 1302), '98.77%');
+	assert.equal(timingCoverage(10, 10), '100%');
 });
 
 test('用量文案计算：环比、百分点和带符号文本', () => {

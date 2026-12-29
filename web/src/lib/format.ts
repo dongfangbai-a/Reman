@@ -1,3 +1,5 @@
+import type { IRunStats } from '../api/types.ts';
+
 const pad = (value: number) => String(value).padStart(2, '0');
 
 /** 今天的只显示时:分:秒，今年的显示月-日 时:分:秒，更早的带年份。 */
@@ -49,6 +51,13 @@ export function formatTokens(count: number): string {
 	const kilo = Number((count / 1000).toFixed(1));
 	if (kilo < 1000) return `${kilo}k`;
 	return `${Number((count / 1_000_000).toFixed(1))}M`;
+}
+
+/** 只用同一批可计时请求的输出与耗时。排行使用原始速率，显示时再取一位小数。 */
+export function outputSpeedInfo(speed: IRunStats['outputSpeed'], successfulRequests: number) {
+	if (!speed || !(speed.requests > 0 && speed.requests <= successfulRequests && speed.outputTokens > 0 && speed.durationMs > 0)) return undefined;
+	const rate = speed.outputTokens * 1000 / speed.durationMs;
+	return { ...speed, rate, text: `${rate < 0.05 ? '<0.1' : rate.toFixed(1)} t/s` };
 }
 
 /** 百分比：整数时不带小数（75%），有小数时保留两位（86.89%）。传的是 0 到 1 的比例。 */

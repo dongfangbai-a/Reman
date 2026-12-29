@@ -10,6 +10,18 @@ const CLOSE_DELAY_MS = 120;
  * 鼠标悬停、键盘聚焦时弹出小卡片；触屏没有悬停，点一下打开。点别处或按 Esc 关掉。
  */
 export function HelpTip({ label, icon, children }: { label: string; icon?: ReactNode; children: ReactNode }) {
+	return (
+		<HoverTip label={`${label}的说明`} trigger={icon ?? <CircleQuestionMark size={14} aria-hidden />}
+			triggerClassName="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-fg-3 hover:text-fg-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent">
+			{children}
+		</HoverTip>
+	);
+}
+
+/** 说明也可由整行触发。复用悬停延迟、键盘和触摸交互，避免触屏依赖 title。 */
+export function HoverTip({ label, trigger, triggerClassName, children }: {
+	label: string; trigger: ReactNode; triggerClassName: string; children: ReactNode;
+}) {
 	const [open, setOpen] = useState(false);
 	const timer = useRef<number | undefined>(undefined);
 	const pointer = useRef('mouse');
@@ -30,16 +42,16 @@ export function HelpTip({ label, icon, children }: { label: string; icon?: React
 			<Popover.Trigger asChild>
 				<button
 					type="button"
-					aria-label={`${label}的说明`}
+					aria-label={label}
 					{...hoverHandlers}
 					onPointerDown={event => { pointer.current = event.pointerType; }}
 					// 鼠标靠悬停打开和关闭，点击不再切换；触屏和键盘照常点开。
 					onClick={event => { if (pointer.current === 'mouse' && event.detail > 0) event.preventDefault(); }}
 					onFocus={event => { if (event.currentTarget.matches(':focus-visible')) change(true); }}
 					onBlur={() => change(false)}
-					className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-fg-3 hover:text-fg-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent"
+					className={triggerClassName}
 				>
-					{icon ?? <CircleQuestionMark size={14} aria-hidden />}
+					{trigger}
 				</button>
 			</Popover.Trigger>
 			<Popover.Portal>
@@ -47,9 +59,12 @@ export function HelpTip({ label, icon, children }: { label: string; icon?: React
 					side="top"
 					align="start"
 					sideOffset={6}
+					collisionPadding={8}
+					aria-label={label}
 					onOpenAutoFocus={event => event.preventDefault()}
+					onCloseAutoFocus={event => event.preventDefault()}
 					{...hoverHandlers}
-					className="z-50 max-w-72 rounded-lg border border-line bg-raised px-3 py-2 text-xs leading-5 text-fg-2 shadow-lg"
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] max-w-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-raised px-3 py-2 text-xs leading-5 text-fg-2 shadow-lg"
 				>
 					{children}
 				</Popover.Content>
