@@ -1,7 +1,7 @@
 import { FAILURE_LABELS } from '../../../src/models/failures.ts';
 import type { IRequestActivity, IRequestAttempt, IRunIssue } from '../../../src/runs/requestDiagnostics.ts';
 import { runIssueText } from '../../../src/runs/requestDiagnostics.ts';
-import type { IOptimizationRequestRecord, IRunStats } from '../api/types.ts';
+import type { IOptimization, IOptimizationRequestRecord, IRunStats } from '../api/types.ts';
 import { formatTokens, shortTime } from '../lib/format.ts';
 
 export type ReportedUsage = Pick<IRunStats, 'successfulRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports'>;
@@ -18,7 +18,7 @@ export function reportedUsage(usage: ReportedUsage): string {
 }
 
 export function optimizationUsage(requests: readonly IOptimizationRequestRecord[]) {
-	const successful = requests.filter(request => request.status === 'completed' || request.status === undefined && typeof request.output === 'string' && !request.error);
+	const successful = requests.filter(request => request.status === 'completed' || request.status === undefined && !request.error && typeof request.output === 'string');
 	const result = { successfulRequests: successful.length, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 };
 	for (const request of successful) {
 		for (const field of ['input', 'cached', 'output'] as const) {
@@ -32,17 +32,84 @@ export function optimizationUsage(requests: readonly IOptimizationRequestRecord[
 	return result;
 }
 
+export const tokenCount = (value: number) => value.toLocaleString('en-US');
+
+/** 只有相同对话模型、相同窗口的占用才能比较。粗估和整理请求的输入量都不是这里的前后值。 */
+export function conversationUsage(record: IOptimization) {
+	const before = record.contextUsage?.before;
+	const after = record.status === 'completed' ? record.contextUsage?.after ?? undefined : undefined;
+	const comparable = !!before && !!after && before.provider === after.provider && before.model === after.model && before.window === after.window;
+	const title = after && (comparable
+		? `${formatTokens(before.estimatedTokens)} → ${formatTokens(after.estimatedTokens)}`
+		: formatTokens(after.estimatedTokens));
+	const automatic = record.trigger === 'before_request' || record.trigger === 'after_run';
+	const threshold = automatic && before && before.estimatedTokens >= before.window * 0.7 ? Math.ceil(before.window * 0.7) : undefined;
+	const blocked = automatic && before?.budgetTokens != null && before.budgetTokens > before.window ? before.budgetTokens : undefined;
+	const mode = automatic ? '自动' : record.trigger === 'manual' ? '手动' : '空闲';
+	const scope = record.partialTokens == null ? '整理' : ' · 部分整理';
+	const trigger = `${mode}${scope}${threshold != null ? '（70%）' : blocked != null ? '（防超限）' : ''}`;
+	const timing = { before_request: '请求前', after_run: '运行结束后', manual: '手动触发', idle: '缓存过期前' }[record.trigger];
+	const reason = threshold != null ? `自动整理线 ${tokenCount(threshold)}（70%）` : blocked != null ? `装载预算 ${tokenCount(blocked)} 超过窗口` : undefined;
+	return { title, trigger, timing, reason, comparable, before, after };
+}
+
+/** 只展示本次采用的整理模型。对话前后模型和逐问目标留给详情。 */
+export function optimizationModel(record: IOptimization) {
+	const { requests, compactionModel, appliedRequestId } = record;
+	const selected = requests.find(r => r.requestId === appliedRequestId) ?? requests.at(-1);
+	return selected?.target ?? compactionModel;
+}
+
+/** 失败和格式回退计入次数，不计入成功用量；单次成功不再把同一份用量写成合计。 */
+export function optimizationTotals(requests: readonly IOptimizationRequestRecord[]) {
+	const totals = optimizationUsage(requests);
+	const { successfulRequests: n, cachedReports, cachedTokens, inputReports, inputTokens } = totals;
+	const count = requests.reduce((sum, request) => sum + 1 + (request.formatFallbackRequestIds?.length ?? 0), 0);
+	const cache = n > 0 && cachedReports === n && inputReports === n && inputTokens > 0 && cachedTokens <= inputTokens
+		? `缓存命中 ${(100 * cachedTokens / inputTokens).toFixed(1)}%` : undefined;
+	const amount = (label: string, tokens: number, reports: number) => reports === n ? `${label}合计 ${tokenCount(tokens)}`
+		: reports ? `${label}部分未报告` : `${label}未报告`;
+	const summary: string[] = [];
+	if (count > 1) summary.push(`共 ${count} 次请求${n < count ? `（成功 ${n} 次）` : ''}`);
+	if (n > 1) summary.push(amount('输入', inputTokens, inputReports), amount('输出', totals.outputTokens, totals.outputReports));
+	return { summary, cache, totals };
+}
+
+/** 实报为主，预计与思考明细随各自的数字显示。缺报不是 0，失败也不当作成功消耗。 */
+export function optimizationAmounts(request: IOptimizationRequestRecord) {
+	const { predictedInputTokens: prediction, inputTokens, outputTokens, reasoningTokens } = request;
+	const amounts: { text: string; note?: string }[] = [];
+	if (request.status !== undefined && request.status !== 'completed' || request.error) {
+		if (prediction != null) amounts.push({ text: `预计输入 ${tokenCount(prediction)}` });
+		return amounts;
+	}
+	if (inputTokens == null && outputTokens == null && reasoningTokens == null && prediction == null) {
+		if (request.status === 'completed' || typeof request.output === 'string') amounts.push({ text: '用量未报告' });
+		return amounts;
+	}
+	const input = { text: inputTokens == null ? '输入未报告' : `输入 ${tokenCount(inputTokens)}` };
+	const output = { text: outputTokens == null ? '输出未报告' : `输出 ${tokenCount(outputTokens)}` };
+	amounts.push(prediction == null ? input : { ...input, note: `预计 ${tokenCount(prediction)}` });
+	if (reasoningTokens != null && outputTokens != null && reasoningTokens <= outputTokens) {
+		amounts.push({ ...output, note: `含思考 ${tokenCount(reasoningTokens)}` });
+	} else {
+		amounts.push(output);
+		if (reasoningTokens != null) amounts.push({ text: `思考 ${tokenCount(reasoningTokens)}` });
+	}
+	return amounts;
+}
+
 export function hasOptimizationSteps(request: IOptimizationRequestRecord): boolean {
-	return !!(request.reasoning || typeof request.output === 'string' || request.retryReason || request.retryMode
+	return !!(optimizationAmounts(request).length || request.reasoning || typeof request.output === 'string' || request.retryReason || request.retryMode
 		|| (request.problemCount ?? request.problems.length) > 0 || request.formatFallbackRequestIds?.length);
 }
 
 export function optimizationStageLabel(index: number, request: IOptimizationRequestRecord, appliedRequestId?: number): string {
-	const name = index === 0 ? '首次整理' : '重新整理';
-	if (request.requestId === appliedRequestId) return `${name} · 已采用`;
-	if (request.status === 'failed') return `${name} · 未成功`;
-	if (request.status === 'stopped') return `${name} · 已停止`;
-	return name;
+	const name = index === 0 ? '首次' : '重试';
+	if (request.requestId === appliedRequestId) return `${name}（已采用）`;
+	if (request.status === 'failed') return `${name}（失败）`;
+	if (request.status === 'stopped') return `${name}（已停止）`;
+	return appliedRequestId == null ? name : `${name}（未采用）`;
 }
 
 export function retryCountText(count: number): string {

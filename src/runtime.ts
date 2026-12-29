@@ -26,6 +26,7 @@ import { NotificationCenter } from './notifications/center.ts';
 import { ContextBuilder } from './runs/context.ts';
 import { ContextSnapshots } from './runs/snapshots.ts';
 import { Describer } from './runs/describe.ts';
+import { InputEstimates, measurementScope } from './runs/inputEstimate.ts';
 import { Optimizer } from './runs/optimizer.ts';
 import { Plans } from './plans/plans.ts';
 import { Resources } from './resources/resources.ts';
@@ -344,10 +345,12 @@ export class Runtime {
 		const executor = new ToolExecutor(this.tools, this.approvals, this.tasks, this.codeCalls, workspaces, this.liveOutputs, {
 			backgroundAfterMs, earlyBackgroundAfterMs: options.earlyBackgroundAfterMs ?? EARLY_BACKGROUND_AFTER_MS,
 		}, unattended);
+		const estimateKey = options.secrets?.cacheSalt ?? Secrets.temporary().cacheSalt;
 		const currentModel = (member: IMember) => {
 			try {
 				const resolved = this.models.resolve(member.model);
-				return { provider: resolved.provider.id, model: resolved.entry.model };
+				return { provider: resolved.provider.id, model: resolved.entry.model, vision: resolved.entry.vision,
+					scope: measurementScope(estimateKey, member.memberId, resolved, member.reasoningEffort ?? resolved.defaultReasoning ?? null) };
 			} catch {
 				return undefined;
 			}
@@ -357,8 +360,9 @@ export class Runtime {
 			tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox,
 			connectingTools: () => new Set(this.mcp.snapshot().servers.filter(server => server.status === 'connecting').map(server => `mcp:${server.name}`)),
 		});
-		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, snapshots, currentModel);
-		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, currentModel, options.recentRatio);
+		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, snapshots, currentModel, resources);
+		const estimates = new InputEstimates(this.db, estimateKey, currentModel);
+		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, estimates, options.recentRatio);
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
 		this.requestDebug = new ModelRequestDebug(options.dataDirectory, this.events, this.log, options.accessToken);
 		this.runs = new Runs(

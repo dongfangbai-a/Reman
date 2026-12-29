@@ -70,6 +70,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 				{preview.isPending && <CenteredMessage title="正在拼上下文" />}
 				{data && (
 					<div className="space-y-3 p-4">
+						<p className="text-xs text-fg-2 tabular-nums [overflow-wrap:anywhere]">{calibrationNote(data)}</p>
 						<ToolsSection tools={data.tools} tokens={data.toolsTokens} toolTokens={data.toolTokens} />
 						<ParamsSection params={data.params} />
 						<ItemsSection items={data.items} snapshotKey={data.generatedAt} />
@@ -80,23 +81,17 @@ export function ContextView({ memberId }: { memberId: string }) {
 	);
 }
 
-/**
- * 合计是怎么算出来的：标在数字后面，悬停时写清楚。两个「按上次请求」只差两个字，标签上分不出来，
- * 靠悬停：校准是按上次报告的实际 ÷ 估算折算之后的增减；记录是直接用上次报告的实际加新增的估算，不折算。
- */
+/** 标注覆盖依据；逐项数字不是模型的分项报告。 */
 const CALIBRATION_LABELS: Record<IContextPreview['calibrationBasis'], string> = {
-	anchor: '按上次请求校准',
-	record: '按上次请求',
-	scaled: '按整理记录校准',
-	estimate: '估算',
+	anchor: '实报为基准', record: '已核验实报', scaled: '整理后估算', estimate: '按内容估算',
 };
 
 function calibrationNote(data: IContextPreview): string {
-	const total = `各项估算合计约 ${formatTokens(data.totalTokens)} token`;
-	if (data.calibrationBasis === 'anchor') return `按上次请求模型报告的实际输入校准（之后的增减按估算折算），约 ${formatTokens(data.calibratedTokens)} token，和成员页的上下文环同一个数；${total}`;
-	if (data.calibrationBasis === 'record') return `没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）：按库里上次请求报告的实际输入，加上之后新增内容的估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
-	if (data.calibrationBasis === 'scaled') return `根据最近一次整理记录中适用于当前对话模型的校准比值，折算当前上下文约 ${formatTokens(data.calibratedTokens)} token。使用专用模型整理时沿用整理前的对话比值。${total}`;
-	return `没有可参照的实际输入，全部按估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
+	const basis = data.calibrationBasis;
+	const note = basis === 'scaled' ? '按整理后保留的内容和新增项估算'
+		: basis === 'estimate' ? '无可复用的完整输入依据，按当前内容估算'
+		: `${basis === 'record' ? '已核验历史请求，' : ''}以普通请求实报为基准，只估新增部分`;
+	return `对话预计占用 ${data.calibratedTokens.toLocaleString()}${data.contextWindow ? ` / ${data.contextWindow.toLocaleString()}` : ''} Token。${note}。下方逐项为原始粗估，含工具共 ${data.totalTokens.toLocaleString()} Token，不是逐项实报。`;
 }
 
 function ItemsSection({ items, snapshotKey }: { items: readonly IContextPreviewItem[]; snapshotKey: number }) {

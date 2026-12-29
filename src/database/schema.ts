@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 43;
+export const SCHEMA_VERSION = 44;
 
 /** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
 export const SCHEMA_V40_ADDITIONS = `
@@ -106,6 +106,20 @@ export const SCHEMA_V43_ADDITIONS = `
 ALTER TABLE model_requests ADD COLUMN cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0);
 ALTER TABLE model_requests ADD COLUMN cache_write_30m_tokens INTEGER CHECK (cache_write_30m_tokens >= 0);
 ALTER TABLE model_requests ADD COLUMN cache_write_12h_tokens INTEGER CHECK (cache_write_12h_tokens >= 0);
+`;
+
+/** v44：成员唯一的输入覆盖证明；用量明细及最终尝试的预测。历史请求缺少证明时不补造。 */
+export const SCHEMA_V44_ADDITIONS = `
+ALTER TABLE member_states ADD COLUMN input_anchor_json TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_version INTEGER;
+ALTER TABLE model_requests ADD COLUMN predicted_input_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN input_budget_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN estimate_basis TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_reason TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_scope TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_partial INTEGER;
+ALTER TABLE model_requests ADD COLUMN reasoning_tokens INTEGER CHECK (reasoning_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN replay_proof TEXT;
 `;
 
 export const SCHEMA_SQL = `
@@ -421,4 +435,5 @@ ${SCHEMA_V40_ADDITIONS}
 ${SCHEMA_V41_ADDITIONS}
 ${SCHEMA_V42_ADDITIONS}
 ${SCHEMA_V43_ADDITIONS}
+${SCHEMA_V44_ADDITIONS}
 `;

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import type { EventHub } from '../common/events.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -29,6 +29,7 @@ const MIGRATION_TARGET_V40 = 40;
 const MIGRATION_TARGET_V41 = 41;
 const MIGRATION_TARGET_V42 = 42;
 const MIGRATION_TARGET_V43 = 43;
+const MIGRATION_TARGET_V44 = 44;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -78,7 +79,7 @@ const TIMELINE_INDEXES_V38 = [
 
 function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from < 37 || from > 42) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from < 37 || from > 43) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
 /** 先把 WAL 写回主文件，再原子替换起始库备份。 */
@@ -251,9 +252,14 @@ function migrate(db: DatabaseSync, path: string, from: number, log?: RuntimeLog)
 			step = '41→42';
 			migrate41To42(db);
 		}
-		step = '42→43';
-		db.exec(SCHEMA_V43_ADDITIONS);
-		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V43}`);
+		if (from <= 42) {
+			step = '42→43';
+			db.exec(SCHEMA_V43_ADDITIONS);
+			db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V43}`);
+		}
+		step = '43→44';
+		db.exec(SCHEMA_V44_ADDITIONS);
+		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V44}`);
 		step = '最终校验';
 		checkMigratedSchema(db);
 		step = '提交';

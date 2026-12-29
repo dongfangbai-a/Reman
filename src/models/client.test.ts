@@ -297,3 +297,13 @@ test('缓存用量和对比结果只接收白名单字段，缺报、零和无�
 	assert.equal((await read({ cached_tokens: 1100, cache_write_tokens: 500 }, null)).usage?.plainInputTokens, undefined);
 	assert.equal((await read({ cache_write_tokens: 500 }, null)).usage?.plainInputTokens, undefined);
 });
+
+test('生成思考明细：0、缺失和非法值不同；不从总输出扣除，也不替网关改写矛盾实报', async t => {
+	for (const [value, expected] of [[0, 0], [12, 12], [18, 18], [-1, undefined], [3.2, undefined], [null, undefined], ['7', undefined], [2 ** 53, undefined]] as const) {
+		const event = completed([text]);
+		const response = await respondWith(t, [{ ...event, response: { ...event.response,
+			usage: { ...event.response.usage, output_tokens_details: { reasoning_tokens: value } } } }], true);
+		assert.equal(response.usage?.reasoningTokens, expected);
+		assert.equal(response.usage?.outputTokens, 17);
+	}
+});

@@ -36,6 +36,7 @@ export interface IContextPreview {
 	readonly totalTokens: number;
 	/** 按上下文用量的口径算出来的合计：和成员页的上下文环同一条路、同一个数（见 Optimizer.measured）。 */
 	readonly calibratedTokens: number;
+	readonly contextWindow?: number;
 	/** 这个合计是怎么算出来的（见 UsageBasis）。 */
 	readonly calibrationBasis: UsageBasis;
 	readonly params: Record<string, unknown>;
@@ -44,7 +45,7 @@ export interface IContextPreview {
 /** 拼预览。requestBase 是正常请求里除 input、tools 以外的参数。 */
 export function describeContextPreview(
 	memberId: string, memberName: string, generatedAt: number,
-	requestBase: Omit<IModelRequest, 'input' | 'tools'>, input: readonly IContextPreviewInput[], tools: readonly IFunctionTool[], measured: IMeasuredUsage,
+	requestBase: Omit<IModelRequest, 'input' | 'tools'>, input: readonly IContextPreviewInput[], tools: readonly IFunctionTool[], measured: IMeasuredUsage, contextWindow?: number,
 ): IContextPreview {
 	const body = requestBody({ ...requestBase, input: input.map(item => item.value), tools });
 	const { input: _input, tools: _tools, ...params } = body;
@@ -53,5 +54,5 @@ export function describeContextPreview(
 	const toolsTokens = toolTokens.reduce((sum, tokens) => sum + tokens, 0);
 	const totalTokens = toolsTokens + items.reduce((sum, item) => sum + item.tokens, 0);
 	// 校准值由调用方按上下文用量的口径算好传进来（见 Optimizer.measured）：这里不再自己折算，免得和成员页的环走岔。
-	return { memberId, memberName, generatedAt, items, tools, toolTokens, toolsTokens, totalTokens, calibratedTokens: measured.tokens, calibrationBasis: measured.basis, params };
+	return { memberId, memberName, generatedAt, items, tools, toolTokens, toolsTokens, totalTokens, contextWindow, calibratedTokens: measured.tokens, calibrationBasis: measured.basis, params };
 }

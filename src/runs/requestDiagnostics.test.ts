@@ -325,7 +325,7 @@ for (const [title, type, payload, count, category, reason] of [
 }
 
 for (const [status, type, usage, expected] of [
-	['incomplete', 'response.incomplete', { input_tokens: 341, input_tokens_details: { cached_tokens: 100 }, output_tokens: 81 }, [341, 100, 81]],
+	['incomplete', 'response.incomplete', { input_tokens: 341, input_tokens_details: { cached_tokens: 100 }, output_tokens: 81, output_tokens_details: { reasoning_tokens: 63 } }, [341, 100, 81]],
 	['failed', 'response.failed', { input_tokens: 1234, input_tokens_details: { cached_tokens: 12 } }, [1234, 12, null]],
 ] as const) {
 	test(`失败终态 ${type} 保存真实的独立用量，工具和全局用量不受影响`, async t => {
@@ -341,6 +341,7 @@ for (const [status, type, usage, expected] of [
 		const [request] = readRunDiagnostics(runtime.db, memberId, run!.runId, {}).requests;
 		assert.equal(bytes.length, 1);
 		assert.deepEqual([request!.inputTokens, request!.cachedTokens, request!.outputTokens], expected);
+		assert.equal(request!.reasoningTokens, status === 'incomplete' ? 63 : null);
 		assert.deepEqual([run!.successfulRequests, run!.inputReports, run!.cachedReports, run!.outputReports], [0, 0, 0, 0]);
 		assert.equal(runtime.runs.usage().inputTokens, 0);
 		assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).totals.inputTokens, 0);

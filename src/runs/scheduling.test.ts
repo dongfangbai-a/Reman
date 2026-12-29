@@ -981,8 +981,8 @@ for (const reboot of [false, true]) test(`连压预算覆盖已提交的前一�
 	await f.runtime.runs.idle();
 	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
 	const forceThreshold = () => {
-		const { optimizer } = f.runtime.runs as unknown as { optimizer: { inputTokens(): number } };
-		t.mock.method(optimizer, 'inputTokens', () => 70_000);
+		const { optimizer } = f.runtime.runs as unknown as { optimizer: { measured(): { tokens: number } } };
+		t.mock.method(optimizer, 'measured', () => ({ tokens: 70_000 }));
 	};
 	forceThreshold();
 	let packets = 0;
@@ -1048,7 +1048,7 @@ for (const mode of ['online', 'startup', 'cancel-barrier', 'expired-barrier'] as
 });
 
 for (const mode of ['first', 'reprice', 'second'] as const) for (const reboot of [false, true]) {
-	test(`预算变化后原整理决定仍发包：${mode}，重启 ${reboot}`, async t => {
+	test(`等待后按当前配置重验原整理范围：${mode}，重启 ${reboot}`, async t => {
 		const f = fixture(t);
 		await seedCompaction(f);
 		const model = f.config.providers[0]!.models[0]!;
@@ -1083,8 +1083,15 @@ for (const mode of ['first', 'reprice', 'second'] as const) for (const reboot of
 		if (reboot) f.runtime.runs.start();
 		else t.mock.timers.tick(10_000);
 		await f.runtime.runs.idle();
-		assert.equal(f.requests.length, count + 1);
 		const current = checkpoint();
+		if (mode === 'first') {
+			assert.equal(f.requests.length, count);
+			assert.equal(current.attempts, 1);
+			assert.equal(current.status, 'failed');
+			assert.equal(f.runtime.timeline.all(f.memberId).at(-1)?.kind, 'optimization');
+			return;
+		}
+		assert.equal(f.requests.length, count + 1);
 		assert.deepEqual([current.runId, current.through, current.attempts, current.status], [original.runId, original.through, 2, 'completed']);
 		assert.ok(current.started >= retry!.at);
 		const packet = f.requests.at(-1)!;

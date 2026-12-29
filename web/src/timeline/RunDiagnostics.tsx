@@ -6,9 +6,9 @@ import type { IRequestActivity, IRequestAttempt, IRequestDiagnostic, IRunDiagnos
 import { api } from '../api/client.ts';
 import { cacheFacts } from '../lib/cacheUsage.ts';
 import { useCopy } from '../lib/clipboard.ts';
-import { elapsedText, formatSize, formatTokens, fullTime, shortTime } from '../lib/format.ts';
+import { elapsedText, formatSize, fullTime, shortTime } from '../lib/format.ts';
 import { TextButton } from '../ui/TextButton.tsx';
-import { attemptFacts, attemptResult, issueLabel, requestStatus, retryAfterHint, type Fact } from './runPresentation.ts';
+import { attemptFacts, attemptResult, issueLabel, requestStatus, retryAfterHint, tokenCount, type Fact } from './runPresentation.ts';
 
 export function useRequestStatus(request: IRequestActivity | undefined): string | undefined {
 	const [, tick] = useState(0);
@@ -87,17 +87,27 @@ function RequestDetails({ request }: { request: IRequestDiagnostic }) {
 		attempt, ...attemptFacts(attempt.evidence), model: changedModel ? modelLabel(attempt.provider, attempt.model) : undefined,
 	}));
 	const technical: Fact[] = cacheFacts(request).filter(([key]) => request.status === 'completed' || key !== '缓存读取');
-	if (request.category === 'input_limit') {
-		if (request.estimatedInputTokens !== null) technical.push(['估算输入', formatTokens(request.estimatedInputTokens)]);
-		if (request.contextWindow !== null) technical.push(['配置的上下文长度', formatTokens(request.contextWindow)]);
+	const source: Record<string, string> = {
+		exact: '普通请求完整实报', append: '普通实报加新增内容', retained: '整理后保留内容估算', first_question: '首问实报加纠错内容',
+		segment: '部分整理', environment: '计量环境不同，按目标重算', unverified: '无法确认原输入，按内容重算', no_report: '无可用实报，按内容估算',
+	};
+	if (request.attemptCount !== 0 && request.predictedInputTokens != null) {
+		const context = [request.estimatePartial === 1 && request.estimateReason !== 'segment' && '部分整理', request.estimateReason && source[request.estimateReason],
+			request.estimateVersion != null && `v${request.estimateVersion}`].filter(Boolean).join(' · ');
+		technical.push(['预计输入', tokenCount(request.predictedInputTokens)]);
+		if (context) technical.push(['估算依据', context]);
+		if (request.inputBudgetTokens != null) technical.push(['装载预算', tokenCount(request.inputBudgetTokens)]);
 	}
+	if (request.estimatedInputTokens != null) technical.push(['原始粗估', tokenCount(request.estimatedInputTokens)]);
+	if (request.contextWindow != null) technical.push(['配置窗口', tokenCount(request.contextWindow)]);
 	if ((request.category === 'timeout' || request.category === 'http_timeout' || request.category === 'network' || request.category === 'stream_interrupted') && request.bodyBytes !== null) {
 		technical.push(['请求大小', formatSize(request.bodyBytes)]);
 	}
-	if (request.status !== 'completed') {
-		const usage = [['输入', request.inputTokens], ['缓存', request.cachedTokens], ['输出', request.outputTokens]] as const;
-		const amounts = usage.flatMap(([label, value]) => value === null ? [] : [`${label} ${formatTokens(value)}`]);
-		if (amounts.length) technical.push(['上游报告用量', amounts.join(' · ')]);
+	const usage = [['实报输入', request.inputTokens], ['实报输出', request.outputTokens], ['思考明细', request.reasoningTokens]] as const;
+	for (const [label, value] of usage) if (value != null) technical.push([label, tokenCount(value)]);
+	if (request.cachedTokens != null && !technical.some(([key]) => key === '缓存读取')) technical.push(['缓存读取', tokenCount(request.cachedTokens)]);
+	if (request.outputTokens != null && request.reasoningTokens != null && request.reasoningTokens >= 0 && request.reasoningTokens <= request.outputTokens) {
+		technical.push(['非思考输出', tokenCount(request.outputTokens - request.reasoningTokens)]);
 	}
 	// 同一模型名随排查信息一起复制，单独一个模型名不需要占用折叠区。
 	const hasTechnical = changedModel || technical.length > 0 || byAttempt.some(item => item.facts.length > 0);

@@ -133,7 +133,8 @@ for (const mode of ['回传诊断', '明确拒绝比较后重试', '非法 JSON 
 		const invalid = mode === '代码块纠错' ? ['```json', plan, '```'].join('\n') : '{';
 		const text = bodies.length === 1 ? '好' : correct && bodies.length === 2 ? invalid : plan;
 		const response = { id: 'resp_previous', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }],
-			usage: { input_tokens: 50000, output_tokens: 17, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } },
+			// 40 条合成消息约 67K，实报需让分摊后的历史超过 48K 手动门槛。
+			usage: { input_tokens: 74000, output_tokens: 17, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } },
 			...(parsed.prompt_cache_options && { prompt_cache_diagnostics: { type: 'cache_miss', reason: 'input_changed', cache_missed_tokens: 40000 } }) };
 		res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 		res.end(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`);

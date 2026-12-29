@@ -2,11 +2,11 @@ import type { IModelUsage } from '../models/client.ts';
 import { reportedTokens } from '../models/promptCache.ts';
 
 /** 没有报告的字段在请求表中为 NULL。新旧库的用量及失败诊断走同一组参数。 */
-export const USAGE_UPDATE = `input_tokens = ?, cached_tokens = ?, output_tokens = ?,
+export const USAGE_UPDATE = `input_tokens = ?, cached_tokens = ?, output_tokens = ?, reasoning_tokens = ?,
 	cache_write_tokens = ?, cache_write_30m_tokens = ?, cache_write_12h_tokens = ?`;
 
 export function usageValues(usage?: IModelUsage): (number | null)[] {
-	return [usage?.inputTokens, usage?.cachedTokens, usage?.outputTokens, usage?.cacheWriteTokens,
+	return [usage?.inputTokens, usage?.cachedTokens, usage?.outputTokens, usage?.reasoningTokens, usage?.cacheWriteTokens,
 		usage?.cacheWrite30mTokens, usage?.cacheWrite12hTokens].map(value => reportedTokens(value) ?? null);
 }
 

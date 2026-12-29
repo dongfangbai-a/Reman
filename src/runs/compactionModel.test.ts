@@ -209,7 +209,8 @@ test('跨模型整理后重开 SQLite，沿用对话校准和后续变化，不�
 	assert.ok(record.estimate.after! > 140_000);
 	const calibration = record.conversationCalibration!;
 	assert.equal(calibration.model, 'large');
-	assert.ok(calibration.tokens < 140_000 && calibration.ratio! < 0.8);
+	assert.ok(calibration.tokens < 140_000 && calibration.ratio === undefined);
+	assert.equal(record.contextUsage?.after?.basis, 'scaled');
 	assert.equal(record.compactionRatio, 1);
 	const usage = () => run.runtime.runs.contextUsage(run.memberId).usedTokens;
 	assert.equal(usage(), calibration.tokens);
@@ -365,9 +366,10 @@ for (const withImage of [false, true]) {
 		const first = run.requests.find(isCompaction)!;
 		assert.equal(record?.status, 'completed', record?.error ?? '');
 		assert.equal(record.trigger, 'before_request');
-		// 对话锚点的分母按原图估算，分子按实际发送的占位文字计数，因此有图时倍率略低于 2。
-		const ratio = record.conversationCalibration?.ratio;
-		assert.ok(ratio && ratio > 1.8 && (withImage ? ratio < 2 : ratio === 2));
+		// 对话按完整实报加未读内容；装载检查独立应用上次观察到的低估保护。
+		const ratio = 2;
+		assert.equal(record.conversationCalibration?.ratio, undefined);
+		assert.ok(record.contextUsage!.before.estimatedTokens < record.estimate.before * ratio);
 		assert.ok(record.estimate.before < 160_000 && record.estimate.before * ratio > 160_000);
 		assert.equal(record.partialTokens, estimate(first));
 		assert.ok(estimate(first) * ratio <= 160_000);
@@ -538,12 +540,12 @@ test('压缩预算独立校准，重启后仍按目标模型的倍率和窗口�
 	await run.send(42);
 	await run.optimize();
 	assert.equal(run.records()[0]?.compactionRatio, 2);
-	assert.equal(run.records()[0]?.conversationCalibration?.ratio, 1);
+	assert.equal(run.records()[0]?.contextUsage?.after?.basis, 'scaled');
 	await run.restart();
 	await run.optimize();
 	const second = run.records()[1]!;
 	assert.ok(second.partialTokens && second.partialTokens * 2 <= 80_000);
-	assert.equal(second.conversationCalibration?.ratio, 1);
+	assert.equal(second.contextUsage?.after?.basis, 'scaled');
 	assert.equal(second.compactionRatio, 2);
 });
 
@@ -580,7 +582,7 @@ test('同模型单独降低强度时保留缓存前缀，压缩用量独立，�
 	assert.equal(compact.promptCacheKey, chat.promptCacheKey);
 	assert.deepEqual(compact.input.slice(0, chat.input.length), chat.input);
 	assert.match(JSON.stringify(compact.input), /same-model/);
-	assert.equal(run.records()[0]?.conversationCalibration?.ratio, 1);
+	assert.equal(run.records()[0]?.contextUsage?.after?.basis, 'scaled');
 	assert.equal(run.records()[0]?.compactionRatio, 2);
 	await run.send(1);
 	assert.equal(run.requests.at(-1)!.reasoningEffort, 'high');
@@ -756,4 +758,205 @@ test('不支持比较参数只去掉诊断重试一次，后续请求不重复�
 	assert.equal(run.requests.length, 4);
 	assert.equal(run.requests.at(-1)?.comparisonResponseId, undefined);
 	assert.equal(run.runtime.runs.usage().cacheWriteReports, 2);
+});
+
+test('已实报的完整回放在重启、窗口调整后保持；切换再切回、凭据变化都丢弃旧依据', async t => {
+	const run = setup(t, {});
+	const preview = () => run.runtime.runs.contextPreview(run.memberId);
+	run.client.reply = () => ({ output: [say('回放正文')], usage: { inputTokens: 35_678, outputTokens: 27 } });
+	await run.send(1);
+	assert.equal((await preview()).calibratedTokens, 35_705);
+	const stored = run.runtime.db.get<{ proof: string }>('SELECT input_anchor_json proof FROM member_states WHERE member_id = ?', run.memberId)!.proof;
+	assert.doesNotMatch(stored, /回放正文|main-key|main\.test|讨论/);
+	await run.restart();
+	assert.equal((await preview()).calibrationBasis, 'record');
+	assert.equal((await preview()).calibratedTokens, 35_705);
+	run.config.providers[0]!.models[0]!.contextWindow = 120_000;
+	run.runtime.events.emit({ type: 'models.changed' });
+	assert.equal((await preview()).calibratedTokens, 35_705);
+	run.config.defaultModel = cheap;
+	run.runtime.events.emit({ type: 'models.changed' });
+	run.config.defaultModel = conversation;
+	run.runtime.events.emit({ type: 'models.changed' });
+	assert.equal((await preview()).calibrationBasis, 'estimate');
+	await run.send(1);
+	assert.equal((await preview()).calibrationBasis, 'anchor');
+	run.config.providers[0]!.apiKey = 'updated';
+	run.runtime.events.emit({ type: 'models.changed' });
+	assert.equal((await preview()).calibrationBasis, 'estimate');
+	await run.send(1);
+	run.runtime.memberFolders.setModel(run.memberId, { provider: 'other', name: 'small' }, 'high');
+	run.runtime.memberFolders.setModel(run.memberId, { provider: 'main', name: 'large' }, 'high');
+	assert.equal((await preview()).calibrationBasis, 'estimate');
+});
+
+test('切换期间迟到的普通实报只入用量，不成为切回后的锚点', async t => {
+	const run = setup(t, {});
+	run.client.reply = () => {
+		for (const model of [cheap, conversation]) {
+			run.config.defaultModel = model;
+			run.runtime.events.emit({ type: 'models.changed' });
+		}
+		return { output: [], usage: { inputTokens: 77_777 } };
+	};
+	await run.send(1);
+	assert.equal(run.runtime.runs.list(run.memberId)[0]!.inputTokens, 77_777);
+	assert.equal((await run.runtime.runs.contextPreview(run.memberId)).calibrationBasis, 'estimate');
+});
+
+test('紧凑输入锚、生成思考明细、历史输出与最新输出都只替代一次；重启后保持一致', async t => {
+	const run = setup(t, {}, 512_000);
+	const reasoning = { type: 'reasoning', encrypted_content: 'z'.repeat(80000), summary: [] };
+	run.client.reply = req => isCompaction(req)
+		? { output: prune(ids(req).slice(0, 12)), usage: { inputTokens: 100000, outputTokens: 200, reasoningTokens: 50 } }
+		: { output: [reasoning, say('已完成')], usage: { inputTokens: 99000, outputTokens: 110, reasoningTokens: 0 } };
+	await run.send(40);
+	await run.send(20);
+	const { memberId } = run;
+	const proof = () => run.runtime.db.get<{ json: string }>('SELECT input_anchor_json json FROM member_states WHERE member_id = ?', memberId)!.json;
+	assert.ok(proof().length < 1024);
+	assert.doesNotMatch(proof(), /讨论|已完成|zzz|main-key|main\.test/);
+	const preview = () => run.runtime.runs.contextPreview(memberId);
+	assert.equal((await preview()).calibratedTokens, 99110);
+	await run.optimize();
+	const card = run.records().at(-1)!;
+	assert.equal(card.status, 'completed');
+	assert.equal(card.requests[0]?.reasoningTokens, 50);
+	assert.deepEqual(run.runtime.db.all<{ r: number }>('SELECT reasoning_tokens r FROM model_requests ORDER BY request_id').map(z => z.r), [0, 0, 50]);
+	assert.equal(run.runtime.runs.usage().outputTokens, 420);
+	const after = await preview();
+	assert.equal(after.calibrationBasis, 'scaled');
+	assert.equal(after.calibratedTokens, card.contextUsage!.after!.estimatedTokens);
+	assert.ok(after.totalTokens - after.calibratedTokens > 19000);
+	assert.equal(after.items.filter(item => item.kind === 'thinking').length, 2);
+	assert.ok(proof().length < 1024);
+	await run.restart();
+	assert.equal((await preview()).calibratedTokens, after.calibratedTokens);
+	run.runtime.db.run('UPDATE model_requests SET replay_proof = NULL WHERE request_id = 1');
+	assert.ok((await preview()).calibratedTokens > after.calibratedTokens + 9000);
+});
+
+test('思考明细大于总输出时仍记实报，不能替代尾部，缺报不回填', async t => {
+	const run = setup(t, {});
+	run.client.reply = () => ({ output: [say('x'.repeat(4000))], usage: { inputTokens: 30000, outputTokens: 1, reasoningTokens: 5 } });
+	await run.send(1);
+	const preview = await run.runtime.runs.contextPreview(run.memberId);
+	assert.equal(preview.calibratedTokens, 31004);
+	assert.equal(run.runtime.db.get<{ n: number }>('SELECT reasoning_tokens n FROM model_requests')!.n, 5);
+	run.client.reply = () => ({ output: [], usage: undefined });
+	await run.send(1);
+	assert.equal(run.runtime.db.get<{ n: number | null }>('SELECT reasoning_tokens n FROM model_requests ORDER BY request_id DESC LIMIT 1')!.n, null);
+});
+
+
+for (const added of [150000, 300000]) test(`独立假模型：330K 实报加 ${added} 静默输入，先治理未读再分段，保护原文`, async t => {
+	const run = setup(t, {}, 500000);
+	const { runtime, memberId } = run;
+	const { runs, timeline } = runtime;
+	let replies = 0;
+	run.client.reply = req => {
+		if (!isCompaction(req)) return { output: [], usage: { inputTokens: ++replies === 1 ? 330000 : 280000 } };
+		// 实际送达的合成文本每 4 字节 1 个，固定开销另给 14K。只删除第一批已读消息。
+		const numbers = ids(req);
+		const cost = 14000 + numbers.filter(n => n <= 160).length * 2000 + numbers.filter(n => n > 160).length * 15000;
+		assert.ok(cost < 500000);
+		return { output: prune(numbers.filter(n => n <= 130)), usage: { inputTokens: cost, outputTokens: 200, reasoningTokens: 0 } };
+	};
+	// 第一批不超过治理线。先在大窗口建立锚，再只改窗口。
+	run.config.providers[0]!.models[0]!.contextWindow = 1000000;
+	runs.pause(memberId);
+	for (let i = 0; i < 160; i++) timeline.appendUserInput(memberId, { text: 'a'.repeat(8000) });
+	runs.resume(memberId);
+	await runs.idle();
+	run.config.providers[0]!.models[0]!.contextWindow = 500000;
+	runtime.events.emit({ type: 'models.changed' });
+	runs.pause(memberId);
+	assert.equal(runs.contextUsage(memberId).usedTokens, 330000);
+	for (let i = 0; i < added / 15000; i++) timeline.appendExternalEvent(memberId, { source: 'test', meta: {}, text: 'b'.repeat(60000) }, false);
+	const hot = runs.contextUsage(memberId);
+	assert.ok(Math.abs(hot.usedTokens - 330000 - added) < 1500);
+	assert.equal((await runs.contextPreview(memberId)).calibratedTokens, hot.usedTokens);
+	runs.resume(memberId);
+	await runs.idle();
+	const record = run.records()[0]!;
+	assert.equal(record.status, 'completed');
+	assert.equal(record.trigger, 'before_request');
+	assert.ok(record.partialTokens && record.requests[0]!.inputBudgetTokens! <= 400000);
+	assert.equal(!!timeline.all(memberId).find(item => item.kind === 'omission'), added === 300000);
+	const all = timeline.all(memberId).filter(item => item.kind === 'external_event');
+	assert.equal(all.length, added / 15000);
+	assert.ok(all.every(item => item.external.text.length === 60000 && ['omitted','visible'].includes(item.contextState)));
+	assert.equal(run.records().length, 1);
+	assert.equal(replies, 2);
+	assert.equal(runs.stopReason(memberId), undefined);
+	await run.restart();
+	assert.equal(replies, 2);
+});
+
+test('无图长思考：三笔约 30 万的普通实报，重启后整包首问与纠错都不重复计已覆盖内容', async t => {
+	const run = setup(t, {}, 512000);
+	let count = 0;
+	run.client.reply = req => {
+		if (isCompaction(req)) {
+			const first = run.requests.filter(isCompaction).length === 1;
+			return { output: first ? [say('无效')] : prune(ids(req).slice(0, 25)),
+				usage: { inputTokens: first ? 311900 : 312100, outputTokens: first ? 10 : 200, reasoningTokens: 0 } };
+		}
+		return { output: [{ type: 'reasoning', encrypted_content: 'r'.repeat(640000) }, say('完成')],
+			usage: { inputTokens: [290000,300000,310000][count++]!, outputTokens: 17, reasoningTokens: 12 } };
+	};
+	for (const actual of [290000,300000,310000]) {
+		// 初始历史占约 215K；后续只追加约 9K，回放思考不重复计入实报。
+		await run.send(count === 0 ? 135 : 6);
+		assert.equal(run.runtime.runs.contextUsage(run.memberId).usedTokens, actual + 17);
+		await run.restart();
+		assert.equal((await run.runtime.runs.contextPreview(run.memberId)).calibratedTokens, actual + 17);
+	}
+	assert.equal(run.records().length, 0);
+	await run.optimize();
+	const card = run.records()[0]!;
+	assert.equal(card.status, 'completed');
+	assert.equal(card.partialTokens, undefined);
+	assert.equal(card.requests.length, 2);
+	for (const request of card.requests) {
+		assert.ok(Math.abs(request.predictedInputTokens! - request.inputTokens!) < 10000, `${request.predictedInputTokens} / ${request.inputTokens}`);
+		assert.ok(request.inputBudgetTokens! <= request.target!.window);
+		assert.equal(request.reasoningTokens, 0);
+	}
+	assert.equal(card.appliedRequestId, card.requests[1]!.requestId);
+});
+
+
+test('未覆盖的新回放会超过硬窗口，不能只凭较小的生成量放行；无可整理组就停止', async t => {
+	const run = setup(t, {}, 500000);
+	const { runtime, memberId } = run;
+	run.client.reply = () => ({ output: [{ type: 'reasoning', encrypted_content: 'r'.repeat(260000 * 8) }, say('a'.repeat(40000))],
+		usage: { inputTokens: 40000, outputTokens: 10000, reasoningTokens: 0 } });
+	await run.send(1);
+	runtime.timeline.appendExternalEvent(memberId, { source: 'test', meta: {}, text: 'b'.repeat(800000) }, true);
+	await runtime.runs.idle();
+	assert.equal(run.requests.length, 1);
+	assert.equal(run.records().length, 0);
+	assert.match(runtime.runs.stopReason(memberId)!.error, /安全检查需要.*超过对话模型上限 500000/);
+	assert.ok(Math.abs(runtime.runs.contextUsage(memberId).usedTokens - 250000) < 100);
+});
+
+test('连续缺报仍复用最后的完整锚；被篡改的输出证据仅停用该组，损坏的整包证明独立重算', async t => {
+	const run = setup(t, {}, 512000);
+	const { memberId } = run;
+	run.client.reply = () => ({ output: [say('a'.repeat(4000))], usage: { inputTokens: 300000, outputTokens: 7 } });
+	await run.send(1);
+	run.client.reply = () => ({ output: [say('b'.repeat(4000))], usage: undefined });
+	for (let i = 0; i < 4; i++) await run.send(1);
+	const usage = () => run.runtime.runs.contextPreview(memberId);
+	const before = await usage();
+	assert.ok(Math.abs(before.calibratedTokens - 310000) < 500);
+	await run.restart();
+	assert.equal((await usage()).calibratedTokens, before.calibratedTokens);
+	run.runtime.db.run('UPDATE model_requests SET replay_proof = NULL WHERE request_id = 1');
+	assert.equal((await usage()).calibratedTokens, before.calibratedTokens + 1004 - 7);
+	run.runtime.db.run('UPDATE member_states SET input_anchor_json = ? WHERE member_id = ?', '{}', memberId);
+	const after = await usage();
+	assert.equal(after.calibrationBasis, 'estimate');
+	assert.equal(after.calibratedTokens, after.totalTokens);
 });

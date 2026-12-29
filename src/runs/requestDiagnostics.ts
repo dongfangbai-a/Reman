@@ -1,7 +1,6 @@
 import { cacheUsage, type ICacheUsage } from '../models/promptCache.ts';
 import { notFound } from '../common/errors.ts';
 import type { Database } from '../database/database.ts';
-import { isRecord } from '../common/json.ts';
 import { FAILURE_LABELS, failureSummary, readFailureCategory, safeHttpStatus, safeIdentifier, safeTransport, type FailureCategory, type FailureEvidence, type RetryDecision, type RetryReason } from '../models/failures.ts';
 import type { IOptimization, IOptimizationRequestRecord } from '../timeline/timeline.ts';
 import type { RunKind, RunStatus } from './runs.ts';
@@ -38,6 +37,13 @@ export interface IRequestDiagnostic extends ICacheUsage {
 	readonly attemptCount: number | null;
 	readonly contextWindow: number | null;
 	readonly estimatedInputTokens: number | null;
+	readonly predictedInputTokens?: number | null;
+	readonly inputBudgetTokens?: number | null;
+	readonly estimateBasis?: string | null;
+	readonly estimateReason?: string | null;
+	readonly estimatePartial?: number | null;
+	readonly estimateVersion?: number | null;
+	readonly reasoningTokens?: number | null;
 	readonly bodyBytes: number | null;
 	readonly imageCount: number | null;
 	readonly imageBase64Bytes: number | null;
@@ -157,6 +163,8 @@ export function readRunDiagnostics(db: Database, memberId: string, runId: number
 		SELECT request_id AS requestId, kind, provider, model, status, attempt_count AS attemptCount,
 			(SELECT COUNT(*) FROM model_requests step WHERE step.run_id = request.run_id AND step.request_id <= request.request_id) AS step,
 			context_window AS contextWindow, estimated_input_tokens AS estimatedInputTokens, body_bytes AS bodyBytes,
+			predicted_input_tokens AS predictedInputTokens, input_budget_tokens AS inputBudgetTokens, estimate_version AS estimateVersion,
+			estimate_basis AS estimateBasis, estimate_reason AS estimateReason, estimate_partial AS estimatePartial, reasoning_tokens AS reasoningTokens,
 			image_count AS imageCount, image_base64_bytes AS imageBase64Bytes, started_at AS startedAt, ended_at AS endedAt,
 			failure_category AS category, retry_reason AS retryReason, retry_after_at AS retryAfterAt,
 			input_tokens AS inputTokens, cached_tokens AS cachedTokens, output_tokens AS outputTokens,
@@ -195,6 +203,11 @@ export function readRunDiagnostics(db: Database, memberId: string, runId: number
 			retryReason: readRetryReason(row.retryReason) ?? null, attempts: byRequest.get(row.requestId) ?? [] })),
 		nextAfter: hasMore ? rows.at(-1)!.requestId : null,
 	};
+}
+
+// runIssueText 也在网页端使用。这里不能从依赖 node:fs 的读文件模块引入运行时值。
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function readObject(json: string | null): Record<string, unknown> | undefined {
@@ -253,8 +266,11 @@ function readDecision(json: string | null): RetryDecision | null {
 /** 按页批量补齐整理请求状态和明细资格，使用请求表核对成员和运行归属。 */
 export function optimizationPresentation(db: Database, memberId: string, records: readonly IOptimization[]): IOptimization[] {
 	const ids = records.flatMap(record => record.requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []]));
-	const rows = ids.length ? db.all<IRequestIssueRow & { requestId: number; runId: number; details: 0 | 1 }>(`
+	const rows = ids.length ? db.all<IRequestIssueRow & { requestId: number; runId: number; details: 0 | 1;
+		predicted: number | null; budget: number | null; provider: string; model: string; window: number; reasoning: number | null }>(`
 		SELECT request.request_id AS requestId, request.run_id AS runId, request.kind, request.status,
+			request.predicted_input_tokens AS predicted, request.input_budget_tokens AS budget, request.provider, request.model,
+			request.context_window AS window, request.reasoning_tokens AS reasoning,
 			request.failure_category AS category, request.retry_reason AS retryReason, request.attempt_count AS attemptCount,
 			CASE WHEN ${DETAIL_CANDIDATE} THEN 1 ELSE 0 END AS details
 		FROM model_requests request JOIN runs run ON run.run_id = request.run_id
@@ -267,7 +283,13 @@ export function optimizationPresentation(db: Database, memberId: string, records
 		};
 		const storedRunIds = new Set(record.requests.map(request => lookup(request.requestId)?.runId).filter(id => id !== undefined));
 		const runId = record.runId ?? (storedRunIds.size === 1 ? [...storedRunIds][0] : undefined);
-		const requests = record.requests.map(request => presentOptimizationRequest({ ...request, status: lookup(request.requestId)?.status ?? optimizationRequestStatus(request) }));
+		const requests = record.requests.map(request => {
+			const row = lookup(request.requestId);
+			return presentOptimizationRequest({ ...request, status: row?.status ?? optimizationRequestStatus(request),
+				...(row && row.predicted !== null && { predictedInputTokens: row.predicted, inputBudgetTokens: row.budget,
+					target: { provider: row.provider, model: row.model, window: row.window }, reasoningTokens: row.reasoning }),
+			});
+		});
 		const local = readLocalRunFailure(record.issue?.code);
 		const issue = record.status === 'failed' ? local ? { code: local }
 			: requestIssue(lookup(record.requests.at(-1)?.requestId ?? 0)) ?? { code: 'optimization_failed' as const } : undefined;
@@ -288,7 +310,7 @@ export function presentOptimizationRequest(request: IOptimizationRequestRecord):
 	const status = optimizationRequestStatus(request);
 	const { formatFallbackUsage: _, error, ...fields } = request;
 	return { ...fields, status, ...(error && { error: '整理请求失败' }), retries: [],
-		...(status !== 'completed' && { inputTokens: null, cachedTokens: null, outputTokens: null }) };
+		...(status !== 'completed' && { inputTokens: null, cachedTokens: null, outputTokens: null, reasoningTokens: null }) };
 }
 
 const localIssueText: Record<NonNullable<IRunIssue['code']>, string> = {

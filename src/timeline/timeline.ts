@@ -179,6 +179,10 @@ export interface IOptimizationRequestRecord extends ICacheUsage {
 	readonly inputTokens: number | null;
 	readonly cachedTokens: number | null;
 	readonly outputTokens: number | null;
+	readonly reasoningTokens?: number | null;
+	readonly predictedInputTokens?: number | null;
+	readonly inputBudgetTokens?: number | null;
+	readonly target?: { readonly provider: string; readonly model: string; readonly window: number };
 }
 
 export interface ILowReduction {
@@ -198,11 +202,22 @@ export interface ICompactionState {
 	readonly ready?: boolean;
 }
 
+export interface IContextMeasure {
+	readonly estimatedTokens: number;
+	readonly budgetTokens?: number;
+	readonly basis: 'anchor' | 'record' | 'scaled' | 'estimate';
+	readonly window: number;
+	readonly provider: string;
+	readonly model: string;
+}
+
 /**
  * 压缩记录：一次压缩（一轮）的经过，给用户看，不进上下文。时机是运行中请求前、运行结束时、手动、缓存过期前整理；
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
+	readonly estimateVersion?: number;
+	readonly contextUsage?: { readonly before: IContextMeasure; readonly after: IContextMeasure | null };
 	readonly runId?: number;
 	readonly issue?: IRunIssue;
 	readonly hasDiagnostics?: boolean;
@@ -213,7 +228,7 @@ export interface IOptimization {
 		readonly model: string;
 		readonly reasoning: string | null;
 	};
-	/** 单独估算压缩请求时保留的对话侧用量依据。没有可靠校准时省略 ratio。 */
+	/** 兼容旧客户端，仅旧版记录含对话倍率；新版不再使用该比值。 */
 	readonly conversationCalibration?: {
 		readonly provider: string;
 		readonly model: string;
@@ -246,7 +261,7 @@ export interface IOptimization {
 	/**
 	 * 分段压缩：上下文大到一次带不下，压缩请求只带了最早的一段，这时记下这次实际带上来的输入的估算。
 	 * 压缩请求报告的实际输入只对应这一份，和 estimate.before（整份上下文的估算）不能相除。
-	 * 不分段时没有这一项。旧的分段记录也没有，这时折算会拿 estimate.before 当分母（低估一次），下次压缩或回复请求后恢复。
+	 * 不分段时不写，旧记录缺少此项时也不推导实报。
 	 */
 	readonly partialTokens?: number;
 }
@@ -740,10 +755,23 @@ export class Timeline {
 	 * 耗时和时间线多长无关。算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
 	 */
 	inContextShape(memberId: string, through?: number): IContextShapeRow[] {
-		return this.db.all<IContextShapeRow>(`
+		return this.contextRows<IContextShapeRow>(`
 			SELECT item.item_id, item.content_number, item.kind, item.request_id, item.seen_request_id,
 				CASE WHEN item.kind IN ('summary', 'omission') THEN item.payload_json END AS payload_json
-			FROM timeline_items item
+			FROM timeline_items item`, memberId, through);
+	}
+
+	/** 完整组装一次取到位置和正文。原始行只用来排位置，解析后的条目直接用于分组和回放。 */
+	inContext(memberId: string, through?: number): { rows: readonly IContextShapeRow[]; items: ReadonlyMap<number, TimelineItem> } {
+		const rows = this.contextRows<ITimelineRow>(SELECT_ITEM, memberId, through);
+		const items = new Map<number, TimelineItem>();
+		for (const row of rows) items.set(row.item_id, this.toItem(row));
+		return { rows, items };
+	}
+
+	/** 轻量查询和完整读取共用可见范围；领取边界之后只带替代旧内容的摘要、说明和需要注入的变动通知。 */
+	private contextRows<T extends IContextShapeRow>(select: string, memberId: string, through?: number): T[] {
+		return this.db.all<T>(`${select}
 			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL})
 			${through === undefined ? '' : `AND (item.item_id <= ?
 				OR (item.kind IN ('summary', 'omission') AND json_valid(item.payload_json) AND EXISTS (
@@ -871,35 +899,7 @@ export class Timeline {
 
 	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。坏 payload 用占位，不让整个时间线打不开。 */
 	private toItem(row: ITimelineRow): TimelineItem {
-		const item = toItem(row);
-		if (item.kind !== 'user_input') return item;
-		let text = UNREADABLE;
-		let attachmentIds: (string | undefined)[] = [];
-		try {
-			const payload = JSON.parse(row.payload_json ?? '') as { text?: unknown; attachments?: unknown };
-			if (typeof payload?.text === 'string') text = payload.text;
-			if (Array.isArray(payload?.attachments)) attachmentIds = payload.attachments.map(id => typeof id === 'string' ? id : undefined);
-		} catch {
-			// 坏 payload 保留原值；这里只显示占位。
-		}
-		const missingAttachment = (attachmentId: string): IAttachment => ({
-			attachmentId, resourceId: '', name: UNREADABLE, kind: 'file',
-			mimeType: 'application/octet-stream', size: 0, path: '',
-		});
-		const attachments: IAttachment[] = [];
-		for (const attachmentId of attachmentIds) {
-			if (attachmentId === undefined) {
-				attachments.push(missingAttachment(''));
-				continue;
-			}
-			try {
-				attachments.push(this.attachments.require(attachmentId));
-			} catch {
-				// 保持数组长度和 payload 里的附件序号一致；缺失项用占位，避免旧链接按下标取到别的附件。
-				attachments.push(missingAttachment(attachmentId));
-			}
-		}
-		return { ...item, input: { text, attachments } };
+		return toItem(row, this.attachments);
 	}
 
 	private isAi(memberId: string): boolean {
@@ -970,7 +970,23 @@ function omissionOf(payload: unknown, row: ITimelineRow): IOmission {
 	};
 }
 
-function toItem(row: ITimelineRow): TimelineItem {
+/** 直接使用已解析的 payload。缺失或无效的附件占住原序号，避免旧链接指向别的附件。 */
+function userInputOf(value: Record<string, unknown> | undefined, attachments: Attachments): IUserInput {
+	const text = typeof value?.text === 'string' ? value.text : UNREADABLE;
+	if (!Array.isArray(value?.attachments)) return { text, attachments: [] };
+	return {
+		text, attachments: value.attachments.map(id => {
+			const attachmentId = typeof id === 'string' ? id : '';
+			if (attachmentId) {
+				try { return attachments.require(attachmentId); }
+				catch { /* 读不到附件时保留占位。 */ }
+			}
+			return { attachmentId, resourceId: '', name: UNREADABLE, kind: 'file', mimeType: 'application/octet-stream', size: 0, path: '' };
+		}),
+	};
+}
+
+function toItem(row: ITimelineRow, attachments: Attachments): TimelineItem {
 	const base = {
 		itemId: row.item_id, contentNumber: row.content_number, wakes: row.wakes === 1, contextState: row.context_state, summaryItemId: row.summary_item_id, createdAt: row.created_at,
 		...row.time_text === null ? {} : { time: { text: row.time_text, at: row.time_at!, timeZone: row.time_zone!, full: row.time_full === 1 } },
@@ -1006,7 +1022,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 		case 'external_event':
 			if (!hasString('source') || !hasString('text') || !value || !value['meta'] || typeof value['meta'] !== 'object') return unreadableNotice();
 			return { ...base, kind: 'external_event', external: payload as IExternalEventItem };
-		case 'user_input': return { ...base, kind: 'user_input', input: payload as IUserInput };
+		case 'user_input': return { ...base, kind: 'user_input', input: userInputOf(value, attachments) };
 		case 'reminder':
 			if (!hasString('note') || !hasString('time') || !hasString('timeZone')) return unreadableNotice();
 			return { ...base, kind: 'reminder', reminder: payload as IReminderFired };

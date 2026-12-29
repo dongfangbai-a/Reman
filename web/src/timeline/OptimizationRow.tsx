@@ -15,7 +15,10 @@ import { StreamThinking, ThinkingStep } from './ProcessBlock.tsx';
 import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type Row } from './rows.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
-import { currentIssueText, hasOptimizationSteps, issueLabel, optimizationStageLabel, optimizationUsage, reportedUsage, retryCountText } from './runPresentation.ts';
+import {
+	conversationUsage, currentIssueText, hasOptimizationSteps, issueLabel, optimizationAmounts, optimizationModel,
+	optimizationStageLabel, optimizationTotals, reportedUsage, retryCountText, tokenCount,
+} from './runPresentation.ts';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
 
 type OptimizationRowData = Extract<Row, { kind: 'optimization' }>;
@@ -34,19 +37,7 @@ const RETRY_MODE: Record<NonNullable<IOptimizationRequestRecord['retryMode']>, s
 
 const MODEL_SOURCE = { conversation: '跟随对话模型', global: '跟随全局设置', custom: '单独指定' };
 
-const TRIGGER: Readonly<Record<IOptimization['trigger'], string>> = {
-	before_request: '运行中发送请求前，输入已达上下文的七成',
-	after_run: '运行结束时，输入已达上下文的七成',
-	manual: '手动压缩',
-	idle: '缓存过期前整理：停止运行满 K 分钟，输入已达阈值',
-};
-
-/**
- * 压缩记录：一次压缩（一轮）的经过和结果，单独一项。标题写结果、时间、整理前后的估算和用时；
- * 展开看时机和用量、每次请求的思考和输出、不合规的地方、重试，最后是这次压缩生效的卡片。
- * 出错的收起时也只有标题一行，原因在展开后的最后、悬停标题也能看到。retry 是最新一条出错时的重试：
- * 都是文字链接：收起时紧跟在标题后面，展开时跟在最后的原因后面。
- */
+/** 一轮整理：标题看结果，展开看实际用量和方案，按需查看精确占用、预算与请求诊断。 */
 export function OptimizationRow({ row, memberId, open, onToggle, openedThinking, retry }: {
 	row: OptimizationRowData;
 	memberId: string;
@@ -55,61 +46,114 @@ export function OptimizationRow({ row, memberId, open, onToggle, openedThinking,
 	openedThinking: Set<number>;
 	retry?: IRecordRetry;
 }) {
-	const { runId, compactionModel, status, issue, hasDiagnostics, startedAt, endedAt, estimate, requests, trigger, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId, retryAfterAt } = row.entry.optimization;
-	const reason = issueLabel(issue);
+	const record = row.entry.optimization;
+	const { status, issue, startedAt, endedAt, requests, schedule, stopReason, fallbackReason, lowReduction, appliedRequestId, retryAfterAt } = record;
 	const applied = status === 'completed' ? appliedRequestId ?? requests.at(-1)?.requestId : undefined;
-	const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-	const diagnosticId = useId();
-	const label = status === 'completed' ? stopReason ? '仍需压缩' : '整理完成' : status === 'failed' ? '整理失败' : '整理已停止';
-	const autoRetries = requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0);
-	const usage = reportedUsage(optimizationUsage(requests));
-	const requestCount = requests.reduce((count, request) => count + 1 + (request.formatFallbackRequestIds?.length ?? 0), 0);
-	const retryText = retryCountText(autoRetries);
-	const detailLabel = retryText || '请求明细';
-	const details = [
-		!hasDiagnostics && retryText,
-		shortTime(endedAt),
-		estimate.after !== null && `约 ${formatTokens(estimate.before)} → ${formatTokens(estimate.after)}`,
-		`用时 ${elapsedText(endedAt - startedAt)}`,
-	].filter(Boolean).join(' · ');
+	const label = status === 'completed' ? stopReason ? '仍需整理' : '整理完成' : status === 'failed' ? '整理失败' : '整理已停止';
+	const conversation = conversationUsage(record);
+	const model = optimizationModel(record);
+	const effort = record.compactionModel?.reasoning;
+	const { summary, cache, totals } = optimizationTotals(requests);
+	const retries = retryCountText(requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0));
 	const title = (
-		<span title={fullTime(endedAt)} className="min-w-0 [overflow-wrap:anywhere]">
-			<span className={status === 'failed' ? 'text-danger' : status === 'completed' ? 'text-fg-2' : 'text-fg-3'}>{label}</span>
-			{status === 'completed' && requests.find(request => request.requestId === applied)?.memorySkipped && (
-				<span className="text-warning">，记忆修改已跳过</span>
-			)}
-			<span className="ml-2">{details}</span>
+		<span title={fullTime(endedAt)} className="flex min-w-0 flex-wrap items-baseline gap-x-3 tabular-nums">
+			<span className={clsx('font-medium', status === 'failed' ? 'text-danger' : 'text-fg-2')}>{label}</span>
+			{conversation.title && <span className="whitespace-nowrap text-fg-2">{conversation.title}</span>}
+			<span className="inline-flex flex-wrap gap-x-1"><span>{elapsedText(endedAt - startedAt)}</span><span>· {shortTime(endedAt)}</span></span>
+			{requests.find(request => request.requestId === applied)?.memorySkipped && <span className="text-warning">记忆修改已跳过</span>}
 		</span>
 	);
-	const note = status === 'failed' && (reason || retryAfterAt !== undefined) ? currentIssueText('failed', issue, !!retry && !retry.problem, retryAfterAt) : undefined;
+	const note = status === 'failed' && (issueLabel(issue) || retryAfterAt !== undefined) ? currentIssueText('failed', issue, !!retry && !retry.problem, retryAfterAt) : undefined;
 	return (
 		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
-			<div className="py-0.5 text-xs text-fg-3">{[TRIGGER[trigger], `${requestCount} 次请求`, usage].filter(Boolean).join(' · ')}</div>
+			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 py-0.5 text-xs text-fg-2 tabular-nums">
+				<span>{conversation.trigger}</span>
+				{model && <span className="inline-flex min-w-0 items-baseline gap-x-2">
+					<span className="max-w-[min(38cqi,20rem)] truncate" title={`${model.provider} / ${model.model}`}>{model.model}</span>
+					{'window' in model && <span title="整理模型窗口">{formatTokens(model.window)}</span>}
+				</span>}
+				{effort && <span className="[overflow-wrap:anywhere]">{REASONING_LABELS[effort] ? `${REASONING_LABELS[effort]}思考` : `思考 ${effort}`}</span>}
+				{cache && <span>{cache}</span>}
+				{retries && <span className="text-warning">{retries}</span>}
+			</div>
+			{summary.length > 0 && <div className="flex flex-wrap gap-x-3 py-0.5 text-xs text-fg-2 tabular-nums">
+				{summary.map(text => <span key={text}>{text}</span>)}
+			</div>}
 			{note && <p className="py-0.5 text-xs text-fg-2 [overflow-wrap:anywhere]">{note}</p>}
-			{compactionModel && (
-				<div className="break-words py-0.5 text-xs text-fg-3">
-					压缩模型 · {compactionModel.provider} / {compactionModel.model} · 思考：{compactionModel.reasoning ? REASONING_LABELS[compactionModel.reasoning] ?? compactionModel.reasoning : '不指定'} · {MODEL_SOURCE[compactionModel.source]}
-				</div>
-			)}
 			{stopReason && <div className="py-0.5 text-xs text-warning">{stopReason}</div>}
-			{schedule?.until && <div className="py-0.5 text-xs text-warning">已进入 7 分钟冷却期，至 {fullTime(schedule.until)} 暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
-			{lowReduction && <div className="py-0.5 text-xs text-warning">采用的方案预计减少约 {lowReduction.freedPercent}%，整理后约占窗口的 {lowReduction.afterPercent}%。</div>}
+			{schedule?.until != null && <div className="py-0.5 text-xs text-warning">冷却至 {fullTime(schedule.until)}，期间暂停自动整理{schedule.blocksReplies && '和自动运行'}。</div>}
+			{lowReduction && <div className="py-0.5 text-xs text-warning">整理收益较低{conversation.comparable && `（预计减少约 ${lowReduction.freedPercent}%）`}。</div>}
 			{fallbackReason && <div className="py-0.5 text-xs text-warning">{fallbackReason}</div>}
-			{requests.map((request, index) => hasOptimizationSteps(request) && (
-				<OptimizationStage key={request.requestId} label={requests.length > 1 ? optimizationStageLabel(index, request, applied) : undefined}>
-					<RequestSteps request={request} problems={problemsKind(row.entry.optimization, index)} openedThinking={openedThinking} />
-				</OptimizationStage>
+			{requests.map((request, index) => (
+				<RequestSteps key={request.requestId} request={request} problems={problemsKind(record, index)} openedThinking={openedThinking}
+					label={requests.length > 1 ? optimizationStageLabel(index, request, applied) : undefined} />
 			))}
-			{hasDiagnostics && runId !== undefined && (
-				<div className="text-xs" onClick={event => event.stopPropagation()}>
-					<DetailToggle open={diagnosticsOpen} controls={diagnosticId} onClick={() => setDiagnosticsOpen(value => !value)}>{detailLabel}</DetailToggle>
-					<div id={diagnosticId} hidden={!diagnosticsOpen}>
-						{diagnosticsOpen && <RunDiagnostics memberId={memberId} runId={runId} kind="optimization" requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />}
-					</div>
-				</div>
-			)}
+			<OptimizationDetails record={record} memberId={memberId} conversation={conversation} totals={totals} />
 			{row.cards.map(card => <CardStep key={card.itemId} card={card} />)}
 		</Frame>
+	);
+}
+
+/** 在窄屏上按字段换行，不拆开预算与对应的数值。 */
+function DetailLine({ label, values }: { label: string; values: (string | false | undefined)[] }) {
+	const parts = values.filter(Boolean);
+	return parts.length > 0 && <div className="contents">
+		<dt className="text-fg-3">{label}</dt>
+		<dd className="flex min-w-0 flex-wrap gap-x-3 [overflow-wrap:anywhere]">{parts.map((text, index) => <span key={index}>{text}</span>)}</dd>
+	</div>;
+}
+
+/** 整理记录本身就有用量；只有存在额外诊断且用户点开后才查询服务端。 */
+function OptimizationDetails({ record, memberId, conversation, totals }: {
+	record: IOptimization; memberId: string;
+	conversation: ReturnType<typeof conversationUsage>; totals: ReturnType<typeof optimizationTotals>['totals'];
+}) {
+	const [open, setOpen] = useState(false);
+	const id = useId();
+	const { estimate, estimateVersion, partialTokens, compactionModel, requests, hasDiagnostics, runId } = record;
+	const { before, after, comparable, timing, reason } = conversation;
+	const modelListed = compactionModel && requests.some(r => r.target?.provider === compactionModel.provider && r.target.model === compactionModel.model);
+	const known = (label: string, reports: number, amount: number) => reports > 0 && reports < totals.successfulRequests
+		&& `已知${label} ${tokenCount(amount)}（${reports}/${totals.successfulRequests} 次）`;
+	return (
+		<div className="text-xs" onClick={event => event.stopPropagation()}>
+			<DetailToggle open={open} controls={id} onClick={() => setOpen(value => !value)}>请求详情</DetailToggle>
+			<div id={id} hidden={!open}>
+				{open && <>
+					<dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 border-l border-line py-1 pl-3 text-fg-2 tabular-nums">
+						<DetailLine label="触发时机" values={[timing, reason]} />
+						{before && <DetailLine label="整理前预计" values={[
+							`${tokenCount(before.estimatedTokens)} / ${tokenCount(before.window)}`, `${before.provider} / ${before.model}`,
+						]} />}
+						{after && <DetailLine label="整理后预计" values={[
+							`${tokenCount(after.estimatedTokens)} / ${tokenCount(after.window)}`, !comparable && `${after.provider} / ${after.model}`,
+						]} />}
+						{compactionModel && <DetailLine label="整理设置" values={[
+							MODEL_SOURCE[compactionModel.source], !modelListed && `${compactionModel.provider} / ${compactionModel.model}`,
+							!compactionModel.reasoning && '未指定思考强度',
+						]} />}
+						<DetailLine label="对话原始粗估" values={[
+							`整理前 ${tokenCount(estimate.before)}`, estimate.after != null && `整理后 ${tokenCount(estimate.after)}`,
+							estimateVersion != null && `v${estimateVersion}`,
+						]} />
+						{partialTokens != null && <DetailLine label="部分整理" values={[
+							'只整理部分上下文，其余内容保留。', `首问原始粗估（含说明） ${tokenCount(partialTokens)}`,
+						]} />}
+						<DetailLine label="报告不全" values={[known('输入', totals.inputReports, totals.inputTokens), known('输出', totals.outputReports, totals.outputTokens)]} />
+						{requests.map(({ requestId, target, inputBudgetTokens, automaticRetries, ...request }, index) => (
+							<DetailLine key={requestId} label={requests.length === 1 ? '整理请求' : index === 0 ? '首次请求' : '重试请求'} values={[
+								target && `${target.provider} / ${target.model}`, target && `窗口 ${tokenCount(target.window)}`,
+								inputBudgetTokens != null && `装载预算 ${tokenCount(inputBudgetTokens)}`,
+								requests.length > 1 && retryCountText(automaticRetries ?? 0),
+								...cacheFacts(request).map(([name, value]) => `${name} ${value}`),
+							]} />
+						))}
+					</dl>
+					{hasDiagnostics && runId !== undefined && <RunDiagnostics memberId={memberId} runId={runId} kind="optimization"
+						requestIds={requests.flatMap(request => [request.requestId, ...request.formatFallbackRequestIds ?? []])} />}
+				</>}
+			</div>
+		</div>
 	);
 }
 
@@ -154,7 +198,8 @@ export function LiveOptimizationRow({ request, activity, requests, memberId, str
 			<span className="truncate" title={status}>{request === 2 ? '正在重新整理' : '整理中'}{status && ` · ${status}`}</span>
 		</span>
 	);
-	const usage = reportedUsage(optimizationUsage(requests));
+	const { summary, cache, totals } = optimizationTotals(requests);
+	const usage = !open ? reportedUsage(totals) : [...summary, cache].filter(Boolean).join(' · ');
 	const blocks = liveOptimizationBlocks(request, requests, streamRequestId);
 	const titled = request === 2 || blocks.length > 1;
 	return (
@@ -164,7 +209,7 @@ export function LiveOptimizationRow({ request, activity, requests, memberId, str
 				if (done ? !hasOptimizationSteps(done) : streamRequestId === undefined) return null;
 				return (
 					<OptimizationStage key={done?.requestId ?? `stream:${streamRequestId}`} label={titled && done ? optimizationStageLabel(block.number - 1, done) : undefined}>
-						{done ? <RequestSteps request={done} problems={block.rejected ? 'rejected' : 'pending'} openedThinking={openedThinking} />
+						{done ? <RequestSteps live request={done} problems={block.rejected ? 'rejected' : 'pending'} openedThinking={openedThinking} />
 							: <StreamThinking memberId={memberId} requestId={streamRequestId} opened={openedThinking} />}
 					</OptimizationStage>
 				);
@@ -190,7 +235,7 @@ function OptimizationStage({ label, children }: { label?: string; children: Reac
 function Frame({ open, onToggle, title, trailing, children }: { open: boolean; onToggle: () => void; title: ReactNode; trailing?: ReactNode; children: ReactNode }) {
 	const sticky = useStickyHeader<HTMLDivElement>(open, onToggle);
 	return (
-		<div className="rounded-lg border border-dashed border-line-strong px-3 py-1.5">
+		<div className="@container rounded-lg border border-dashed border-line-strong px-3 py-1.5">
 			<div ref={sticky.ref} style={sticky.style} onClick={sticky.toggle} className={clsx('group/frame flex cursor-pointer flex-wrap items-center gap-x-2', sticky.className)}>
 				<button
 					type="button"
@@ -217,9 +262,11 @@ function problemsKind(optimization: IOptimization, index: number): ProblemsKind 
 }
 
 /** 一份整理方案的思考、输出、校验和格式降级。 */
-function RequestSteps({ request, problems, openedThinking }: { request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number> }) {
+function RequestSteps({ request, problems, openedThinking, label, live }: {
+	request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number>; label?: string; live?: boolean;
+}) {
 	const count = request.problemCount ?? request.problems.length;
-	const facts = cacheFacts(request);
+	const amounts = optimizationAmounts(request);
 	const loss = cacheLossDetails(request.cacheDiagnostic);
 	const problemLabel = {
 		rejected: <span className="text-danger">{count} 处不合规，整份方案均未执行</span>,
@@ -229,6 +276,15 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 	}[problems];
 	return (
 		<>
+			{(label || amounts.length > 0) && <div className="flex flex-wrap gap-x-3 py-0.5 text-xs text-fg tabular-nums @max-[21rem]:gap-x-2">
+				{label && <span className="text-fg-2">{label}</span>}
+				{amounts.map(({ text, note }) => <span key={text} className="inline-flex flex-wrap">
+					<span>{text}</span>{note && <span className="text-fg-3">（{note}）</span>}
+				</span>)}
+			</div>}
+			{live && <div className="text-xs text-fg-3 [overflow-wrap:anywhere]">{[
+				request.target?.model, retryCountText(request.automaticRetries ?? 0), ...cacheFacts(request).map(([name, value]) => `${name} ${value}`),
+			].filter(Boolean).join(' · ')}</div>}
 			{(loss.previous || loss.current) && (
 				<div className="@container flex gap-x-1 py-0.5 text-xs text-fg-2 tabular-nums">
 					<span className="shrink-0">缓存损失 ·</span>
@@ -240,7 +296,6 @@ function RequestSteps({ request, problems, openedThinking }: { request: IOptimiz
 				</div>
 			)}
 			{loss.reason && <div className="flex gap-x-1 py-0.5 text-xs text-fg-2"><span className="shrink-0">损失原因 ·</span>{loss.reason}</div>}
-			{facts.length > 0 && <div className="py-0.5 text-xs text-fg-3 tabular-nums [overflow-wrap:anywhere]">{facts.map(([name, value]) => `${name} ${value}`).join(' · ')}</div>}
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
 			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}

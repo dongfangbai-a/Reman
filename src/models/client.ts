@@ -66,6 +66,8 @@ export interface IModelUsage extends ICacheUsage {
 	readonly inputTokens?: number;
 	readonly cachedTokens?: number;
 	readonly outputTokens?: number;
+	/** 生成输出中的思考明细；上游未报告时不要推算。 */
+	readonly reasoningTokens?: number;
 }
 
 export interface IModelResponse {
@@ -405,10 +407,11 @@ function responseUsage(value: unknown): IModelUsage | undefined {
 	const details = recordOf(usage['input_tokens_details']);
 	const cachedTokens = reportedTokens(details['cached_tokens']);
 	const outputTokens = reportedTokens(usage['output_tokens']);
+	const reasoningTokens = reportedTokens(recordOf(usage['output_tokens_details'])['reasoning_tokens']);
 	const writes = recordOf(details['cache_write_tokens_details']);
 	const cache = cacheUsage(inputTokens, cachedTokens, details['cache_write_tokens'], writes['ttl_30m_tokens'], writes['ttl_12h_tokens']);
-	if (inputTokens !== undefined || cachedTokens !== undefined || outputTokens !== undefined || Object.keys(cache).length) {
-		return { inputTokens, cachedTokens, outputTokens, ...cache };
+	if (inputTokens !== undefined || cachedTokens !== undefined || outputTokens !== undefined || reasoningTokens !== undefined || Object.keys(cache).length) {
+		return { inputTokens, cachedTokens, outputTokens, ...(reasoningTokens !== undefined && { reasoningTokens }), ...cache };
 	}
 	return undefined;
 }

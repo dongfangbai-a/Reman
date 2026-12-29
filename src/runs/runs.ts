@@ -1,11 +1,11 @@
 import { CONTINUATION_FIELDS, ScheduledRetries, type IRetryWait, type IRunContinuation, type IScheduledRetry, type RunStartReason, type RunStopReason } from './scheduling.ts';
 import { Secrets } from '../common/secrets.ts';
 import type { RuntimeLog } from '../common/runtimeLog.ts';
-import { cacheUsage } from '../models/promptCache.ts';
+import { cacheUsage, reportedTokens } from '../models/promptCache.ts';
 import type { FinishCapture, ModelRequestDebug } from '../models/requestDebug.ts';
 import { addCacheTotals, cacheAggregateSql, usageValues, USAGE_UPDATE, type CacheTotals } from './cacheUsage.ts';
 import { CacheComparisons } from './cacheComparison.ts';
-import { compactionInput } from './context.ts';
+import { compactionInput, isIncoming } from './context.ts';
 import { PendingFileOperationError, type MemberFileOperations } from '../members/fileOperations.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
 import type { EventHub } from '../common/events.ts';
@@ -27,8 +27,9 @@ import { CompactionSchedule, OPTIMIZE_RATIO, compactionProgress, type IRounds } 
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, ContextUnit, IBuiltContext } from './context.ts';
 import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
-import { calibrationRatio, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
-import { estimateTokens } from './tokens.ts';
+import { calibrationRatio, distribute, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
+import { ESTIMATE_VERSION, estimateTokens, fingerprint } from './tokens.ts';
+import type { UsageBasis } from './inputEstimate.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { readUsageOverview, usageFailedCount, usageGroups, type IUsageOverview, type UsageGranularityInput, type UsageRange } from './usageOverview.ts';
 
@@ -201,6 +202,17 @@ interface IRequestCheckpoint {
 	readonly model: string;
 }
 
+interface IPreparedRequest {
+	readonly model: IResolvedModel;
+	readonly estimated: number;
+	readonly predicted: number;
+	readonly budget: number;
+	readonly basis: UsageBasis;
+	readonly reason: string;
+	readonly partial?: boolean;
+	readonly request: IModelRequest;
+}
+
 class RequestPreparationError extends Error {
 	constructor(cause: unknown) { super(errorText(cause), { cause }); }
 }
@@ -215,9 +227,11 @@ interface IOptimizationContext {
 type ICompactionModel = NonNullable<IOptimization['compactionModel']>;
 type ICompactionTarget = ReturnType<ModelConfig['resolveCompaction']>;
 type IOptimizationMetrics = Pick<IOptimizationRequest, 'sharedUnits' | 'before' | 'inputTokens' | 'contextWindow' | 'compactionWindow'
-	| 'firstEstimate' | 'separateCalibration' | 'conversationRatio' | 'chunkTokens' | 'partialTokens' | 'summaryShare'>;
+	| 'firstEstimate' | 'separateCalibration' | 'chunkTokens' | 'partialTokens' | 'summaryShare'>;
 
 interface IOptimizationAttempt {
+	readonly version?: number;
+	readonly inputProof?: string;
 	readonly target: ICompactionModel;
 	readonly conversation: IModelRef;
 	readonly metrics: IOptimizationMetrics;
@@ -226,6 +240,7 @@ interface IOptimizationAttempt {
 interface IOptimizationProgress {
 	readonly startedAt: number;
 	readonly trigger: IOptimization['trigger'];
+	readonly beforeUsage?: NonNullable<IOptimization['contextUsage']>['before'];
 	readonly rounds: IRounds;
 	readonly groups: readonly (readonly [number, readonly number[]])[];
 	readonly carriedNumbers: readonly number[];
@@ -334,15 +349,21 @@ export class Runs {
 	/** 算 prompt_cache_key 用的盐：同一个数据目录恒定，不同数据目录不同。 */
 	private readonly cacheSalt: string;
 	private readonly comparisons = new CacheComparisons();
+	/** 只供成员环和手动整理提示。热读不查单元清单；实际发送始终按实际范围重新验证。 */
+	private readonly hotUsage = new Map<string, {
+		key: string; through: number; usedTokens: number; canOptimize: boolean;
+		parts: ReturnType<Optimizer['usageParts']>; imagesUntil: number; appendable: boolean;
+		tool?: { requestId: number; output: string; tokens: number };
+	}>();
 	private readonly active = new Map<string, IActiveRun>();
 	private readonly compaction: CompactionSchedule;
 	private readonly activities = new Map<string, IMemberActivity>();
 	/** 每个成员没看过的内容估算的 token，以及算到了哪一条。看到的位置变了就重算。 */
-	private readonly backlogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
+	private readonly backlogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number; images?: boolean }>();
 	private started = false;
 	private readonly storageFaults = new Map<string, number>();
 	private readonly scheduled: ScheduledRetries;
-	private readonly wakeBacklogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number }>();
+	private readonly wakeBacklogs = new Map<string, { seenThrough: number; throughItemId: number; tokens: number; images?: boolean }>();
 	private unsubscribe: (() => void) | undefined;
 	/** 更新重启确认期间暂停开始新的运行；已经开始的运行和后台任务继续跑完。 */
 	private restartBarrier: { readonly snapshotId: string; readonly expiresAt: number; readonly timer: NodeJS.Timeout } | undefined;
@@ -394,6 +415,7 @@ export class Runs {
 		this.timeline.repairUnseenToolResults();
 		for (const member of members) {
 			if (member.type !== 'ai' || member.deleted) continue;
+			this.optimizer.estimates.changed(member);
 			this.compaction.restore(member.memberId);
 			const idle = this.db.get<{ value: string | null }>('SELECT idle_compaction_json AS value FROM member_states WHERE member_id = ?', member.memberId)?.value;
 			if (idle) this.idleStates.set(member.memberId, JSON.parse(idle));
@@ -406,9 +428,18 @@ export class Runs {
 		}
 		this.unsubscribe = this.events.subscribe(item => {
 			if (item.event.type === 'timeline.appended') this.recordWake(item.event.memberId, item.event.itemIds);
+			else if (item.event.type === 'timeline.updated') {
+				this.hotUsage.delete(item.event.memberId);
+				this.backlogs.delete(item.event.memberId);
+				this.wakeBacklogs.delete(item.event.memberId);
+			}
 			// 开关、K、M 改了：计时已经超过新的 K 的，机会作废。
-			else if (item.event.type === 'member.changed') this.noteSettings(item.event.memberId);
-			else if (item.event.type === 'scheduledRetry.changed') this.scheduled.arm();
+			else if (item.event.type === 'member.changed') {
+				this.modelSettingsChanged(item.event.memberId);
+				this.noteSettings(item.event.memberId);
+			} else if (item.event.type === 'models.changed') {
+				for (const member of this.members.list()) if (member.type === 'ai') this.modelSettingsChanged(member.memberId);
+			} else if (item.event.type === 'scheduledRetry.changed') this.scheduled.arm();
 		});
 		// 后台自动跑的检查不能因为一次出错就让整个运行时退出：记下来，下次检查照常。
 		this.idleTimer = setInterval(() => {
@@ -427,8 +458,18 @@ export class Runs {
 		this.checkIdleCompaction();
 	}
 
+	private modelSettingsChanged(memberId: string): void {
+		this.hotUsage.delete(memberId);
+		const member = this.members.get(memberId);
+		if (!member || member.type !== 'ai') return;
+		this.optimizer.estimates.changed(member);
+		this.backlogs.delete(memberId);
+		this.wakeBacklogs.delete(memberId);
+	}
+
 	/** 彻底删除成员时释放上下文和调度状态。 */
 	forget(memberId: string): void {
+		this.hotUsage.delete(memberId);
 		this.comparisons.forget(memberId);
 		this.snapshots.forget(memberId);
 		this.context.forget(memberId);
@@ -443,6 +484,7 @@ export class Runs {
 	/** 先关闭调度入口，进程清理期间仍允许当前步骤提交。 */
 	stopDispatch(): void {
 		this.started = false;
+		this.hotUsage.clear();
 		this.clearRestartBarrier();
 		this.scheduled.close();
 		this.unsubscribe?.();
@@ -829,6 +871,8 @@ export class Runs {
 	/** 手动压缩一轮。运行中、历史太少、全是最近的内容时拒绝。 */
 	optimize(memberId: string): void {
 		this.memberFiles?.assertReady(memberId);
+		// 手动操作不依赖 UI 的短期资源元数据。
+		this.hotUsage.delete(memberId);
 		const problem = this.contextUsage(memberId).optimizeProblem;
 		if (problem) throw invalid(problem);
 		if (!this.started) throw invalid('运行时尚未开始调度');
@@ -844,6 +888,7 @@ export class Runs {
 	 * 缺少快照时临时构建，已有快照时按当前输入检查需要刷新的块。所有预览结果都留在内存里。
 	 */
 	async contextPreview(memberId: string): Promise<IContextPreview> {
+		this.hotUsage.delete(memberId);
 		await this.snapshots.waitForSandbox();
 		const member = this.members.requireAi(memberId);
 		// 预览只拼上下文，不请求模型：模型配置不可用时也照常返回；model 和 prompt_cache_key 仍按成员保留。
@@ -862,8 +907,8 @@ export class Runs {
 		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
 		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
 		const previewInput = this.resources.describe(input, model?.entry.vision);
-		// 占位只影响页面上的展示；token 估算仍用原始上下文，和上下文用量同一口径。
-		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: input[index]! }));
+		const estimateInput = this.resources.describe(input, model?.entry.vision, true);
+		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: estimateInput[index]! }));
 		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
 		const requestBase = model ? this.requestBase(member, model) : {
 			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: this.effectiveReasoning(member, this.models.defaultReasoning()),
@@ -871,23 +916,40 @@ export class Runs {
 		};
 		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
 		const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
-		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, snapshot.tools, measured);
+		return describeContextPreview(memberId, member.name, Date.now(), requestBase, entries, snapshot.tools, measured, model && windowOf(model));
 	}
 
 	/** 上下文用量，以及现在能不能手动压缩。 */
 	contextUsage(memberId: string): IContextUsageInfo {
 		const member = this.members.requireAi(memberId);
 		const contextWindow = this.contextWindow(member);
-		// 用量和能不能压缩看的是同一份上下文：只要每个单元的估算，不拼输入（见 ContextBuilder.unitInfos）。
 		const snapshot = this.snapshots.current(member);
-		const units = [...this.context.unitInfos(memberId), ...this.context.previewNotices(memberId, snapshot)];
-		const usage = this.optimizer.usage(member, this.context.prefix(member, snapshot), units, snapshot);
+		const prefix = this.context.prefix(member, snapshot);
+		const through = this.timeline.latestItemId(memberId);
+		const reusable = this.started && !this.db.inTransaction;
+		// 快照可以包含来自配置、记忆文件和终端的未落库变更，不能仅用事件序号判断。
+		const key = fingerprint([contextWindow, prefix, snapshot.memory, snapshot.tools, snapshot.notices]);
+		let state = reusable ? this.hotUsage.get(memberId) : undefined;
+		if (!state || state.key !== key || state.through !== through || state.imagesUntil <= Date.now()) {
+			const units = [...this.context.unitInfos(memberId), ...this.context.previewNotices(memberId, snapshot)];
+			const measured = this.optimizer.measured(member, prefix, units, snapshot.tools);
+			const pending = this.activities.get(memberId)?.phase === 'tools'
+				? units.findLast(u => u.kind === 'request') : undefined;
+			state = { key, through, usedTokens: measured.tokens,
+				tool: pending?.number && pending.requestId && pending.tokens.output ? {
+					requestId: pending.requestId, output: pending.tokens.output.digest, tokens: pending.tokens.toolCalls,
+				} : undefined, parts: this.optimizer.usageParts(member, prefix, units, snapshot),
+				canOptimize: this.optimizer.canOptimize(memberId, contextWindow, units), appendable: !snapshot.notices.length,
+				imagesUntil: units.some(u => u.tokens.images) ? Date.now() + 1000 : Infinity };
+			if (reusable) this.hotUsage.set(memberId, state);
+		}
+		const usage = { usedTokens: state.usedTokens, categories: distribute(state.parts, state.usedTokens) };
 		const { incoming, toolCalls, outputs, summaries } = usage.categories;
 		const historyTokens = incoming + toolCalls + outputs + summaries;
 		const minHistory = Math.min(MANUAL_MIN_HISTORY, Math.floor(contextWindow * MANUAL_MIN_RATIO));
 		const optimizeProblem = this.active.has(memberId) ? '正在运行，请在运行结束后再压缩'
 			: historyTokens < minHistory ? `历史内容 ${kilo(historyTokens)}，达到 ${kilo(minHistory)} 后才能压缩`
-				: !this.optimizer.canOptimize(memberId, contextWindow, units) ? '均为最近的内容，无法压缩' : null;
+				: !state.canOptimize ? '均为最近的内容，无法压缩' : null;
 		return { contextWindow, ...usage, historyTokens, optimizeProblem };
 	}
 
@@ -1041,6 +1103,31 @@ export class Runs {
 		const member = this.members.get(memberId);
 		if (!state || !member || member.type !== 'ai' || member.deleted) return;
 		const candidates = itemIds ? [...this.timeline.getMany(memberId, itemIds).values()] : undefined;
+		const hot = this.hotUsage.get(memberId);
+		// 已提交的纯未读追加不改变此前可处理的组。工具结果只修正当前请求单元，其余结构变化下次按需重建。
+		if (hot && candidates && itemIds) {
+			const appended = hot.appendable && itemIds.length === candidates.length && candidates.every(item => item.itemId > hot.through && item.contextState === 'visible');
+			const tool = hot.tool;
+			if (appended && tool && candidates.every(item => item.kind === 'tool_result' && item.requestId === tool.requestId)) {
+				const next = this.context.resultDelta(memberId, tool.requestId, tool.output);
+				if (!next) this.hotUsage.delete(memberId);
+				else {
+					hot.usedTokens += next.toolCalls - tool.tokens;
+					hot.parts.toolCalls += next.toolCalls - tool.tokens;
+					tool.tokens = next.toolCalls;
+					for (const id of itemIds) hot.through = Math.max(hot.through, id);
+					if (next.images) hot.imagesUntil = Math.min(hot.imagesUntil, Date.now() + 1000);
+				}
+			} else if (appended && candidates.every(isIncoming)) {
+				for (const item of candidates) {
+					const { tokens, images } = this.context.incomingSize(memberId, item);
+					hot.parts.incoming += tokens;
+					hot.usedTokens += tokens;
+					hot.through = Math.max(hot.through, item.itemId);
+					if (images) hot.imagesUntil = Math.min(hot.imagesUntil, Date.now() + 1000);
+				}
+			} else this.hotUsage.delete(memberId);
+		}
 		const eligible = (item: TimelineItem) => item.kind !== 'change_notice' && item.kind !== 'plan' && item.kind !== 'tool_result'
 			&& !(item.kind === 'task_result' && item.task.recoveredOnStartup) && this.context.incomingTokens(memberId, item) > 0;
 		let latest = 0;
@@ -1261,16 +1348,26 @@ export class Runs {
 				includedItems = built.units.flatMap(unit => unit.itemIds).filter(itemId => itemId > seenThroughItemId);
 				images.count = images.base64Bytes = 0;
 				const input = this.resources.materialize(this.context.input(prefix, built), model.entry.vision, images, this.continuation(runId)?.phase === 'waiting');
-				this.optimizer.noteRequestStart(memberId, { provider: model.provider.id, model: model.entry.model }, estimated);
-				return { model, estimated, request: { ...this.requestBase(member, model), input, tools } };
+				for (const unit of built.units) if (unit.tokens.images) this.verifyImages(unit.input, model.entry.vision, unit.tokens.digest);
+				const base = this.requestBase(member, model);
+				const terms = this.optimizer.estimates.project(member, prefix, tools, built.units);
+				const measured = terms.measured;
+				const budget = terms.budgets.at(-1)!;
+				if (!Number.isSafeInteger(budget) || budget > windowOf(model)) {
+					throw new ModelError('local_input_limit', `当前输入预计 ${measured.tokens} token，安全检查需要 ${budget}，超过对话模型上限 ${windowOf(model)}`, false);
+				}
+				const proof = this.optimizer.estimates;
+				proof.start(member, proof.scope(memberId, model, base.reasoningEffort), prefix, tools, built.units, estimated);
+				return { model, estimated, predicted: measured.tokens, budget, basis: measured.basis, reason: measured.reason, request: { ...base, input, tools } };
 			}, images, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt, kind, delta }), output => this.changeOutput(memberId, output))
 				.catch(error => {
-					this.optimizer.noteRequestEnd(memberId, undefined);
+					this.optimizer.estimates.cancel(memberId);
 					throw error;
 				});
-			this.optimizer.noteRequestEnd(memberId, response.usage?.inputTokens);
 			const itemIds = this.requestTransaction(() => {
 				this.completeRequest(requestId, response);
+				this.optimizer.estimates.complete(this.members.get(memberId)!, requestId, response);
+				this.db.afterCommit(() => this.hotUsage.delete(memberId));
 				this.timeline.markRequested(memberId, requestId, seenThroughItemId, includedItems);
 				// 没有实际产出的一轮也记下，给使用者看，记成没带回，组装上下文时不读。什么都没返回时记一条空文字，网页端才显示得出「空回复」。
 				const ids = this.timeline.appendModelOutputs(memberId, requestId, response.output.length > 0 ? response.output : [EMPTY_REPLY]);
@@ -1323,6 +1420,8 @@ export class Runs {
 	private omitOverflow(member: IMember, contextWindow: number, through?: number): void {
 		const memberId = member.memberId;
 		const limit = contextWindow * OMIT_RATIO;
+		// 发送前复核未读中的图片，不能用旧的缺图/占位尺寸放行。
+		if (this.backlogs.get(memberId)?.images) this.backlogs.delete(memberId);
 		if (this.unseenTokens(memberId) <= limit) return;
 		const unseen: { item: TimelineItem; tokens: number }[] = [];
 		for (let afterItemId = this.seenThrough(memberId); ;) {
@@ -1353,6 +1452,7 @@ export class Runs {
 		if (omitted.size === 0) return;
 		this.db.transaction(() => this.timeline.omit(memberId, unseen.map(entry => entry.item).filter(item => omitted.has(item))));
 		this.backlogs.delete(memberId);
+		this.wakeBacklogs.delete(memberId);
 	}
 
 	/** 每轮重建后再用相同的上下文和前缀判断、发请求。重建不重置连压上限。 */
@@ -1374,11 +1474,14 @@ export class Runs {
 			const snapshot = this.snapshots.prepare(member);
 			const built = this.context.build(memberId, through);
 			const prefix = this.context.prefix(member, snapshot);
-			const inputTokens = this.optimizer.inputTokens(member, prefix, built.units, snapshot.tools);
+			const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
+			const inputTokens = measured.tokens;
+			const safety = trigger === 'before_request' && (measured.budget ?? inputTokens) > max;
 			const room = { member, model, built, prefix, tools: snapshot.tools };
 			const resuming = this.isOptimizationPhase(this.continuation(runId));
-			if (!resuming && inputTokens < max * OPTIMIZE_RATIO) return room;
+			if (!resuming && !safety && inputTokens < max * OPTIMIZE_RATIO) return room;
 			if (!resuming && !this.optimizer.canOptimize(memberId, max, built.units)) {
+				if (safety && inputTokens <= max) throw new ModelError('local_input_limit', `上下文预计 ${inputTokens} token，安全检查需要 ${measured.budget}，没有可整理的旧内容，超过对话模型上限 ${max}`, false);
 				if (inputTokens > max) throw new ModelError('local_input_limit', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
 				return room;
 			}
@@ -1511,7 +1614,8 @@ export class Runs {
 			const mode = requests[0]?.retryMode;
 			if (!mode) throw new RecoveryProofError();
 			const crossModel = !sent || !sameModel(first.sent.target, sent.target);
-			return this.optimizer.retryInput(base, first.response.output, proposal, reason, undefined, mode, crossModel);
+			const reported = first.sent.inputProof && first.sent.inputProof === sent?.inputProof ? first.response.usage?.inputTokens : undefined;
+			return this.optimizer.retryInput(base, first.response.output, proposal, reason, reported, mode, crossModel);
 		};
 		for (;;) {
 			signal.throwIfAborted();
@@ -1552,12 +1656,23 @@ export class Runs {
 						if (rebuilding || !target) refreshPacket();
 						rebuildInputs = true;
 						const actual = target!;
+						if (packet.overBudget) throw new ModelError('compaction_budget', '当前配置无法装入已安排的整理范围', false);
 						const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
 						if (!input) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
 						images.count = images.base64Bytes = 0;
 						onAttempt(sent!);
-						return { model: actual.model, estimated: estimate(packet, input), request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
-							input: this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild), tools,
+						const extra = estimateTokens(input.slice(packet.input.length));
+						const report = progress.first?.sent.inputProof && progress.first.sent.inputProof === sent?.inputProof ? progress.first.response.usage?.inputTokens : undefined;
+						const real = report && Number.isSafeInteger(report) && report > 0 ? report : 0;
+						const predicted = (real || packet.predicted) + extra;
+						const budget = Math.max(real, packet.compactionWindow - packet.retryBudget) + Math.ceil(extra * Math.max(packet.compactionScale, real / packet.firstEstimate));
+						if (!Number.isSafeInteger(budget) || budget > packet.compactionWindow || !Number.isSafeInteger(predicted)) {
+							throw new ModelError('compaction_budget', '整理请求超过当前模型的装载预算', false);
+						}
+						const materialized = this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild);
+						for (const group of packet.imageProof ?? []) this.verifyImages(group.input, actual.model.entry.vision, group.digest);
+						return { model: actual.model, estimated: estimate(packet, input), predicted, budget, partial: packet.partialTokens !== undefined, basis: real ? 'anchor' : packet.basis, reason: real ? 'first_question' : packet.reason, request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
+							input: materialized, tools,
 						} };
 					}, images, (kind, delta, tryNumber) => {
 						if (kind === 'reasoning') this.events.delta({ type: 'run.delta', memberId, runId, requestId: activeId, attempt: tryNumber, kind, delta });
@@ -1567,7 +1682,7 @@ export class Runs {
 					const usage = error instanceof ModelError ? error.usage : undefined;
 					const automaticRetries = [...fallbackIds, id].reduce((count, request) => count + this.requestRetryCount(request), 0);
 					requests[index] = { ...requests[index]!, status: 'failed', reasoning: '', error: errorText(error), automaticRetries,
-						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null };
+						inputTokens: usage?.inputTokens ?? null, cachedTokens: usage?.cachedTokens ?? null, outputTokens: usage?.outputTokens ?? null, reasoningTokens: reportedTokens(usage?.reasoningTokens) ?? null };
 					const fallback = error instanceof ModelError && backup('第二次请求出错，已采用第一次方案');
 					if (fallback) return fallback;
 					throw error;
@@ -1583,14 +1698,21 @@ export class Runs {
 			}
 			if (id === null || !sent) throw new RecoveryProofError();
 			onAttempt(sent);
-			const estimate = this.db.get<{ estimate: number }>('SELECT estimated_input_tokens AS estimate FROM model_requests WHERE request_id = ?', id)?.estimate ?? sent.metrics.firstEstimate;
+			const facts = this.db.get<{ estimate: number; predicted: number | null; budget: number | null; window: number; provider: string; model: string }>(`
+				SELECT estimated_input_tokens AS estimate, predicted_input_tokens AS predicted, input_budget_tokens AS budget,
+				context_window AS window, provider, model FROM model_requests WHERE request_id = ?`, id)!;
+			const estimate = facts.estimate ?? sent.metrics.firstEstimate;
 			const proposal = this.optimizer.check(memberId, { ...built, ...sent.metrics }, response.output, requests[0]?.retryMode !== 'context_only');
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			const existing = requests[index]!;
-			requests[index] = { ...existing, status: 'completed', error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
+			requests[index] = { ...existing,
+				...(facts.predicted !== null && { predictedInputTokens: facts.predicted, inputBudgetTokens: facts.budget,
+					target: { provider: facts.provider, model: facts.model, window: facts.window } }),
+				status: 'completed', error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
 				automaticRetries: [...existing.formatFallbackRequestIds ?? [], id].reduce((count, request) => count + this.requestRetryCount(request), 0),
 				inputTokens: response.usage?.inputTokens ?? null, cachedTokens: response.usage?.cachedTokens ?? null, outputTokens: response.usage?.outputTokens ?? null,
+				...(reportedTokens(response.usage?.reasoningTokens) !== undefined && { reasoningTokens: response.usage!.reasoningTokens }),
 				...cacheUsage(response.usage?.inputTokens, response.usage?.cachedTokens, response.usage?.cacheWriteTokens,
 					response.usage?.cacheWrite30mTokens, response.usage?.cacheWrite12hTokens),
 				...(response.cacheDiagnostic && { cacheDiagnostic: response.cacheDiagnostic }),
@@ -1600,7 +1722,7 @@ export class Runs {
 				const previous = sent;
 				if (!target) refreshPacket();
 				const crossModel = !sameModel(previous.target, sent!.target);
-				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, crossModel ? undefined : response.usage?.inputTokens, undefined, crossModel);
+				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, previous.inputProof && previous.inputProof === sent?.inputProof ? response.usage?.inputTokens : undefined, undefined, crossModel);
 				if (!retry) {
 					if (low) return { proposal, requestId: id, inputEstimate: estimate, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案', sent: previous };
 					throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
@@ -1634,15 +1756,17 @@ export class Runs {
 	private optimizationInput(member: IMember, conversation: IResolvedModel, context: IOptimizationContext,
 		target: ICompactionTarget | undefined, progress?: IOptimizationProgress): IOptimizationRequest {
 		const built = this.optimizer.request(member, context.prefix, windowOf(conversation), context.units, context.inputTokens, target && {
+			scope: this.optimizer.estimates.scope(member.memberId, target.model, target.reasoningEffort),
 			ref: modelRef(target.model), window: windowOf(target.model), crossModel: !sameModel(modelRef(target.model), modelRef(conversation)), dedicated: target.source !== 'conversation',
-			omitImages: target.model.entry.vision ? undefined : input => this.resources.materialize(input, false),
+			differentScope: !sameModel(modelRef(target.model), modelRef(conversation)) || target.reasoningEffort !== this.effectiveReasoning(member, conversation.defaultReasoning),
+			imageInput: input => this.resources.describe(input, target.model.entry.vision, true),
 		}, context.snapshot, progress && { groups: new Set(progress.groups.map(([number]) => number)), carried: new Set(progress.carriedNumbers), partial: progress.partial });
 		if (!built) throw new ModelError('context', '没有可整理的旧内容', false);
 		if (progress && !progress.groups.every(([number, ids]) => {
 			const actual = built.groups.get(number)?.flatMap(unit => unit.itemIds);
 			return actual?.length === ids.length && ids.every((id, index) => actual[index] === id);
 		})) throw new ModelError('optimization', '原整理内容已变更，请重新整理', false);
-		return progress ? { ...built, memoryBefore: progress.memoryBefore } : built;
+		return { ...built, memoryBefore: progress?.memoryBefore ?? built.memoryBefore };
 	}
 
 	private reuseBasis(memberId: string, context: readonly ContextUnit[], conversation: IResolvedModel, shared: number) {
@@ -1719,12 +1843,16 @@ export class Runs {
 		const rounds = roundBudget ?? prior?.rounds ?? { full: 0, stalled: 0 };
 		const max = windowOf(conversation);
 		let before = this.optimizer.estimate(member, context.prefix, context.units, context.snapshot.tools);
+		const initial = this.optimizer.measured(member, context.prefix, context.units, context.snapshot.tools);
+		const beforeUsage = prior ? prior.beforeUsage : { ...modelRef(conversation), window: max, estimatedTokens: context.inputTokens, basis: initial.basis, budgetTokens: initial.budget };
+		let version: number | undefined = ESTIMATE_VERSION;
 		let compactionModel: IOptimization['compactionModel'];
 		let partialTokens: number | undefined;
 		let budget: IOptimization['compactionOverflow'];
 		const requests = prior?.requests ?? [];
 		const record = (status: IOptimization['status'], error: string | null): IOptimization => ({
 			runId, trigger, status, error, startedAt, endedAt: this.now(), estimate: { before, after: null }, requests,
+			estimateVersion: version, contextUsage: beforeUsage && { before: beforeUsage, after: null },
 			...(compactionModel ? { compactionModel } : {}),
 			...(partialTokens !== undefined ? { partialTokens } : {}),
 		});
@@ -1736,11 +1864,12 @@ export class Runs {
 			compactionModel = prior?.returned ? prior.sent?.target : target && compactionRef(target);
 			const built = this.optimizationInput(member, conversation, context, target, prior);
 			const progress: IOptimizationProgress = prior ?? {
-				startedAt, trigger, rounds, groups: [...built.groups].map(([number, units]) => [number, units.flatMap(unit => unit.itemIds)]),
+				startedAt, trigger, beforeUsage, rounds, groups: [...built.groups].map(([number, units]) => [number, units.flatMap(unit => unit.itemIds)]),
 				carriedNumbers: built.carriedNumbers, partial: built.chunkTokens !== undefined,
 				memoryBefore: built.memoryBefore, requests, proposalNumber: 1,
 			};
-			const noteAttempt = ({ target, metrics }: IOptimizationAttempt) => {
+			const noteAttempt = ({ target, metrics, version: sentVersion }: IOptimizationAttempt) => {
+				version = sentVersion;
 				compactionModel = target;
 				partialTokens = metrics.partialTokens;
 				before = metrics.before;
@@ -1761,7 +1890,6 @@ export class Runs {
 			const currentWindow = windowOf(currentModel);
 			const sameConversation = sameModel(sent.conversation, currentRef);
 			const separate = sent.metrics.separateCalibration || !sameConversation;
-			const ratio = sameConversation ? sent.metrics.conversationRatio : undefined;
 			const beforeUnits = this.context.units(memberId);
 			const reuse = this.reuseBasis(memberId, beforeUnits, currentModel, sameConversation && sameModel(sent.target, currentRef) ? sent.metrics.sharedUnits : 0);
 			let shared = 0;
@@ -1770,13 +1898,10 @@ export class Runs {
 			const sentRequestId = shared > reuse.sent || (!reuse.comparable && shared > 0) ? requestId : reuse.requestId;
 			saved = this.requestTransaction(() => {
 				const appliedRequest = requests.find(request => request.requestId === requestId)!;
-				const firstRequest = requests[0];
-				const firstModel = firstRequest && firstRequest.requestId !== requestId
-					? this.db.get<IModelRef>('SELECT provider, model FROM model_requests WHERE request_id = ?', firstRequest.requestId) : undefined;
 				const result: IOptimization = {
 					...record('completed', null),
 					compactionRatio: calibrationRatio(appliedRequest.inputTokens, inputEstimate),
-					...(firstRequest?.retryReason || firstModel && !sameModel(sent.target, firstModel) ? { appliedRequestId: requestId } : {}),
+					...(requests.length > 1 || requests[0]?.retryReason ? { appliedRequestId: requestId } : {}),
 					...(proposal.lowReduction ? { lowReduction: proposal.lowReduction } : {}),
 					...(fallbackReason ? { fallbackReason } : {}),
 				};
@@ -1792,10 +1917,10 @@ export class Runs {
 					};
 				}
 				// 应用后和下一次检查使用相同的用量口径。只取形状，沿用已有 token 缓存。
-				const afterUnits = this.context.build(memberId, state.through).units;
+				const retained = this.context.build(memberId, state.through).units;
 				let kept = 0;
 				let tokens = 0;
-				while (kept < sentUnits && sameUnit(beforeUnits[kept], afterUnits[kept])) {
+				while (kept < sentUnits && sameUnit(beforeUnits[kept], retained[kept])) {
 					const unit = beforeUnits[kept++]!;
 					tokens += unit.tokens.other + unit.tokens.thinking;
 				}
@@ -1803,26 +1928,29 @@ export class Runs {
 				const boundary = reliable && sentRequestId !== undefined ? { responseRequestId: reuse.responseRequestId, requestId: sentRequestId, units: kept } : undefined;
 				const snapshot = this.snapshots.prepare(next, { reusableTokens: reliable ? tokens : undefined });
 				const prefix = this.context.prefix(next, snapshot);
+				// prepare 可能恢复说明或追加计划。后值必须包含同一范围内最终会发送的条目。
+				const afterUnits = this.context.build(memberId, state.through).units;
 				const after = this.optimizer.estimate(next, prefix, afterUnits, snapshot.tools);
-				// 压缩请求的计数方式和对话不同时，保留整理前有效的对话侧校准，绝不拿压缩模型用量折算。
-				const input = separate
-					? ratio === undefined ? after : this.optimizer.calibratedTokens(next, prefix, afterUnits, ratio, snapshot.tools)
-					: this.optimizer.inputTokens(next, prefix, afterUnits, snapshot.tools);
-				const conversationCalibration = separate ? {
-					...currentRef, throughItemId: state.through, ratio, tokens: input,
-				} : undefined;
+				this.optimizer.estimates.retain(next, prefix, snapshot.tools, context.units, afterUnits);
+				const measured = this.optimizer.measured(next, prefix, afterUnits, snapshot.tools);
+				const budgetTokens = measured.budget ?? measured.tokens;
+				const input = measured.tokens;
+				const contextUsage = beforeUsage && { before: beforeUsage, after: { ...currentRef, window: currentWindow, estimatedTokens: input, basis: measured.basis, budgetTokens } };
+				const conversationCalibration = separate ? { ...currentRef, throughItemId: state.through, tokens: input } : undefined;
 				const high = input >= currentWindow * OPTIMIZE_RATIO;
-				const needsMore = input > currentWindow || (high && this.optimizer.canOptimize(memberId, currentWindow, afterUnits));
-				const freed = before - after;
+				const blocked = trigger === 'before_request' && budgetTokens > currentWindow;
+				const needsMore = input > currentWindow || blocked || (high && this.optimizer.canOptimize(memberId, currentWindow, afterUnits));
+				// 迁移前检查点或中途换模不能把不同范围的差额当作有效进展。
+				const freed = sameConversation && sent.version === ESTIMATE_VERSION ? before - after : 0;
 				const outcome = compactionProgress(rounds, sent.metrics.chunkTokens, freed, !!proposal.lowReduction, needsMore);
-				const limit = input > currentWindow ? `超过对话模型上限 ${currentWindow}` : `未降至对话模型上限 ${currentWindow} 的 70% 以下`;
+				const limit = blocked ? `安全检查需要 ${budgetTokens}，超过对话模型上限 ${currentWindow}` : input > currentWindow ? `超过对话模型上限 ${currentWindow}` : `未降至对话模型上限 ${currentWindow} 的 70% 以下`;
 				const stopReason = outcome.reason ? `${outcome.reason}，上下文仍约 ${input} token，${limit}` : undefined;
 				const endedAt = this.now();
 				const schedule = this.compaction.next(memberId, { ...result, endedAt }, {
 					...outcome, high, needsMore, freed, blockedThrough: stopReason ? through : undefined, blockedRunId: stopReason && through !== undefined ? runId : undefined,
 				});
 				if (stopReason && through) this.wakeBlockedTools(memberId);
-				const final = { ...result, endedAt, schedule, stopReason, conversationCalibration, reuse: boundary, estimate: { before, after } };
+				const final = { ...result, endedAt, schedule, stopReason, conversationCalibration, contextUsage, reuse: boundary, estimate: { before, after } };
 				this.timeline.updateOptimization(memberId, itemId, final);
 				const nextPhase = stopReason ? 'failed' : trigger === 'manual' || trigger === 'idle' || !needsMore && trigger === 'after_run' ? 'completed'
 					: needsMore ? 'optimization_prepare' : 'prepare';
@@ -1991,7 +2119,9 @@ export class Runs {
 			for (const item of items) {
 				if (scheduling && (item.kind === 'change_notice' || item.kind === 'plan' || item.kind === 'tool_result'
 					|| item.kind === 'task_result' && item.task.recoveredOnStartup)) continue;
-				backlog.tokens += this.context.incomingTokens(memberId, item);
+				const size = this.context.incomingSize(memberId, item);
+				backlog.tokens += size.tokens;
+				backlog.images ||= size.images;
 			}
 			backlog.throughItemId = items.at(-1)!.itemId;
 		}
@@ -1999,6 +2129,11 @@ export class Runs {
 
 	private seenThrough(memberId: string): number {
 		return this.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', memberId)?.seen_through_item_id ?? 0;
+	}
+
+	/** 准备过程中资源可能被替换或消失，不能用变化前的预算发送，也不能据此建立覆盖证明。 */
+	private verifyImages(input: readonly object[], vision: boolean, digest: string) {
+		if (fingerprint(this.resources.describe(input, vision, true)) !== digest) throw new Error('图片资源已变更，请重新准备请求');
 	}
 
 	private requestBase(member: IMember, model: IResolvedModel) {
@@ -2074,7 +2209,7 @@ export class Runs {
 	}
 
 	private async request(
-		memberId: string, runId: number, requestId: number, kind: RunKind, signal: AbortSignal, prepare: () => Promise<{ model: IResolvedModel; estimated: number; request: IModelRequest }> | { model: IResolvedModel; estimated: number; request: IModelRequest },
+		memberId: string, runId: number, requestId: number, kind: RunKind, signal: AbortSignal, prepare: () => Promise<IPreparedRequest> | IPreparedRequest,
 		images: { count: number; base64Bytes: number },
 		onDelta: (kind: 'text' | 'reasoning', delta: string, attempt: number) => void, onOutput: (output: ModelOutputStart | null) => void,
 	): Promise<IModelResponse> {
@@ -2125,8 +2260,12 @@ export class Runs {
 					|| current.nextAt !== null && current.nextAt > started) return false;
 				this.setPhase(runId, 'calling', requestId, state.through);
 				this.db.run(`UPDATE model_requests SET attempt_count = ?, attempt_started_at = ?, provider = ?, model = ?,
-					context_window = ?, estimated_input_tokens = ?, image_count = ?, image_base64_bytes = ? WHERE request_id = ?`,
-					attempt, started, provider, modelName, windowOf(model), estimated, images.count, images.base64Bytes, requestId);
+					context_window = ?, estimated_input_tokens = ?, image_count = ?, image_base64_bytes = ?, estimate_version = ?,
+					predicted_input_tokens = ?, input_budget_tokens = ?, estimate_basis = ?, estimate_reason = ?, estimate_scope = ?, estimate_partial = ?, body_bytes = NULL WHERE request_id = ?`,
+					attempt, started, provider, modelName, windowOf(model), estimated, images.count, images.base64Bytes, ESTIMATE_VERSION,
+					prepared.predicted, prepared.budget, prepared.basis, prepared.reason,
+					kind === 'optimization' ? this.optimizer.estimates.scope(memberId, model, request.reasoningEffort) : null,
+					Number(!!prepared.partial), requestId);
 				if (attempt > 1) this.writeAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts
 					(request_id, attempt, started_at, status, provider, model) VALUES (?, ?, ?, 'running', ?, ?)`, requestId, attempt, started, provider, modelName));
 				return true;
@@ -2367,9 +2506,9 @@ function validOptimizationAttempt(value: unknown): value is IOptimizationAttempt
 }
 
 function optimizationAttempt(target: ICompactionTarget, conversation: IResolvedModel, request: IOptimizationRequest): IOptimizationAttempt {
-	const { sharedUnits, before, inputTokens, contextWindow, compactionWindow, firstEstimate, separateCalibration, conversationRatio, chunkTokens, partialTokens, summaryShare } = request;
-	return { target: compactionRef(target), conversation: modelRef(conversation), metrics: { sharedUnits, before, inputTokens, contextWindow,
-		compactionWindow, firstEstimate, separateCalibration, conversationRatio, chunkTokens, partialTokens, summaryShare } };
+	const { sharedUnits, before, inputTokens, contextWindow, compactionWindow, firstEstimate, separateCalibration, chunkTokens, partialTokens, summaryShare } = request;
+	return { target: compactionRef(target), conversation: modelRef(conversation), version: ESTIMATE_VERSION, inputProof: request.inputProof, metrics: { sharedUnits, before, inputTokens, contextWindow,
+		compactionWindow, firstEstimate, separateCalibration, chunkTokens, partialTokens, summaryShare } };
 }
 
 /** 模型的上下文长度，models.json 没写时按默认长度算。 */
