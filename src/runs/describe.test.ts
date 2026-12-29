@@ -32,6 +32,8 @@ test('终端事件：接管请求原样附在状态之后，关闭时标识成�
 		'Terminal event | T_A | Handed back\nThe user has handed the terminal back to you. You can continue.' + request);
 	assert.equal(describer.terminalEvent({ ...event, event: 'declined' }),
 		'Terminal event | T_A | Takeover declined\nThe user declined your takeover request. You can continue.' + request);
+	assert.equal(describer.terminalEvent({ ...event, event: 'declined', unattended: true }),
+		'Terminal event | T_A | Takeover declined\nThe user is currently unavailable to take over the terminal. Your takeover request was automatically declined in unattended mode. Continue other work if possible, or report the blocker.' + request);
 	assert.equal(describer.terminalEvent({ ...event, event: 'closed', closedBy: memberId }),
 		`Terminal event | T_A | Closed\n张三 (${memberId}) closed this terminal while you were waiting.` + request);
 	assert.equal(describer.terminalEvent({ ...event, event: 'released', request: null }),
