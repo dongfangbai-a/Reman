@@ -93,7 +93,7 @@ test('禁用的工具不发给模型，调用时报错；需要审批的工具�
 		'收到:开始',
 		'调用:guarded', '结果:做完了',
 		'调用:guarded', '结果:The user denied this tool call. Reason: 先别做',
-		'调用:guarded', '结果:The approval request timed out. The tool call was denied.',
+		'调用:guarded', '结果:The approval request timed out without a response. This tool call was automatically denied and did not run. The user may be temporarily unavailable. Do not automatically retry the same call. Continue other work if possible, or report what is blocked and what needs approval.',
 		'调用:view_image', '结果:Tool not enabled for you: view_image',
 	]);
 	assert.deepEqual(runtime.approvals.list().map(item => item.status), ['expired', 'denied', 'approved']);

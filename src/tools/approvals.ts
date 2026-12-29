@@ -205,7 +205,7 @@ export class Approvals {
 				} else if (status === 'denied') {
 					waiter.resolve({ approved: false, message: reason ? `The user denied this tool call. Reason: ${reason}` : 'The user denied this tool call.' });
 				} else if (status === 'expired') {
-					waiter.resolve({ approved: false, message: 'The approval request timed out. The tool call was denied.' });
+					waiter.resolve({ approved: false, message: 'The approval request timed out without a response. This tool call was automatically denied and did not run. The user may be temporarily unavailable. Do not automatically retry the same call. Continue other work if possible, or report what is blocked and what needs approval.' });
 				}
 			});
 			this.events.emit({ type: 'approval.changed', memberId, approvalId });
