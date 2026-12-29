@@ -9,6 +9,7 @@ import { formatTokens, fullTime, shortTime } from '../lib/format.ts';
 import { CenteredMessage } from '../ui/CenteredMessage.tsx';
 import { CodeScroll } from '../ui/CopyButton.tsx';
 import { IconButton } from '../ui/Button.tsx';
+import { textOf, thinkingLabel } from './contextPreviewText.ts';
 
 /**
  * 工作台里的上下文预览：按正常请求前的逻辑拼出“现在会发给上游什么”，只读，不建请求、不调用上游。
@@ -200,7 +201,7 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 			const name = callNames.get(String(record['call_id']));
 			return `工具结果${name ? ` ${name}` : ''}：${textOf({ content: record['output'] })}`;
 		}
-		case 'thinking': return `思考：${textOf(record)}`;
+		case 'thinking': return thinkingLabel(record);
 		case 'output': return `输出：${textOf(record)}`;
 		case 'developer': return `运行规则：${textOf(record)}`;
 		case 'context': return `成员设定：${textOf(record)}`;
@@ -219,47 +220,6 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 		case 'number': return textOf(record);
 		default: return textOf(record);
 	}
-}
-
-function textOf(record: Record<string, unknown>): string {
-	return oneLine(rawTextOf(record));
-}
-
-/**
- * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[Image | image/png | 12.3 KB]」
- * 这样一段文字，直接用；外链（以及理论上才有的 data: 地址）只写「[图片]」，不把 base64 带到页面上。
- * 占位的格式由 resources.test.ts 钉住：新占位以「[Image |」开头，旧占位以「[图片」开头。
- */
-function imageText(part: Record<string, unknown>): string {
-	const url = part['image_url'];
-	return typeof url === 'string' && (url.startsWith('[Image |') || url.startsWith('[图片')) ? url : '[图片]';
-}
-
-function rawTextOf(record: Record<string, unknown>, max = 1200): string {
-	const content = record['content'] ?? record['summary'];
-	if (typeof content === 'string') return content.slice(0, max);
-	if (content === null || content === undefined) return '';
-	if (!Array.isArray(content)) return (JSON.stringify(content) ?? '').slice(0, max);
-	const parts: string[] = [];
-	let used = 0;
-	for (const part of content) {
-		const text = typeof part === 'string' ? part : part && typeof part === 'object' && typeof (part as Record<string, unknown>)['text'] === 'string'
-			? String((part as Record<string, unknown>)['text'])
-			: part && typeof part === 'object' && (part as Record<string, unknown>)['type'] === 'input_image' ? imageText(part as Record<string, unknown>) : '';
-		if (!text) continue;
-		const room = max - used;
-		if (room <= 0) break;
-		parts.push(text.length > room ? text.slice(0, room) : text);
-		used += Math.min(text.length, room);
-	}
-	return parts.join('\n');
-}
-
-/** 单行摘要；只处理开头一段，避免对整段长文本做正则，超过 300 字由 CSS 决定省略。 */
-function oneLine(text: string, max = 300): string {
-	const head = text.length > max * 4 ? text.slice(0, max * 4) : text;
-	const flat = head.replace(/\s+/g, ' ').trim();
-	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 /** 一行默认折叠；展开后才生成完整内容，内容在一个有最大高度的滚动区里。 */
