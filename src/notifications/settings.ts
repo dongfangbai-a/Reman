@@ -11,6 +11,8 @@ export interface INotificationSettings {
 	readonly messageNotifications: MessageNotificationMode;
 	/** 要提醒的真人；null 表示默认只提醒第一个真人。 */
 	readonly notifyHumans: readonly string[] | null;
+	/** 主动订阅停止提醒的 AI 成员。 */
+	readonly stopReminderMemberIds: readonly string[];
 }
 
 export interface INotificationSettingsSnapshot {
@@ -23,6 +25,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: INotificationSettings = {
 	failureNotifications: true,
 	messageNotifications: 'off',
 	notifyHumans: null,
+	stopReminderMemberIds: [],
 };
 
 const MESSAGE_MODES: readonly MessageNotificationMode[] = ['off', 'mentions', 'all'];
@@ -48,7 +51,7 @@ export class NotificationSettingsStore {
 	}
 
 	snapshot(): INotificationSettingsSnapshot {
-		return { settings: { ...this.settings, notifyHumans: this.settings.notifyHumans === null ? null : [...this.settings.notifyHumans] }, initialized: this.initialized };
+		return { settings: { ...this.settings, notifyHumans: this.settings.notifyHumans === null ? null : [...this.settings.notifyHumans], stopReminderMemberIds: [...this.settings.stopReminderMemberIds] }, initialized: this.initialized };
 	}
 
 	/** 更新设置：只改请求里给出的字段，校验通过后写回文件。 */
@@ -69,6 +72,7 @@ export function parseSettings(input: unknown, fallback: INotificationSettings): 
 	let failureNotifications = fallback.failureNotifications;
 	let messageNotifications = fallback.messageNotifications;
 	let notifyHumans = fallback.notifyHumans;
+	let stopReminderMemberIds = fallback.stopReminderMemberIds;
 	if ('inboxNotifications' in input) {
 		if (typeof input.inboxNotifications !== 'boolean') throw invalid('inboxNotifications 必须是布尔值');
 		inboxNotifications = input.inboxNotifications;
@@ -90,5 +94,10 @@ export function parseSettings(input: unknown, fallback: INotificationSettings): 
 			notifyHumans = null;
 		}
 	}
-	return { inboxNotifications, failureNotifications, messageNotifications, notifyHumans };
+	if ('stopReminderMemberIds' in input) {
+		const value = input.stopReminderMemberIds;
+		if (!Array.isArray(value) || !value.every(id => typeof id === 'string')) throw invalid('stopReminderMemberIds 必须是字符串数组');
+		stopReminderMemberIds = [...new Set(value)];
+	}
+	return { inboxNotifications, failureNotifications, messageNotifications, notifyHumans, stopReminderMemberIds };
 }

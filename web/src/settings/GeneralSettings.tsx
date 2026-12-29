@@ -76,12 +76,12 @@ function Notifications() {
 	const [notice, setNotice] = useState<string>();
 	const [granted, setGranted] = useState(desktop || (supported && Notification.permission === 'granted'));
 	// 默认打开的有待处理、成员出错；浏览器里权限还没允许时开关是开着的却不会弹，提示一下并给个允许的按钮。
-	const anyOn = settings.inboxNotifications || settings.failureNotifications || settings.messageNotifications !== 'off';
+	const anyOn = settings.inboxNotifications || settings.failureNotifications || settings.messageNotifications !== 'off' || settings.stopReminderMemberIds.length > 0;
 	const busy = update.isPending || !ready;
 	const save = async (change: Partial<INotificationSettings>) => {
 		setNotice(undefined);
 		try {
-			await update.mutateAsync({ ...settings, ...change });
+			await update.mutateAsync(change);
 		} catch (error) {
 			setNotice(errorMessage(error));
 		}

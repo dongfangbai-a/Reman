@@ -41,6 +41,7 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 				refreshMemberStates(queryClient, true);
 				refreshMode(queryClient, queryKeys.unattended);
 				refreshMode(queryClient, queryKeys.modelRequestDebug);
+				refreshMode(queryClient, queryKeys.notificationSettings);
 			} else {
 				useConnection.setState({ connected: true });
 				reconnected(queryClient, lastEventId !== '');
@@ -192,6 +193,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	'scheduledRetry.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
 	'unattended.changed': queryClient => refreshMode(queryClient, queryKeys.unattended),
 	'modelRequestDebug.changed': queryClient => refreshMode(queryClient, queryKeys.modelRequestDebug),
+	'notificationSettings.changed': queryClient => refreshMode(queryClient, queryKeys.notificationSettings),
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
 	'compactionCooldown.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),

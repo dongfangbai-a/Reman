@@ -1,6 +1,6 @@
 export interface IServerNotification {
 	readonly id: number;
-	readonly kind: 'approval' | 'takeover' | 'message' | 'failure';
+	readonly kind: 'approval' | 'takeover' | 'message' | 'failure' | 'member_stop';
 	readonly title: string;
 	readonly body: string;
 	readonly tag: string;

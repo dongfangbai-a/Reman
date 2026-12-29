@@ -386,7 +386,7 @@ export class Runtime {
 		this.notifications = new NotificationCenter({
 			settingsPath: options.notificationSettingsPath,
 			events: this.events, members: this.members, approvals: this.approvals, terminals: this.terminals,
-			messages: this.messages, groups: this.groups, runs: this.runs, tools: this.tools,
+			messages: this.messages, groups: this.groups, runs: this.runs, work: this.work, tools: this.tools,
 		});
 	}
 

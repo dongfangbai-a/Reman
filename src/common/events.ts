@@ -34,6 +34,7 @@ export type RuntimeEvent =
 	| { readonly type: 'portableGit.changed' }
 	| { readonly type: 'unattended.changed' }
 	| { readonly type: 'modelRequestDebug.changed' }
+	| { readonly type: 'notificationSettings.changed' }
 	| { readonly type: 'sandbox.changed' }
 	| { readonly type: 'remote.changed' }
 	| { readonly type: 'models.changed' }

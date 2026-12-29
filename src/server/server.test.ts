@@ -1755,15 +1755,24 @@ test('通知设置接口和通知流：读写设置、推送成品通知，未�
 	const initial = await fetch(`${base}/v1/notification-settings`, { headers });
 	assert.equal(initial.status, 200);
 	assert.deepEqual(await initial.json(), {
-		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null }, initialized: false,
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null, stopReminderMemberIds: [] }, initialized: false,
 	});
 	const updated = await fetch(`${base}/v1/notification-settings`, {
 		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
 	});
 	assert.deepEqual(await updated.json(), {
-		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId] }, initialized: true,
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId], stopReminderMemberIds: [] }, initialized: true,
 	});
 	assert.equal((await fetch(`${base}/v1/notification-settings`, { method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'loud' }) })).status, 400);
+	const changeReminder = (memberId: string, enabled: unknown) => fetch(`${base}/v1/members/${memberId}/stop-reminder`, {
+		method: 'PUT', headers, body: JSON.stringify({ enabled }),
+	});
+	assert.equal((await changeReminder(human.memberId, true)).status, 400);
+	assert.equal((await changeReminder(ai.memberId, 'true')).status, 400);
+	const enabled = await changeReminder(ai.memberId, true);
+	assert.equal(enabled.status, 200);
+	assert.deepEqual((await enabled.json() as { settings: { stopReminderMemberIds: string[] } }).settings.stopReminderMemberIds, [ai.memberId]);
+	assert.deepEqual((await (await changeReminder(ai.memberId, false)).json() as { settings: { stopReminderMemberIds: string[] } }).settings.stopReminderMemberIds, []);
 
 	const controller = new AbortController();
 	const stream = await fetch(`${base}/v1/notifications/stream`, { headers: { Authorization: 'Bearer secret' }, signal: controller.signal });

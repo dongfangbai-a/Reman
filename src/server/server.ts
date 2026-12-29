@@ -162,6 +162,7 @@ export class RuntimeServer {
 		// 通知设置存在运行时自己的数据目录里，网页端设置页和桌面壳的通知生成都用它。
 		this.route('GET', '/v1/notification-settings', () => this.runtime.notifications.settingsSnapshot());
 		this.route('PUT', '/v1/notification-settings', (_, body) => this.runtime.notifications.updateSettings(body));
+		this.route('PUT', '/v1/members/:memberId/stop-reminder', ({ memberId }, body) => this.runtime.notifications.setStopReminder(memberId!, boolean(body, 'enabled')));
 
 		this.route('GET', '/v1/models', () => models.list());
 		// 整个替换 models.json；供应商没给 apiKey 时沿用原来的。

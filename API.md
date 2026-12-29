@@ -19,8 +19,9 @@
 | `GET /v1/state` | `{ epoch, revision, platform }`：事件流现在的纪元和版本号，以及运行时所在的系统（Node 的 `process.platform`，如 `win32`、`linux`、`darwin`；网页端认路径时用） |
 | `POST /v1/session` | 网页端拿链接里的令牌换 Cookie（`reman_token_<端口>`，HttpOnly；旧的无端口 `reman_token` 仍兼容），之后的请求（包括图片和下载）都靠 Cookie；Cookie 名带端口，同一浏览器开多个运行时互不覆盖 |
 | `GET /v1/events` | SSE 事件流，见最后「事件流」 |
-| `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
+| `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans, stopReminderMemberIds }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
 | `PUT /v1/notification-settings` | 改通知设置，可以只给要改的字段；校验通过后写进数据目录的 `notifications.json`，返回和 GET 一样 |
+| `PUT /v1/members/:memberId/stop-reminder` | `{ "enabled": boolean }`：给单个 AI 成员开启或关闭常驻停止提醒，返回最新通知设置。只有停止时提醒，不补发过去的状态；已有同次出错通知时不重复发 |
 | `GET /v1/notifications/stream` | 桌面壳和浏览器共用的 SSE 通知流，见最后「通知流」 |
 
 ## 模型
