@@ -134,6 +134,41 @@ for (const real of [true, false]) test(`在途${real ? '私聊' : '静默说明'
 	if (real) assert.match(JSON.stringify(f.requests[1]?.input), /原输入.*新私聊/);
 });
 
+test('成员快速模式在同一请求的下次发送生效，换模型不重置且分别保存每次尝试的发出和实报', async t => {
+	const f = fixture(t);
+	const member = () => f.runtime.members.requireAi(f.memberId);
+	assert.equal(member().fastMode, undefined);
+	const enable = () => f.runtime.memberFolders.setModel(f.memberId, null, null, true);
+	assert.equal(enable().fastMode, true);
+	assert.equal(f.runtime.memberFolders.setModel(f.memberId, { provider: 'b', name: 'beta' }, 'high').fastMode, true);
+	assert.throws(() => f.runtime.memberFolders.setModel(f.memberId, null, null, 'true'), /fastMode 必须是布尔值/);
+	assert.equal(member().model?.model, 'beta');
+	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
+	t.mock.method(Math, 'random', () => 0);
+	f.reply = () => {
+		if (f.requests.length === 1) throw new ModelError('http_503', 'fixture', { source: 'sdk.http', httpStatus: 503, retryAfter: '5' }, undefined, undefined, 'flex');
+		return { ...success, serviceTier: 'default' };
+	};
+	f.runtime.runs.start();
+	f.input();
+	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
+	const { requestId: id, retry } = f.runtime.runs.activity(f.memberId)!.request!;
+	const delay = retry!.at - f.now();
+	assert.equal(f.runtime.memberFolders.setModel(f.memberId, { provider: 'a', name: 'alpha' }, 'high', false).fastMode, undefined);
+	await immediate();
+	f.advance(delay);
+	t.mock.timers.tick(delay);
+	await until(() => f.requests.length === 2);
+	await f.runtime.runs.idle();
+	assert.deepEqual(f.requests.map(request => [request.model, requestBody(request).service_tier]), [['beta', 'priority'], ['alpha', undefined]]);
+	const main = f.runtime.db.get<Record<string, unknown>>('SELECT requested_fast_mode, response_service_tier FROM model_requests WHERE request_id = ?', id);
+	assert.deepEqual({ ...main }, { requested_fast_mode: 0, response_service_tier: 'default' });
+	const attempts = f.runtime.db.all<Record<string, unknown>>('SELECT requested_fast_mode, response_service_tier FROM model_request_attempts WHERE request_id = ? ORDER BY attempt', id);
+	assert.deepEqual(attempts.map(row => ({ ...row })), [
+		{ requested_fast_mode: 1, response_service_tier: 'flex' }, { requested_fast_mode: 0, response_service_tier: 'default' },
+	]);
+});
+
 for (const restart of [false, true]) test(`等待时切换供应商${restart ? '并重启' : ''}，原请求续跑并保留晚到消息`, async t => {
 	const f = fixture(t);
 	f.reply = () => { if (f.requests.length === 1) throw wait(5); return success; };

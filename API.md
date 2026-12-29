@@ -50,7 +50,7 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | `PUT /v1/members/:memberId/memory` | `{ "memory": "..." }` 替换记忆，空字符串删掉 `memory.md`；会刷新成员上下文开头的记忆。返回和 GET 一样 |
 | `GET /v1/members/:memberId/plan` | AI 成员的计划：`{ items, updatedAt }`，`items` 每项 `{ text, status }`，按成员写的顺序，`status` 是 `pending`、`in_progress` 或 `completed`；`updatedAt` 是最近一次更新的时间。没有更新过时 `items` 是空列表、`updatedAt` 是 `null`；清空过、或全部完成后自动清空了时 `items` 是空列表，所以不会出现全部是 `completed` 的计划。计划只由成员用 `update_plan` 更新，用户只能清空（见下一行） |
 | `DELETE /v1/members/:memberId/plan` | 清空 AI 成员的计划，返回清空后的计划（写法同上，`items` 是空列表）。计划不为空时，在成员的时间线末尾追加一条变动说明「用户清空了你的计划。」，不唤醒成员；本来就是空的时不做什么。成员忘了更新计划时用 |
-| `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null }`：只改 `member.json` 里的模型和思考强度，其他字段原样保留；`null` 表示用默认模型、不指定思考强度。从下一次运行开始生效 |
+| `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null, "fastMode"?: boolean }`：只改模型、思考强度和显式传入的快速模式；省略 `fastMode` 时保持原开关。快速模式从下一次发送的对话或整理请求起生效，`null` 表示用默认模型、不指定思考强度 |
 | `PUT /v1/members/:memberId/description` | 真人的备注：`{ "description": "..." }`，空字符串清空。AI 成员的备注在 `member.json` 里 |
 | `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，绝对路径在 Windows 上只认本地盘符路径（如 `C:\project`），不支持网络路径和设备前缀；`null` 表示用默认工作目录；同时写回 `member.json`。成员文件夹缺少 `member.json` 时返回 404，`member.json` 本身有错时返回 400 |
 | `PUT /v1/members/:memberId/avatar` | 换头像，请求体是 png、jpg、webp 或 gif 图片 |

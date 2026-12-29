@@ -212,7 +212,7 @@ export class RuntimeServer {
 		this.route('GET', '/v1/members/:memberId', ({ memberId }) => ({ member: members.get(memberId!) ?? throwNotFound(`成员不存在：${memberId}`) }));
 		this.route('PUT', '/v1/members/:memberId/model', ({ memberId }, body) => {
 			if (!('model' in body) || !('reasoning' in body)) throw invalid('须提供 model 和 reasoning，不指定时填 null');
-			return { member: memberFolders.setModel(memberId!, body['model'], body['reasoning']) };
+			return { member: memberFolders.setModel(memberId!, body['model'], body['reasoning'], body['fastMode']) };
 		});
 		// definition 替换已知配置，原文件的未知字段由服务端保留。
 		this.route('PUT', '/v1/members/:memberId/files', ({ memberId }, body) => {

@@ -913,6 +913,7 @@ export class Runs {
 		const requestBase = model ? this.requestBase(member, model) : {
 			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: this.effectiveReasoning(member, this.models.defaultReasoning()),
 			promptCacheKey: cacheKeyFor(this.cacheSalt, member.memberId),
+			...(member.fastMode && { serviceTier: 'priority' as const }),
 		};
 		// 校准值走上下文用量的同一条路（和成员页的环同一个数），不是只在整份估算上乘个比值。
 		const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
@@ -2186,13 +2187,13 @@ export class Runs {
 	private completeRequest(requestId: number, response: IModelResponse): void {
 		const ended = this.now();
 		this.db.transaction(() => {
-			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ? WHERE request_id = ?`,
-				...usageValues(response.usage), ended, requestId);
+			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ?, response_service_tier = ? WHERE request_id = ?`,
+				...usageValues(response.usage), ended, response.serviceTier ?? null, requestId);
 			// 只补齐已有的重试行。一次成功仍只更新主表，不保存比较用的响应 ID。
 			const evidence = response.transport?.completedReceived ? JSON.stringify({ source: 'response.completed',
 				requestId: response.providerRequestId, transport: safeTransport(response.transport) }) : null;
-			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ?, evidence_json = ?
-				WHERE request_id = ? AND status = 'running'`, ended, evidence, requestId));
+			this.finishAttempt(requestId, () => this.db.run(`UPDATE model_request_attempts SET status = 'completed', ended_at = ?, evidence_json = ?, response_service_tier = ?
+				WHERE request_id = ? AND status = 'running'`, ended, evidence, response.serviceTier ?? null, requestId));
 		});
 	}
 
@@ -2244,8 +2245,12 @@ export class Runs {
 			if (waiting && waiting.decision.nextAt > started) continue;
 			const { model, estimated } = prepared;
 			const provider = model.provider.id;
-			const comparisonResponseId = kind === 'optimization' ? this.comparisons.comparison(memberId, provider, prepared.request) : undefined;
-			const request = comparisonResponseId ? { ...prepared.request, comparisonResponseId } : prepared.request;
+			// 每次真正发送前读成员的最新开关；包括整理和自动重试，不改正在发送的尝试。
+			const serviceTier = this.members.requireAi(memberId).fastMode ? 'priority' : undefined;
+			const gradedRequest: IModelRequest = { ...prepared.request, serviceTier };
+			const comparisonResponseId = kind === 'optimization' ? this.comparisons.comparison(memberId, provider, gradedRequest) : undefined;
+			const request = comparisonResponseId ? { ...gradedRequest, comparisonResponseId } : gradedRequest;
+			const requestedFastMode = Number(serviceTier === 'priority');
 			const modelName = model.entry.model;
 			const attempt = attempts + 1;
 			const claimed = this.requestTransaction(() => {
@@ -2261,13 +2266,15 @@ export class Runs {
 				this.setPhase(runId, 'calling', requestId, state.through);
 				this.db.run(`UPDATE model_requests SET attempt_count = ?, attempt_started_at = ?, provider = ?, model = ?,
 					context_window = ?, estimated_input_tokens = ?, image_count = ?, image_base64_bytes = ?, estimate_version = ?,
-					predicted_input_tokens = ?, input_budget_tokens = ?, estimate_basis = ?, estimate_reason = ?, estimate_scope = ?, estimate_partial = ?, body_bytes = NULL WHERE request_id = ?`,
+					predicted_input_tokens = ?, input_budget_tokens = ?, estimate_basis = ?, estimate_reason = ?, estimate_scope = ?, estimate_partial = ?, body_bytes = NULL,
+					requested_fast_mode = ?, response_service_tier = NULL WHERE request_id = ?`,
 					attempt, started, provider, modelName, windowOf(model), estimated, images.count, images.base64Bytes, ESTIMATE_VERSION,
 					prepared.predicted, prepared.budget, prepared.basis, prepared.reason,
 					kind === 'optimization' ? this.optimizer.estimates.scope(memberId, model, request.reasoningEffort) : null,
-					Number(!!prepared.partial), requestId);
+					Number(!!prepared.partial), requestedFastMode, requestId);
 				if (attempt > 1) this.writeAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts
-					(request_id, attempt, started_at, status, provider, model) VALUES (?, ?, ?, 'running', ?, ?)`, requestId, attempt, started, provider, modelName));
+					(request_id, attempt, started_at, status, provider, model, requested_fast_mode) VALUES (?, ?, ?, 'running', ?, ?, ?)`,
+					requestId, attempt, started, provider, modelName, requestedFastMode));
 				return true;
 			});
 			if (!claimed) throw new RecoveryProofError();
@@ -2318,11 +2325,14 @@ export class Runs {
 				const detail = decision.reason === 'wait_too_long' ? `${summary}，已停止自动等待`
 					: decision.reason === 'input_limit' || decision.reason === 'quota' ? `${summary}，已停止自动重发` : summary;
 				this.requestTransaction(() => {
-					this.finishAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, provider, model, category, basis, evidence_json, decision_json, summary)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, attempt) DO UPDATE SET ended_at = excluded.ended_at,
+					const responseTier = error.responseServiceTier ?? null;
+					this.db.run('UPDATE model_requests SET response_service_tier = ? WHERE request_id = ?', responseTier, requestId);
+					this.finishAttempt(requestId, () => this.db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, ended_at, status, provider, model, category, basis, evidence_json, decision_json, summary, requested_fast_mode, response_service_tier)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, attempt) DO UPDATE SET ended_at = excluded.ended_at,
 						status = excluded.status, category = excluded.category, basis = excluded.basis, evidence_json = excluded.evidence_json,
-						decision_json = excluded.decision_json, summary = excluded.summary`, requestId, attempt, started, ended, stopped ? 'stopped' : 'failed',
-						provider, modelName, category, error.basis, JSON.stringify(evidence), JSON.stringify(decision), summary));
+						decision_json = excluded.decision_json, summary = excluded.summary, response_service_tier = excluded.response_service_tier`,
+						requestId, attempt, started, ended, stopped ? 'stopped' : 'failed', provider, modelName, category, error.basis,
+						JSON.stringify(evidence), JSON.stringify(decision), summary, requestedFastMode, responseTier));
 					if (final) {
 						this.finishFailedRequest(requestId, stopped, detail, category, decision.reason, decision.retryAfterAt, error.usage);
 						this.setPhase(runId, 'failed', requestId, state.through);

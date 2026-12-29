@@ -238,16 +238,17 @@ export class MemberFolders {
 	}
 
 	/**
-	 * 只改 member.json 里的模型和思考强度，其他字段原样保留。model 是 { provider, name }，null 表示用默认模型；
+	 * 只改 member.json 里的模型、思考强度和显式传入的快速模式。其他字段原样保留。model 是 { provider, name }，null 表示用默认模型；
 	 * reasoning 为 null 表示不指定。
 	 */
-	setModel(memberId: string, model: unknown, reasoning: unknown): IMember {
+	setModel(memberId: string, model: unknown, reasoning: unknown, fastMode?: unknown): IMember {
 		const member = this.members.requireAi(memberId);
 		const current = parseDefinition(readOptional(join(this.directory, member.name, DEFINITION_FILE)) ?? '{}');
 		if (current.issues) throw invalid(`成员配置有误，请先在成员设置中修正：${current.issues.join('；')}`);
 		const next = parseDefinition(JSON.stringify({
 			...current.definition, model: undefined, reasoning: undefined,
 			...model === null ? {} : { model }, ...reasoning === null ? {} : { reasoning },
+			...(fastMode !== undefined && { fastMode }),
 		}));
 		if (next.issues) throw invalid(next.issues.join('；'));
 		// 文件里写了不可用的模型只算警告；这里是用户在选，不可用的直接拒绝。

@@ -133,6 +133,7 @@ AI 成员由 `members/<成员名>/` 文件夹定义：
 | `description` | 备注：一句话，记这个成员负责什么。真人的备注在网页端设置 |
 | `workingDirectory` | 工作目录：绝对路径；Windows 上只认本地盘符路径（如 `C:\project`），不支持网络路径（`\\server\share`）、设备前缀（`\\?\`、`\\.\`）和 `/project` 这种当前盘符相对路径。写 `null` 恢复默认目录；不写时保持现有设置。改这一项要经过审批，批准后该目录下的普通文件写入不再逐次审批 |
 | `model` | `{ "provider": "zhipu", "name": "glm-5.3" }`；不写时用默认模型 |
+| `fastMode` | 成员对话和整理都请求 `service_tier: "priority"`；省略时关闭，换模型不影响开关。可在对话页模型标签里更改，下次发送起生效。关闭时不发 `service_tier`。 |
 | `compactionModel` | 省略时跟随对话模型和思考强度。`{ "mode": "global" }` 跟随全局设置。`{ "mode": "custom", "provider": "zhipu", "model": "glm-5.3", "reasoning": "low" }` 单独指定，不受全局开关影响。这里用 `model` 填写模型名 |
 | `reasoning` | 思考强度：low、medium、high、xhigh、max；不写时用 `models.json` 的默认思考强度 `defaultReasoning`，也没有时不发这个参数 |
 | `directMessage` | 能和哪些 AI 成员私聊：`"none"`（默认）、`"all"`、`{ "allow": [成员名] }` 或 `{ "deny": [成员名] }`；双方都允许才能私聊。和真人总能私聊 |

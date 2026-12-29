@@ -8,6 +8,8 @@ export interface IAiForm {
 	readonly description: string;
 	readonly model: string;
 	readonly reasoning: string;
+	/** 从对话页切换，编辑其他成员配置时保留。 */
+	readonly fastMode: boolean;
 	readonly compactionMode: 'conversation' | 'global' | 'custom';
 	readonly compactionModel: string;
 	readonly compactionReasoning: string;
@@ -33,7 +35,7 @@ export interface IAiForm {
 }
 
 export const EMPTY_FORM: IAiForm = {
-	name: '', description: '', model: '', reasoning: '', prompt: '', tools: {}, skills: [],
+	name: '', description: '', model: '', reasoning: '', fastMode: false, prompt: '', tools: {}, skills: [],
 	compactionMode: 'conversation', compactionModel: '', compactionReasoning: '',
 	dmMode: 'none', dmMemberIds: [], groupMode: 'all', groupMemberIds: [], timeAwareness: true, maxTerminals: DEFAULT_MAX_TERMINALS, idleCompaction: DEFAULT_IDLE_COMPACTION,
 	customDirectory: false, workingDirectory: '',
@@ -65,6 +67,7 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
 		description: member.description,
 		model: member.model ? modelKey(member.model.provider, member.model.model) : '',
 		reasoning: member.reasoningEffort ?? '',
+		fastMode: member.fastMode === true,
 		compactionMode: member.compactionModel?.mode ?? 'conversation',
 		compactionModel: member.compactionModel?.mode === 'custom' ? modelKey(member.compactionModel.provider, member.compactionModel.model) : '',
 		compactionReasoning: member.compactionModel?.mode === 'custom' ? member.compactionModel.reasoning ?? '' : '',
@@ -89,7 +92,7 @@ export function fromMember(member: IMember, tools: readonly IToolInfo[] | undefi
  */
 export function templateForm(template: IMember, tools: readonly IToolInfo[] | undefined): IAiForm {
 	const copyDirectory = template.workingDirectory !== null && !sameDirectory(template.workingDirectory, template.defaultWorkingDirectory ?? '');
-	return { ...fromMember(template, tools), name: '', customDirectory: copyDirectory, workingDirectory: copyDirectory ? template.workingDirectory ?? '' : '' };
+	return { ...fromMember(template, tools), name: '', fastMode: false, customDirectory: copyDirectory, workingDirectory: copyDirectory ? template.workingDirectory ?? '' : '' };
 }
 
 /** 两个目录是不是同一个：Windows 路径不分大小写，分隔符和末尾斜杠可能不一样。 */
@@ -120,6 +123,7 @@ export function toDefinition(form: IAiForm, nameOf: (memberId: string) => string
 		definition.model = { provider, name };
 	}
 	if (form.reasoning) definition.reasoning = form.reasoning;
+	if (form.fastMode) definition.fastMode = true;
 	if (form.compactionMode === 'global') definition.compactionModel = { mode: 'global' };
 	if (form.compactionMode === 'custom') {
 		const [provider, model] = form.compactionModel.split('\n');

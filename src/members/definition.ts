@@ -26,6 +26,8 @@ export interface IMemberDefinition {
 	readonly workingDirectory?: string | null;
 	readonly model?: { readonly provider: string; readonly name: string };
 	readonly reasoning?: string;
+	/** 本成员的对话和整理请求是否主动请求快速模式。省略时关闭。 */
+	readonly fastMode?: boolean;
 	readonly compactionModel?: MemberCompactionModel;
 	readonly directMessage?: MemberRuleDefinition;
 	/** 哪些 AI 成员能把它拉进群聊；省略时都能。 */
@@ -61,7 +63,7 @@ export function isAbsoluteWorkingDirectory(value: string): boolean {
 const LIST_MAX_LENGTH = 200;
 const LIST_ITEM_MAX_LENGTH = 128;
 
-const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'compactionModel', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction'];
+const FIELDS = ['description', 'workingDirectory', 'model', 'reasoning', 'fastMode', 'compactionModel', 'directMessage', 'groupInvite', 'skills', 'tools', 'timeAwareness', 'maxTerminals', 'idleCompaction'];
 
 const NESTED_FIELDS: Readonly<Record<string, readonly string[]>> = {
 	model: ['provider', 'name'], compactionModel: ['mode', 'provider', 'model', 'reasoning'],
@@ -138,6 +140,10 @@ export function parseDefinition(text: string): DefinitionParseResult {
 		if ((REASONING_LEVELS as readonly unknown[]).includes(reasoning)) definition.reasoning = reasoning as string;
 		else issues.push(`reasoning 只能是 ${REASONING_LEVELS.join('、')} 之一`);
 	}
+	if ('fastMode' in value) {
+		if (typeof value.fastMode !== 'boolean') issues.push('fastMode 必须是布尔值');
+		else if (value.fastMode) definition.fastMode = true;
+	}
 	if ('compactionModel' in value) {
 		const problem = selectionProblem(value.compactionModel, 'member');
 		if (problem) issues.push(problem);
@@ -192,6 +198,7 @@ export function serializeDefinition(definition: IMemberDefinition, previous?: Re
 	if (definition.workingDirectory !== undefined) output['workingDirectory'] = definition.workingDirectory;
 	if (definition.model) output['model'] = { provider: definition.model.provider, name: definition.model.name };
 	if (definition.reasoning) output['reasoning'] = definition.reasoning;
+	if (definition.fastMode) output['fastMode'] = true;
 	if (definition.compactionModel) output['compactionModel'] = definition.compactionModel;
 	if (definition.directMessage !== undefined) output['directMessage'] = definition.directMessage;
 	if (definition.groupInvite !== undefined) output['groupInvite'] = definition.groupInvite;

@@ -13,10 +13,10 @@ import { Attachments } from '../messages/attachments.ts';
 import { Resources } from '../resources/resources.ts';
 import { Timeline } from '../timeline/timeline.ts';
 import { Database } from './database.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_V45_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 function schemaBefore40(): string {
-	return SCHEMA_SQL.replace(SCHEMA_V44_ADDITIONS, '').replace(SCHEMA_V43_ADDITIONS, '').replace(SCHEMA_V42_ADDITIONS, '').replace(SCHEMA_V41_ADDITIONS, '').replace(SCHEMA_V40_ADDITIONS, '');
+	return SCHEMA_SQL.replace(SCHEMA_V45_ADDITIONS, '').replace(SCHEMA_V44_ADDITIONS, '').replace(SCHEMA_V43_ADDITIONS, '').replace(SCHEMA_V42_ADDITIONS, '').replace(SCHEMA_V41_ADDITIONS, '').replace(SCHEMA_V40_ADDITIONS, '');
 }
 
 /** 从 v39 去掉 started_at 索引，得到 v38 的结构。 */
@@ -322,7 +322,7 @@ test('版本已经相同不产生备份', t => {
 function startingDatabase(path: string, version: number): DatabaseSync {
 	if (version === 37) return oldDatabase(path);
 	const db = new DatabaseSync(path);
-	db.exec(version === 38 ? schemaBefore39() : version === 39 ? schemaBefore40() : SCHEMA_SQL.replace(SCHEMA_V44_ADDITIONS, '').replace(version <= 42 ? SCHEMA_V43_ADDITIONS : '', '').replace(version <= 41 ? SCHEMA_V42_ADDITIONS : '', '').replace(version <= 40 ? SCHEMA_V41_ADDITIONS : '', ''));
+	db.exec(version === 38 ? schemaBefore39() : version === 39 ? schemaBefore40() : SCHEMA_SQL.replace(SCHEMA_V45_ADDITIONS, '').replace(version <= 43 ? SCHEMA_V44_ADDITIONS : '', '').replace(version <= 42 ? SCHEMA_V43_ADDITIONS : '', '').replace(version <= 41 ? SCHEMA_V42_ADDITIONS : '', '').replace(version <= 40 ? SCHEMA_V41_ADDITIONS : '', ''));
 	db.exec(`PRAGMA user_version = ${version}`);
 	db.exec("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
 	return db;
@@ -484,8 +484,8 @@ function schemaOf(db: DatabaseSync) {
 	return db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
 }
 
-for (const version of [37, 38, 39, 40, 41, 42, 43]) {
-	for (const step of [...version === 37 ? ['37→38'] : [], ...version <= 38 ? ['38→39'] : [], ...version <= 39 ? ['39→40'] : [], ...version <= 40 ? ['40→41'] : [], ...version <= 41 ? ['41→42'] : [], ...version <= 42 ? ['42→43'] : [], '43→44', '最终校验']) {
+for (const version of [37, 38, 39, 40, 41, 42, 43, 44]) {
+	for (const step of [...version === 37 ? ['37→38'] : [], ...version <= 38 ? ['38→39'] : [], ...version <= 39 ? ['39→40'] : [], ...version <= 40 ? ['40→41'] : [], ...version <= 41 ? ['41→42'] : [], ...version <= 42 ? ['42→43'] : [], ...version <= 43 ? ['43→44'] : [], '44→45', '最终校验']) {
 		test(`从 ${version} 升级时 ${step} 失败，回滚整个迁移并允许重试`, t => {
 			const directory = mkdtempSync(join(tmpdir(), 'reman-migration-test-'));
 			t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -498,7 +498,7 @@ for (const version of [37, 38, 39, 40, 41, 42, 43]) {
 			const original = DatabaseSync.prototype.exec;
 			const sql = {
 				'37→38': 'PRAGMA user_version = 38', '38→39': 'PRAGMA user_version = 39', '39→40': 'PRAGMA user_version = 40',
-				'40→41': 'PRAGMA user_version = 41', '41→42': 'PRAGMA user_version = 42', '42→43': 'PRAGMA user_version = 43', '43→44': 'PRAGMA user_version = 44', '最终校验': 'PRAGMA user_version = 44',
+				'40→41': 'PRAGMA user_version = 41', '41→42': 'PRAGMA user_version = 42', '42→43': 'PRAGMA user_version = 43', '43→44': 'PRAGMA user_version = 44', '44→45': 'PRAGMA user_version = 45', '最终校验': 'PRAGMA user_version = 45',
 			}[step];
 			const restore = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, command: string) {
 				if (command !== sql) return original.call(this, command);
@@ -563,4 +563,22 @@ test('42→43 保留旧用量和领取位置，已有请求的写入与分时计
 	assert.equal(db.get<{ position: number }>('SELECT wake_consumed_through_item_id AS position FROM member_states')?.position, 72);
 	const backup = new DatabaseSync(`${path}.bak`, { readOnly: true });
 	try { assert.equal(backup.prepare('PRAGMA user_version').get()?.['user_version'], 42); } finally { backup.close(); }
+});
+
+test('44→45 保留旧请求与重试，发送快速档和响应档位都保持未知', t => {
+	const directory = mkdtempSync(join(tmpdir(), 'reman-service-tier-'));
+	const path = join(directory, 'runtime.sqlite');
+	const old = startingDatabase(path, 44);
+	old.exec(`INSERT INTO runs (member_id,kind,status,started_at,ended_at) VALUES ('M_A','response','completed',10,11);
+		INSERT INTO model_requests (run_id,kind,provider,model,seen_through_item_id,status,started_at,ended_at,attempt_count)
+		VALUES (1,'response','test','fake',0,'completed',10,11,2);
+		INSERT INTO model_request_attempts (request_id,attempt,started_at,ended_at,status) VALUES (1,1,10,11,'failed')`);
+	old.close();
+	const db = Database.open(path, new EventHub());
+	t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+	for (const table of ['model_requests', 'model_request_attempts']) {
+		const row = db.get(`SELECT requested_fast_mode, response_service_tier FROM ${table}`);
+		assert.ok(row);
+		assert.deepEqual({ ...row }, { requested_fast_mode: null, response_service_tier: null });
+	}
 });

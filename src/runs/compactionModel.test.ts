@@ -84,6 +84,23 @@ function setup(t: TestContext, definition: IMemberDefinition, chatWindow = 200_0
 	};
 }
 
+test('独立整理模型也在下一次发送时采用成员快速模式，上游未报不当成未请求', async t => {
+	const run = setup(t, { compactionModel: custom });
+	await run.send(40);
+	assert.ok(run.requests.length > 0);
+	assert.ok(run.requests.every(request => !('service_tier' in requestBody(request))));
+	run.runtime.memberFolders.setModel(run.memberId, null, 'high', true);
+	await run.optimize();
+	assert.equal(run.records().at(-1)?.status, 'completed');
+	const request = run.requests.at(-1)!;
+	assert.equal(request.model, 'small');
+	assert.equal(requestBody(request).service_tier, 'priority');
+	const saved = run.runtime.db.get<Record<string, unknown>>("SELECT requested_fast_mode, response_service_tier FROM model_requests WHERE kind = 'optimization' ORDER BY request_id DESC LIMIT 1");
+	assert.deepEqual({ ...saved }, { requested_fast_mode: 1, response_service_tier: null });
+	await run.restart();
+	assert.equal(run.runtime.members.requireAi(run.memberId).fastMode, true);
+});
+
 for (const trigger of ['manual', 'idle', 'before_request', 'after_run'] as const) {
 	test(`专用压缩模型：${trigger} 按对话窗口触发、按较小窗口分段，普通回复保持原模型`, async t => {
 		const auto = trigger === 'before_request' || trigger === 'after_run';

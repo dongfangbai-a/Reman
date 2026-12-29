@@ -10,6 +10,14 @@ import type { IModelOutputItem } from '../timeline/timeline.ts';
 /** openai 包用到时再加载：启动时加载要七八十毫秒，测试模型和没配模型时用不上。 */
 type OpenAIModule = typeof import('openai').default;
 
+const SERVICE_TIERS = ['auto', 'default', 'flex', 'scale', 'priority', 'fast', 'ultrafast'] as const;
+export type ReportedServiceTier = typeof SERVICE_TIERS[number];
+
+/** 只存协议档位，不把兼容服务任意返回的文本写进诊断。 */
+function reportedTier(value: unknown): ReportedServiceTier | undefined {
+	return SERVICE_TIERS.find(tier => tier === value);
+}
+
 /** 接入层保留结构化证据。内部整理错误可提供本地生成的说明。 */
 export class ModelError extends Error {
 	readonly evidence: FailureEvidence;
@@ -21,12 +29,14 @@ export class ModelError extends Error {
 	readonly code: string;
 	readonly usage?: IModelUsage;
 	readonly retryDecision?: RetryDecision;
+	readonly responseServiceTier?: ReportedServiceTier;
 
-	constructor(code: string, message: string, evidence?: FailureEvidence | false, usage?: IModelUsage, retryDecision?: RetryDecision) {
+	constructor(code: string, message: string, evidence?: FailureEvidence | false, usage?: IModelUsage, retryDecision?: RetryDecision, responseServiceTier?: ReportedServiceTier) {
 		super(message);
 		this.code = code;
 		this.usage = usage;
 		this.retryDecision = retryDecision;
+		this.responseServiceTier = responseServiceTier;
 		this.evidence = evidence || { source: 'local' };
 		const classification = classifyFailure(this.evidence);
 		this.category = classification.category;
@@ -36,8 +46,8 @@ export class ModelError extends Error {
 	}
 }
 
-function remoteError(code: string, evidence: FailureEvidence, usage?: IModelUsage): ModelError {
-	return new ModelError(code, failureSummary(evidence), evidence, usage);
+function remoteError(code: string, evidence: FailureEvidence, usage?: IModelUsage, responseServiceTier?: ReportedServiceTier): ModelError {
+	return new ModelError(code, failureSummary(evidence), evidence, usage, undefined, responseServiceTier);
 }
 
 export interface IFunctionTool {
@@ -52,6 +62,8 @@ export interface IModelRequest {
 	readonly connection: { readonly baseUrl: string; readonly apiKey: string; readonly endpointMode?: EndpointMode };
 	readonly model: string;
 	readonly reasoningEffort: string | null;
+	/** 省略表示不指定上游服务档位。 */
+	readonly serviceTier?: 'priority';
 	/** 一次回复最多多少 token；没写时不发，按服务商的默认值。 */
 	readonly maxOutputTokens?: number;
 	readonly promptCacheKey: string;
@@ -71,6 +83,8 @@ export interface IModelUsage extends ICacheUsage {
 }
 
 export interface IModelResponse {
+	/** 供应商上报的服务档位；不从请求反推。 */
+	readonly serviceTier?: ReportedServiceTier;
 	readonly transport?: TransportDiagnostics;
 	/** 成功重试的尝试详情可用它与网关核对，绝不是用来比较缓存的响应 ID。 */
 	readonly providerRequestId?: string;
@@ -130,6 +144,7 @@ export class OpenAIModelClient implements IModelClient {
 		const started = new Map<number, string | undefined>();
 		const streamedContent = new Set<number>();
 		let completed: OpenAI.Responses.Response | undefined;
+		let serviceTier: ReportedServiceTier | undefined;
 		/** 流已经开始读了：这之后 SDK 抛出来的不是 APIError 的错（如连接中途断开时 undici 的 terminated）都是读流时的连接问题。 */
 		let transport: Omit<FailureEvidence, 'source'> = {};
 		let reading = false;
@@ -142,7 +157,7 @@ export class OpenAIModelClient implements IModelClient {
 			// APIError.code 是服务商报告的业务码，不能混入网络证据。
 			const cause = error instanceof sdk.APIConnectionError ? error.cause : error instanceof sdk.APIError || error instanceof ModelError ? undefined : error;
 			const evidence = { ...normalized.evidence, transport: { ...trace, transportErrorCode: networkCode(cause) ?? trace.transportErrorCode } };
-			return remoteError(normalized.code, evidence, normalized.usage);
+			return remoteError(normalized.code, evidence, normalized.usage, normalized.responseServiceTier ?? serviceTier);
 		};
 		try {
 			const send = () => client.responses.create(params, { signal, path: endpoint, __streamMode: 'events', __synthesizeEventData: true }).withResponse();
@@ -154,6 +169,7 @@ export class OpenAIModelClient implements IModelClient {
 				if (completed) afterCompleted = true;
 				const envelope = raw as unknown as { event?: string; data?: unknown };
 				const data = recordOf(envelope.data);
+				serviceTier = reportedTier(responseData(data)?.['service_tier']) ?? serviceTier;
 				const dataType = typeof data['type'] === 'string' ? data['type'] : undefined;
 				const type = streamEventType(envelope.event, dataType);
 				const event = (type === dataType ? data : { ...data, type }) as unknown as OpenAI.Responses.ResponseStreamEvent;
@@ -232,6 +248,7 @@ export class OpenAIModelClient implements IModelClient {
 				textLength: messages.reduce((size, item) => size + messageText(item['content']).trim().length, 0),
 			},
 			usage: responseUsage(completed?.usage),
+			...(serviceTier !== undefined && { serviceTier }),
 			responseId: safeIdentifier(completed?.id),
 			supportsCacheComparison: !!completed?.prompt_cache_options || reportedTokens(completed?.usage?.input_tokens_details?.cache_write_tokens) !== undefined,
 			cacheDiagnostic: cacheDiagnostic(completed?.prompt_cache_diagnostics),
@@ -272,6 +289,7 @@ export function requestBody(request: IModelRequest): Record<string, unknown> {
 		prompt_cache_key: request.promptCacheKey,
 		...(request.comparisonResponseId && { prompt_cache_options: { comparison_response_id: request.comparisonResponseId } }),
 		...(request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
+		...(request.serviceTier && { service_tier: request.serviceTier }),
 		...(request.reasoningEffort ? { reasoning: { effort: request.reasoningEffort, summary: 'concise' } } : {}),
 		...(request.toolChoice ? { tool_choice: request.toolChoice } : {}),
 	};
@@ -355,7 +373,7 @@ function normalizeError(sdk: OpenAIModule, error: unknown, signal: AbortSignal, 
 			error.headers ? transportEvidence(error.status ?? transport.httpStatus, error.headers) : transport,
 			{ ...evidence, code: evidence.code ?? safeIdentifier(error.code), codeSource: evidence.codeSource ?? (error.code ? 'sdk.code' : undefined),
 				type: evidence.type ?? safeIdentifier(error.type), typeSource: evidence.typeSource ?? (error.type ? 'sdk.type' : undefined) },
-		), usage);
+		), usage, reportedTier(responseData(body)?.['service_tier'] ?? body['service_tier']));
 	}
 	return reading ? remoteError('stream_incomplete', { ...transport, source: 'stream.interrupted' }) : remoteError('unknown', { source: 'local' });
 }

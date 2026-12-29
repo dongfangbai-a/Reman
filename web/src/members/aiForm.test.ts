@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_IDLE_COMPACTION } from '../../../src/members/idleCompaction.ts';
 import type { IMember, IToolInfo } from '../api/types.ts';
-import { EMPTY_FORM, directoryValue, newFormFilled, newMemberForm, templateForm, toDefinition, type IAiForm } from './aiForm.ts';
+import { EMPTY_FORM, directoryValue, fromMember, newFormFilled, newMemberForm, templateForm, toDefinition, type IAiForm } from './aiForm.ts';
 
 /** 新建成员的默认工具和技能（工具和技能列表加载完之后表单里就是这些）。 */
 const defaults = { tools: { shell: { enabled: true, policy: 'allow' as const } }, skills: ['weekly-report'] };
@@ -115,4 +115,10 @@ test('压缩模型：新成员跟随对话，模板复制来源，切换对话�
 	assert.deepEqual(save(templateForm({ ...template, compactionModel: { mode: 'global' } }, undefined)), { mode: 'global' });
 	assert.equal(save({ ...form, compactionMode: 'conversation' }), undefined);
 	assert.ok(filled({ ...loaded(EMPTY_FORM), compactionMode: 'custom' }, undefined));
+});
+
+test('编辑成员配置时保留已有快速模式，新建模板不默认开启', () => {
+	const source = { ...template, fastMode: true as const };
+	assert.equal(toDefinition(fromMember(source, undefined), id => id).fastMode, true);
+	assert.equal(toDefinition(templateForm(source, undefined), id => id).fastMode, undefined);
 });

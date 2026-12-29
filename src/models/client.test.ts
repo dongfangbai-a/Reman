@@ -279,6 +279,38 @@ test('请求打到算出来的完整地址：域名补 /v1/responses，完整地
 	assert.deepEqual(paths, ['/v1/responses', '/api/v1/responses', '/api/openai', '/api/openai']);
 });
 
+test('快速模式的发送档位与上游实报独立，缺报和任意文本不补值', async t => {
+	const bodies: Record<string, unknown>[] = [];
+	const cases = [{ response: { service_tier: 'default' } }, { response: {} }, { response: { service_tier: 'priority' } },
+		{ response: { service_tier: 'untrusted text' } }, { response: { service_tier: 'fast' }, failed: true }];
+	const server = createServer(async (incoming, outgoing) => {
+		const chunks = [];
+		for await (const chunk of incoming) chunks.push(chunk);
+		bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+		const { response, failed } = cases[bodies.length - 1]!;
+		const type = failed ? 'response.failed' : 'response.completed';
+		outgoing.writeHead(200, { 'content-type': 'text/event-stream' });
+		outgoing.end(`event: ${type}
+data: ${JSON.stringify({ type, response: { ...response, status: failed ? 'failed' : 'completed', output: [] } })}
+
+`);
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	const client = new OpenAIModelClient();
+	const request = (serviceTier?: 'priority') => client.respond({
+		connection: { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, apiKey: 'test' },
+		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [], serviceTier,
+	}, new AbortController().signal, () => {}, () => {});
+	assert.equal((await request('priority')).serviceTier, 'default');
+	assert.equal((await request('priority')).serviceTier, undefined);
+	assert.equal((await request()).serviceTier, 'priority');
+	assert.equal((await request()).serviceTier, undefined);
+	await assert.rejects(request('priority'), error => error instanceof ModelError && error.responseServiceTier === 'fast');
+	assert.deepEqual(bodies.map(body => body.service_tier), ['priority', 'priority', undefined, undefined, 'priority']);
+	assert.ok(!('service_tier' in bodies[2]!));
+});
+
 test('缓存用量和对比结果只接收白名单字段，缺报、零和无效值分开', async t => {
 	const read = (details: object, diagnostic: unknown) => respondWith(t, [{ type: 'response.completed', response: {
 		id: 'resp_last', status: 'completed', output: [text], prompt_cache_diagnostics: diagnostic,

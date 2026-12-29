@@ -141,10 +141,10 @@ export function runRetryAfter(db: Database, runId: number): number | null | unde
 
 export function recoverRequestAttempts(db: Database, writeOptional: (write: () => void) => void = write => write()): void {
 	// 首次尝试走主表，只有异常才添明细。重启时没有得到上游结束时间。
-	writeOptional(() => db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, status, provider, model)
+	writeOptional(() => db.run(`INSERT INTO model_request_attempts (request_id, attempt, started_at, status, provider, model, requested_fast_mode, response_service_tier)
 		SELECT request.request_id, 1, request.attempt_started_at, 'interrupted',
 			CASE WHEN run.start_reason IS NOT NULL THEN request.provider END,
-			CASE WHEN run.start_reason IS NOT NULL THEN request.model END
+			CASE WHEN run.start_reason IS NOT NULL THEN request.model END, request.requested_fast_mode, request.response_service_tier
 		FROM model_requests request JOIN runs run ON run.run_id = request.run_id
 		WHERE request.status = 'running' AND request.attempt_count = 1 AND request.attempt_started_at IS NOT NULL
 		AND NOT EXISTS (SELECT 1 FROM run_continuations WHERE request_id = request.request_id)
