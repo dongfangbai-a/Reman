@@ -155,7 +155,8 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 			const resumeClock = context.clock?.pause();
 			let where;
 			try {
-				where = await sandbox.placement(workingDirectory, shell);
+				const { waitingSandbox, signal } = context;
+				where = await sandbox.placement(workingDirectory, shell, waitingSandbox && (() => waitingSandbox(signal)));
 			} finally {
 				resumeClock?.();
 			}

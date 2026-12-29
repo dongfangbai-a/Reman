@@ -209,10 +209,18 @@ export class Sandbox {
 	}
 
 	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
-	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+	async placement(workingDirectory: string, shell: IShell, waiting?: () => () => void): Promise<SandboxPlacement> {
 		const planned = await this.plannedPlacement(workingDirectory, shell, false);
 		if (!planned.sandboxed) return planned;
-		const error = await this.host(workingDirectory).ready;
+		const host = this.host(workingDirectory);
+		// 已在审批期间就绪、或复用同一工作目录时，不触发等待提示。
+		const done = !host.isReady ? waiting?.() : undefined;
+		let error;
+		try {
+			error = await host.ready;
+		} finally {
+			done?.();
+		}
 		if (error === undefined) return { sandboxed: true };
 		this.failures.set(directoryKey(workingDirectory), `启动沙箱失败：${error}`);
 		this.options.onChange?.();

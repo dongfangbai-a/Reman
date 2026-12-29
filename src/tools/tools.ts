@@ -39,6 +39,8 @@ export interface IToolContext {
 	readonly clock?: ExecutionClock;
 	/** 等用户审批时调用，返回等完时调用的函数：运行用时不算只在等审批的时间。模型发起的调用都有。 */
 	readonly waitingApproval?: () => () => void;
+	/** 已过审批、正在等工作目录的沙箱就绪。只更新活动，不参与审批计时。 */
+	readonly waitingSandbox?: (signal: AbortSignal, nestedIndex?: number) => () => void;
 	/**
 	 * 这次运行里用户选了「本次运行中允许此工具」的工具（按 Tools.approvalKey 记）。一次运行一份，脚本里的调用共用；
 	 * 运行结束就不再用，脚本转为后台后还在执行的，用到脚本结束。

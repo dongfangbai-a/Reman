@@ -290,6 +290,24 @@ test('重连紧接 resync，只校正一次成员状态，不重复请求', asyn
 	assert.deepEqual(current(), idle);
 });
 
+test('沙箱初始化和就绪沿用同一步，整表刷新不回滚状态，其他调用及审批状态不受影响', async t => {
+	const { client, current, send } = setup(t);
+	const call = { callId: 'c1', name: 'shell', args: { command: 'echo 1' } };
+	const other = { ...call, callId: 'c2' };
+	const tools = { ...activity(1), phase: 'tools' as const, calls: [call, other] };
+	const pending = { ...tools, calls: [{ ...call, sandboxInitializing: true as const }, other] };
+	send('member.activity', { activity: tools });
+	const respond = holdSnapshot(t, client);
+	send('member.activity', { activity: pending });
+	assert.deepEqual(current()?.activity, pending);
+	send('member.activity', { activity: tools });
+	await respond({ ...running, activity: pending });
+	assert.deepEqual(current()?.activity, tools);
+	send('work.changed', { work: { ...stopped, run: true, status: 'running', state: 'running', phase: 'waiting_approval' } });
+	send('member.activity', { activity: pending });
+	assert.equal(current()?.status, 'waiting_approval');
+});
+
 test('审批中仍显示等待，暂停时手动整理按运行中显示，整理完恢复已暂停', t => {
 	const { current, send } = setup(t);
 	send('work.changed', { work: { ...stopped, run: true, status: 'running', state: 'running', phase: 'waiting_approval' } });

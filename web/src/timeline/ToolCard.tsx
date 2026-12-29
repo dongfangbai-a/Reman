@@ -21,11 +21,12 @@ import { conversationLabel } from './labels.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 
 /** 工具调用的状态。skipped：运行在执行前停止了；stopped：执行到一半运行停止了；unknown：运行停止了，没有记下结果。 */
-export type CallStatus = 'waiting' | 'running' | 'success' | 'error' | 'background' | 'skipped' | 'stopped' | 'unknown';
+export type CallStatus = 'waiting' | 'initializing' | 'running' | 'success' | 'error' | 'background' | 'skipped' | 'stopped' | 'unknown';
 
 /** 完成（工具没报错）的不标状态。执行中不转圈：运行中的过程行已经在转。 */
 export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; icon: ReactNode; className: string }> = {
 	waiting: { label: '等待审批', icon: <Hourglass size={12} />, className: 'text-attention' },
+	initializing: { label: '初始化沙箱', icon: null, className: 'text-accent' },
 	running: { label: '执行中', icon: null, className: 'text-accent' },
 	error: { label: '出错', icon: <CircleAlert size={12} />, className: 'text-danger' },
 	background: { label: '转为后台', icon: <Clock size={12} />, className: 'text-fg-2' },
@@ -384,7 +385,7 @@ function CallBody({ memberId, name, args, describe, result, place, running, task
 			return (
 				<>
 					<Pre>{String(record['script'] ?? '')}</Pre>
-					{code && <CodeCalls memberId={memberId} runId={code.runId} callId={code.callId} />}
+					{code && <CodeCalls memberId={memberId} {...code} />}
 					{result && <ResultView result={result} title="输出" />}
 				</>
 			);
@@ -458,6 +459,7 @@ export function MessageExtras({ args }: { args: Record<string, unknown> }) {
 export interface ICallPlace {
 	readonly runId: number;
 	readonly callId: string;
+	readonly initializingIndexes?: readonly number[];
 }
 
 /**
@@ -569,7 +571,7 @@ function resourceUrl(id: string): string {
 	return `/v1/resources?id=${encodeURIComponent(id)}`;
 }
 
-function CodeCalls({ memberId, runId, callId }: { memberId: string; runId: number; callId: string }) {
+function CodeCalls({ memberId, runId, callId, initializingIndexes }: { memberId: string } & ICallPlace) {
 	const calls = useCodeCalls(memberId, runId, callId, true);
 	if (calls.isPending) return <div className="text-xs text-fg-3">正在加载工具调用…</div>;
 	if (calls.isError) return <div className="text-xs text-danger">加载失败：{calls.error.message}</div>;
@@ -577,21 +579,21 @@ function CodeCalls({ memberId, runId, callId }: { memberId: string; runId: numbe
 	return (
 		<Section title="工具调用">
 			<div className="space-y-0.5">
-				{calls.data.map(call => <CodeCallStep key={call.callIndex} memberId={memberId} call={call} />)}
+				{calls.data.map(call => <CodeCallStep key={call.callIndex} memberId={memberId} call={call} initializing={initializingIndexes?.includes(call.callIndex)} />)}
 			</div>
 		</Section>
 	);
 }
 
 /** 脚本里的一次调用：和过程里的步骤显示一样。 */
-function CodeCallStep({ memberId, call }: { memberId: string; call: ICodeCall }) {
+function CodeCallStep({ memberId, call, initializing }: { memberId: string; call: ICodeCall; initializing?: boolean }) {
 	return (
 		<CallStep
 			memberId={memberId}
 			name={call.toolName}
 			args={call.arguments}
 			result={call.output === null ? undefined : { output: call.output, isError: call.status === 'failed' }}
-			status={call.status === 'running' ? 'running' : call.status === 'failed' ? 'error' : 'success'}
+			status={call.status === 'running' ? initializing ? 'initializing' : 'running' : call.status === 'failed' ? 'error' : 'success'}
 			task={undefined}
 			place={undefined}
 		/>

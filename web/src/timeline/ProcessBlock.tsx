@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { conversationPath } from '../api/keys.ts';
 import { useStreams, useStreamText } from '../api/member.ts';
-import type { ContextState, IApproval, ITask } from '../api/types.ts';
+import type { ContextState, IActivityCall, IApproval, ITask } from '../api/types.ts';
 import { StepText, type IStep } from '../chat/activity.tsx';
 import { Markdown } from '../chat/Markdown.tsx';
 import { firstLine } from '../lib/format.ts';
@@ -21,6 +21,7 @@ export interface IBlockContext {
 	readonly approvals: readonly IApproval[];
 	readonly taskByCall: ReadonlyMap<string, ITask>;
 	readonly runningRunId: number | undefined;
+	readonly sandboxCalls?: readonly IActivityCall[];
 	/** 生成中点开的思考，按请求记下：生成完换成正式的那一步时照样展开。 */
 	readonly openedThinking: Set<number>;
 }
@@ -47,7 +48,7 @@ export function ProcessBlock({ steps, context, open, onToggle, live, streamReque
 	const shown = open ? steps : steps.filter(step => needsAttention(step, context));
 	return (
 		<div>
-			<ProcessLine steps={steps} open={open} onToggle={onToggle} live={live} />
+			<ProcessLine steps={steps} context={context} open={open} onToggle={onToggle} live={live} />
 			{(shown.length > 0 || (open && thinking)) && (
 				<div className="mt-0.5 pl-4">
 					{/* 过程行展开时停在顶部，里面展开的一步停在它下面；收起时下面露出的步骤上面没有停着的行。 */}
@@ -62,8 +63,10 @@ export function ProcessBlock({ steps, context, open, onToggle, live, streamReque
 }
 
 /** 过程行：按种类数，有出错的写出错数，运行中写成员正在做什么。 */
-function ProcessLine({ steps, open, onToggle, live }: { steps: readonly Step[]; open: boolean; onToggle: () => void; live: IStep | undefined }) {
-	const summary = processSummary(steps);
+function ProcessLine({ steps, context, open, onToggle, live }: {
+	steps: readonly Step[]; context: IBlockContext; open: boolean; onToggle: () => void; live: IStep | undefined;
+}) {
+	const summary = processSummary(steps, context);
 	const errors = steps.filter(step => step.kind === 'call' && step.result?.result.isError && !step.result.result.stopped).length;
 	const state = blockState(steps);
 	const sticky = useStickyHeader<HTMLButtonElement>(open, onToggle);
@@ -112,7 +115,7 @@ function StepView({ step, context }: { step: Step; context: IBlockContext }) {
 					result={info.result}
 					status={info.status}
 					task={info.task}
-					place={{ runId: info.runId, callId: info.callId }}
+					place={{ runId: info.runId, callId: info.callId, initializingIndexes: info.initializingIndexes }}
 					contextState={info.contextState}
 				/>
 			);
@@ -184,6 +187,12 @@ export function SentMessage({ step, context }: { step: SentRow; context: IBlockC
 	);
 }
 
+function sandboxWait(step: CallLike, context: IBlockContext) {
+	if (!context.sandboxCalls || step.result || !step.call || step.call.runId !== context.runningRunId) return;
+	const id = String(step.call.output['call_id']);
+	return context.sandboxCalls.find(call => call.callId === id)?.sandboxInitializing;
+}
+
 /** 一次调用要显示的：名字、参数、结果、状态、待审批、后台任务。 */
 function callInfo(step: CallLike, context: IBlockContext) {
 	const runId = step.call?.runId ?? step.result!.runId;
@@ -194,12 +203,15 @@ function callInfo(step: CallLike, context: IBlockContext) {
 	// 运行停止时记下的结果：没执行的只说明停在哪一步，状态里已经写了，不显示；执行到一半的可能带着工具已有的输出，照常显示，不标出错。
 	const recorded = step.result?.result;
 	const result = recorded?.stopped === 'before' ? undefined : recorded?.stopped ? { ...recorded, isError: false } : recorded;
+	const live = step.call && step.call.runId === context.runningRunId;
+	const initializing = sandboxWait(step, context);
+	const initializingIndexes = initializing === true ? undefined : initializing;
 	const status: CallStatus = recorded?.stopped === 'before' ? 'skipped'
 		: recorded?.stopped === 'during' ? 'stopped'
 		: result ? task ? 'background' : result.isError ? 'error' : 'success'
-		: approvals.length > 0 ? 'waiting' : step.call && step.call.runId === context.runningRunId ? 'running' : 'unknown';
+		: approvals.length > 0 ? 'waiting' : initializing ? 'initializing' : live ? 'running' : 'unknown';
 	const args = step.call ? parseArguments(step.call.output['arguments']) : undefined;
-	return { runId, callId, name, args, result, status, approvals, task, contextState: (step.call ?? step.result)!.contextState };
+	return { runId, callId, name, args, result, status, approvals, task, initializingIndexes, contextState: (step.call ?? step.result)!.contextState };
 }
 
 /**
@@ -218,9 +230,11 @@ interface IKind {
 }
 
 /** 过程行的文字：按种类数，按第一次出现的先后排。 */
-function processSummary(steps: readonly Step[]): string {
+function processSummary(steps: readonly Step[], context: IBlockContext): string {
 	const kinds = new Map<string, { count: number; label: (count: number) => string }>();
 	for (const step of steps) {
+		// 还没发给沙箱的命令不写成「执行了几条」；脚本本身已经在跑。
+		if (step.kind === 'call' && sandboxWait(step, context) === true) continue;
 		const kind = kindOf(step);
 		if (!kind) continue;
 		const current = kinds.get(kind.key);

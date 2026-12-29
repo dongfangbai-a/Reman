@@ -947,6 +947,120 @@ test('terminal 的 background：等到 idle_ms、看到输入后的反应再转�
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 });
 
+/** 只替换工作目录的宿主进程，审批、placement、活动和命令执行入口走真实链路。 */
+function sandboxFixture(t: TestContext) {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 5000 });
+	const ready = Promise.withResolvers<string | undefined>();
+	const host = { isReady: false, ready: ready.promise };
+	const started: string[] = [];
+	const snapshots: string[] = [];
+	const activity = () => runtime.runs.activity(ai.memberId);
+	t.after(async () => { ready.resolve(undefined); await runtime.close(); });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		host: () => host,
+		run: (_directory: string, _shell: string, command: string) => {
+			started.push(command.split('\n').at(-1)!);
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== ai.memberId || event.activity?.phase !== 'tools') return;
+		snapshots.push(event.activity.calls.map(c => `${c.callId}:${c.sandboxInitializing ?? '-'}`).join(','));
+	});
+	return { model, runtime, ai, ready, host, started, snapshots, activity, start: (...calls: IModelOutputItem[]) => {
+		model.script = [calls, []];
+		runtime.runs.start();
+		send('执行');
+	} };
+}
+
+test('沙箱初始化：通过审批后才计等待；超过阈值推送，重连可见，就绪恢复，同一目录后续命令不再提示', async t => {
+	const { model, runtime, ai, start, snapshots, activity, host, started, ready } = sandboxFixture(t);
+	runtime.tools.setPolicy(ai.memberId, 'shell', 'ask');
+	const pending = Promise.withResolvers<number>();
+	runtime.events.subscribe(({ event }) => { if (event.type === 'approval.changed') pending.resolve(event.approvalId); });
+	const waiting = Promise.withResolvers<void>();
+	const placement = runtime.sandbox.placement.bind(runtime.sandbox);
+	t.mock.method(runtime.sandbox, 'placement', (...args: Parameters<typeof placement>) => {
+		waiting.resolve();
+		return placement(...args);
+	});
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	start(call('first', 'shell', { command: 'echo first' }));
+	model.script[1] = [call('next', 'shell', { command: 'echo next' })];
+	const id = await pending.promise;
+	t.mock.timers.tick(500);
+	assert.deepEqual(snapshots, ['first:-']);
+	runtime.approvals.approve(id, 'run');
+	await waiting.promise;
+	await new Promise(resolve => setImmediate(resolve));
+	const since = activity()?.since;
+	t.mock.timers.tick(299);
+	assert.deepEqual(snapshots, ['first:-']);
+	t.mock.timers.tick(1);
+	assert.deepEqual(snapshots, ['first:-', 'first:true']);
+	assert.equal(activity()?.since, since);
+	assert.deepEqual(started, []);
+	assert.ok(runtime.events.current().some(event => event.type === 'member.activity' && event.activity?.calls[0]?.sandboxInitializing === true));
+	host.isReady = true;
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	t.mock.timers.tick(500);
+	assert.deepEqual(snapshots, ['first:-', 'first:true', 'first:-', '', 'next:-', '']);
+	assert.deepEqual(started, ['echo first', 'echo next']);
+	assert.equal(activity(), undefined);
+	assert.equal(runtime.tasks.list(ai.memberId).length, 0);
+});
+
+test('沙箱初始化：同目录并行命令和脚本中并行子调用分别更新，不能互相清除', async t => {
+	const { start, ready, snapshots, activity, started, runtime } = sandboxFixture(t);
+	start(call('a', 'shell', { command: 'echo a' }), call('b', 'shell', { command: 'echo b' }),
+		call('script', 'run_tool_script', { script: `await Promise.all([tools.shell({command:'echo x'}), tools.shell({command:'echo y'})]);` }));
+	await until(() => activity()?.calls.every(c => c.sandboxInitializing === true || c.sandboxInitializing?.length === 2) === true && activity()?.calls.length === 3);
+	assert.deepEqual(activity()?.calls.map(c => c.sandboxInitializing), [true, true, [0, 1]]);
+	assert.deepEqual(started, []);
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	assert.ok(snapshots.some(s => s.includes('script:1') && !s.includes('script:0,1')));
+	assert.deepEqual(started.sort(), ['echo a', 'echo b', 'echo x', 'echo y']);
+	assert.equal(snapshots.at(-1), '');
+});
+
+test('沙箱初始化：快启动没有额外推送', async t => {
+	const { start, ready, snapshots, runtime, started } = sandboxFixture(t);
+	ready.resolve(undefined);
+	start(call('fast', 'shell', { command: 'echo fast' }));
+	await runtime.runs.idle();
+	assert.deepEqual(started, ['echo fast']);
+	assert.deepEqual(snapshots, ['fast:-', '']);
+});
+
+test('沙箱初始化：慢启动失败清除提示，不发出命令', async t => {
+	const { start, ready, snapshots, runtime, started, model, activity } = sandboxFixture(t);
+	start(call('fail', 'shell', { command: 'echo fail' }));
+	await until(() => activity()?.calls[0]?.sandboxInitializing === true);
+	ready.resolve('模拟失败');
+	await runtime.runs.idle();
+	assert.deepEqual(snapshots, ['fail:-', 'fail:true', 'fail:-', '']);
+	assert.deepEqual(started, []);
+	assert.match(lastResult(model.requests[1]!.input), /启动沙箱失败：模拟失败/);
+});
+
+test('沙箱初始化：等待中停止及时清除，迟到的就绪通知不执行命令、不重复更新', async t => {
+	const { runtime, ai, start, ready, activity, snapshots, started } = sandboxFixture(t);
+	start(call('paused', 'shell', { command: 'echo interrupted' }));
+	await until(() => activity()?.calls[0]?.sandboxInitializing === true);
+	runtime.runs.pause(ai.memberId);
+	assert.ok(!activity()?.calls[0]?.sandboxInitializing);
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	assert.deepEqual(started, []);
+	assert.deepEqual(snapshots, ['paused:-', 'paused:true', 'paused:-', '']);
+	assert.equal(activity(), undefined);
+});
+
 test('shell 等沙箱进程就绪不计入转后台时间：沙箱初始化慢时立刻完成的命令仍在本次返回', async t => {
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });

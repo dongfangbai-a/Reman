@@ -386,6 +386,9 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	}), [usage.data?.optimizeProblem, memberId]);
 	const [openedThinking] = useState(() => new Set<number>());
 	const blockContext = useMemo<IBlockContext>(() => ({ memberId, approvals: pending, taskByCall, runningRunId, openedThinking }), [memberId, pending, taskByCall, runningRunId, openedThinking]);
+	// 只更新本轮仍有未完成调用的过程，沙箱就绪不应让所有历史行跟着重画。
+	const calls = state?.activity?.phase === 'tools' ? state.activity.calls : undefined;
+	const sandboxContext = useMemo(() => calls?.some(call => call.sandboxInitializing) ? { ...blockContext, sandboxCalls: calls } : undefined, [blockContext, calls]);
 
 	// 运行中，最后一段过程后面写成员正在做什么；最后一行不是过程时（运行刚开始）另起一段。整理上下文时不写在这里，末尾是进行中的压缩记录；
 	// 压缩完换成下一步之前，写的内容还停在「整理中」，这时接下来就是请求模型。
@@ -678,7 +681,8 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							onToggle={row.kind === 'optimization' ? toggleRecord : toggle}
 							live={row.key === liveKey ? live : undefined}
 							streamRequestId={row.key === liveKey ? visibleStream?.requestId : undefined}
-							context={blockContext}
+							context={sandboxContext && row.kind === 'process' && row.steps.some(step => step.kind === 'call' && !step.result && step.call?.runId === runningRunId)
+								? sandboxContext : blockContext}
 							member={member}
 							memberById={memberById}
 							retry={!member.deleted && row.kind === 'optimization' && row.key === latestRecord && row.entry.optimization.status === 'failed' ? retryRecord : undefined}

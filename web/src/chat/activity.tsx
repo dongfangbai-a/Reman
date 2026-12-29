@@ -27,6 +27,7 @@ export interface IRunningMember {
 
 export const RUNNING: IStep = { verb: '正在运行' };
 export const OPTIMIZING: IStep = { verb: '整理中' };
+const INITIALIZING: IStep = { verb: '正在初始化沙箱' };
 const WAITING: IStep = { verb: '等待你审批', waiting: true };
 
 /** 写着的内容，和开始写的时间。 */
@@ -42,6 +43,7 @@ export function isRunning(state: IMemberState | undefined): state is IMemberStat
 /**
  * 每个运行中的成员现在写什么（运行状态行、时间线最后一段过程共用）。很快的工具不写，保持前面的内容；
  * 换了以后至少停留 MIN_SHOW_MS，期间又变了到时直接换成最新的。等审批立即换。
+ * 沙箱提示在运行时已经防闪，进入和离开都直接切换，不能把它留给后面的快速工具。
  */
 export function useSteps(members: readonly IRunningMember[]): Map<string, IStep> {
 	const [displayed, setDisplayed] = useState<ReadonlyMap<string, IDisplayed>>(() => new Map());
@@ -58,8 +60,9 @@ export function useSteps(members: readonly IRunningMember[]): Map<string, IStep>
 		let wait = Infinity;
 		for (const [memberId, target] of targets) {
 			const current = displayed.get(memberId);
-			const step = target ?? current?.step ?? RUNNING;
-			const remaining = current && !step.waiting ? current.since + MIN_SHOW_MS - now : 0;
+			const step = target ?? (current && current.step !== INITIALIZING ? current.step : RUNNING);
+			const remaining = current && !step.waiting && step !== INITIALIZING && current.step !== INITIALIZING
+				? current.since + MIN_SHOW_MS - now : 0;
 			if (current && (sameStep(current.step, step) || remaining > 0)) {
 				next.set(memberId, current);
 				if (!sameStep(current.step, step)) wait = Math.min(wait, remaining);
@@ -75,7 +78,9 @@ export function useSteps(members: readonly IRunningMember[]): Map<string, IStep>
 	}, [targetsKey, displayed, tick]);
 	const steps = new Map<string, IStep>();
 	for (const [memberId, target] of targets) {
-		steps.set(memberId, target?.waiting ? target : displayed.get(memberId)?.step ?? target ?? RUNNING);
+		const previous = displayed.get(memberId)?.step;
+		const immediate = target?.waiting || target === INITIALIZING || previous === INITIALIZING;
+		steps.set(memberId, immediate ? target ?? RUNNING : previous ?? target ?? RUNNING);
 	}
 	return steps;
 }
@@ -105,6 +110,7 @@ function targetStep(state: IMemberState, customLabels: ReadonlyMap<string, strin
 		const verb = WRITING_CALLS.get(output.name);
 		return verb === undefined ? undefined : { verb };
 	}
+	if (activity.calls.some(call => call.sandboxInitializing)) return INITIALIZING;
 	const steps = activity.calls.map(call => describeCall(call.name, call.args, customLabels)).filter(step => step !== undefined);
 	const [first] = steps;
 	return first && { ...first, count: steps.length };

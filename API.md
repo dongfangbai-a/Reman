@@ -188,6 +188,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `retry` 提供 `runId`（当前可处理的停止记录，没有时为 `null`）、`canRetry`、`canSchedule` 以及阻止立即重试的 `problem`。上游建议时间仅供显示。
 - `compactionCooldown` 仅冷却期间返回。`until` 是到期的毫秒时间戳，`blocksReplies` 为真时暂停自动运行及运行重试。为假时仍允许七成以下的回复。两种情况下均暂停自动整理，手动整理仍按原有条件判断。
 - `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
+- `activity.calls[].sandboxInitializing`：工具通过审批后实际等待工作目录的沙箱就绪超过 300 ms 时出现，直接调用命令为 `true`，工具脚本为等待中的子调用 `callIndex` 数组（从 0 开始）。就绪、失败或取消时移除。只更新当前活动，不改变 `since`、审批状态和用时统计，不写入历史记录。
 - `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；可选 `request` 带 `requestId` 和已开始的 `attempt`。`streaming` 表示本次尝试已经开始输出。重试等待时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`。失败时 `discard` 提示丢弃该尝试的增量；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、已执行的重试次数和成功请求的用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行，Token 合计只统计成功请求）。不在运行时是 `null`。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
@@ -508,7 +509,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | 类型 | 说明 |
 |---|---|
 | `run.delta` | 模型流式输出的增量（`memberId`、`runId`、`requestId`、`attempt`、`kind` 是 `text` 或 `reasoning`、`delta`）。`attempt` 是这次请求的第几次尝试，从 1 开始：自动重试时模型从头输出，`attempt` 变了就从头接。这次请求的输出进入时间线后，时间线条目的 `requestId` 和它相同。压缩请求只推 `reasoning`，压缩结束后它在压缩记录的 `requests` 里，`requestId` 相同 |
-| `member.activity` | 正在运行的成员换了一步，或者请求模型时开始输出另一项、一次请求完成时更新这次运行的统计（`memberId`、`activity`，运行结束时是 `null`） |
+| `member.activity` | 正在运行的成员换了一步、工具等待沙箱的状态变化，或者请求模型时开始输出另一项、一次请求完成时更新这次运行的统计（`memberId`、`activity`，运行结束时是 `null`） |
 | `terminal.output` | 终端的原始输出（`terminalId`、`seq`、`data`）。前端拿屏幕快照后，丢掉序号不大于快照的增量 |
 | `call.output` | 执行中的 `shell` 调用有新输出（`memberId`、`runId`、`callId`），每个调用每秒最多一次。只说有新输出，不带内容，要看时用 `GET /v1/runs/:runId/calls/:callId/output` 取。做成增量不占编号：长命令一直在输出，占编号会很快挤掉补发用的缓冲 |
 | `portableGit.progress` | PortableGit 的下载进度（`receivedBytes`、`totalBytes`） |

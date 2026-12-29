@@ -129,6 +129,8 @@ export interface IActivityCall {
 	readonly callId: string;
 	readonly name: string;
 	readonly args: unknown;
+	/** 直接调用 shell 为 true；工具脚本里只列出正在初始化的子调用序号。就绪即移除。 */
+	readonly sandboxInitializing?: true | readonly number[];
 }
 
 /**
@@ -313,6 +315,8 @@ function runIssue(status: RunStatus, stopCode: RunStopReason | LocalRunFailure |
 const EMPTY_REPLY: IModelOutputItem = { type: 'message', role: 'assistant', content: [] };
 /** 一轮里的工具调用同时执行，最多这么多个。 */
 const MAX_CONCURRENT_CALLS = 8;
+/** 短暂的冷启动不闪提示。 */
+const SANDBOX_HINT_DELAY_MS = 300;
 /** models.json 没写 contextWindow 时按这个算。 */
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 /**
@@ -1403,8 +1407,10 @@ export class Runs {
 					const callId = String(call['call_id']);
 					const rawArguments = typeof call['arguments'] === 'string' ? call['arguments'] : '';
 					const tracked = approvalWaits.start();
-					const { notices, ...result } = await this.executor.call({ memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed })
-						.finally(tracked.end);
+					const { notices, ...result } = await this.executor.call({
+						memberId, runId, callId, itemId: callItems.get(call)!, name, rawArguments, signal, waitingApproval: tracked.wait, runAllowed,
+						waitingSandbox: (signal, index) => this.waitingSandbox(memberId, runId, callId, signal, index),
+					}).finally(tracked.end);
 					this.db.transaction(() => {
 						this.timeline.appendToolResult(memberId, requestId, { callId, name, ...result });
 						const run = this.active.get(memberId)!;
@@ -2099,6 +2105,37 @@ export class Runs {
 		const current = this.activities.get(memberId);
 		if (current?.phase !== 'model' || JSON.stringify(current.output) === JSON.stringify(output)) return;
 		this.setActivity(memberId, { ...current, output, request: output && current.request ? { ...current.request, streaming: true } : current.request });
+	}
+
+	/** 只有实际等待沙箱就绪的调用才到这里。脚本可同时等多条命令，一个就绪不能清掉其他命令的提示。 */
+	private waitingSandbox(memberId: string, runId: number, callId: string, signal: AbortSignal, index?: number): () => void {
+		let shown = false;
+		const update = (waiting: boolean) => {
+			const current = this.activities.get(memberId);
+			if (current?.phase !== 'tools' || current.run.runId !== runId) return;
+			const call = current.calls.find(item => item.callId === callId);
+			if (!call) return; // 外层脚本已转后台或已经结束。
+			const { sandboxInitializing, ...rest } = call;
+			const nested = sandboxInitializing && sandboxInitializing !== true ? sandboxInitializing : [];
+			const indexes = index === undefined ? [] : waiting ? [...nested, index] : nested.filter(i => i !== index);
+			const next: IActivityCall = index === undefined && waiting ? { ...rest, sandboxInitializing: true }
+				: indexes.length ? { ...rest, sandboxInitializing: indexes } : rest;
+			this.setActivity(memberId, { ...current, calls: current.calls.map(item => item === call ? next : item) });
+		};
+		const timer = setTimeout(() => {
+			if (signal.aborted) return;
+			shown = true;
+			update(true);
+		}, SANDBOX_HINT_DELAY_MS);
+		const done = () => {
+			clearTimeout(timer);
+			signal.removeEventListener('abort', done);
+			if (!shown) return;
+			shown = false;
+			update(false);
+		};
+		signal.addEventListener('abort', done, { once: true });
+		return done;
 	}
 
 	/** 一个工具调用执行完了：从正在执行的里去掉，这一步开始的时间不变。 */

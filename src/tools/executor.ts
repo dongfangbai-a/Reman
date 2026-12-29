@@ -40,6 +40,7 @@ export interface IToolCall extends IBackgroundCall {
 	readonly signal: AbortSignal;
 	/** 等用户审批时调用，返回等完时调用的函数。 */
 	readonly waitingApproval?: () => () => void;
+	readonly waitingSandbox?: IToolContext['waitingSandbox'];
 	/** 这次运行里用户选了「本次运行中允许此工具」的工具，一次运行一份。 */
 	readonly runAllowed?: Set<string>;
 }
@@ -95,6 +96,7 @@ export class ToolExecutor {
 		const context: IToolContext = {
 			memberId: call.memberId, workingDirectory: this.workspaces.directory(call.memberId), signal: call.signal,
 			call: { runId: call.runId, callId: call.callId, itemId: call.itemId }, waitingApproval: call.waitingApproval, runAllowed: call.runAllowed,
+			waitingSandbox: call.waitingSandbox,
 			liveOutput: read => this.liveOutputs.open(call.memberId, call.runId, call.callId, read),
 		};
 		// 运行停止时记下这次调用停在哪一步：过了审批才算开始执行。
@@ -139,8 +141,9 @@ export class ToolExecutor {
 		args = target.args;
 		const { runId, callId } = context.call!;
 		// 脚本里的调用和脚本共用调用编号，执行中的输出不单独给：整段脚本按脚本的结果看。
-		context = { ...context, liveOutput: undefined };
 		const index = scope.nextIndex++;
+		const { waitingSandbox } = context;
+		context = { ...context, liveOutput: undefined, waitingSandbox: waitingSandbox && (signal => waitingSandbox(signal, index)) };
 		// 经 more_tools 的调用记下实际调用的工具，和参数对得上。
 		this.codeCalls.start(context.memberId, runId, callId, index, tool.name, args);
 		let result: IToolCallResult;
