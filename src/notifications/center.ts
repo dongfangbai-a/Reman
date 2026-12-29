@@ -12,12 +12,14 @@ import type { Terminals } from '../terminals/terminals.ts';
 import type { ConversationRef } from '../common/events.ts';
 import { NotificationSettingsStore, type INotificationSettingsSnapshot } from './settings.ts';
 
-/** 桌面壳弹出的原生通知。运行时生成成品文案和目标路径，桌面壳只负责显示、过滤和切换。 */
+/** 浏览器与桌面壳共用的系统通知。运行时生成文案、目标路径和前台显示策略。 */
 export interface IDesktopNotification {
 	readonly id: number;
 	readonly kind: 'approval' | 'takeover' | 'message' | 'failure' | 'member_stop';
 	readonly title: string;
 	readonly body: string;
+	/** 主动订阅的停止提醒，包括与出错合并的通知；只豁免前台过滤。 */
+	readonly showInForeground?: boolean;
 	/** 同一实例内用来替换同类通知的标识（不同实例由桌面壳再区分）。 */
 	readonly tag: string;
 	/** 点击后打开的站内路径；没有时回到该实例上次的页面。 */
@@ -66,7 +68,6 @@ export class NotificationCenter {
 	private readonly recent: IDesktopNotification[] = [];
 	private seenInbox: Set<string>;
 	private readonly seenFailures = new Map<string, number>();
-	private readonly notifiedFailures = new Map<string, number>();
 	private readonly stopWatches = new Map<string, { work: IWorkSnapshot; lastAbnormalRun?: number }>();
 	private nextId = 1;
 
@@ -252,19 +253,28 @@ export class NotificationCenter {
 	}
 
 	private checkFailures(memberId: string, changedRunId?: number): void {
+		// run.changed 可能早于运行清理或后台任务结束。已订阅成员只在 work.changed 确认停止后合并发送。
+		if (this.stopWatches.has(memberId)) return;
 		const member = this.members.get(memberId);
 		if (!member || member.type !== 'ai' || member.deleted || member.paused) return;
 		const stop = this.runs.stopReason(memberId);
 		if (stop?.status !== 'failed' || stop.runId === this.seenFailures.get(memberId)) return;
 		if (this.runs.isRunning(memberId) && stop.runId !== changedRunId) return;
+		this.reportFailure(member, stop, false);
+	}
+
+	private reportFailure(member: IMember, stop: { runId: number; error: string }, stopReminder: boolean): void {
+		const { memberId } = member;
+		// 即使之后关闭停止提醒，普通出错通知也不能补发同一次失败。
 		this.seenFailures.set(memberId, stop.runId);
-		if (!this.store.snapshot().settings.failureNotifications) return;
-		this.notifiedFailures.set(memberId, stop.runId);
+		const failure = this.store.snapshot().settings.failureNotifications;
+		if (!failure && !stopReminder) return;
 		this.publish({
-			kind: 'failure',
+			kind: failure ? 'failure' : 'member_stop',
+			...(stopReminder && { showInForeground: true }),
 			title: `${member.name} 因出错停止`,
 			body: stop.error,
-			tag: `failed-${memberId}`,
+			tag: failure ? `failed-${memberId}` : `member-stop-${memberId}`,
 			path: `/members/${encodeURIComponent(memberId)}`,
 		});
 	}
@@ -283,10 +293,10 @@ export class NotificationCenter {
 			const stop = this.runs.stopReason(memberId);
 			if (!stop || stop.status !== work.stopReason || stop.runId === watched.lastAbnormalRun) return;
 			watched.lastAbnormalRun = stop.runId;
-			if (this.notifiedFailures.get(memberId) === stop.runId) return;
-			this.publish({ kind: 'member_stop', title: `${member.name} ${stop.status === 'failed' ? '因出错停止' : '运行中断'}`, body: stop.error, tag, path });
+			if (stop.status === 'failed') return this.reportFailure(member, stop, true);
+			this.publish({ kind: 'member_stop', showInForeground: true, title: `${member.name} 运行中断`, body: stop.error, tag, path });
 		} else if (work.quiescent && !previous.quiescent && previous.stopReason === null) {
-			this.publish({ kind: 'member_stop', title: `${member.name} 已空闲`, body: '当前没有运行、后台任务或待处理内容。', tag, path });
+			this.publish({ kind: 'member_stop', showInForeground: true, title: `${member.name} 已空闲`, body: '当前没有运行、后台任务或待处理内容。', tag, path });
 		}
 	}
 

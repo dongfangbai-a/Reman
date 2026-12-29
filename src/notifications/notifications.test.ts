@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate as immediate } from 'node:timers/promises';
 import { test } from 'node:test';
+import { ModelError } from '../models/client.ts';
 import { addAi, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
 import type { IDesktopNotification } from './center.ts';
 import { DEFAULT_NOTIFICATION_SETTINGS, NotificationSettingsStore } from './settings.ts';
@@ -165,7 +166,7 @@ test('停止后提醒：设置持久、开启不补发，完成两次各提醒�
 	};
 	await finish();
 	await finish();
-	assert.deepEqual(got.map(n => [n.kind, n.title, n.path]), [1, 2].map(() => ['member_stop', '沈安 已空闲', `/members/${ai.memberId}`]));
+	assert.deepEqual(got.map(n => [n.kind, n.title, n.path, n.showInForeground]), [1, 2].map(() => ['member_stop', '沈安 已空闲', `/members/${ai.memberId}`, true]));
 	assert.deepEqual(runtime.notifications.settingsSnapshot().settings.stopReminderMemberIds, [ai.memberId]);
 	assert.deepEqual(new NotificationSettingsStore(notificationSettingsPath).snapshot().settings.stopReminderMemberIds, [ai.memberId]);
 	runtime.runs.pause(ai.memberId);
@@ -178,7 +179,7 @@ test('停止后提醒：设置持久、开启不补发，完成两次各提醒�
 	assert.equal(got.length, 2);
 });
 
-test('停止后提醒：已有出错通知不重发；关闭出错通知时兜底，运行中断不说已完成', async t => {
+test('停止后提醒：合并出错、关闭出错通知后兜底、运行中断均可在前台显示', async t => {
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());
 	const ai = addAi(runtime, '沈安');
@@ -194,23 +195,58 @@ test('停止后提醒：已有出错通知不重发；关闭出错通知时兜�
 		await immediate();
 	};
 	await stop('failed');
-	assert.deepEqual(got.map(n => n.kind), ['failure']);
+	assert.deepEqual(got.map(n => [n.kind, n.showInForeground, n.tag]), [['failure', true, `failed-${ai.memberId}`]]);
 	// 清除上一轮的异常状态，再触发新的错误。
 	runtime.db.run(`INSERT INTO runs (member_id,kind,status,started_at,ended_at) VALUES (?, 'response', 'completed', 3, 4)`, ai.memberId);
 	runtime.work.snapshot(ai.memberId);
 	runtime.notifications.updateSettings({ failureNotifications: false });
 	await stop('failed');
 	await stop('stopped', 'sdk_stopped');
-	assert.deepEqual(got.map(n => [n.kind, n.title]), [['failure', '沈安 因出错停止'], ['member_stop', '沈安 因出错停止'], ['member_stop', '沈安 运行中断']]);
+	assert.deepEqual(got.map(n => [n.kind, n.title, n.showInForeground]), [
+		['failure', '沈安 因出错停止', true], ['member_stop', '沈安 因出错停止', true], ['member_stop', '沈安 运行中断', true],
+	]);
 });
 
-test('停止后提醒：后台任务仍在跑和返回后继续做事都不提前提醒', async t => {
+test('停止后提醒：同一成员重复失败各提醒一次，取消订阅后不补发，后续失败恢复普通策略', async t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: { async respond() { throw new ModelError('internal', '模型出错', false); } } });
+	t.after(() => runtime.close());
+	const ai = addAi(runtime, '沈安');
+	const got: IDesktopNotification[] = [];
+	runtime.notifications.subscribe(n => got.push(n));
+	runtime.runs.start();
+	const fail = async () => {
+		runtime.timeline.appendUserInput(ai.memberId, { text: '触发失败' });
+		await runtime.runs.idle();
+		await immediate();
+		assert.equal(runtime.work.snapshot(ai.memberId).stopReason, 'failed');
+	};
+	runtime.notifications.setStopReminder(ai.memberId, true);
+	await fail();
+	await fail();
+	assert.deepEqual(got.map(n => [n.kind, n.showInForeground]), [['failure', true], ['failure', true]]);
+	runtime.notifications.setStopReminder(ai.memberId, false);
+	runtime.events.emit({ type: 'member.changed', memberId: ai.memberId });
+	await immediate();
+	assert.equal(got.length, 2);
+	await fail();
+	assert.equal(got.length, 3);
+	assert.equal(got[2]!.kind, 'failure');
+	assert.equal(got[2]!.showInForeground, undefined);
+	runtime.notifications.setStopReminder(ai.memberId, true);
+	await immediate();
+	assert.equal(got.length, 3);
+});
+
+for (const fail of [false, true]) test(`停止后提醒：${fail ? '出错' : '正常'}结束后仍有后台任务，等后续工作完成再提醒`, async t => {
 	let release!: (value: string) => void;
 	let count = 0;
 	const runtime = testRuntime(t, { models: testModels(), autoApprove: true, backgroundAfterMs: 10,
 		extraTools: [{ name: 'slow', description: '慢任务', background: true, parameters: { type: 'object', properties: {}, additionalProperties: false },
 			execute: () => new Promise<string>(resolve => release = resolve) }],
-		modelClient: { async respond() { return { output: ++count === 1 ? [{ type: 'function_call', name: 'slow', call_id: 'slow', arguments: '{}' }] : [], usage: undefined }; } },
+		modelClient: { async respond() {
+			if (++count === 2 && fail) throw new ModelError('internal', '模型出错', false);
+			return { output: count === 1 ? [{ type: 'function_call', name: 'slow', call_id: 'slow', arguments: '{}' }] : [], usage: undefined };
+		} },
 	});
 	t.after(() => runtime.close());
 	const ai = addAi(runtime, '沈安', { tools: ['slow'] });
@@ -223,12 +259,14 @@ test('停止后提醒：后台任务仍在跑和返回后继续做事都不提�
 	await immediate();
 	const beforeTaskFinished = count;
 	try {
-		assert.equal(runtime.work.snapshot(ai.memberId).state, 'waiting_tasks');
+		const waiting = runtime.work.snapshot(ai.memberId);
+		assert.equal(waiting.state, 'waiting_tasks');
+		assert.equal(waiting.stopReason, fail ? 'failed' : null);
 		assert.equal(got.length, 0);
 	} finally { release?.('做完了'); }
 	await runtime.tasks.idle();
 	await runtime.runs.idle();
 	await immediate();
 	assert.equal(count, beforeTaskFinished + 1);
-	assert.deepEqual(got.map(n => n.kind), ['member_stop']);
+	assert.deepEqual(got.map(n => [n.kind, n.showInForeground]), [['member_stop', true]]);
 });

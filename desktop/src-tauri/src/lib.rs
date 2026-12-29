@@ -1232,6 +1232,8 @@ struct DesktopNotification {
 	#[serde(default)]
 	body: String,
 	#[serde(default)]
+	show_in_foreground: bool,
+	#[serde(default)]
 	tag: String,
 	#[serde(default)]
 	path: Option<String>,
@@ -1472,8 +1474,8 @@ fn show_toast(_app: &AppHandle, _title: &str, _body: &str, _launch: &str) -> Res
 fn handle_desktop_notification(app: &AppHandle, runtime_id: &str, notification: DesktopNotification) {
 	let state = app.state::<RuntimeState>();
 	let active = state.active.lock().map(|value| value.clone()).unwrap_or_default();
-	// 当前正在看的实例且窗口有焦点：页面里已经实时显示，不重复弹。
-	if !should_show_notification(runtime_id, &active, state.main_focused.load(Ordering::SeqCst)) {
+	// 当前实例有焦点时隐藏普通通知；主动订阅的停止提醒不受焦点影响。
+	if !should_show_notification(runtime_id, &active, state.main_focused.load(Ordering::SeqCst), notification.show_in_foreground) {
 		return;
 	}
 	let name = instance_name(app, runtime_id);
@@ -1496,8 +1498,8 @@ fn handle_desktop_notification(app: &AppHandle, runtime_id: &str, notification: 
 	}
 }
 
-fn should_show_notification(runtime_id: &str, active_runtime_id: &str, main_focused: bool) -> bool {
-	!(runtime_id == active_runtime_id && main_focused)
+fn should_show_notification(runtime_id: &str, active_runtime_id: &str, main_focused: bool, show_in_foreground: bool) -> bool {
+	show_in_foreground || runtime_id != active_runtime_id || !main_focused
 }
 
 fn instance_name(app: &AppHandle, id: &str) -> String {
@@ -2404,11 +2406,19 @@ mod tests {
 	}
 
 	#[test]
-	fn notification_suppression_only_hides_the_focused_active_runtime() {
-		assert!(!should_show_notification("default", "default", true));
-		assert!(should_show_notification("default", "default", false));
-		assert!(should_show_notification("rt-1", "default", true));
-		assert!(should_show_notification("rt-1", "default", false));
+	fn notification_suppression_respects_explicit_stop_reminders() {
+		let ordinary: DesktopNotification = serde_json::from_str(r#"{"id":1,"kind":"failure","title":"停止"}"#).unwrap();
+		assert!(!should_show_notification("default", "default", true, ordinary.show_in_foreground));
+		assert!(should_show_notification("default", "default", false, ordinary.show_in_foreground));
+		assert!(should_show_notification("rt-1", "default", true, ordinary.show_in_foreground));
+		assert!(should_show_notification("rt-1", "default", false, ordinary.show_in_foreground));
+		for kind in ["member_stop", "failure"] {
+			let reminder: DesktopNotification = serde_json::from_value(serde_json::json!({
+				"id": 2, "kind": kind, "title": "停止", "showInForeground": true,
+			})).unwrap();
+			assert!(should_show_notification("default", "default", true, reminder.show_in_foreground));
+			assert!(should_show_notification("default", "default", false, reminder.show_in_foreground));
+		}
 	}
 
 	#[test]

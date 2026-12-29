@@ -1867,6 +1867,18 @@ test('通知流协议：epoch:id 补发、after=latest、Last-Event-ID 优先、
 	const initialPresence = await desktop.stream.waitFor(event => presence(event, 1));
 	assert.equal(initialPresence.id, undefined, 'presence 事件不能带 id');
 	await latest.stream.waitForAfter(beforeDesktop, event => presence(event, 1));
+	// 同一条合并出错通知在浏览器和桌面流里具有相同的前台策略，游标补发也保留。
+	assert.equal(notificationBody(third).showInForeground, undefined);
+	runtime.notifications.setStopReminder(ai.memberId, true);
+	const { lastId } = runtime.db.run(`INSERT INTO runs (member_id, kind, status, error, started_at, ended_at) VALUES (?, 'response', 'failed', '失败', 1, 2)`, ai.memberId);
+	runtime.events.emit({ type: 'run.changed', memberId: ai.memberId, runId: lastId });
+	const failure = (event: SseEvent) => isNotification(event) && notificationBody(event).kind === 'failure';
+	const reminder = await latest.stream.waitFor(failure);
+	assert.equal(notificationBody(reminder).showInForeground, true);
+	assert.deepEqual(await desktop.stream.waitFor(failure), reminder);
+	const reconnect = await open('/v1/notifications/stream?client=desktop&after=3');
+	assert.deepEqual(await reconnect.stream.waitFor(isNotification), reminder);
+	reconnect.close();
 	const beforeClose = latest.stream.events.length;
 	desktop.close();
 	await latest.stream.waitForAfter(beforeClose, event => presence(event, 0));
@@ -1943,7 +1955,7 @@ function isNotification(event: SseEvent): boolean {
 	return event.event === 'notification';
 }
 
-function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string } {
+function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string; showInForeground?: boolean } {
 	return JSON.parse(event.data);
 }
 

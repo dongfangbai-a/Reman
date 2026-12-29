@@ -21,7 +21,7 @@
 | `GET /v1/events` | SSE 事件流，见最后「事件流」 |
 | `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans, stopReminderMemberIds }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
 | `PUT /v1/notification-settings` | 改通知设置，可以只给要改的字段；校验通过后写进数据目录的 `notifications.json`，返回和 GET 一样 |
-| `PUT /v1/members/:memberId/stop-reminder` | `{ "enabled": boolean }`：给单个 AI 成员开启或关闭常驻停止提醒，返回最新通知设置。只有停止时提醒，不补发过去的状态；已有同次出错通知时不重复发 |
+| `PUT /v1/members/:memberId/stop-reminder` | `{ "enabled": boolean }`：给单个 AI 成员开启或关闭常驻停止提醒，返回最新通知设置。前台也提醒，不补发过去的状态；同次出错只发一条 |
 | `GET /v1/notifications/stream` | 桌面壳和浏览器共用的 SSE 通知流，见最后「通知流」 |
 
 ## 模型
@@ -523,6 +523,8 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 `GET /v1/notifications/stream` 是桌面壳和浏览器共用的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（运行时内自增）、`kind`（`approval`、`takeover`、`message`、`failure`、`member_stop`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。
 
+可选字段 `showInForeground: true` 表示即使浏览器页面或桌面端当前实例在前台也提醒。只有用户为成员开启的「停止后提醒」使用该策略：运行和后台任务结束后，确认已空闲、因出错停止或运行中断时发送；主动暂停不提醒。开启「成员出错」时，同一次失败合并成一条带该字段的 `failure`；关闭时仍通过 `member_stop` 提醒。普通通知不带该字段，沿用前台静默规则。该字段不改变权限、去重或点击行为。
+
 SSE 事件的 `id` 是 `<epoch>:<notification.id>`，`epoch` 和 `/v1/state` 里的 `events.epoch` 一致。重连时 `Last-Event-ID` 优先于 URL 的 `after`：
 
 - 同 epoch 的 `<epoch>:<id>`：补发 `id` 大于它的最近通知；
@@ -533,4 +535,4 @@ SSE 事件的 `id` 是 `<epoch>:<notification.id>`，`epoch` 和 `/v1/state` 里
 
 桌面壳收到后用 Windows toast 显示，点击由 `reman://notification` 协议交回已运行的单实例，切到该实例并打开 `path`/`openOverview`/`openTerminalId`；已运行的桌面壳收到点击而目标实例已停止时弹提示，不切换（应用未运行时只冷启动默认实例）。桌面壳按实例记住 `(pid, last_id)` 游标：首次连接或运行时 PID 变化从 `after=0` 开始（补发本进程最近通知），同一 PID 断线重连用 `after=<last_id>`；PID 变化或实例停止时清掉旧游标。
 
-浏览器端同一来源同一时间只有一个 leader 标签消费通知流并弹系统通知（`BroadcastChannel` + Web Locks 协调，leader 是最近聚焦的标签）；新打开或刷新且没有其他标签时用 `after=latest`，不补弹旧通知；leader 交接时用广播的 `<epoch>:<id>` 游标续接。浏览器只在页面不在前台且通知权限已允许时弹；本机回环地址且 `presence.desktop > 0` 时不弹（由桌面壳负责），经隧道打开的远程页面不受此限制。
+浏览器端同一来源同一时间只有一个 leader 标签消费通知流并弹系统通知（`BroadcastChannel` + Web Locks 协调，leader 是最近聚焦的标签）；新打开或刷新且没有其他标签时用 `after=latest`，不补弹旧通知；leader 交接时用广播的 `<epoch>:<id>` 游标续接。浏览器必须获准通知，普通通知仅在页面不在前台时弹；本机回环地址且 `presence.desktop > 0` 时不弹（由桌面壳负责），经隧道打开的远程页面不受此限制。

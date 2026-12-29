@@ -62,7 +62,7 @@ const MESSAGE_MODES: { value: MessageNotifications; label: string }[] = [
 
 /**
  * 系统通知设置存在运行时侧（notifications.json），网页端和桌面壳共用。
- * 浏览器里：都只在页面不在前台时发，打开任何一种时先拿到浏览器的权限，拿不到就不打开，在底部写原因；
+ * 浏览器里：打开通知时先请求权限，拿不到就不打开，在底部写原因；成员单独订阅的停止提醒在前台也弹。
  * 桌面壳里：由桌面壳订阅各运行时的通知流弹原生通知，不需要浏览器的 Notification 权限。
  * 真人消息放第一行，下面多一行真人勾选。真人勾选也管视角页以外的未读和角标，所以真人消息关了也照常显示。
  */
@@ -107,7 +107,10 @@ function Notifications() {
 	return (
 		<section className="mt-4 rounded-xl border border-line bg-raised p-5">
 			<h2 className="mb-1 font-semibold">系统通知</h2>
-			<div className="mb-4 text-[13px] text-fg-2">{desktop ? '当前实例在窗口不在前台时弹出；后台实例始终弹出。' : '网页不在前台时弹出。'}</div>
+			<div className="mb-4 text-[13px] text-fg-2">
+				{desktop ? '当前实例在窗口失焦时提醒，后台实例始终提醒。' : '网页不在前台时提醒。'}
+				单独为成员开启的「停止后提醒」在前台也会弹出。
+			</div>
 			<div className="divide-y divide-line">
 				<div className="pb-3">
 					<Row title="真人消息">
