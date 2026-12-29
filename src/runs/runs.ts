@@ -136,7 +136,7 @@ export interface IActivityCall {
 /**
  * 正在运行的成员在做什么：model 是在等模型回复（思考或写字），tools 是在执行工具，optimizing 是在整理上下文。
  * output 是请求模型时模型正在输出的那一项：思考、文字，或者工具调用和工具名；还没开始输出、模型服务不说、
- * 不在请求模型时是 null。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规或减少量过小、重新请求时是 2，
+ * 不在请求模型时是 null。整理时也只报告输出类型，不推送方案正文。optimizationRequest 是整理上下文时的第几次请求：第一次的方案不合规或减少量过小、重新请求时是 2，
  * 不在整理上下文时是 null。optimizationRequests 是整理上下文时已经完成的请求，按先后：进行中就能看到每次请求的思考、
  * 输出和不合规的地方，不用等整轮结束；不在整理上下文时是空的。run 是这次运行到现在为止的统计，每次请求完成时更新。
  * since 是这一步开始的时间，开始输出另一项不算换了一步。
@@ -1375,7 +1375,7 @@ export class Runs {
 				const proof = this.optimizer.estimates;
 				proof.start(member, proof.scope(memberId, model, base.reasoningEffort), prefix, tools, built.units, estimated);
 				return { model, estimated, predicted: measured.tokens, budget, basis: measured.basis, reason: measured.reason, request: { ...base, input, tools } };
-			}, images, (kind, delta, attempt) => this.events.delta({ type: 'run.delta', memberId, runId, requestId: id, attempt, kind, delta }), output => this.changeOutput(memberId, output))
+			}, images)
 				.catch(error => {
 					this.optimizer.estimates.cancel(memberId);
 					throw error;
@@ -1692,9 +1692,7 @@ export class Runs {
 						return { model: actual.model, estimated: estimate(packet, input), predicted, budget, partial: packet.partialTokens !== undefined, basis: real ? 'anchor' : packet.basis, reason: real ? 'first_question' : packet.reason, request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
 							input: materialized, tools,
 						} };
-					}, images, (kind, delta, tryNumber) => {
-						if (kind === 'reasoning') this.events.delta({ type: 'run.delta', memberId, runId, requestId: activeId, attempt: tryNumber, kind, delta });
-					}, () => undefined);
+					}, images);
 				} catch (error) {
 					if (signal.aborted || error instanceof RunWriteError || error instanceof RecoveryProofError) throw error;
 					const usage = error instanceof ModelError ? error.usage : undefined;
@@ -2078,7 +2076,7 @@ export class Runs {
 	 */
 	private publishOptimizationRequests(memberId: string, requests: readonly IOptimizationRequestRecord[]): void {
 		const current = this.activities.get(memberId);
-		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, request: undefined, optimizationRequests: requests.map(presentOptimizationRequest) });
+		if (current?.phase === 'optimizing') this.setActivity(memberId, { ...current, request: undefined, output: null, optimizationRequests: requests.map(presentOptimizationRequest) });
 	}
 
 	/** 一次运行到现在为止的统计：请求次数和 token 合计，和运行列表里的算法一样。 */
@@ -2098,13 +2096,6 @@ export class Runs {
 		// 没变就不推：模型没报告用量的请求完成后统计和上一次一样。
 		if (JSON.stringify(current.run) === JSON.stringify(run)) return;
 		this.setActivity(memberId, { ...current, run });
-	}
-
-	/** 请求模型时模型开始输出另一项；重试时回到 null。还是同一步，这一步开始的时间不变。 */
-	private changeOutput(memberId: string, output: ModelOutputStart | null): void {
-		const current = this.activities.get(memberId);
-		if (current?.phase !== 'model' || JSON.stringify(current.output) === JSON.stringify(output)) return;
-		this.setActivity(memberId, { ...current, output, request: output && current.request ? { ...current.request, streaming: true } : current.request });
 	}
 
 	/** 只有实际等待沙箱就绪的调用才到这里。脚本可同时等多条命令，一个就绪不能清掉其他命令的提示。 */
@@ -2264,7 +2255,6 @@ export class Runs {
 	private async request(
 		memberId: string, runId: number, requestId: number, kind: RunKind, signal: AbortSignal, prepare: () => Promise<IPreparedRequest> | IPreparedRequest,
 		images: { count: number; base64Bytes: number },
-		onDelta: (kind: 'text' | 'reasoning', delta: string, attempt: number) => void, onOutput: (output: ModelOutputStart | null) => void,
 	): Promise<IModelResponse> {
 		for (;;) {
 			const state = this.continuation(runId);
@@ -2334,17 +2324,21 @@ export class Runs {
 			let finishCapture: FinishCapture | undefined;
 			let response: IModelResponse;
 			try {
-				const markStreaming = () => {
+				// 每次尝试独立，从等待响应开始。只在输出类型或工具名变化时更新活动，不重置 since。
+				let lastOutput: ModelOutputStart | undefined;
+				const onOutput = (output: ModelOutputStart) => {
+					if (lastOutput?.type === output.type && (output.type !== 'call' || lastOutput.type === 'call' && lastOutput.name === output.name)) return;
 					const current = this.activities.get(memberId);
-					if (current?.request && !current.request.streaming) this.setActivity(memberId, { ...current, request: { ...current.request, streaming: true } });
+					if (current?.run.runId !== runId || current.request?.requestId !== requestId || current.request.attempt !== attempt
+						|| current.request.retry || current.request.discard || signal.aborted) return;
+					lastOutput = output;
+					this.setActivity(memberId, { ...current, output, request: { ...current.request, streaming: true } });
 				};
-				response = await this.client.respond(request, signal, (kind, delta) => {
-					markStreaming();
-					onDelta(kind, delta, attempt);
-				}, output => {
-					if (this.activities.get(memberId)?.phase === 'optimizing') markStreaming();
-					onOutput(output);
-				}, (bytes, body) => {
+				response = await this.client.respond(request, signal, (type, delta) => {
+					// 只提供增量的客户端同样可以报告思考或正文。整理方案 JSON 不作为正文发给前端。
+					if (lastOutput?.type !== type && delta.trim()) onOutput({ type });
+					if (kind === 'response' || type === 'reasoning') this.events.delta({ type: 'run.delta', memberId, runId, requestId, attempt, kind: type, delta });
+				}, onOutput, (bytes, body) => {
 					try { this.db.run('UPDATE model_requests SET body_bytes = ? WHERE request_id = ?', bytes, requestId); }
 					catch { /* 诊断采集失败不影响模型调用。 */ }
 					if (!finishCapture && body !== undefined && this.requestDebug?.enabled) {

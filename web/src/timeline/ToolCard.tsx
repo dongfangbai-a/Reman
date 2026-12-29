@@ -12,6 +12,7 @@ import { firstLine } from '../lib/format.ts';
 import { PlanItems, planItemsOf, planProgress } from '../overview/PlanItems.tsx';
 import { delayText, reminderWhen } from '../lib/reminder.ts';
 import { CodeScroll, CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
+import { isRecord, unwrapCall } from '../lib/toolCall.ts';
 import { FollowOutput } from '../ui/FollowOutput.tsx';
 import { ToolFileLink } from '../workbench/FileLink.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
@@ -19,6 +20,8 @@ import { taskStatusMeta } from '../tasks/status.tsx';
 import { FADED } from './faded.ts';
 import { conversationLabel } from './labels.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
+
+export { isRecord, unwrapCall } from '../lib/toolCall.ts';
 
 /** 工具调用的状态。skipped：运行在执行前停止了；stopped：执行到一半运行停止了；unknown：运行停止了，没有记下结果。 */
 export type CallStatus = 'waiting' | 'initializing' | 'running' | 'success' | 'error' | 'background' | 'skipped' | 'stopped' | 'unknown';
@@ -37,15 +40,6 @@ export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; ico
 
 /** 卡片里显示的结果；脚本里的调用没有图片。 */
 type CallResult = Pick<IToolResult, 'output' | 'isError' | 'images'>;
-
-/** 工具名和参数；more_tools 的调用换成它实际调用的工具。 */
-export function unwrapCall(name: string, args: unknown): { name: string; args: unknown; describe: boolean } {
-	if (name === 'more_tools' && isRecord(args) && typeof args['tool_name'] === 'string') {
-		if (args['action'] === 'call') return { name: args['tool_name'], args: args['arguments'] ?? {}, describe: false };
-		return { name: args['tool_name'], args, describe: true };
-	}
-	return { name, args, describe: false };
-}
 
 /** 过程里的一次工具调用：一行灰字说清做了什么，需要时标状态；点击展开看第一行没有的内容。 */
 export function CallStep({ memberId, name: rawName, args: rawArgs, result, status, task, place, contextState }: {
@@ -205,7 +199,7 @@ export function CallSummary({ memberId, name, args }: { memberId: string; name: 
 		case 'edit_file':
 			return <>修改文件 <PathMono memberId={memberId} path={String(record['path'] ?? '')} /> <LineCounts {...editCounts(editsOf(args))} /></>;
 		case 'run_tool_script':
-			return <>用脚本调用工具 <Mono className="text-fg-3">{firstLine(String(record['script'] ?? ''))}</Mono></>;
+			return <>执行脚本 <Mono className="text-fg-3">{firstLine(String(record['script'] ?? ''))}</Mono></>;
 		case 'view_image':
 			return <>查看图片 {(Array.isArray(record['paths']) ? record['paths'] : []).map((path, index) => <Fragment key={index}>{index > 0 && '、'}<PathMono memberId={memberId} path={String(path)} /></Fragment>)}</>;
 		case 'read_pdf':
@@ -252,7 +246,7 @@ function BrowserCall({ args }: { args: Record<string, unknown> }) {
 	const string = (key: string) => typeof args[key] === 'string' ? args[key] : '';
 	const element = string('element') || string('ref');
 	switch (args['action']) {
-		case 'open': return <>打开 <Mono>{string('url')}</Mono>{args['new_tab'] === true && <span className="text-fg-3"> · 新标签页</span>}</>;
+		case 'open': return <>打开网页 <Mono>{string('url')}</Mono>{args['new_tab'] === true && <span className="text-fg-3"> · 新标签页</span>}</>;
 		case 'snapshot': return <>读取页面</>;
 		case 'click': return <>点击 {element}</>;
 		case 'type': return <>在 {element} 输入：{firstLine(string('text'))}{args['submit'] === true && <span className="text-fg-3"> · 回车</span>}</>;
@@ -293,7 +287,7 @@ function SearchCall({ args }: { args: Record<string, unknown> }) {
 	const range = bounds && timeZone ? `${bounds}，${timeZone}` : bounds;
 	return (
 		<>
-			查找历史记录{keywords.length > 0 && `：${keywords.join('、')}`}
+			查找历史{keywords.length > 0 && `：${keywords.join('、')}`}
 			{conversation && <span className="text-fg-3">（{conversation.startsWith('G_') ? '' : '私聊 '}<ConversationName id={conversation} />）</span>}
 			{sender && <span className="text-fg-3">（<ConversationName id={sender} /> 发送的）</span>}
 			{range && <span className="text-fg-3">（{range}）</span>}
@@ -734,8 +728,4 @@ function argsSnippet(args: unknown): string {
 	if (!isRecord(args)) return typeof args === 'string' ? args : '';
 	return Object.entries(args).filter(([, value]) => value !== undefined && value !== null && value !== '')
 		.map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' · ');
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

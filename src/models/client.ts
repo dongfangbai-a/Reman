@@ -111,10 +111,10 @@ export interface IModelResponse {
 
 export type DeltaListener = (kind: 'text' | 'reasoning', delta: string) => void;
 
-/** 模型开始输出的一项：思考、文字，或者工具调用和工具名。 */
-export type ModelOutputStart = { readonly type: 'reasoning' } | { readonly type: 'text' } | { readonly type: 'call'; readonly name: string };
+/** 模型开始输出的一项。兼容流可能只给函数参数增量，此时尚不知道工具名。 */
+export type ModelOutputStart = { readonly type: 'reasoning' } | { readonly type: 'text' } | { readonly type: 'call'; readonly name?: string };
 
-/** 模型开始输出一项时调用；有的服务不说，就一次也不调用。 */
+/** 开始输出一项时调用；没有 added 时用该项的首个有效增量兜底。 */
 export type OutputListener = (output: ModelOutputStart) => void;
 
 /** 只传 SDK 序列化后的 JSON 字符串，绝不传 URL 或 HTTP 请求头。测试客户端可以只报告长度。 */
@@ -156,7 +156,10 @@ export class OpenAIModelClient implements IModelClient {
 		let firstOutputAt: number | undefined;
 		let completedAt: number | undefined;
 		let reasoningStarted = false;
-		const startItem = (output: ModelOutputStart) => {
+		// 与计时共用首个有效信号。未收到 added 时每项也只通知一次，不在每个增量上发活动。
+		const announced = new Set<number>();
+		const startItem = (index: number, output: ModelOutputStart) => {
+			announced.add(index);
 			firstOutputAt ??= this.now();
 			if (output.type === 'reasoning') reasoningStarted = true;
 			onOutput(output);
@@ -203,16 +206,16 @@ export class OpenAIModelClient implements IModelClient {
 					case 'response.output_item.added': {
 						const item = event.item;
 						started.set(event.output_index, item.type);
-						if (item.type === 'reasoning') startItem({ type: 'reasoning' });
-						else if (item.type === 'message') startItem({ type: 'text' });
-						else if (item.type === 'function_call') startItem({ type: 'call', name: item.name });
+						if (item.type === 'reasoning') startItem(event.output_index, { type: 'reasoning' });
+						else if (item.type === 'message') startItem(event.output_index, { type: 'text' });
+						else if (item.type === 'function_call') startItem(event.output_index, { type: 'call', name: item.name });
 						break;
 					}
 					case 'response.function_call_arguments.delta':
 					case 'response.function_call_arguments.done':
 						started.set(event.output_index, 'function_call');
 						if ((event.type === 'response.function_call_arguments.delta' ? event.delta : event.arguments).trim()) {
-							if (event.type === 'response.function_call_arguments.delta') firstOutputAt ??= this.now();
+							if (event.type === 'response.function_call_arguments.delta' && !announced.has(event.output_index)) startItem(event.output_index, { type: 'call' });
 							streamedContent.add(event.output_index);
 						}
 						break;
@@ -220,16 +223,15 @@ export class OpenAIModelClient implements IModelClient {
 					case 'response.output_text.delta':
 						started.set(event.output_index, 'message');
 						if (event.delta.trim()) {
-							firstOutputAt ??= this.now();
+							if (!announced.has(event.output_index)) startItem(event.output_index, { type: 'text' });
 							streamedContent.add(event.output_index);
 						}
 						onDelta('text', event.delta);
 						break;
 					case 'response.reasoning_summary_text.delta':
 					case 'response.reasoning_text.delta':
-						if (!reasoningStarted && typeof event.delta === 'string' && event.delta.trim()) {
-							firstOutputAt ??= this.now();
-							reasoningStarted = true;
+						if (!announced.has(event.output_index) && typeof event.delta === 'string' && event.delta.trim()) {
+							startItem(event.output_index, { type: 'reasoning' });
 						}
 						started.set(event.output_index, 'reasoning');
 						onDelta('reasoning', event.delta);

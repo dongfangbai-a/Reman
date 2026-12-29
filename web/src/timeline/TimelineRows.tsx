@@ -1,5 +1,4 @@
-import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
-import { DetailToggle, RunDiagnostics, useRequestStatus } from './RunDiagnostics.tsx';
+import { DetailToggle, RunDiagnostics } from './RunDiagnostics.tsx';
 import * as Popover from '@radix-ui/react-popover';
 import clsx from 'clsx';
 import { ChevronDown, ChevronRight, CircleAlert, CircleX, Paperclip } from 'lucide-react';
@@ -8,6 +7,7 @@ import { Link } from 'react-router';
 import { conversationPath, refTarget } from '../api/keys.ts';
 import { useGroup } from '../api/queries.ts';
 import type { ContextState, IContentCounts, IMember, IRun, IRunStats, TimelineEntry } from '../api/types.ts';
+import { RUNNING, stepLabel, type IStep } from '../chat/activityStep.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { attachmentLabel, Attachments, attachmentViews, Mentions, type IAttachmentView } from '../chat/MessageItem.tsx';
 import { compactDuration, dayTime, elapsedText, fullTime, shortTime } from '../lib/format.ts';
@@ -420,7 +420,9 @@ function LiveUsage({ run, metrics }: { run: IRunStats; metrics: readonly UsageMe
  * 用时和结束那一行一样不算等审批的时间：waiting 时停住。打开时已经在等的，从 waitStart（最早的那个待审批）算起；
  * 打开之前等过的不知道，会算进去，结束时以那一行为准。
  */
-export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStats; waiting: boolean; waitStart: number | undefined; request?: IRequestActivity }) {
+export function LiveRunRow({ run, step = RUNNING, waiting, waitStart }: {
+	run: IRunStats; step?: IStep; waiting: boolean; waitStart: number | undefined;
+}) {
 	const [now, setNow] = useState(Date.now);
 	useEffect(() => {
 		const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -435,16 +437,16 @@ export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStat
 		setNow(at);
 	}
 	const elapsed = Math.max(0, (wait.waiting ? wait.since : now) - run.startedAt - wait.waited);
-	const status = useRequestStatus(request);
+	const status = stepLabel(step, Date.now());
 	const metrics = useMemo(() => usageMetrics(run), [run]);
 	const hasUsage = metrics.length > 0 || hasCacheWrites(run);
-	const retries = request?.retry || (request?.attempt ?? 0) > 1 && !request?.discard ? 0 : run.automaticRetries;
+	const retries = step.retry ? 0 : run.automaticRetries;
 	return (
 		<div title={`开始于 ${fullTime(run.startedAt)}`} className="@container py-1 text-xs text-fg-3">
 			<RunLine shimmer>
-				<span className="truncate" title={status}>{status ?? '运行中'}</span>
+				<span className="truncate" title={status}>{status}</span>
 				<span className="shrink-0 tabular-nums">
-					<span className={clsx(hasUsage && (request?.retry || (request?.attempt ?? 0) > 1) && '@max-[22rem]:sr-only')}>
+					<span className={clsx(hasUsage && (step.retry || status.length > 6) && '@max-[22rem]:sr-only')}>
 						<span className="@max-[34rem]:hidden">{elapsedText(elapsed)}</span><span className="@[34rem]:hidden">{compactDuration(elapsed)}</span> · </span>
 					{run.requestCount} 步
 				</span>

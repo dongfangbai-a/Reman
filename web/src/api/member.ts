@@ -418,6 +418,9 @@ export interface IStream {
 	readonly attempt: number;
 	readonly reasoning: string;
 	readonly text: string;
+	/** 首个非空白增量后才展示；保留原文缩进，不在每段增量上扫描已累计的长字符串。 */
+	readonly hasText: boolean;
+	readonly hasReasoning: boolean;
 	readonly optimizingSince: number | null;
 }
 
@@ -462,12 +465,14 @@ export function flushDeltas(): void {
 		for (const { event, activity } of batch) {
 			const current = streams[event.memberId];
 			const stream = current?.requestId === event.requestId
-				? current.attempt === event.attempt ? current : { ...current, attempt: event.attempt, reasoning: '', text: '' }
+				? current.attempt === event.attempt ? current : { ...current, attempt: event.attempt, reasoning: '', text: '', hasText: false, hasReasoning: false }
 				: {
-					runId: event.runId, requestId: event.requestId, attempt: event.attempt, reasoning: '', text: '',
+					runId: event.runId, requestId: event.requestId, attempt: event.attempt, reasoning: '', text: '', hasText: false, hasReasoning: false,
 					optimizingSince: activity?.phase === 'optimizing' ? activity.since : null,
 				};
-			streams[event.memberId] = event.kind === 'text' ? { ...stream, text: stream.text + event.delta } : { ...stream, reasoning: stream.reasoning + event.delta };
+			streams[event.memberId] = event.kind === 'text'
+				? { ...stream, text: stream.text + event.delta, hasText: stream.hasText || /\S/.test(event.delta) }
+				: { ...stream, reasoning: stream.reasoning + event.delta, hasReasoning: stream.hasReasoning || /\S/.test(event.delta) };
 		}
 		return { streams };
 	});

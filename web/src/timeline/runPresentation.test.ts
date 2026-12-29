@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, optimizationStageLabel, optimizationUsage, hasCacheWrites, usageDetails, usageMetrics, requestStatus, retryAfterHint } from './runPresentation.ts';
+import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, optimizationStageLabel, optimizationUsage, hasCacheWrites, usageDetails, usageMetrics, retryAfterHint } from './runPresentation.ts';
 
 const usage = { successfulRequests: 10, inputTokens: 1_000_000, cachedTokens: 900_000, outputTokens: 20_000, inputReports: 10, cachedReports: 10, outputReports: 10 };
 
@@ -88,12 +88,10 @@ test('整理重试图标累计自动重试，不把重新提问或兼容回退�
 	assert.equal(optimizationTotals([{ ...question, automaticRetries: 1 }, { ...question, status: 'failed', automaticRetries: 2 }]).retries, 3);
 });
 
-test('服务商建议时间保留秒和跨天日期，自动重试另有状态', () => {
+test('服务商建议时间保留秒和跨天日期', () => {
 	const now = +new Date(2026, 11, 26, 20, 0);
 	assert.match(retryAfterHint(+new Date(2026, 11, 26, 23, 59, 59), now)!, /23:59:59/);
 	assert.match(retryAfterHint(+new Date(2026, 11, 26, 23, 59, 59, 500), now)!, /12-27 00:00:00/);
-	assert.equal(requestStatus({ requestId: 42, attempt: 2, retry: { at: now + 8000, maxRetries: 4, category: 'timeout' } }, now), '8 秒后自动重试');
-	assert.equal(requestStatus({ requestId: 42, attempt: 3 }, now), '正在第 2 次重试');
 	assert.match(currentIssueText('interrupted', { code: 'result_unknown' }, true), /重复发送/);
 	assert.match(currentIssueText('failed', { code: 'compaction_budget' }, true), /换用支持更长输入/);
 });
@@ -143,7 +141,6 @@ test('顶部提示只说明当前问题，保留等待建议和结果不明时�
 	assert.equal(currentIssueText('failed', { category: 'quota' }, true), '额度不足，请检查账户或切换模型。');
 	assert.match(currentIssueText('failed', { category: 'rate_limit' }, true, null), /限流.*已停止自动重试/);
 	assert.equal(currentIssueText('interrupted', { code: 'result_unknown' }, false), '上次请求结果未确认。');
-	assert.equal(requestStatus({ requestId: 1, attempt: 1, retry: { at: 1001, maxRetries: 2, category: 'rate_limit' } }, 0), '2 秒后自动重试');
 });
 
 test('整理方案按初次和重新整理标示，只有失败事实的空方案不展开一块', () => {

@@ -695,14 +695,17 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 	let attempts = 0;
 	let human = '';
 	const client: IModelClient = {
-		async respond(_request: IModelRequest, _signal: AbortSignal, _onDelta: unknown, onOutput: OutputListener): Promise<IModelResponse> {
+		async respond(_request, _signal, onDelta, onOutput) {
 			await Promise.resolve();
 			attempts++;
+			onDelta('text', '  ');
 			onOutput({ type: 'reasoning' });
+			onDelta('reasoning', '思考');
 			// 第一次请求输出到一半断了，重试一次。
 			if (attempts === 1) throw new ModelError('stream_error', '模型服务报错：断了', { source: 'event.error' });
 			if (attempts > 2) return { output: [], usage: undefined };
-			onOutput({ type: 'text' });
+			// 也兼容只推增量的客户端。同一项的大量增量不应重复推送活动。
+			for (let i = 0; i < 500; i++) onDelta('text', '字');
 			onOutput({ type: 'call', name: 'send_message' });
 			onOutput({ type: 'call', name: 'send_message' });
 			return { output: [say('好'), sendCall('c1', human, '一'), sendCall('c2', human, '二')], usage: undefined };
@@ -718,7 +721,10 @@ test('请求模型时推送模型正在输出哪一项：开始输出另一项�
 		const { activity } = event;
 		const output = activity?.output;
 		steps.push(activity ? `${activity.phase}:${output ? output.type === 'call' ? `call/${output.name}` : output.type : ''}` : 'null');
-		if (activity?.phase === 'model') since.push(activity.since);
+		if (activity?.phase === 'model') {
+			since.push(activity.since);
+			assert.equal(!!activity.request?.streaming, !!output);
+		}
 	});
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(host.memberId, { text: '发两条' });
@@ -1703,8 +1709,12 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	const host = addAi(runtime, '沈安');
 	const deltas: string[] = [];
 	const requestNumbers: (number | null)[] = [];
+	const outputs: string[] = [];
 	runtime.events.subscribe(({ event }) => {
 		if (event.type === 'run.delta' && event.memberId === host.memberId) deltas.push(`${event.kind}:${event.attempt}:${event.delta}`);
+		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing' && event.activity.output) {
+			outputs.push(`${event.activity.request?.attempt}:${event.activity.output.type}`);
+		}
 		// 推送已完成的请求会再发一次活动，第几次请求没变；只在变了的时候记。
 		if (event.type === 'member.activity' && event.activity?.phase === 'optimizing' && event.activity.optimizationRequest !== requestNumbers.at(-1)) requestNumbers.push(event.activity.optimizationRequest);
 	});
@@ -1726,6 +1736,7 @@ test('压缩的经过推给网页端、记进压缩记录：只推思考，activ
 	// 输出的是方案的 JSON，不推。自动重试的那次 attempt 是 2。
 	assert.deepEqual(deltas, ['reasoning:1:想到一半', 'reasoning:1:先看', 'reasoning:2:先看', 'reasoning:1:先看']);
 	assert.deepEqual(requestNumbers, [null, 1, null, 1, 2]);
+	assert.deepEqual(outputs, ['1:reasoning', '1:reasoning', '1:text', '2:reasoning', '2:text', '1:reasoning', '1:text']);
 	const records = runtime.timeline.all(host.memberId).flatMap(item => item.kind === 'optimization' ? [item.optimization] : []);
 	assert.deepEqual(records.map(record => `${record.trigger}/${record.status}/${record.error}`), ['manual/stopped/已暂停', 'manual/completed/null']);
 	assert.deepEqual(records[0]!.requests.map(request => [request.reasoning, request.output]), [['', null]]);
@@ -1796,6 +1807,7 @@ test('压缩进行中把已完成的请求推给网页端：第二次请求还�
 	const round = () => activities.slice(before).filter(activity => activity.phase === 'optimizing');
 	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 1, 2, 2, 2]);
 	assert.equal(round().at(-1)?.request?.streaming, true);
+	assert.deepEqual(live.output, { type: 'reasoning' });
 	// 「第 2 次请求」和第 1 次已完成的经过在同一条活动里，不分两条发：页面不会有一帧显示「第 2 次请求」却没有第 1 次。
 	const second = round().at(-1)!;
 	assert.equal(second.optimizationRequests.length, 1);
@@ -1809,6 +1821,7 @@ test('压缩进行中把已完成的请求推给网页端：第二次请求还�
 	assert.deepEqual(round().map(activity => activity.optimizationRequest), [null, 1, 1, 2, 2, 2, 2]);
 	assert.equal(round().at(-1)!.since, round().at(-2)!.since);
 	assert.equal(round().at(-1)!.optimizationRequests.length, 2);
+	assert.equal(round().at(-1)!.output, null);
 	// 结束后照旧写进压缩记录，两次请求都在。
 	const record = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
 	assert.ok(record?.kind === 'optimization');

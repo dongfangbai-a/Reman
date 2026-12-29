@@ -189,7 +189,12 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `compactionCooldown` 仅冷却期间返回。`until` 是到期的毫秒时间戳，`blocksReplies` 为真时暂停自动运行及运行重试。为假时仍允许七成以下的回复。两种情况下均暂停自动整理，手动整理仍按原有条件判断。
 - `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
 - `activity.calls[].sandboxInitializing`：工具通过审批后实际等待工作目录的沙箱就绪超过 300 ms 时出现，直接调用命令为 `true`，工具脚本为等待中的子调用 `callIndex` 数组（从 0 开始）。就绪、失败或取消时移除。只更新当前活动，不改变 `since`、审批状态和用时统计，不写入历史记录。
-- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；可选 `request` 带 `requestId` 和已开始的 `attempt`。`streaming` 表示本次尝试已经开始输出。重试等待时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`。失败时 `discard` 提示丢弃该尝试的增量；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、已执行的重试次数和成功请求的用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行，Token 合计只统计成功请求）。不在运行时是 `null`。
+- `activity`：不在运行时是 `null`。运行时包含本次运行的开始时间、当前步骤 `phase`（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和步骤开始时间 `since`。
+  - `request` 可选，带 `requestId` 和已开始的 `attempt`。等待重试时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`；失败时 `discard` 提示丢弃该尝试的增量。
+  - `output` 是当前输出项：`reasoning` 思考、`text` 文字或 `call` 工具调用（可带工具名 `name`）。回复与整理共用上文计时的有效信号：`added` 或该项首个非空增量，只有函数参数增量时可能没有工具名。尚未观测到输出时为 `null`；仅收到响应头、创建或进行中事件不算输出，不推测隐藏思考。
+  - `request.streaming` 表示本次尝试已经开始输出。每次新尝试重置 `output` 和 `streaming`；类型或工具名改变时更新活动，不改变 `since`，不逐字推送活动。整理中的 `run.delta` 只发思考，不发方案正文。
+  - `calls` 是正在执行的调用（工具名和参数，参数里的长文字截短）。`optimizationRequest` 是整理上下文时的第几次请求（`1`，第一次的方案不合规或减少量过小时重新请求为 `2`）。`optimizationRequests` 按先后列出这一轮已经完成的请求，包含请求 ID、思考、输出原文、不合规的地方、已执行的重试次数和成功请求的用量；不含进行中的请求，不在整理时是空数组。
+  - `run` 是这次运行到现在为止的统计：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token 等。每次请求完成时更新，回复运行中途的压缩请求也算进这次运行，Token 合计只统计成功请求。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
 

@@ -87,10 +87,23 @@ test('遗漏 added 时首个非空增量兜底；思考、摘要、拒绝和工�
 	] as const) {
 		const times = [123, 623];
 		const delta = { type, delta: 'a', output_index: 0 };
-		const result = await respondWith(t, [delta, delta, completed([item])], true, undefined, [], undefined, undefined, null, () => times.shift()!);
+		const outputs: ModelOutputStart[] = [];
+		const result = await respondWith(t, [{ ...delta, delta: '  ' }, delta, delta, completed([item])], true, undefined, outputs, undefined, undefined, null, () => times.shift()!);
+		assert.deepEqual(outputs, [{ type: item.type === 'reasoning' ? 'reasoning' : item.type === 'function_call' ? 'call' : 'text' }], type);
 		assert.equal(result.outputDurationMs, 500, type);
 		assert.equal(times.length, 0);
 	}
+});
+
+test('仅有创建、进行中、空白、完整项或终态时，不推测正在输出或正在思考', async t => {
+	const outputs: ModelOutputStart[] = [];
+	await respondWith(t, [
+		{ type: 'response.created' }, { type: 'response.in_progress' },
+		{ type: 'response.reasoning_summary_text.delta', output_index: 0, delta: '  ' }, REASONING,
+		{ type: 'response.output_text.delta', output_index: 1, delta: '\n' }, done(1, text),
+		{ type: 'response.function_call_arguments.done', output_index: 2, arguments: call.arguments }, completed([REASONING.item, text, call]),
+	], true, undefined, outputs);
+	assert.deepEqual(outputs, []);
 });
 
 test('创建、空增量、done 不作起点；无终态、隐藏思考、成批返回的短窗口不报速度', async t => {

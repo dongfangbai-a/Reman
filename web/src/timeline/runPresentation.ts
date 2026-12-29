@@ -1,6 +1,6 @@
 import { FAILURE_LABELS } from '../../../src/models/failures.ts';
 import type { CacheTotals } from '../../../src/runs/cacheUsage.ts';
-import type { IRequestActivity, IRequestAttempt, IRunIssue } from '../../../src/runs/requestDiagnostics.ts';
+import type { IRequestAttempt, IRunIssue } from '../../../src/runs/requestDiagnostics.ts';
 import { runIssueText } from '../../../src/runs/requestDiagnostics.ts';
 import type { IOptimization, IOptimizationRequestRecord, IRunStats } from '../api/types.ts';
 import { formatTokens, shortTime } from '../lib/format.ts';
@@ -269,10 +269,4 @@ export function currentIssueText(status: 'failed' | 'interrupted', issue: IRunIs
 	}
 	if (short) return /[。！？]$/.test(short) ? short : `${short}。`;
 	return `上次运行${status === 'failed' ? '失败' : '中断'}${canRetry ? '，可重试' : ''}。`;
-}
-
-export function requestStatus(request: IRequestActivity, now: number): string {
-	if (!request.retry) return request.attempt > 1 ? `正在第 ${request.attempt - 1} 次重试` : request.streaming ? '输出中' : '等待响应';
-	const seconds = Math.max(0, Math.ceil((request.retry.at - now) / 1000));
-	return `${seconds} 秒后自动重试`;
 }

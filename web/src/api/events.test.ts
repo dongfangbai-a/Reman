@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { targetStep } from '../chat/activityStep.ts';
 import { reconnected, subscribeEvents } from './events.ts';
 import { queryKeys } from './keys.ts';
-import { useStreams } from './member.ts';
+import { clearStreams, useStreams } from './member.ts';
 import { fetchMemberStates } from './memberStates.ts';
 import type { IMemberActivity, IMemberState } from './types.ts';
 
@@ -12,7 +13,7 @@ test('重连：有游标时校正成员状态、下载进度和执行中的输�
 	const keys = [queryKeys.portableGit, queryKeys.callOutput(1, 'C_A'), queryKeys.members, queryKeys.timeline('M_A'), queryKeys.contextPreview('M_A'), queryKeys.memberStates];
 	for (const key of keys) queryClient.setQueryData(key, 1);
 	const invalidated = () => keys.map(key => queryClient.getQueryState(key)!.isInvalidated);
-	useStreams.setState({ streams: { M_A: { runId: 1, requestId: 1, attempt: 1, reasoning: '想', text: '', optimizingSince: null } } });
+	useStreams.setState({ streams: { M_A: { runId: 1, requestId: 1, attempt: 1, reasoning: '想', text: '', hasText: false, hasReasoning: true, optimizingSince: null } } });
 
 	reconnected(queryClient, true);
 	assert.deepEqual(invalidated(), [true, true, false, false, false, true]);
@@ -53,6 +54,32 @@ function setup(t: TestContext, initial: IMemberState | null = running) {
 	const current = () => client.getQueryData<Map<string, IMemberState>>(key)?.get(memberId);
 	return { client, current, send };
 }
+
+test('请求活动经过共享查询切换状态，重试和丢弃清掉未展示的增量，不额外发起查询', t => {
+	const { current, send } = setup(t);
+	t.after(clearStreams);
+	const fetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('不应发起查询'); });
+	const request = { requestId: 7, attempt: 1 };
+	const report = (fields: Partial<IMemberActivity>) => send('member.activity', { activity: { ...activity(1), request, output: null, ...fields } });
+	const status = () => targetStep(current()!, new Map()).verb;
+	report({});
+	assert.equal(status(), '等待响应');
+	report({ request: { ...request, streaming: true }, output: { type: 'reasoning' } });
+	assert.equal(status(), '思考中');
+	send('run.delta', { runId: 1, ...request, kind: 'reasoning', delta: '初稿' });
+	report({ request: { ...request, retry: { at: 16000, maxRetries: 2, category: 'timeout' } } });
+	assert.equal(status(), '等待重试');
+	assert.equal(useStreams.getState().streams[memberId], undefined);
+	const next = { ...request, attempt: 2 };
+	report({ request: next });
+	assert.equal(status(), '第 1 次重试');
+	report({ request: { ...next, streaming: true }, output: { type: 'text' } });
+	assert.equal(status(), '输出中');
+	send('run.delta', { runId: 1, ...next, kind: 'text', delta: '回答' });
+	report({ request: { ...next, discard: true } });
+	assert.equal(useStreams.getState().streams[memberId], undefined);
+	assert.equal(fetch.mock.callCount(), 0);
+});
 
 test('运行结束时成员状态刷新失败，空闲快照仍让时间线和成员列表同时停止显示运行中', async t => {
 	const { client, current, send } = setup(t);

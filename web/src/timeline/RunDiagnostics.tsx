@@ -1,25 +1,14 @@
 import clsx from 'clsx';
 import { ChevronDown } from 'lucide-react';
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
-import type { IRequestActivity, IRequestAttempt, IRequestDiagnostic, IRunDiagnostics } from '../../../src/runs/requestDiagnostics.ts';
+import type { IRequestAttempt, IRequestDiagnostic, IRunDiagnostics } from '../../../src/runs/requestDiagnostics.ts';
 import { api } from '../api/client.ts';
 import { cacheFacts } from '../lib/cacheUsage.ts';
 import { useCopy } from '../lib/clipboard.ts';
 import { elapsedText, formatSize, fullTime, shortTime } from '../lib/format.ts';
 import { TextButton } from '../ui/TextButton.tsx';
-import { attemptFacts, attemptResult, issueLabel, requestStatus, retryAfterHint, tokenCount, type Fact } from './runPresentation.ts';
-
-export function useRequestStatus(request: IRequestActivity | undefined): string | undefined {
-	const [, tick] = useState(0);
-	const waiting = request?.retry !== undefined;
-	useEffect(() => {
-		if (!waiting) return;
-		const timer = window.setInterval(() => tick(value => value + 1), 250);
-		return () => window.clearInterval(timer);
-	}, [waiting]);
-	return request && !request.discard ? requestStatus(request, Date.now()) : undefined;
-}
+import { attemptFacts, attemptResult, issueLabel, retryAfterHint, tokenCount, type Fact } from './runPresentation.ts';
 
 export function DetailToggle({ children, open, controls, onClick, className }: {
 	children: ReactNode; open: boolean; controls?: string; onClick: () => void; className?: string;

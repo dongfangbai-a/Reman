@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IModelOutputItem, IOptimizationRequestRecord, TimelineEntry } from '../api/types.ts';
-import { buildRows, liveOptimizationBlocks, messageText, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
+import { buildRows, LIVE_KEY, liveProcessKey, liveOptimizationBlocks, messageText, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
 
 let nextId = 1;
 
@@ -33,6 +33,16 @@ test('没有实际产出的一轮（运行时记成 unreturned）：思考、其
 		'process: thinking/visible, call, thinking/unreturned, empty/unreturned, other/unreturned, thinking/visible',
 		'output',
 	]);
+});
+
+test('等待、无摘要的思考和纯正文不建空过程；流式思考可展开，已有过程复用原行', () => {
+	const [answer, process] = buildRows([output(1, say('答复')), output(2, call('c1'))], [], true);
+	assert.equal(liveProcessKey(undefined, true, undefined), undefined);
+	assert.equal(liveProcessKey(answer, true, undefined), undefined);
+	assert.equal(liveProcessKey(answer, true, 2), LIVE_KEY);
+	assert.equal(liveProcessKey(process, true, undefined), process!.key);
+	assert.equal(liveProcessKey(process, true, 3), process!.key);
+	assert.equal(liveProcessKey(process, false, undefined), undefined);
 });
 
 test('拒绝原因按正文显示，混合的文字和拒绝段按原顺序展示', () => {

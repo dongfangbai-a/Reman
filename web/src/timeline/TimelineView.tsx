@@ -11,7 +11,7 @@ import { queryKeys } from '../api/keys.ts';
 import { setTimelineFollowing, useContextUsage, useMemberStates, usePendingApprovals, useRuns, useStreams, useStreamText, useTasks, useTimeline } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import type { IMember, IMemberFolderState, IMemberState, IRunStats } from '../api/types.ts';
-import { OPTIMIZING, useStep, type IStep } from '../chat/activity.tsx';
+import { useStep, type IStep } from '../chat/activity.tsx';
 import { DropHint, useFileDrop, type IComposerHandle } from '../chat/Composer.tsx';
 import { DirectoryPill } from '../chat/DirectoryPill.tsx';
 import { Markdown } from '../chat/Markdown.tsx';
@@ -38,7 +38,7 @@ import { IdleCompactionPill } from './IdleCompactionPill.tsx';
 import { LiveOptimizationRow, OptimizationRow, type IRecordRetry } from './OptimizationRow.tsx';
 import { collectMarkers } from './markers.ts';
 import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.tsx';
-import { buildRows, reuseRows, type Row } from './rows.ts';
+import { buildRows, LIVE_KEY, liveProcessKey, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
 import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
 import { currentIssueText } from './runPresentation.ts';
@@ -49,11 +49,8 @@ import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRo
 const BOTTOM_SLACK = 40;
 /** 离顶部这么近时加载更早的。 */
 const TOP_SLACK = 120;
-/** 运行刚开始、还没有输出时那一段过程的标识。 */
-const LIVE_KEY = 'live';
 /** 进行中的压缩记录的标识。 */
 const LIVE_OPTIMIZATION_KEY = 'optimization:live';
-const THINKING: IStep = { verb: '正在思考' };
 
 /** 一个 AI 成员的时间线：成员页的中间（center）和视角页右边的时间线一栏（column）用同一个组件。 */
 export function TimelineView({ memberId, mode }: { memberId: string; mode: 'center' | 'column' }) {
@@ -336,7 +333,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	// 只订阅流式输出的样子，内容由显示它的组件订阅：每来一段增量不重画整条时间线。
 	const stream = useStreams(useShallow(store => {
 		const current = store.streams[memberId];
-		return current && { requestId: current.requestId, optimizingSince: current.optimizingSince, hasText: current.text !== '', hasReasoning: current.reasoning !== '' };
+		return current && { requestId: current.requestId, optimizingSince: current.optimizingSince, hasText: current.hasText, hasReasoning: current.hasReasoning };
 	}));
 
 	// 内容没变的行沿用上一次的对象，行组件跳过重画：新增一条、成员状态变时只画变了的几行，往上翻页只画新的一页。
@@ -390,12 +387,12 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const calls = state?.activity?.phase === 'tools' ? state.activity.calls : undefined;
 	const sandboxContext = useMemo(() => calls?.some(call => call.sandboxInitializing) ? { ...blockContext, sandboxCalls: calls } : undefined, [blockContext, calls]);
 
-	// 运行中，最后一段过程后面写成员正在做什么；最后一行不是过程时（运行刚开始）另起一段。整理上下文时不写在这里，末尾是进行中的压缩记录；
-	// 压缩完换成下一步之前，写的内容还停在「整理中」，这时接下来就是请求模型。
+	// 统计行承担短状态。只有实际步骤或有可展开的思考内容时才显示过程，正文单独渲染。
 	const step = useStep(memberId, state);
-	const live = optimizing || hasNewer || state?.activity?.request?.retry ? undefined : step?.verb === OPTIMIZING.verb ? THINKING : step ?? (visibleStream ? THINKING : undefined);
+	const live = optimizing || hasNewer || state?.activity?.request?.retry ? undefined : step;
 	const lastRow = rows.at(-1);
-	const liveKey = live ? lastRow?.kind === 'process' ? lastRow.key : LIVE_KEY : undefined;
+	const thinkingId = visibleStream?.hasReasoning ? visibleStream.requestId : undefined;
+	const liveKey = liveProcessKey(lastRow, !!live, thinkingId);
 	// 每段过程默认跟着「展开全部过程」，单独点过的记下来；改「展开全部过程」时都重新跟着它。
 	const expandAll = usePreferences(preferences => preferences.timelineExpandProcess);
 	const [opened, setOpened] = useState<ReadonlyMap<string, boolean>>(() => new Map());
@@ -407,7 +404,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		isOpenNow.current = isOpen;
 	});
 	const toggle = useCallback((key: string) => setOpened(current => new Map(current).set(key, !isOpenNow.current(key))), []);
-	// 运行刚开始时点开的那段有了输出、变成正式的一段：展开状态记到它名下。
+	// 流式思考写入时间线后，展开状态记到正式过程名下。
 	useEffect(() => {
 		if (!liveKey || liveKey === LIVE_KEY || !opened.has(LIVE_KEY)) return;
 		setOpened(current => {
@@ -680,7 +677,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							open={row.kind === 'process' ? isOpen(row.key) : row.kind === 'optimization' && openRecords.has(row.key)}
 							onToggle={row.kind === 'optimization' ? toggleRecord : toggle}
 							live={row.key === liveKey ? live : undefined}
-							streamRequestId={row.key === liveKey ? visibleStream?.requestId : undefined}
+							streamRequestId={row.key === liveKey ? thinkingId : undefined}
 							context={sandboxContext && row.kind === 'process' && row.steps.some(step => step.kind === 'call' && !step.result && step.call?.runId === runningRunId)
 								? sandboxContext : blockContext}
 							member={member}
@@ -690,14 +687,14 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 					))}
 					{liveKey === LIVE_KEY && (
 						<div key={LIVE_KEY} className={gapAbove('process', lastRow?.kind)}>
-							<ProcessBlock steps={[]} context={blockContext} open={isOpen(LIVE_KEY)} onToggle={() => toggle(LIVE_KEY)} live={live} streamRequestId={visibleStream?.requestId} />
+							<ProcessBlock steps={[]} context={blockContext} open={isOpen(LIVE_KEY)} onToggle={() => toggle(LIVE_KEY)} live={live} streamRequestId={thinkingId} />
 						</div>
 					)}
 					{optimizing && (
 						<div key={LIVE_OPTIMIZATION_KEY} className={lastRow?.kind === 'optimization' ? 'mt-1.5' : gapAbove('optimization', lastRow?.kind)}>
 							<LiveOptimizationRow
 								request={optimizing.optimizationRequest}
-								activity={optimizing.request}
+								activity={optimizing}
 								requests={optimizing.optimizationRequests}
 								memberId={memberId}
 								streamRequestId={optimizationStream?.hasReasoning ? optimizationStream.requestId : undefined}
@@ -707,7 +704,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							/>
 						</div>
 					)}
-					{visibleStream?.hasText && <div className={gapAbove('output', 'process')}><StreamText memberId={memberId} requestId={visibleStream.requestId} /></div>}
+					{visibleStream?.hasText && <div className={gapAbove('output', liveKey === LIVE_KEY ? 'process' : lastRow?.kind)}><StreamText memberId={memberId} requestId={visibleStream.requestId} /></div>}
 					{hasNewer && (
 						<div className="mt-3 flex justify-center text-fg-3">{loadingNewer ? <LoaderCircle size={16} className="animate-spin" /> : <span className="text-xs">向下滚动加载更新的内容</span>}</div>
 					)}
@@ -716,7 +713,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={`live-run:${liveRun.runId}`} className={gapAbove('run', visibleStream?.hasText ? 'output' : optimizing ? 'optimization' : liveKey === LIVE_KEY ? 'process' : lastRow?.kind)}>
 							<LiveRunRow
 								run={liveRun}
-								request={state?.activity?.phase === 'model' ? state.activity.request : undefined}
+								step={step}
 								waiting={state?.status === 'waiting_approval'}
 								waitStart={pending.length > 0 ? Math.min(...pending.map(approval => approval.createdAt)) : undefined}
 							/>

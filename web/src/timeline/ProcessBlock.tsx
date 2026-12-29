@@ -3,9 +3,10 @@ import { ChevronRight, Hourglass, LoaderCircle } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { conversationPath } from '../api/keys.ts';
-import { useStreams, useStreamText } from '../api/member.ts';
+import { useStreamText } from '../api/member.ts';
 import type { ContextState, IActivityCall, IApproval, ITask } from '../api/types.ts';
 import { StepText, type IStep } from '../chat/activity.tsx';
+import { THINKING } from '../chat/activityStep.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { firstLine } from '../lib/format.ts';
 import { FADED } from './faded.ts';
@@ -42,19 +43,20 @@ export function ProcessBlock({ steps, context, open, onToggle, live, streamReque
 	/** 正在生成的思考是哪次请求的。 */
 	streamRequestId: number | undefined;
 }) {
-	// 只订阅有没有思考，内容由 StreamThinking 订阅：每来一段只重画那一步。
-	const thinking = useStreams(store => streamRequestId !== undefined && store.streams[context.memberId]?.requestId === streamRequestId && store.streams[context.memberId]!.reasoning !== '');
-	if (!live && steps.length === 1) return <StepView step={steps[0]!} context={context} />;
+	// 只有出现可见文字后才传入思考编号。思考文本由 StreamThinking 单独订阅。
+	const thinking = streamRequestId !== undefined;
+	if (!thinking && !steps.length) return null;
+	if (!live && !thinking && steps.length === 1) return <StepView step={steps[0]!} context={context} />;
 	const shown = open ? steps : steps.filter(step => needsAttention(step, context));
 	return (
 		<div>
-			<ProcessLine steps={steps} context={context} open={open} onToggle={onToggle} live={live} />
+			<ProcessLine steps={steps} context={context} open={open} onToggle={onToggle} live={live} thinking={thinking} />
 			{(shown.length > 0 || (open && thinking)) && (
 				<div className="mt-0.5 pl-4">
 					{/* 过程行展开时停在顶部，里面展开的一步停在它下面；收起时下面露出的步骤上面没有停着的行。 */}
 					<StickyLevel active={open}>
 						{shown.map(step => <StepView key={step.key} step={step} context={context} />)}
-						{open && thinking && <StreamThinking key={`stream:${streamRequestId}`} memberId={context.memberId} requestId={streamRequestId!} opened={context.openedThinking} />}
+						{open && thinking && <StreamThinking key={`stream:${streamRequestId}`} memberId={context.memberId} requestId={streamRequestId} opened={context.openedThinking} />}
 					</StickyLevel>
 				</div>
 			)}
@@ -63,10 +65,11 @@ export function ProcessBlock({ steps, context, open, onToggle, live, streamReque
 }
 
 /** 过程行：按种类数，有出错的写出错数，运行中写成员正在做什么。 */
-function ProcessLine({ steps, context, open, onToggle, live }: {
-	steps: readonly Step[]; context: IBlockContext; open: boolean; onToggle: () => void; live: IStep | undefined;
+function ProcessLine({ steps, context, open, onToggle, live, thinking }: {
+	steps: readonly Step[]; context: IBlockContext; open: boolean; onToggle: () => void; live: IStep | undefined; thinking: boolean;
 }) {
-	const summary = processSummary(steps, context);
+	// 已经切到正文或工具时，收起的过程也要看得出有思考可展开。
+	const summary = processSummary(steps, context, live, thinking);
 	const errors = steps.filter(step => step.kind === 'call' && step.result?.result.isError && !step.result.result.stopped).length;
 	const state = blockState(steps);
 	const sticky = useStickyHeader<HTMLButtonElement>(open, onToggle);
@@ -215,7 +218,7 @@ function callInfo(step: CallLike, context: IBlockContext) {
 }
 
 /**
- * 收起时也要露出来的步骤：后台任务还在运行的。等审批的不露出来：过程行写着「在等你审批」，审批卡片浮在时间线底部，
+ * 收起时也要露出来的步骤：后台任务还在运行的。等审批的不露出来：过程行写着「等待审批」，审批卡片浮在时间线底部，
  * 不放进内容里，免得批完一个、下一个还没来时内容一缩一伸，整片上下跳。
  */
 function needsAttention(step: Step, context: IBlockContext): boolean {
@@ -230,16 +233,25 @@ interface IKind {
 }
 
 /** 过程行的文字：按种类数，按第一次出现的先后排。 */
-function processSummary(steps: readonly Step[], context: IBlockContext): string {
+function processSummary(steps: readonly Step[], context: IBlockContext, live: IStep | undefined, thinking: boolean): string {
 	const kinds = new Map<string, { count: number; label: (count: number) => string }>();
 	for (const step of steps) {
-		// 还没发给沙箱的命令不写成「执行了几条」；脚本本身已经在跑。
-		if (step.kind === 'call' && sandboxWait(step, context) === true) continue;
+		// 正在描述的那一条不再重复汇总。未通过审批、还没发给沙箱的调用也不能算作已执行。
+		if (step.kind === 'call' && step.call && !step.result && step.call.runId === context.runningRunId) {
+			const id = step.call.output['call_id'];
+			if (live?.callId === id || sandboxWait(step, context) === true) continue;
+			if (context.approvals.some(item => item.runId === context.runningRunId && item.callId === id && item.nestedIndex === null)) continue;
+		}
 		const kind = kindOf(step);
 		if (!kind) continue;
 		const current = kinds.get(kind.key);
 		if (current) current.count += kind.amount;
 		else kinds.set(kind.key, { count: kind.amount, label: kind.label });
+	}
+	if (thinking && live !== THINKING) {
+		const previous = kinds.get('thinking');
+		if (previous) previous.count++;
+		else kinds.set('thinking', { count: 1, label: times('思考') });
 	}
 	return [...kinds.values()].map(({ count, label }) => label(count)).join(' · ');
 }
@@ -264,7 +276,7 @@ function kindOf(step: Step): IKind | undefined {
 		case 'terminal':
 			return { key: name, amount: 1, label: times('使用终端') };
 		case 'browser':
-			return { key: name, amount: 1, label: times('使用浏览器') };
+			return { key: name, amount: 1, label: times('操作浏览器') };
 		case 'write_file':
 			// 覆盖已有文件和 edit_file 一起算作修改文件。
 			return record['overwrite'] === true
@@ -273,7 +285,7 @@ function kindOf(step: Step): IKind | undefined {
 		case 'edit_file':
 			return { key: name, amount: 1, label: times('修改文件') };
 		case 'run_tool_script':
-			return { key: name, amount: 1, label: times('用脚本调用工具') };
+			return { key: name, amount: 1, label: times('执行脚本') };
 		case 'view_image':
 			return { key: name, amount: Math.max(1, Array.isArray(record['paths']) ? record['paths'].length : 1), label: count => `查看 ${count} 张图片` };
 		case 'read_pdf':
@@ -281,7 +293,7 @@ function kindOf(step: Step): IKind | undefined {
 		case 'read_skill':
 			return { key: name, amount: 1, label: count => count > 1 ? `读取 ${count} 个技能` : '读取技能' };
 		case 'search_history':
-			return { key: name, amount: 1, label: times('查找历史记录') };
+			return { key: name, amount: 1, label: times('查找历史') };
 		case 'manage_group':
 			return { key: name, amount: 1, label: times('管理群聊') };
 		case 'manage_background_tasks':
@@ -291,6 +303,8 @@ function kindOf(step: Step): IKind | undefined {
 			if (!verb) return { key: `${name}:list`, amount: 1, label: times('查看定时') };
 			return { key: `${name}:${verb}`, amount: 1, label: count => count > 1 ? `${verb} ${count} 个定时` : `${verb}定时` };
 		}
+		case 'sub_members':
+			return { key: name, amount: 1, label: times('管理下属') };
 		case 'manage_memory':
 			return { key: name, amount: 1, label: times('更新记忆') };
 		case 'update_plan':

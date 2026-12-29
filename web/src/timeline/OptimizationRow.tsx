@@ -1,9 +1,10 @@
-import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
-import { DetailToggle, RunDiagnostics, useRequestStatus } from './RunDiagnostics.tsx';
+import { StepText } from '../chat/activity.tsx';
+import { optimizationLabel, requestStep } from '../chat/activityStep.ts';
+import { DetailToggle, RunDiagnostics } from './RunDiagnostics.tsx';
 import clsx from 'clsx';
 import { ChevronRight, LoaderCircle } from 'lucide-react';
 import { useId, useMemo, useState, type ReactNode } from 'react';
-import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
+import type { IMemberActivity, IOptimization, IOptimizationRequestRecord } from '../api/types.ts';
 import { cacheFacts, cacheLossDetails } from '../lib/cacheUsage.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
@@ -180,7 +181,7 @@ function Retry({ retry }: { retry: IRecordRetry }) {
  */
 export function LiveOptimizationRow({ request, activity, requests, memberId, streamRequestId, open, onToggle, openedThinking }: {
 	request: 1 | 2 | null;
-	activity?: IRequestActivity;
+	activity: Pick<IMemberActivity, 'request' | 'output'>;
 	/** 这一轮里已经完成的请求，按先后；正在进行的那一次不在里面。 */
 	requests: readonly IOptimizationRequestRecord[];
 	memberId: string;
@@ -190,11 +191,11 @@ export function LiveOptimizationRow({ request, activity, requests, memberId, str
 	onToggle: () => void;
 	openedThinking: Set<number>;
 }) {
-	const status = useRequestStatus(activity);
+	const status = requestStep(activity);
 	const title = (
 		<span className="flex min-w-0 items-center gap-1 text-accent">
 			<LoaderCircle size={12} className="shrink-0 animate-spin" />
-			<span className="truncate" title={status}>{request === 2 ? '正在重新整理' : '整理中'}{status && ` · ${status}`}</span>
+			<span className="truncate">{optimizationLabel(request)}{status && <> · <StepText step={status} /></>}</span>
 		</span>
 	);
 	const { summary, metrics, indicators, retries } = optimizationTotals(requests);
