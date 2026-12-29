@@ -171,6 +171,30 @@ test('成员快速模式在同一请求的下次发送生效，换模型不重�
 	]);
 });
 
+test('等待重试的用量和时间不计入速度，重启后仍只统计成功尝试', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
+	t.mock.method(Math, 'random', () => 0);
+	f.reply = () => {
+		if (f.requests.length === 1) throw new ModelError('http_503', 'fixture', { source: 'sdk.http', httpStatus: 503, retryAfter: '5' }, { outputTokens: 999 });
+		return { output: [], outputDurationMs: 800, usage: { outputTokens: 40 } };
+	};
+	f.runtime.runs.start();
+	f.input();
+	await until(() => !!f.runtime.runs.activity(f.memberId)?.request?.retry);
+	assert.equal(f.runtime.runs.activity(f.memberId)?.run.outputSpeed, undefined);
+	const delay = f.runtime.runs.activity(f.memberId)!.request!.retry!.at - f.now();
+	await immediate();
+	f.advance(delay);
+	t.mock.timers.tick(delay);
+	await f.runtime.runs.idle();
+	const expected = { outputTokens: 40, durationMs: 800, requests: 1 };
+	assert.equal(f.requests.length, 2);
+	assert.deepEqual(f.runtime.runs.list(f.memberId)[0]?.outputSpeed, expected);
+	await f.reopen(false);
+	assert.deepEqual(f.runtime.runs.list(f.memberId)[0]?.outputSpeed, expected);
+});
+
 for (const restart of [false, true]) test(`等待时切换供应商${restart ? '并重启' : ''}，原请求续跑并保留晚到消息`, async t => {
 	const f = fixture(t);
 	f.reply = () => { if (f.requests.length === 1) throw wait(5); return success; };

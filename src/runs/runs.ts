@@ -69,6 +69,8 @@ export interface IUsageCoverage extends Readonly<CacheTotals> {
 }
 
 export interface IRunStats extends IUsageCoverage {
+	/** 同一批可计时的成功请求。用实报总输出除以总耗时，不平均各步速度。 */
+	readonly outputSpeed?: { readonly outputTokens: number; readonly durationMs: number; readonly requests: number };
 	readonly endedRequests: number;
 	readonly successfulRequests: number;
 	readonly automaticRetries: number;
@@ -264,6 +266,7 @@ interface IIdleState {
 }
 
 const SUCCESSFUL_REQUEST = `FILTER (WHERE request.status = 'completed')`;
+const TIMED_REQUEST = `FILTER (WHERE request.output_duration_ms > 0 AND request.output_tokens > 0 AND request.status = 'completed')`;
 // 用同一次聚合统计成功用量。仅异常请求需要判断是否有展开入口。
 const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request.ended_at) AS endedRequests,
 	COUNT(*) ${SUCCESSFUL_REQUEST} AS successfulRequests, ${cacheAggregateSql('', SUCCESSFUL_REQUEST)},
@@ -271,20 +274,28 @@ const RUN_AGGREGATES = `COUNT(request.request_id) AS requestCount, COUNT(request
 	COALESCE(SUM(request.output_tokens) ${SUCCESSFUL_REQUEST}, 0) AS outputTokens,
 	COUNT(request.input_tokens) ${SUCCESSFUL_REQUEST} AS inputReports, COUNT(request.cached_tokens) ${SUCCESSFUL_REQUEST} AS cachedReports,
 	COUNT(request.output_tokens) ${SUCCESSFUL_REQUEST} AS outputReports,
+	SUM(request.output_tokens) ${TIMED_REQUEST} AS timedTokens, SUM(request.output_duration_ms) ${TIMED_REQUEST} AS timedMs,
+	COUNT(*) ${TIMED_REQUEST} AS timedRequests,
 	COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE request.attempt_count > 1), 0) AS automaticRetries,
 	COALESCE(SUM(request.attempt_count - 1) FILTER (WHERE request.attempt_count > 1 AND request.kind = 'response'), 0) AS responseRetries,
 	COUNT(*) FILTER (WHERE request.kind = 'response' AND ${EXCEPTIONAL_REQUEST}) AS responseDiagnostics,
 	COUNT(*) FILTER (WHERE request.kind = 'response' AND ${DETAIL_CANDIDATE}) AS responseDetails`;
-type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics' | 'hasResponseDetails'> & { responseDiagnostics: number; responseDetails: number };
+type RunAggregates = Omit<IRunStats, 'runId' | 'kind' | 'startedAt' | 'hasResponseDiagnostics' | 'hasResponseDetails' | 'outputSpeed'> & {
+	responseDiagnostics: number; responseDetails: number;
+	timedTokens: number | null; timedMs: number | null; timedRequests: number;
+};
 
-function runTotals<T extends RunAggregates>({ responseDiagnostics, responseDetails, ...totals }: T) {
+function runTotals<T extends RunAggregates>({ responseDiagnostics, responseDetails, timedTokens, timedMs, timedRequests, ...totals }: T) {
 	for (const key of ['cacheWrite', 'cacheWrite30m', 'cacheWrite12h', 'plainInput'] as const) {
 		if (!totals[`${key}Reports`]) {
 			delete totals[`${key}Tokens`];
 			delete totals[`${key}Reports`];
 		}
 	}
-	return { ...totals, hasResponseDiagnostics: responseDiagnostics > 0, hasResponseDetails: responseDetails > 0 };
+	return {
+		...totals, hasResponseDiagnostics: responseDiagnostics > 0, hasResponseDetails: responseDetails > 0,
+		...(timedTokens && timedMs && { outputSpeed: { outputTokens: timedTokens, durationMs: timedMs, requests: timedRequests } }),
+	};
 }
 
 function runIssue(status: RunStatus, stopCode: RunStopReason | LocalRunFailure | null, row: IRequestIssueRow | undefined, positionUnknown = false): IRunIssue | undefined {
@@ -1699,15 +1710,16 @@ export class Runs {
 			}
 			if (id === null || !sent) throw new RecoveryProofError();
 			onAttempt(sent);
-			const facts = this.db.get<{ estimate: number; predicted: number | null; budget: number | null; window: number; provider: string; model: string }>(`
+			const facts = this.db.get<{ estimate: number; predicted: number | null; budget: number | null; window: number; provider: string; model: string; duration: number | null }>(`
 				SELECT estimated_input_tokens AS estimate, predicted_input_tokens AS predicted, input_budget_tokens AS budget,
-				context_window AS window, provider, model FROM model_requests WHERE request_id = ?`, id)!;
+				context_window AS window, provider, model, output_duration_ms AS duration FROM model_requests WHERE request_id = ?`, id)!;
 			const estimate = facts.estimate ?? sent.metrics.firstEstimate;
 			const proposal = this.optimizer.check(memberId, { ...built, ...sent.metrics }, response.output, requests[0]?.retryMode !== 'context_only');
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			const existing = requests[index]!;
 			requests[index] = { ...existing,
+				...(facts.duration !== null && { outputDurationMs: facts.duration }),
 				...(facts.predicted !== null && { predictedInputTokens: facts.predicted, inputBudgetTokens: facts.budget,
 					target: { provider: facts.provider, model: facts.model, window: facts.window } }),
 				status: 'completed', error: undefined, requestId: id, reasoning: reasoningText(response.output), output: outputText(response.output), problems: proposal.problems,
@@ -2188,8 +2200,10 @@ export class Runs {
 	private completeRequest(requestId: number, response: IModelResponse): void {
 		const ended = this.now();
 		this.db.transaction(() => {
-			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ?, response_service_tier = ? WHERE request_id = ?`,
-				...usageValues(response.usage), ended, response.serviceTier ?? null, requestId);
+			const duration = response.outputDurationMs;
+			this.db.run(`UPDATE model_requests SET status = 'completed', ${USAGE_UPDATE}, ended_at = ?, response_service_tier = ?, output_duration_ms = ? WHERE request_id = ?`,
+				...usageValues(response.usage), ended, response.serviceTier ?? null,
+				duration !== undefined && Number.isSafeInteger(duration) && duration > 0 ? duration : null, requestId);
 			// 只补齐已有的重试行。一次成功仍只更新主表，不保存比较用的响应 ID。
 			const evidence = response.transport?.completedReceived ? JSON.stringify({ source: 'response.completed',
 				requestId: response.providerRequestId, transport: safeTransport(response.transport) }) : null;

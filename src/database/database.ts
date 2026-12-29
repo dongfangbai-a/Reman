@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import type { EventHub } from '../common/events.ts';
-import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_V45_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_V45_ADDITIONS, SCHEMA_V46_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -31,6 +31,7 @@ const MIGRATION_TARGET_V42 = 42;
 const MIGRATION_TARGET_V43 = 43;
 const MIGRATION_TARGET_V44 = 44;
 const MIGRATION_TARGET_V45 = 45;
+const MIGRATION_TARGET_V46 = 46;
 
 /**
  * 37→38 的重建 DDL 冻结在这里，不跟当前 SCHEMA_SQL 走。
@@ -263,9 +264,14 @@ function migrate(db: DatabaseSync, path: string, from: number, log?: RuntimeLog)
 			db.exec(SCHEMA_V44_ADDITIONS);
 			db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V44}`);
 		}
-		step = '44→45';
-		db.exec(SCHEMA_V45_ADDITIONS);
-		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V45}`);
+		if (from <= 44) {
+			step = '44→45';
+			db.exec(SCHEMA_V45_ADDITIONS);
+			db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V45}`);
+		}
+		step = '45→46';
+		db.exec(SCHEMA_V46_ADDITIONS);
+		db.exec(`PRAGMA user_version = ${MIGRATION_TARGET_V46}`);
 		step = '最终校验';
 		checkMigratedSchema(db);
 		step = '提交';

@@ -543,11 +543,11 @@ test('运行中每次回复请求完成后推送这次运行的统计；进行�
 	const client: IModelClient = {
 		async respond(_request: IModelRequest, _signal: AbortSignal, _onDelta: unknown, onOutput: OutputListener): Promise<IModelResponse> {
 			await Promise.resolve();
-			if (index++ === 0) return { output: [sendCall('c1', human, '好')], usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 30 } };
+			if (index++ === 0) return { output: [sendCall('c1', human, '好')], outputDurationMs: 1200, usage: { inputTokens: 1000, cachedTokens: 400, outputTokens: 30, reasoningTokens: 20 } };
 			onOutput({ type: 'text' });
 			requested();
 			await released;
-			return { output: [say('好')], usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
+			return { output: [say('好')], outputDurationMs: 100, usage: { inputTokens: 1100, cachedTokens: 1000, outputTokens: 5 } };
 		},
 	};
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: client });
@@ -577,14 +577,19 @@ test('运行中每次回复请求完成后推送这次运行的统计；进行�
 	// 活动里的统计和列表里这次运行的合计算法一样，开始时间也一样。
 	assert.deepEqual(latest!.run, {
 		runId: running!.runId, kind: 'response', startedAt: running!.startedAt, requestCount: 2, inputTokens: 1000, cachedTokens: 400, outputTokens: 30,
+		outputSpeed: { outputTokens: 30, durationMs: 1200, requests: 1 },
 		endedRequests: 1, successfulRequests: 1, inputReports: 1, cachedReports: 1, outputReports: 1, automaticRetries: 0, responseRetries: 0, hasResponseDiagnostics: false, hasResponseDetails: false,
 	});
+	assert.deepEqual(running!.outputSpeed, latest!.run.outputSpeed);
 	// 运行开始、两次请求各自开始及结束、运行结束。
 	assert.deepEqual(stats, ['0/0/null/0', '1/0/null/0', '1/1000/400/30', '2/1000/400/30']);
 
 	release();
 	await runtime.runs.idle();
 	assert.deepEqual(stats, ['0/0/null/0', '1/0/null/0', '1/1000/400/30', '2/1000/400/30', '2/2100/1400/35', null]);
+	const overall = { outputTokens: 35, durationMs: 1300, requests: 2 };
+	assert.deepEqual(latest!.run.outputSpeed, overall);
+	assert.deepEqual(runtime.runs.list(host.memberId)[0]?.outputSpeed, overall);
 	await runtime.close();
 });
 
@@ -1208,9 +1213,9 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 		if (count !== stats.at(-1)) stats.push(count);
 	});
 	model.script = (_, index, request) => {
-		if (isCompaction(request)) return proposal([{ op: 'prune', ids: processable(request) }]);
+		if (isCompaction(request)) return { output: proposal([{ op: 'prune', ids: processable(request) }]), outputDurationMs: 3000, usage: { outputTokens: 150 } };
 		// 第三次调用报告的输入到了七成：下一次请求前压缩。
-		return index < 3 ? { output: [sendCall(`c${index}`, human.memberId, `第${index}步`)], usage: { inputTokens: index === 2 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } } : [];
+		return index < 3 ? { outputDurationMs: 200, output: [sendCall(`c${index}`, human.memberId, `第${index}步`)], usage: { inputTokens: index === 2 ? 75_000 : 1_000, cachedTokens: 0, outputTokens: 10 } } : [];
 	};
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '查一下'.repeat(9_000));
@@ -1228,6 +1233,9 @@ test('一次运行一直调用工具时，中途压缩能处理这次运行前�
 	assert.deepEqual(last.map(text => text.split(':')[0]), ['调用', '结果', '调用', '结果']);
 	assert.deepEqual(last.filter(text => text.startsWith('调用')), ['调用:第1步', '调用:第2步']);
 	assert.deepEqual(runtime.runs.list(host.memberId).map(run => `${run.kind}/${run.status}/${run.requestCount}`), ['response/completed/5']);
+	assert.deepEqual(runtime.runs.list(host.memberId)[0]?.outputSpeed, { outputTokens: 180, durationMs: 3600, requests: 4 });
+	const card = runtime.timeline.all(host.memberId).find(item => item.kind === 'optimization');
+	assert.equal(card?.optimization.requests[0]?.outputDurationMs, 3000);
 	await runtime.close();
 });
 

@@ -1,16 +1,73 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, optimizationStageLabel, optimizationUsage, reportedUsage, requestStatus, retryAfterHint } from './runPresentation.ts';
+import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, optimizationStageLabel, optimizationUsage, hasCacheWrites, usageDetails, usageMetrics, requestStatus, retryAfterHint } from './runPresentation.ts';
 
 const usage = { successfulRequests: 10, inputTokens: 1_000_000, cachedTokens: 900_000, outputTokens: 20_000, inputReports: 10, cachedReports: 10, outputReports: 10 };
 
-test('按成功请求逐项直显用量，区分确实为零和缺失', () => {
-	assert.equal(reportedUsage(usage), '输入 1M · 缓存命中 90.0% · 输出 20k');
-	assert.equal(reportedUsage({ ...usage, cachedReports: 9 }), '输入 1M · 输出 20k');
-	assert.equal(reportedUsage({ ...usage, inputReports: 8, outputReports: 9 }), '已知输入 1M · 已知输出 20k');
-	assert.equal(reportedUsage({ ...usage, inputReports: 0 }), '输出 20k');
-	assert.equal(reportedUsage({ ...usage, inputTokens: 0, outputTokens: 0 }), '输入 0 · 输出 0');
-	assert.equal(reportedUsage({ ...usage, inputReports: 0, outputReports: 0, cachedReports: 0 }), '');
+test('图标概览保留精确读屏说明；缺报和明确的零不同，覆盖不全时不展示缓存命中率', () => {
+	assert.deepEqual(usageMetrics(usage), [
+		{ kind: 'input', text: '1M', title: '输入 1,000,000 tokens' },
+		{ kind: 'cache', text: '90.0%', title: '缓存命中 90.0% · 900,000 tokens' },
+		{ kind: 'output', text: '20k', title: '输出 20,000 tokens' },
+	]);
+	assert.deepEqual(usageMetrics({ ...usage, cachedReports: 9 }).map(x => x.kind), ['input', 'output']);
+	assert.deepEqual(usageMetrics({ ...usage, inputReports: 8, outputReports: 9 }).map(x => x.title), ['已知输入 1,000,000 tokens（8/10 次）', '已知输出 20,000 tokens（9/10 次）']);
+	assert.deepEqual(usageMetrics({ ...usage, inputReports: 0 }).map(x => x.kind), ['output']);
+	assert.deepEqual(usageMetrics({ ...usage, inputTokens: 0, outputTokens: 0 }).map(x => x.text), ['0', '0']);
+	assert.deepEqual(usageMetrics({ ...usage, inputReports: 0, outputReports: 0, cachedReports: 0 }), []);
+});
+
+test('时间加权的平均速度使用有效样本而不是全部输出；无样本不展示，慢速不显示成零', () => {
+	const outputSpeed = { outputTokens: 2700, durationMs: 46000, requests: 3 };
+	assert.deepEqual(usageMetrics({ ...usage, outputSpeed }).at(-1), {
+		kind: 'speed', text: '58.7 t/s', title: '平均输出速度 58.7 t/s（含思考） · 3/10 次成功请求 · 2,700 tokens / 46 秒',
+	});
+	assert.deepEqual(usageMetrics({ ...usage, outputSpeed: { ...outputSpeed, durationMs: 0 } }), usageMetrics(usage));
+	assert.equal(usageMetrics({ ...usage, outputSpeed: { ...outputSpeed, outputTokens: 1 } }).at(-1)?.text, '<0.1 t/s');
+});
+
+test('展开用量只补充耗时，保留精确数字和命中提示，不重复速度、读取、普通输入或零写入', () => {
+	const run = { ...usage, cacheWriteReports: 10, cacheWriteTokens: 0, plainInputTokens: 100_000, plainInputReports: 10,
+		outputSpeed: { outputTokens: 20000, durationMs: 43200, requests: 10 } };
+	const { amounts, extra } = usageDetails(run);
+	assert.equal(hasCacheWrites(run), false);
+	assert.deepEqual(amounts.map(item => [item.kind, item.text]), [['input', '1,000,000'], ['cache', '90.0%'], ['output', '20,000']]);
+	assert.equal(amounts[1]?.title, '缓存命中 90.0% · 900,000 tokens');
+	assert.deepEqual(extra, [{ kind: 'duration', text: '43.2 秒', title: '输出耗时 43.2 秒 · 计时输出 20,000 tokens（含思考）' }]);
+});
+
+test('展开用量按各项实报标明部分覆盖；分档可以单独出现，不推断写入合计', () => {
+	const run = { ...usage, cachedReports: 9, outputReports: 8, outputSpeed: { outputTokens: 2700, durationMs: 46000, requests: 3 },
+		cacheWrite30mTokens: 1024, cacheWrite30mReports: 4, cacheWrite12hTokens: 2000, cacheWrite12hReports: 10 };
+	assert.equal(hasCacheWrites(run), true);
+	const { amounts, extra } = usageDetails(run);
+	assert.deepEqual(amounts.map(item => item.text), ['1,000,000', '已知 20,000']);
+	assert.equal(amounts[1]?.title, '已知输出 20,000 tokens（8/10 次）');
+	assert.deepEqual(extra.map(item => [item.kind, item.text]), [['duration', '46 秒（3/10 次）'], ['cacheWrite30m', '30m 已知 1,024（4/10 次）'], ['cacheWrite12h', '12h 2,000']]);
+	assert.match(extra[0]!.title, /2,700 tokens/);
+});
+
+test('旧记录不补速度，零输入和零输出仍展示；只报告缓存写入时也能展开', () => {
+	assert.deepEqual(usageDetails(usage).extra, []);
+	assert.deepEqual(usageDetails({ ...usage, inputTokens: 0, outputTokens: 0 }).amounts.map(item => item.text), ['0', '0']);
+	const run = { ...usage, inputReports: 0, outputReports: 0, cachedReports: 0, cacheWriteTokens: 15, cacheWriteReports: 10 };
+	assert.equal(hasCacheWrites(run), true);
+	assert.deepEqual(usageDetails(run), { amounts: [], extra: [{ kind: 'cacheWrite', text: '15', title: '缓存写入 15 tokens' }] });
+	assert.equal(hasCacheWrites({ ...run, cacheWriteReports: 0 }), false);
+	assert.deepEqual(usageDetails({ ...run, cacheWriteReports: 0 }), { amounts: [], extra: [] });
+});
+
+test('整理只汇总有计时和输出的成功请求；思考已含在输出里，未采用的成功方案也计入', () => {
+	const { totals, metrics } = optimizationTotals([
+		{ ...question, outputTokens: 100, reasoningTokens: 80, outputDurationMs: 1000 },
+		{ ...question, outputTokens: 2000, outputDurationMs: 40000 },
+		{ ...question, outputTokens: 600, outputDurationMs: 5000 },
+		{ ...question, outputTokens: 300 }, { ...question, outputTokens: null, outputDurationMs: 1000 },
+		{ ...question, outputTokens: 800, outputDurationMs: 2000, status: 'failed' },
+	]);
+	assert.equal(totals.outputTokens, 3000);
+	assert.deepEqual(totals.outputSpeed, { outputTokens: 2700, durationMs: 46000, requests: 3 });
+	assert.equal(metrics.at(-1)?.text, '58.7 t/s');
 });
 
 test('整理的失败、停下、格式降级与未返回项独立于成功方案', () => {
@@ -23,7 +80,12 @@ test('整理的失败、停下、格式降级与未返回项独立于成功方�
 		{ ...base, requestId: 6, output: null },
 	]);
 	assert.equal(summary.successfulRequests, 2);
-	assert.equal(reportedUsage(summary), '已知输入 2k · 输出 0');
+	assert.deepEqual(usageMetrics(summary).map(x => x.text), ['已知 2k', '0']);
+});
+
+test('整理重试图标累计自动重试，不把重新提问或兼容回退本身当成自动重试', () => {
+	assert.equal(optimizationTotals([{ ...question, formatFallbackRequestIds: [3] }, question]).retries, 0);
+	assert.equal(optimizationTotals([{ ...question, automaticRetries: 1 }, { ...question, status: 'failed', automaticRetries: 2 }]).retries, 3);
 });
 
 test('服务商建议时间保留秒和跨天日期，自动重试另有状态', () => {
@@ -105,34 +167,34 @@ test('旧卡片不在标题里展示粗估，两次请求只在合计相加，�
 		assert.equal(data.before, undefined);
 		assert.equal(data.after, undefined);
 	}
-	assert.deepEqual(optimizationTotals(legacy.requests).summary, ['共 2 次请求', '输入合计 670,450', '输出合计 0']);
+	assert.deepEqual(optimizationTotals(legacy.requests).summary, [{ text: '共 2 次请求' }, { kind: 'input', text: '670,450' }, { kind: 'output', text: '0' }]);
 	assert.equal(hasOptimizationSteps(question), true);
-	assert.deepEqual(optimizationAmounts(question), [{ text: '输入 333,437' }, { text: '输出 0' }]);
-	assert.deepEqual(optimizationAmounts({ ...question, requestId: 47726, inputTokens: 336998 }), [{ text: '输入 336,998' }, { text: '输出 0' }]);
+	assert.deepEqual(optimizationAmounts(question), [{ kind: 'input', text: '333,437' }, { kind: 'output', text: '0' }]);
+	assert.deepEqual(optimizationAmounts({ ...question, requestId: 47726, inputTokens: 336998 }), [{ kind: 'input', text: '336,998' }, { kind: 'output', text: '0' }]);
 	assert.equal(optimizationStageLabel(0, question, 50019), '首次（未采用）');
 	assert.equal(optimizationStageLabel(1, legacy.requests[1]!, 50019), '重试（已采用）');
 });
 
 test('单次整理不重复汇总，预计与思考明细跟随对应实报；缺失、零、失败不混用', () => {
 	const first = { ...question, predictedInputTokens: 362000, inputTokens: 358900, outputTokens: 4100, reasoningTokens: 0, cachedTokens: 312000 };
-	assert.deepEqual(optimizationAmounts(first), [{ text: '输入 358,900', note: '预计 362,000' }, { text: '输出 4,100', note: '含思考 0' }]);
+	assert.deepEqual(optimizationAmounts(first), [{ kind: 'input', text: '358,900', note: '预计 362,000' }, { kind: 'output', text: '4,100', note: '含思考 0' }]);
 	const one = optimizationTotals([first]);
 	assert.deepEqual(one.summary, []);
-	assert.equal(one.cache, '缓存命中 86.9%');
+	assert.equal(one.metrics.find(item => item.kind === 'cache')?.text, '86.9%');
 	assert.deepEqual(optimizationAmounts({ ...first, status: 'failed' }), [{ text: '预计输入 362,000' }]);
-	assert.deepEqual(optimizationAmounts({ ...question, inputTokens: 0, outputTokens: null }), [{ text: '输入 0' }, { text: '输出未报告' }]);
+	assert.deepEqual(optimizationAmounts({ ...question, inputTokens: 0, outputTokens: null }), [{ kind: 'input', text: '0' }, { text: '输出未报告' }]);
 	assert.deepEqual(optimizationAmounts({ ...question, inputTokens: null, outputTokens: null }), [{ text: '用量未报告' }]);
-	assert.deepEqual(optimizationAmounts({ ...first, reasoningTokens: 5000 }).slice(1), [{ text: '输出 4,100' }, { text: '思考 5,000' }]);
+	assert.deepEqual(optimizationAmounts({ ...first, reasoningTokens: 5000 }).slice(1), [{ kind: 'output', text: '4,100' }, { text: '思考 5,000' }]);
 });
 
 test('缺报不合成总量，格式降级计入次数不计入成功消耗', () => {
 	const partial = optimizationTotals([question, { ...question, outputTokens: null, inputTokens: 337013 }]);
-	assert.deepEqual(partial.summary, ['共 2 次请求', '输入合计 670,450', '输出部分未报告']);
-	assert.equal(partial.cache, undefined);
+	assert.deepEqual(partial.summary, [{ text: '共 2 次请求' }, { kind: 'input', text: '670,450' }, { text: '输出部分未报告' }]);
+	assert.ok(!partial.metrics.some(item => item.kind === 'cache'));
 	const failed = { ...question, status: 'failed' as const, inputTokens: 500000 };
 	assert.deepEqual(optimizationTotals([question, { ...question, inputTokens: null }, failed]).summary,
-		['共 3 次请求（成功 2 次）', '输入部分未报告', '输出合计 0']);
-	assert.deepEqual(optimizationTotals([{ ...question, formatFallbackRequestIds: [1] }]).summary, ['共 2 次请求（成功 1 次）']);
+		[{ text: '共 3 次请求（成功 2 次）' }, { text: '输入部分未报告' }, { kind: 'output', text: '0' }]);
+	assert.deepEqual(optimizationTotals([{ ...question, formatFallbackRequestIds: [1] }]).summary, [{ text: '共 2 次请求（成功 1 次）' }]);
 	assert.deepEqual(optimizationTotals([]).summary, []);
 });
 

@@ -1,5 +1,5 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 45;
+export const SCHEMA_VERSION = 46;
 
 /** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
 export const SCHEMA_V40_ADDITIONS = `
@@ -128,6 +128,11 @@ ALTER TABLE model_requests ADD COLUMN requested_fast_mode INTEGER CHECK (request
 ALTER TABLE model_requests ADD COLUMN response_service_tier TEXT;
 ALTER TABLE model_request_attempts ADD COLUMN requested_fast_mode INTEGER CHECK (requested_fast_mode IN (0, 1));
 ALTER TABLE model_request_attempts ADD COLUMN response_service_tier TEXT;
+`;
+
+/** v46：最终成功尝试从首个输出信号到完成事件的毫秒数。旧记录没有相应时钟，不回填。 */
+export const SCHEMA_V46_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN output_duration_ms INTEGER;
 `;
 
 export const SCHEMA_SQL = `
@@ -445,4 +450,5 @@ ${SCHEMA_V42_ADDITIONS}
 ${SCHEMA_V43_ADDITIONS}
 ${SCHEMA_V44_ADDITIONS}
 ${SCHEMA_V45_ADDITIONS}
+${SCHEMA_V46_ADDITIONS}
 `;

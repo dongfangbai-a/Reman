@@ -1,15 +1,15 @@
 import type { IRequestActivity } from '../../../src/runs/requestDiagnostics.ts';
 import { DetailToggle, RunDiagnostics, useRequestStatus } from './RunDiagnostics.tsx';
+import * as Popover from '@radix-ui/react-popover';
 import clsx from 'clsx';
-import { ChevronRight, CircleAlert, CircleX, Paperclip } from 'lucide-react';
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleX, Paperclip } from 'lucide-react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { conversationPath, refTarget } from '../api/keys.ts';
 import { useGroup } from '../api/queries.ts';
 import type { ContextState, IContentCounts, IMember, IRun, IRunStats, TimelineEntry } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
 import { attachmentLabel, Attachments, attachmentViews, Mentions, type IAttachmentView } from '../chat/MessageItem.tsx';
-import { cacheFacts } from '../lib/cacheUsage.ts';
 import { compactDuration, dayTime, elapsedText, fullTime, shortTime } from '../lib/format.ts';
 import { durationText, reminderDateTime, timeZoneName } from '../lib/reminder.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
@@ -21,7 +21,8 @@ import { messageSourceLabel, USER_INPUT_LABEL } from './labels.ts';
 import { LongText, type IFold } from './LongText.tsx';
 import { hasRefusal } from '../../../src/models/messageContent.ts';
 import { messageText } from './rows.ts';
-import { issueLabel, reportedUsage, retryCountText } from './runPresentation.ts';
+import { hasCacheWrites, issueLabel, usageMetrics, type UsageMetric } from './runPresentation.ts';
+import { Metric, RetryCount, UsageDetails, UsageMetrics } from './UsageMetrics.tsx';
 import { useStickyHeader } from './sticky.tsx';
 import { ContextTag, Pre } from './ToolCard.tsx';
 
@@ -348,7 +349,8 @@ export function RunRow({ run }: { run: IRun }) {
 	const failed = run.status === 'failed';
 	const interrupted = run.status === 'stopped' && !!run.issue?.code;
 	const label = recoveryOnly ? '整理中断' : failed ? '运行失败' : interrupted ? '运行中断' : run.status === 'stopped' ? '运行已停止' : '运行结束';
-	const retries = retryCountText(recoveryOnly ? run.recoveredOptimizationRetries ?? 0 : run.responseRetries);
+	const retryCount = recoveryOnly ? run.recoveredOptimizationRetries ?? 0 : run.responseRetries;
+	const retries = retryCount > 0 && <RetryCount count={retryCount} />;
 	const details = recoveryOnly ? 'optimization' : 'response';
 	const hasDetails = recoveryOnly ? run.hasRecoveredOptimizationDetails : run.hasResponseDetails;
 	// 配置错误等发生在发送前，已有安全的原因时直接展示，不请求空的诊断页。
@@ -359,8 +361,8 @@ export function RunRow({ run }: { run: IRun }) {
 			{failed ? <CircleX size={13} aria-hidden /> : (interrupted || recoveryOnly) && <CircleAlert size={13} aria-hidden />}{label}
 		</span>
 	);
-	const usage = reportedUsage(run);
-	const cache = cacheFacts(run, run.successfulRequests);
+	const metrics = usageMetrics(run);
+	const speed = metrics.find(metric => metric.kind === 'speed');
 	const times = `${fullTime(run.startedAt)}${run.endedAt === null ? '' : ` 至 ${fullTime(run.endedAt)}`}`;
 	const waited = run.waitedMs >= 1000 ? `
 另等待审批 ${elapsedText(run.waitedMs)}` : '';
@@ -372,17 +374,16 @@ export function RunRow({ run }: { run: IRun }) {
 					<span title={`${times}${waited}`} className="shrink-0 whitespace-nowrap tabular-nums">
 						{elapsed !== undefined && <><span className="@max-[22rem]:hidden">{elapsedText(elapsed)} · </span><span className="@[22rem]:hidden">{compactDuration(elapsed)} · </span></>}{run.requestCount} 步
 					</span>
-					{retries && (hasDetails ? link(details, retries) : <span>{retries}</span>)}
+					{retries && (hasDetails ? link(details, retries) : retries)}
 					{run.recoveredOptimization && !recoveryOnly && (run.hasRecoveredOptimizationDetails ? link('optimization', '整理中断') : <span>整理中断</span>)}
-					{usage ? <><span className="@max-[34rem]:hidden">{cache.length ? link('usage', usage) : usage}</span><span className="@[34rem]:hidden">{link('usage', '用量')}</span></>
-						: cache.length > 0 && link('usage', '用量')}
+					{metrics.length ? link('usage', <>
+						<span className="inline-flex @max-[34rem]:hidden"><UsageMetrics metrics={metrics} /></span>
+						<span className="inline-flex @[34rem]:hidden">{speed ? <Metric {...speed} /> : '用量'}</span>
+					</>) : hasCacheWrites(run) && link('usage', '用量')}
 				</RunLine>
 			</div>
 			<div id={detailsId} hidden={!open}>
-				{open === 'usage' && <div className={clsx('run-detail', !cache.length && '@[34rem]:hidden')}>
-					<div className="@[34rem]:hidden">{usage}</div>
-					{cache.length > 0 && <div className="tabular-nums [overflow-wrap:anywhere]">{cache.map(([name, value]) => `${name} ${value}`).join(' · ')}</div>}
-				</div>}
+				{open === 'usage' && <div className="run-detail"><UsageDetails run={run} /></div>}
 				{open === 'response' && localReason && <div className="run-detail">{localReason}</div>}
 				{(open === 'response' && !localReason || open === 'optimization') && (
 					<RunDiagnostics key={open} memberId={run.memberId} runId={run.runId} kind={open} recovered={open === 'optimization'} />
@@ -390,6 +391,26 @@ export function RunRow({ run }: { run: IRun }) {
 			</div>
 		</div>
 	);
+}
+
+/** 窄屏的运行中分隔线保持单行；点速度可看用量，浮层不挤动时间线。 */
+function LiveUsage({ run, metrics }: { run: IRunStats; metrics: readonly UsageMetric[] }) {
+	const speed = metrics.find(metric => metric.kind === 'speed');
+	return <>
+		{metrics.length > 0 && <span className="inline-flex shrink-0 @max-[34rem]:hidden"><UsageMetrics metrics={metrics} shimmer /></span>}
+		<Popover.Root>
+			<Popover.Trigger className={clsx('inline-flex shrink-0 items-center gap-1 rounded text-fg-3 hover:text-fg focus-visible:outline-2 focus-visible:outline-accent', metrics.length > 0 && '@[34rem]:hidden')}
+				title={speed?.title} aria-label={speed ? `用量，${speed.title}` : '用量'}>
+				{speed?.text ?? '用量'}<ChevronDown size={12} aria-hidden />
+			</Popover.Trigger>
+			<Popover.Portal>
+				<Popover.Content side="top" align="end" sideOffset={6} collisionPadding={8} aria-label="运行用量"
+					className="z-50 max-w-[min(20rem,calc(100vw-1rem))] rounded-lg border border-line bg-raised p-3 text-xs text-fg-2 shadow-lg">
+					<UsageDetails run={run} />
+				</Popover.Content>
+			</Popover.Portal>
+		</Popover.Root>
+	</>;
 }
 
 /**
@@ -415,13 +436,20 @@ export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStat
 	}
 	const elapsed = Math.max(0, (wait.waiting ? wait.since : now) - run.startedAt - wait.waited);
 	const status = useRequestStatus(request);
-	const usage = reportedUsage(run);
-	const retries = request?.retry || (request?.attempt ?? 0) > 1 && !request?.discard ? '' : retryCountText(run.automaticRetries);
+	const metrics = useMemo(() => usageMetrics(run), [run]);
+	const hasUsage = metrics.length > 0 || hasCacheWrites(run);
+	const retries = request?.retry || (request?.attempt ?? 0) > 1 && !request?.discard ? 0 : run.automaticRetries;
 	return (
 		<div title={`开始于 ${fullTime(run.startedAt)}`} className="@container py-1 text-xs text-fg-3">
 			<RunLine shimmer>
-				<span>{status ?? '运行中'}</span><span>{elapsedText(elapsed)} · {run.requestCount} 步</span>
-				{retries && <span>{retries}</span>}{usage && <span>{usage}</span>}
+				<span className="truncate" title={status}>{status ?? '运行中'}</span>
+				<span className="shrink-0 tabular-nums">
+					<span className={clsx(hasUsage && (request?.retry || (request?.attempt ?? 0) > 1) && '@max-[22rem]:sr-only')}>
+						<span className="@max-[34rem]:hidden">{elapsedText(elapsed)}</span><span className="@[34rem]:hidden">{compactDuration(elapsed)}</span> · </span>
+					{run.requestCount} 步
+				</span>
+				<RetryCount count={retries} shimmer />
+				{hasUsage && <LiveUsage run={run} metrics={metrics} />}
 			</RunLine>
 		</div>
 	);
@@ -430,7 +458,7 @@ export function LiveRunRow({ run, waiting, waitStart, request }: { run: IRunStat
 function RunLine({ children, shimmer = false }: { children: ReactNode; shimmer?: boolean }) {
 	return (
 		<div className="flex min-h-[17px] items-center gap-2 before:h-px before:min-w-1 before:flex-1 before:bg-line after:h-px after:min-w-1 after:flex-1 after:bg-line">
-			<div className={clsx('flex min-w-0 flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 text-center', shimmer && 'shimmer-text')}>{children}</div>
+			<div className={clsx('flex min-w-0 items-center justify-center gap-x-2.5 gap-y-0.5 text-center', shimmer ? 'shimmer-text' : 'flex-wrap')}>{children}</div>
 		</div>
 	);
 }

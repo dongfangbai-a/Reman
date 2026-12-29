@@ -83,6 +83,8 @@ export interface IModelUsage extends ICacheUsage {
 }
 
 export interface IModelResponse {
+	/** 本次尝试的首个输出信号至成功完成事件。无法可靠计时时不提供。 */
+	readonly outputDurationMs?: number;
 	/** 供应商上报的服务档位；不从请求反推。 */
 	readonly serviceTier?: ReportedServiceTier;
 	readonly transport?: TransportDiagnostics;
@@ -123,14 +125,21 @@ export interface IModelClient {
 	respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: BodyObserver): Promise<IModelResponse>;
 }
 
+// 同一批到达的事件只能量到本地解析时间。忽略极短的观测窗口，不根据模型或速度设上限。
+const MIN_OUTPUT_DURATION_MS = 50;
+
 /** 通过 openai SDK 调 Responses API，流式、不在服务端保存（store=false）。 */
 export class OpenAIModelClient implements IModelClient {
 	private cached: { key: string; client: OpenAI } | undefined;
 	private readonly attempt = new AsyncLocalStorage<{ observe?: BodyObserver; trace: TransportDiagnostics }>();
 
 	private readonly timeout: number | undefined;
+	private readonly now: () => number;
 
-	constructor(timeout?: number) { this.timeout = timeout; }
+	constructor(timeout?: number, now: () => number = () => performance.now()) {
+		this.timeout = timeout;
+		this.now = now;
+	}
 
 	async respond(request: IModelRequest, signal: AbortSignal, onDelta: DeltaListener, onOutput: OutputListener, onBodyBytes?: BodyObserver): Promise<IModelResponse> {
 		const sdk = (await import('openai')).default;
@@ -143,6 +152,15 @@ export class OpenAIModelClient implements IModelClient {
 		// 记下每个已开始的输出项。逐项结束事件和最终响应都能提供完整项。
 		const started = new Map<number, string | undefined>();
 		const streamedContent = new Set<number>();
+		// 计时只属于一次实际发送。计入思考和工具；首个 SSE 包、响应头、逐项 done 都不是起点。
+		let firstOutputAt: number | undefined;
+		let completedAt: number | undefined;
+		let reasoningStarted = false;
+		const startItem = (output: ModelOutputStart) => {
+			firstOutputAt ??= this.now();
+			if (output.type === 'reasoning') reasoningStarted = true;
+			onOutput(output);
+		};
 		let completed: OpenAI.Responses.Response | undefined;
 		let serviceTier: ReportedServiceTier | undefined;
 		/** 流已经开始读了：这之后 SDK 抛出来的不是 APIError 的错（如连接中途断开时 undici 的 terminated）都是读流时的连接问题。 */
@@ -185,24 +203,34 @@ export class OpenAIModelClient implements IModelClient {
 					case 'response.output_item.added': {
 						const item = event.item;
 						started.set(event.output_index, item.type);
-						if (item.type === 'reasoning') onOutput({ type: 'reasoning' });
-						else if (item.type === 'message') onOutput({ type: 'text' });
-						else if (item.type === 'function_call') onOutput({ type: 'call', name: item.name });
+						if (item.type === 'reasoning') startItem({ type: 'reasoning' });
+						else if (item.type === 'message') startItem({ type: 'text' });
+						else if (item.type === 'function_call') startItem({ type: 'call', name: item.name });
 						break;
 					}
 					case 'response.function_call_arguments.delta':
 					case 'response.function_call_arguments.done':
 						started.set(event.output_index, 'function_call');
-						if ((event.type === 'response.function_call_arguments.delta' ? event.delta : event.arguments).trim()) streamedContent.add(event.output_index);
+						if ((event.type === 'response.function_call_arguments.delta' ? event.delta : event.arguments).trim()) {
+							if (event.type === 'response.function_call_arguments.delta') firstOutputAt ??= this.now();
+							streamedContent.add(event.output_index);
+						}
 						break;
 					case 'response.refusal.delta':
 					case 'response.output_text.delta':
 						started.set(event.output_index, 'message');
-						if (event.delta.trim()) streamedContent.add(event.output_index);
+						if (event.delta.trim()) {
+							firstOutputAt ??= this.now();
+							streamedContent.add(event.output_index);
+						}
 						onDelta('text', event.delta);
 						break;
 					case 'response.reasoning_summary_text.delta':
 					case 'response.reasoning_text.delta':
+						if (!reasoningStarted && typeof event.delta === 'string' && event.delta.trim()) {
+							firstOutputAt ??= this.now();
+							reasoningStarted = true;
+						}
 						started.set(event.output_index, 'reasoning');
 						onDelta('reasoning', event.delta);
 						break;
@@ -214,7 +242,10 @@ export class OpenAIModelClient implements IModelClient {
 					case 'response.completed':
 					case 'response.failed':
 					case 'response.incomplete':
-						if (event.type === 'response.completed') trace.completedReceived = true;
+						if (event.type === 'response.completed') {
+							trace.completedReceived = true;
+							if (firstOutputAt !== undefined) completedAt ??= this.now();
+						}
 						checkResponse(event, data, transport);
 						completed = event.response;
 						if (Array.isArray(completed.output) && completed.output.length) trace.outputStarted = true;
@@ -237,17 +268,22 @@ export class OpenAIModelClient implements IModelClient {
 		catch (error) { throw failure(error); }
 		if (recoveredCode) trace.recoveredAfterCompleted = true;
 		const messages = output.filter(item => item.type === 'message');
+		const usage = responseUsage(completed?.usage);
+		const reasoning = output.filter(item => item.type === 'reasoning').length;
+		// 不能把未观测到的思考用量摊进正文的几秒钟。统计缺失不影响原始用量。
+		const hiddenReasoning = !reasoningStarted && (reasoning > 0 || (usage?.reasoningTokens ?? 0) > 0);
+		const duration = firstOutputAt !== undefined && completedAt !== undefined ? completedAt - firstOutputAt : 0;
 		return {
-			output, transport: { ...trace },
+			output, usage, transport: { ...trace },
+			...(!hiddenReasoning && duration >= MIN_OUTPUT_DURATION_MS && { outputDurationMs: Math.round(duration) }),
 			providerRequestId: transport.requestId && !transport.requestId.includes(request.connection.apiKey) ? transport.requestId : undefined,
 			diagnostics: {
 				completed: !!completed, doneItems: outputs.size, finalItems: completed?.output?.length ?? null,
-				messages: messages.length, reasoning: output.filter(item => item.type === 'reasoning').length,
+				messages: messages.length, reasoning,
 				calls: output.filter(item => item.type === 'function_call').length,
 				refusals: messages.filter(item => hasRefusal(item['content'])).length,
 				textLength: messages.reduce((size, item) => size + messageText(item['content']).trim().length, 0),
 			},
-			usage: responseUsage(completed?.usage),
 			...(serviceTier !== undefined && { serviceTier }),
 			responseId: safeIdentifier(completed?.id),
 			supportsCacheComparison: !!completed?.prompt_cache_options || reportedTokens(completed?.usage?.input_tokens_details?.cache_write_tokens) !== undefined,

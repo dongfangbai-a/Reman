@@ -180,6 +180,7 @@ export interface IOptimizationRequestRecord extends ICacheUsage {
 	readonly cachedTokens: number | null;
 	readonly outputTokens: number | null;
 	readonly reasoningTokens?: number | null;
+	readonly outputDurationMs?: number;
 	readonly predictedInputTokens?: number | null;
 	readonly inputBudgetTokens?: number | null;
 	readonly target?: { readonly provider: string; readonly model: string; readonly window: number };

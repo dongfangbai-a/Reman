@@ -151,6 +151,8 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `requestCount` 是本次运行的逻辑请求总数，包含进行中的请求。`endedRequests` 是其中已结束的数量，`successfulRequests` 只统计 `completed`。整理重问另计一步；旧版格式降级产生的请求也计入步数。
 - `automaticRetries` 统计实际开始的自动重试，`responseRetries` 只统计回复请求的自动重试。等待重试时不增加次数，历史记录缺少次数时不补猜。自动重试不增加步数，重试成功只累计最终成功那一次的用量。
 - `inputTokens`、`cachedTokens`、`outputTokens` 分别累计成功请求报告的输入、命中缓存的输入和输出。`inputReports`、`cachedReports`、`outputReports` 分别统计报告该项的成功请求数。明确报告的零也算一次。失败、停止和进行中的请求都不影响合计及完整性判断。
+- 运行列表与 `activity.run` 可带 `outputSpeed: { outputTokens, durationMs, requests }`，分别为可计时的成功请求的实报输出总量（已含思考）、输出总毫秒数、样本次数。运行中每完成一次请求更新，含中途整理；平均速度是 `1000 × outputSpeed.outputTokens / outputSpeed.durationMs`（t/s），不是整次运行的输出除以墙钟时间，也不是各步速度的算术平均。无有效样本时省略该对象。`outputSpeed.requests / successfulRequests` 表示覆盖情况，不要用全部请求的输出合计去除部分计时。
+- 计时只看最终成功尝试。以运行时单调时钟在 SDK 收到首个 `response.output_item.added`（`reasoning`、`message`、`function_call`）时开始；缺少该事件时，首次非空的思考、思考摘要、文本、拒绝或函数参数增量也可开始。收到 `response.completed` 时结束。反映客户端观测到的输出阶段，不是服务端内部解码时间。没有有效起止、窗口短于 50 ms、思考不可观测但有思考项或报告正思考量、没有正输出实报时均不计入速度。旧记录不回算。
 - `/v1/usage` 和用量看板的合计、分组与趋势点沿用上述规则，成功数为 `requests`，失败和停止按逻辑请求计入 `failedRequests`。判断某一项是否完整时，将该项的报告数与成功数比较。报告数为零表示没有该项数据。输入及缓存都完整且输入合计大于零时，缓存命中率等于缓存合计除以输入合计。成功请求中仅部分返回某项时，已报告的数字仍可相加，显示时应注明是已知合计。
 
 缓存读写明细适用于运行列表、`activity.run`、`/v1/usage` 和用量看板各级合计。`cachedTokens` 表示上游报告的缓存读取。新增字段均可选，某项没有有效报告时同时省略该项用量和报告数。明确报告的 0 仍参与统计。
@@ -205,7 +207,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 - `compactionRatio` 是采用的整理请求实报输入与其原始粗估之比，仅用于相同计量目标的整理装载保护。旧字段 `conversationCalibration` 仅为兼容，`ratio` 不再写入，也不用旧比值恢复对话。
 - `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一计量目标、估算版本和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
 - `partialTokens` 仅分段时出现，是该段首问含工具、固定区和任务说明的原始粗估。不是 `estimate.before`，也不是纠错请求的分母。
-- 单问可含 `predictedInputTokens`、`inputBudgetTokens`、实际 `target`（`provider`、`model`、`window`）和 `reasoningTokens`。没有预测时不从实报推算。按 `requestId` 对照各问，输入、输出独立计算报告覆盖和合计；合计不是某一次的占用。`appliedRequestId` 指最终采用的方案，可能是回退的首问。
+- 单问可含 `outputDurationMs`（成功尝试的输出耗时，毫秒；与运行速度按相同规则配对实报输出）、`predictedInputTokens`、`inputBudgetTokens`、实际 `target`（`provider`、`model`、`window`）和 `reasoningTokens`。没有预测时不从实报推算。按 `requestId` 对照各问，输入、输出独立计算报告覆盖和合计；合计不是某一次的占用。`appliedRequestId` 指最终采用的方案，可能是回退的首问。
 - `hasDiagnostics` 标识本次整理是否有可展示的请求明细。`requests` 各项的 `status` 描述模型请求的结果。整理记录中的用量按请求成功与否汇总，与方案是否采用分开判断。旧版格式降级前失败的请求计入步数，其用量不计入合计。
 - `requests` 按首次整理和重新整理的顺序记录，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 保留旧版格式降级前失败的请求 ID，`retries` 是兼容字段，接口返回空数组，展示时使用结构化信息。尝试明细从关联 `runId` 查询。`inputTokens`、`cachedTokens`、`outputTokens` 仅显示成功请求报告的用量，失败、停止或没报告该项时为 `null`。
 

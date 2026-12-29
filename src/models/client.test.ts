@@ -7,7 +7,7 @@ import { ModelError, OpenAIModelClient, type DeltaListener, type IModelResponse,
 /** 本地的流式服务：按顺序发出这些事件，end 时随后正常结束连接（不报错），否则一直挂着。发完调 sent。 */
 async function respondWith(
 	t: TestContext, events: readonly Record<string, unknown>[], end: boolean, signal = new AbortController().signal, outputs: ModelOutputStart[] = [], sent = () => {},
-	onDelta: DeltaListener = () => {}, sseType?: string | null,
+	onDelta: DeltaListener = () => {}, sseType?: string | null, now?: () => number,
 ): Promise<IModelResponse> {
 	const server = createServer((_request, response) => {
 		response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -24,7 +24,7 @@ async function respondWith(
 		server.close();
 	});
 	const { port } = server.address() as AddressInfo;
-	return new OpenAIModelClient().respond({
+	return new OpenAIModelClient(undefined, now).respond({
 		connection: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'test' },
 		model: 'test', reasoningEffort: null, promptCacheKey: 'test', input: [], tools: [],
 	}, signal, onDelta, output => outputs.push(output));
@@ -58,6 +58,58 @@ const call = { type: 'function_call', name: 'send_message', call_id: 'call1', ar
 const done = (output_index: number, item: object) => ({ type: 'response.output_item.done', output_index, item });
 const completed = (output: object[]) => ({ type: 'response.completed', response: { status: 'completed', output,
 	usage: { input_tokens: 100, output_tokens: 17, input_tokens_details: { cached_tokens: 45 } } } });
+
+test('流式输出计时：首个思考、消息或调用开始，含后续多项；只读两次时钟，不因增量或收尾重置', async t => {
+	const added = (output_index: number, item: object) => ({ type: 'response.output_item.added', output_index, item });
+	const reasoning = REASONING.item;
+	for (const items of [[reasoning, text, call], [text, call], [call]]) {
+		const reads: number[] = [];
+		const outputs: ModelOutputStart[] = [];
+		const clock = () => { reads.push(outputs.length); return reads.length === 1 ? 0 : 2500.6; };
+		const events = items.flatMap((item, i) => [added(i, item), done(i, item)]);
+		const response = await respondWith(t, [...events, completed(items)], true, undefined, outputs, undefined, undefined, null, clock);
+		assert.deepEqual(reads, [0, items.length]);
+		assert.equal(response.outputDurationMs, 2501);
+	}
+	const reads: number[] = [];
+	let now = 1000;
+	const delta = { type: 'response.output_text.delta', output_index: 0, delta: '好' };
+	const response = await respondWith(t, [added(0, empty), ...Array(500).fill(delta), completed([text])], true, undefined, [], undefined,
+		() => { now += 2; }, undefined, () => { reads.push(now); return now; });
+	assert.deepEqual(reads, [1000, 2000]);
+	assert.equal(response.outputDurationMs, 1000);
+});
+
+test('遗漏 added 时首个非空增量兜底；思考、摘要、拒绝和工具参数均可计时', async t => {
+	for (const [type, item] of [
+		['response.output_text.delta', text], ['response.refusal.delta', text], ['response.function_call_arguments.delta', call],
+		['response.reasoning_text.delta', REASONING.item], ['response.reasoning_summary_text.delta', REASONING.item],
+	] as const) {
+		const times = [123, 623];
+		const delta = { type, delta: 'a', output_index: 0 };
+		const result = await respondWith(t, [delta, delta, completed([item])], true, undefined, [], undefined, undefined, null, () => times.shift()!);
+		assert.equal(result.outputDurationMs, 500, type);
+		assert.equal(times.length, 0);
+	}
+});
+
+test('创建、空增量、done 不作起点；无终态、隐藏思考、成批返回的短窗口不报速度', async t => {
+	const delta = { type: 'response.output_text.delta', output_index: 0, delta: '好' };
+	const response = completed([text]).response;
+	const timed = (events: object[], ms = 500) => {
+		let count = 0;
+		return respondWith(t, events as Record<string, unknown>[], true, undefined, [], undefined, undefined, null, () => count++ * ms);
+	};
+	for (const events of [
+		[{ type: 'response.created' }, { type: 'response.in_progress' }, { ...delta, delta: '' }, done(0, text), completed([text])],
+		[{ type: 'response.function_call_arguments.done', output_index: 0, arguments: call.arguments }, completed([call])],
+		[delta, done(0, text)], [completed([text])],
+		[REASONING, { ...delta, output_index: 1 }, completed([REASONING.item, text])],
+		[delta, { type: 'response.completed', response: { ...response, usage: { output_tokens: 100, output_tokens_details: { reasoning_tokens: 90 } } } }],
+	]) assert.equal((await timed(events)).outputDurationMs, undefined);
+	assert.equal((await timed([delta, completed([text])], 49.9)).outputDurationMs, undefined);
+	assert.equal((await timed([delta, completed([text])], 50)).outputDurationMs, 50);
+});
 
 test('兼容只有 data 类型或只有 SSE 事件名的成功终态', async t => {
 	for (const [dataType, sseType] of [['response.completed', null], [undefined, 'response.completed']] as const) {

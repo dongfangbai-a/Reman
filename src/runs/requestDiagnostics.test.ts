@@ -645,6 +645,28 @@ test('成功用量独立于失败、停止和等待，诊断分页保留真实�
 	assert.deepEqual([check().successfulRequests, check().inputReports, check().cachedReports, check().outputReports, check().outputTokens], [11, 11, 10, 11, 20_001]);
 });
 
+test('运行吞吐只累计同时具备耗时和正输出的成功请求，不把失败、旧数据、缺报或零混入分子分母', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '计时用量');
+	const runId = runtime.db.run(`INSERT INTO runs(member_id, kind, status, started_at) VALUES (?, 'response', 'running', 1)`, memberId).lastId;
+	const insert = (status: string, tokens: number | null, duration: number | null) => runtime.db.run(`INSERT INTO model_requests
+		(run_id,kind,status,provider,model,seen_through_item_id,started_at,output_tokens,output_duration_ms)
+		VALUES (?, 'response', ?, 'test','fixture',0,1,?,?)`, runId, status, tokens, duration);
+	insert('completed', 800, null);
+	insert('completed', null, 4000);
+	insert('completed', 0, 5000);
+	for (const status of ['failed', 'running', 'stopped']) insert(status, 3000, 3000);
+	assert.ok(!('outputSpeed' in runtime.runs.list(memberId)[0]!));
+	insert('completed', 100, 1000);
+	insert('completed', 2000, 40000);
+	insert('completed', 600, 5000);
+	const run = runtime.runs.list(memberId)[0]!;
+	assert.deepEqual(run.outputSpeed, { outputTokens: 2700, durationMs: 46000, requests: 3 });
+	assert.deepEqual([run.successfulRequests, run.outputReports, run.outputTokens], [6, 5, 3500]);
+	assert.equal(runtime.runs.usage().outputTokens, 3500);
+});
+
 test('运行列表按摘要判断入口，展开后再读取尝试和过滤错误字段', async t => {
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());

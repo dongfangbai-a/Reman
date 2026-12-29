@@ -7,7 +7,6 @@ import type { IOptimization, IOptimizationRequestRecord } from '../api/types.ts'
 import { cacheFacts, cacheLossDetails } from '../lib/cacheUsage.ts';
 import { errorMessage } from '../lib/errors.ts';
 import { elapsedText, formatTokens, fullTime, shortTime } from '../lib/format.ts';
-import { REASONING_LABELS } from '../members/aiForm.ts';
 import { PlanItems, planProgress } from '../overview/PlanItems.tsx';
 import { CopyCorner } from '../ui/CopyButton.tsx';
 import { TextButton } from '../ui/TextButton.tsx';
@@ -17,9 +16,10 @@ import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
 import {
 	conversationUsage, currentIssueText, hasOptimizationSteps, issueLabel, optimizationAmounts, optimizationModel,
-	optimizationStageLabel, optimizationTotals, reportedUsage, retryCountText, tokenCount,
+	optimizationStageLabel, optimizationTotals, retryCountText, tokenCount,
 } from './runPresentation.ts';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
+import { OptimizationAmounts, RetryCount, UsageMetrics } from './UsageMetrics.tsx';
 
 type OptimizationRowData = Extract<Row, { kind: 'optimization' }>;
 
@@ -53,8 +53,7 @@ export function OptimizationRow({ row, memberId, open, onToggle, openedThinking,
 	const conversation = conversationUsage(record);
 	const model = optimizationModel(record);
 	const effort = record.compactionModel?.reasoning;
-	const { summary, cache, totals } = optimizationTotals(requests);
-	const retries = retryCountText(requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0));
+	const { summary, indicators, totals, retries } = optimizationTotals(requests);
 	const title = (
 		<span title={fullTime(endedAt)} className="flex min-w-0 flex-wrap items-baseline gap-x-3 tabular-nums">
 			<span className={clsx('font-medium', status === 'failed' ? 'text-danger' : 'text-fg-2')}>{label}</span>
@@ -66,18 +65,18 @@ export function OptimizationRow({ row, memberId, open, onToggle, openedThinking,
 	const note = status === 'failed' && (issueLabel(issue) || retryAfterAt !== undefined) ? currentIssueText('failed', issue, !!retry && !retry.problem, retryAfterAt) : undefined;
 	return (
 		<Frame open={open} onToggle={onToggle} title={title} trailing={retry && <Retry retry={retry} />}>
-			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 py-0.5 text-xs text-fg-2 tabular-nums">
+			<div className="flex min-w-0 flex-wrap items-center gap-x-3 py-0.5 text-xs text-fg-2 tabular-nums">
 				<span>{conversation.trigger}</span>
 				{model && <span className="inline-flex min-w-0 items-baseline gap-x-2">
 					<span className="max-w-[min(38cqi,20rem)] truncate" title={`${model.provider} / ${model.model}`}>{model.model}</span>
 					{'window' in model && <span title="整理模型窗口">{formatTokens(model.window)}</span>}
 				</span>}
-				{effort && <span className="[overflow-wrap:anywhere]">{REASONING_LABELS[effort] ? `${REASONING_LABELS[effort]}思考` : `思考 ${effort}`}</span>}
-				{cache && <span>{cache}</span>}
-				{retries && <span className="text-warning">{retries}</span>}
+				{effort && <span className="[overflow-wrap:anywhere]" title="思考强度">{effort}</span>}
+				{indicators.length > 0 && <UsageMetrics metrics={indicators} />}
+				{retries > 0 && <span className="inline-flex text-warning"><RetryCount count={retries} /></span>}
 			</div>
 			{summary.length > 0 && <div className="flex flex-wrap gap-x-3 py-0.5 text-xs text-fg-2 tabular-nums">
-				{summary.map(text => <span key={text}>{text}</span>)}
+				<OptimizationAmounts amounts={summary} total />
 			</div>}
 			{note && <p className="py-0.5 text-xs text-fg-2 [overflow-wrap:anywhere]">{note}</p>}
 			{stopReason && <div className="py-0.5 text-xs text-warning">{stopReason}</div>}
@@ -198,12 +197,18 @@ export function LiveOptimizationRow({ request, activity, requests, memberId, str
 			<span className="truncate" title={status}>{request === 2 ? '正在重新整理' : '整理中'}{status && ` · ${status}`}</span>
 		</span>
 	);
-	const { summary, cache, totals } = optimizationTotals(requests);
-	const usage = !open ? reportedUsage(totals) : [...summary, cache].filter(Boolean).join(' · ');
+	const { summary, metrics, indicators, retries } = optimizationTotals(requests);
+	const shown = open ? indicators : metrics;
 	const blocks = liveOptimizationBlocks(request, requests, streamRequestId);
 	const titled = request === 2 || blocks.length > 1;
 	return (
-		<Frame open={open} onToggle={onToggle} title={title} trailing={usage && <span className="text-xs text-fg-3">{usage}</span>}>
+		<Frame open={open} onToggle={onToggle} title={title} trailing={(shown.length > 0 || retries > 0 || open && summary.length > 0) && (
+			<span className="inline-flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-fg-3 tabular-nums">
+				{open && <OptimizationAmounts amounts={summary} total />}
+				{shown.length > 0 && <UsageMetrics metrics={shown} />}
+				<RetryCount count={retries} />
+			</span>
+		)}>
 			{blocks.map(block => {
 				const { done, streamRequestId } = block;
 				if (done ? !hasOptimizationSteps(done) : streamRequestId === undefined) return null;
@@ -278,12 +283,10 @@ function RequestSteps({ request, problems, openedThinking, label, live }: {
 		<>
 			{(label || amounts.length > 0) && <div className="flex flex-wrap gap-x-3 py-0.5 text-xs text-fg tabular-nums @max-[21rem]:gap-x-2">
 				{label && <span className="text-fg-2">{label}</span>}
-				{amounts.map(({ text, note }) => <span key={text} className="inline-flex flex-wrap">
-					<span>{text}</span>{note && <span className="text-fg-3">（{note}）</span>}
-				</span>)}
+				<OptimizationAmounts amounts={amounts} />
 			</div>}
 			{live && <div className="text-xs text-fg-3 [overflow-wrap:anywhere]">{[
-				request.target?.model, retryCountText(request.automaticRetries ?? 0), ...cacheFacts(request).map(([name, value]) => `${name} ${value}`),
+				request.target?.model, ...cacheFacts(request).map(([name, value]) => `${name} ${value}`),
 			].filter(Boolean).join(' · ')}</div>}
 			{(loss.previous || loss.current) && (
 				<div className="@container flex gap-x-1 py-0.5 text-xs text-fg-2 tabular-nums">

@@ -1,26 +1,93 @@
 import { FAILURE_LABELS } from '../../../src/models/failures.ts';
+import type { CacheTotals } from '../../../src/runs/cacheUsage.ts';
 import type { IRequestActivity, IRequestAttempt, IRunIssue } from '../../../src/runs/requestDiagnostics.ts';
 import { runIssueText } from '../../../src/runs/requestDiagnostics.ts';
 import type { IOptimization, IOptimizationRequestRecord, IRunStats } from '../api/types.ts';
 import { formatTokens, shortTime } from '../lib/format.ts';
 
-export type ReportedUsage = Pick<IRunStats, 'successfulRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports'>;
+export type ReportedUsage = Pick<IRunStats, 'successfulRequests' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'inputReports' | 'cachedReports' | 'outputReports' | 'outputSpeed'>;
 
-export function reportedUsage(usage: ReportedUsage): string {
-	const { successfulRequests, inputTokens, cachedTokens, outputTokens, inputReports, cachedReports, outputReports } = usage;
-	if (!successfulRequests) return '';
-	const cacheComplete = inputReports === successfulRequests && cachedReports === successfulRequests && inputTokens > 0 && cachedTokens !== null;
-	return [
-		inputReports > 0 && `${inputReports < successfulRequests ? '已知输入' : '输入'} ${formatTokens(inputTokens)}`,
-		cacheComplete && `缓存命中 ${(cachedTokens / inputTokens * 100).toFixed(1)}%`,
-		outputReports > 0 && `${outputReports < successfulRequests ? '已知输出' : '输出'} ${formatTokens(outputTokens)}`,
-	].filter(Boolean).join(' · ');
+export interface UsageMetric {
+	readonly kind: 'input' | 'cache' | 'output' | 'speed' | 'duration' | 'cacheWrite' | 'cacheWrite30m' | 'cacheWrite12h';
+	readonly text: string;
+	readonly title: string;
+}
+
+/** 展开时换成精确数字，命中率和读屏说明与概览共用。 */
+function usageAmounts(usage: ReportedUsage, exact: boolean): UsageMetric[] {
+	const { successfulRequests: n, inputTokens, cachedTokens, outputTokens, inputReports, cachedReports, outputReports } = usage;
+	if (!n) return [];
+	const metrics: UsageMetric[] = [];
+	const amount = (kind: 'input' | 'output', label: string, tokens: number, reports: number) => {
+		if (!reports) return;
+		const known = reports < n ? '已知' : '';
+		const full = tokenCount(tokens);
+		metrics.push({ kind, text: `${known ? '已知 ' : ''}${exact ? full : formatTokens(tokens)}`, title: `${known}${label} ${full} tokens${known && `（${reports}/${n} 次）`}` });
+	};
+	amount('input', '输入', inputTokens, inputReports);
+	if (inputReports === n && cachedReports === n && inputTokens > 0 && cachedTokens !== null && cachedTokens <= inputTokens) {
+		const text = `${(cachedTokens / inputTokens * 100).toFixed(1)}%`;
+		metrics.push({ kind: 'cache', text, title: `缓存命中 ${text} · ${tokenCount(cachedTokens)} tokens` });
+	}
+	amount('output', '输出', outputTokens, outputReports);
+	return metrics;
+}
+
+function timedOutput({ successfulRequests, outputSpeed }: ReportedUsage) {
+	return outputSpeed && outputSpeed.requests > 0 && outputSpeed.requests <= successfulRequests && outputSpeed.durationMs > 0 && outputSpeed.outputTokens > 0 ? outputSpeed : undefined;
+}
+
+export function usageMetrics(usage: ReportedUsage): UsageMetric[] {
+	const metrics = usageAmounts(usage, false);
+	const outputSpeed = timedOutput(usage);
+	if (outputSpeed) {
+		const { outputTokens: tokens, durationMs, requests } = outputSpeed;
+		const rate = tokens * 1000 / durationMs;
+		const text = `${rate < 0.05 ? '<0.1' : rate.toFixed(1)} t/s`;
+		metrics.push({ kind: 'speed', text, title: `平均输出速度 ${text}（含思考） · ${requests}/${usage.successfulRequests} 次成功请求 · ${tokenCount(tokens)} tokens / ${durationMs / 1000} 秒` });
+	}
+	return metrics;
+}
+
+const writes = [
+	['cacheWrite', '缓存写入', ''], ['cacheWrite30m', '30 分钟写入', '30m '], ['cacheWrite12h', '12 小时写入', '12h '],
+] as const;
+
+/** 有的上游只报告分档，不用分档推算总写入。 */
+export function hasCacheWrites(run: CacheTotals): boolean {
+	return writes.some(([key]) => (run[`${key}Tokens`] ?? 0) > 0 && (run[`${key}Reports`] ?? 0) > 0);
+}
+
+/** 按需生成展开区：速度已在标题，补充它的计时窗口；零写入不占一项。 */
+export function usageDetails(run: ReportedUsage & CacheTotals) {
+	const extra: UsageMetric[] = [];
+	const n = run.successfulRequests;
+	const coverage = (count: number) => count < n ? `（${count}/${n} 次）` : '';
+	const speed = timedOutput(run);
+	if (speed) {
+		const text = `${speed.durationMs / 1000} 秒${coverage(speed.requests)}`;
+		extra.push({ kind: 'duration', text, title: `输出耗时 ${text} · 计时输出 ${tokenCount(speed.outputTokens)} tokens（含思考）` });
+	}
+	for (const [kind, label, prefix] of writes) {
+		const tokens = run[`${kind}Tokens`];
+		const reports = run[`${kind}Reports`];
+		if (!tokens || !reports) continue;
+		const value = `${reports < n ? '已知 ' : ''}${tokenCount(tokens)}`;
+		extra.push({ kind, text: `${prefix}${value}${coverage(reports)}`, title: `${label} ${value} tokens${coverage(reports)}` });
+	}
+	return { amounts: usageAmounts(run, true), extra };
 }
 
 export function optimizationUsage(requests: readonly IOptimizationRequestRecord[]) {
 	const successful = requests.filter(request => request.status === 'completed' || request.status === undefined && !request.error && typeof request.output === 'string');
 	const result = { successfulRequests: successful.length, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 };
+	const speed = { outputTokens: 0, durationMs: 0, requests: 0 };
 	for (const request of successful) {
+		if (request.outputDurationMs && request.outputDurationMs > 0 && request.outputTokens != null && request.outputTokens > 0) {
+			speed.outputTokens += request.outputTokens;
+			speed.durationMs += request.outputDurationMs;
+			speed.requests++;
+		}
 		for (const field of ['input', 'cached', 'output'] as const) {
 			const count = request[`${field}Tokens`];
 			if (typeof count === 'number') {
@@ -29,7 +96,7 @@ export function optimizationUsage(requests: readonly IOptimizationRequestRecord[
 			}
 		}
 	}
-	return result;
+	return { ...result, ...(speed.requests && { outputSpeed: speed }) };
 }
 
 export const tokenCount = (value: number) => value.toLocaleString('en-US');
@@ -60,25 +127,37 @@ export function optimizationModel(record: IOptimization) {
 	return selected?.target ?? compactionModel;
 }
 
+export interface OptimizationAmount {
+	readonly kind?: 'input' | 'output';
+	readonly text: string;
+	readonly note?: string;
+}
+
 /** 失败和格式回退计入次数，不计入成功用量；单次成功不再把同一份用量写成合计。 */
 export function optimizationTotals(requests: readonly IOptimizationRequestRecord[]) {
 	const totals = optimizationUsage(requests);
-	const { successfulRequests: n, cachedReports, cachedTokens, inputReports, inputTokens } = totals;
+	const n = totals.successfulRequests;
 	const count = requests.reduce((sum, request) => sum + 1 + (request.formatFallbackRequestIds?.length ?? 0), 0);
-	const cache = n > 0 && cachedReports === n && inputReports === n && inputTokens > 0 && cachedTokens <= inputTokens
-		? `缓存命中 ${(100 * cachedTokens / inputTokens).toFixed(1)}%` : undefined;
-	const amount = (label: string, tokens: number, reports: number) => reports === n ? `${label}合计 ${tokenCount(tokens)}`
-		: reports ? `${label}部分未报告` : `${label}未报告`;
-	const summary: string[] = [];
-	if (count > 1) summary.push(`共 ${count} 次请求${n < count ? `（成功 ${n} 次）` : ''}`);
-	if (n > 1) summary.push(amount('输入', inputTokens, inputReports), amount('输出', totals.outputTokens, totals.outputReports));
-	return { summary, cache, totals };
+	const summary: OptimizationAmount[] = [];
+	if (count > 1) summary.push({ text: `共 ${count} 次请求${n < count ? `（成功 ${n} 次）` : ''}` });
+	if (n > 1) {
+		for (const kind of ['input', 'output'] as const) {
+			const reports = totals[`${kind}Reports`];
+			const label = kind === 'input' ? '输入' : '输出';
+			summary.push(reports === n ? { kind, text: tokenCount(totals[`${kind}Tokens`]) }
+				: { text: `${label}${reports ? '部分' : ''}未报告` });
+		}
+	}
+	const metrics = usageMetrics(totals);
+	const indicators = metrics.filter(metric => metric.kind === 'cache' || metric.kind === 'speed');
+	const retries = requests.reduce((sum, request) => sum + (request.automaticRetries ?? 0), 0);
+	return { summary, totals, metrics, indicators, retries };
 }
 
 /** 实报为主，预计与思考明细随各自的数字显示。缺报不是 0，失败也不当作成功消耗。 */
 export function optimizationAmounts(request: IOptimizationRequestRecord) {
 	const { predictedInputTokens: prediction, inputTokens, outputTokens, reasoningTokens } = request;
-	const amounts: { text: string; note?: string }[] = [];
+	const amounts: OptimizationAmount[] = [];
 	if (request.status !== undefined && request.status !== 'completed' || request.error) {
 		if (prediction != null) amounts.push({ text: `预计输入 ${tokenCount(prediction)}` });
 		return amounts;
@@ -87,8 +166,8 @@ export function optimizationAmounts(request: IOptimizationRequestRecord) {
 		if (request.status === 'completed' || typeof request.output === 'string') amounts.push({ text: '用量未报告' });
 		return amounts;
 	}
-	const input = { text: inputTokens == null ? '输入未报告' : `输入 ${tokenCount(inputTokens)}` };
-	const output = { text: outputTokens == null ? '输出未报告' : `输出 ${tokenCount(outputTokens)}` };
+	const input: OptimizationAmount = inputTokens == null ? { text: '输入未报告' } : { kind: 'input', text: tokenCount(inputTokens) };
+	const output: OptimizationAmount = outputTokens == null ? { text: '输出未报告' } : { kind: 'output', text: tokenCount(outputTokens) };
 	amounts.push(prediction == null ? input : { ...input, note: `预计 ${tokenCount(prediction)}` });
 	if (reasoningTokens != null && outputTokens != null && reasoningTokens <= outputTokens) {
 		amounts.push({ ...output, note: `含思考 ${tokenCount(reasoningTokens)}` });
