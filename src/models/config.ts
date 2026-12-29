@@ -283,7 +283,7 @@ export class ModelConfig {
 		if (subordinateDefault && !isAllocatable(parsed.providers, subordinateDefault)) {
 			// 撤权或删除时可随同保存回传原选择；但不能新选未授权项。
 			if (requestedDefault !== undefined && !sameModel(subordinateDefault, previousDefault)) {
-				throw invalid('新建下属成员的默认模型必须存在且已开启「允许成员自主分配」');
+				throw invalid('新建下属成员的默认模型必须存在且已开启「可为下属选用」');
 			}
 			delete next.defaultSubMemberModel;
 		}

@@ -1,14 +1,18 @@
 import { errorMessage, invalid } from '../common/errors.ts';
+import { isRecord } from '../common/json.ts';
 import { modelsEndpoint } from './endpoint.ts';
 import type { IUsableProvider } from './config.ts';
 
 const TIMEOUT_MS = 15_000;
 
-/** 上游列表里的一个模型。标准接口只保证有 ID，能认出来的上下文长度和看图能力顺便带上。 */
+/** 上游声明的能力，仅用于配置提示。最大输出量不是用户设置的请求上限。 */
 export interface IUpstreamModel {
 	readonly model: string;
 	readonly contextWindow: number | undefined;
 	readonly vision: boolean | undefined;
+	readonly inputModalities?: readonly string[];
+	readonly maxOutputTokens?: number;
+	readonly reasoningLevels?: readonly string[];
 	/** 是否已经添加到这个供应商。 */
 	readonly added: boolean;
 }
@@ -32,12 +36,20 @@ export async function fetchUpstreamModels(provider: IUsableProvider): Promise<IU
 	const data = (body as { data?: unknown } | null)?.data;
 	if (!Array.isArray(data)) throw invalid(`${url} 返回的内容中没有模型列表（data）`);
 	const added = new Set(provider.models.map(model => model.model));
-	return data.flatMap(item => {
-		if (!item || typeof item !== 'object' || typeof (item as Record<string, unknown>)['id'] !== 'string') return [];
-		const record = item as Record<string, unknown>;
-		const model = record['id'] as string;
-		return [{ model, contextWindow: contextWindow(record), vision: vision(record), added: added.has(model) }];
-	}).sort((left, right) => left.model.localeCompare(right.model));
+	const models = new Map<string, IUpstreamModel>();
+	for (const item of data) {
+		if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim() || models.has(item.id)) continue;
+		const input = inputModalities(item);
+		const maxOutputTokens = item.max_output_tokens;
+		const levels = labels(item.supported_reasoning_levels, value => isRecord(value) ? value.effort : value);
+		models.set(item.id, {
+			model: item.id, contextWindow: contextWindow(item), added: added.has(item.id), vision: input?.includes('image'),
+			...(input && { inputModalities: input }),
+			...(typeof maxOutputTokens === 'number' && Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0 && { maxOutputTokens }),
+			...(levels && { reasoningLevels: levels }),
+		});
+	}
+	return [...models.values()].sort((left, right) => left.model.localeCompare(right.model));
 }
 
 /** OpenRouter 写在 context_length，vLLM 写在 max_model_len，其他常见写法也认。 */
@@ -49,10 +61,20 @@ function contextWindow(record: Record<string, unknown>): number | undefined {
 	return undefined;
 }
 
-/** OpenRouter 写在 architecture.input_modalities；没有这个信息时不猜。 */
-function vision(record: Record<string, unknown>): boolean | undefined {
-	const architecture = record['architecture'];
-	const modalities = (architecture && typeof architecture === 'object' ? (architecture as Record<string, unknown>)['input_modalities'] : undefined)
-		?? record['input_modalities'];
-	return Array.isArray(modalities) ? modalities.includes('image') : undefined;
+/** 只传递简短的能力标识，不把上游的整个对象交给前端。 */
+function labels(list: unknown, read: (value: unknown) => unknown = value => value): string[] | undefined {
+	if (!Array.isArray(list)) return undefined;
+	const names = new Set<string>();
+	for (const item of list) {
+		const name = read(item);
+		if (typeof name === 'string' && /^[a-z][a-z0-9_-]{0,31}$/i.test(name.trim())) names.add(name.trim().toLowerCase());
+	}
+	return names.size ? [...names] : undefined;
+}
+
+/** 仅看输入，不能从图片输出能力推断可看图。缺失、空列表或无效值保留为未知。 */
+function inputModalities({ modalities, architecture, input_modalities }: Record<string, unknown>) {
+	return labels(isRecord(modalities) ? modalities.input : undefined)
+		?? labels(isRecord(architecture) ? architecture.input_modalities : undefined)
+		?? labels(input_modalities);
 }

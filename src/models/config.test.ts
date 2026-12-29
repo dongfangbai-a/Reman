@@ -146,6 +146,13 @@ test('拉取上游模型列表：带上 key，认出上下文长度和看图能�
 			data: [
 				{ id: 'plain', object: 'model', owned_by: 'x' },
 				{ id: 'rich', context_length: 131072, architecture: { input_modalities: ['text', 'image'] } },
+				{ id: 'gateway', context_window: 1_000_000, max_output_tokens: 393216,
+					modalities: { input: ['text', 'image', 'video', 'pdf'], output: ['text'] },
+					supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, 'max', 'max', null, { private: 'other' }] },
+				{ id: 'text', modalities: { input: ['text'], output: ['image'] } },
+				{ id: 'legacy', modalities: { input: [] }, input_modalities: ['text', 'IMAGE'] },
+				{ id: 'unknown', modalities: { input: [false, {}] }, max_output_tokens: -2, supported_reasoning_levels: [3] },
+				{ id: 'rich' }, { id: '  ' }, null,
 			],
 		}));
 	});
@@ -155,8 +162,13 @@ test('拉取上游模型列表：带上 key，认出上下文长度和看图能�
 	const models = await fetchUpstreamModels({ id: 'local', name: 'local', baseUrl, endpointMode: 'auto', apiKey: 'secret', models: [{ model: 'plain', displayName: 'plain', contextWindow: undefined, maxOutputTokens: undefined, vision: false, allowMemberAllocation: false }] });
 	assert.equal(authorization, 'Bearer secret');
 	assert.deepEqual(models, [
+		{ model: 'gateway', contextWindow: 1_000_000, maxOutputTokens: 393216, inputModalities: ['text', 'image', 'video', 'pdf'],
+			reasoningLevels: ['low', 'high', 'max'], vision: true, added: false },
+		{ model: 'legacy', contextWindow: undefined, vision: true, inputModalities: ['text', 'image'], added: false },
 		{ model: 'plain', contextWindow: undefined, vision: undefined, added: true },
-		{ model: 'rich', contextWindow: 131072, vision: true, added: false },
+		{ model: 'rich', contextWindow: 131072, vision: true, inputModalities: ['text', 'image'], added: false },
+		{ model: 'text', contextWindow: undefined, vision: false, inputModalities: ['text'], added: false },
+		{ model: 'unknown', contextWindow: undefined, vision: undefined, added: false },
 	]);
 });
 test('模型可以写输出上限：请求里带上 max_output_tokens；写错了是配置错误', async t => {

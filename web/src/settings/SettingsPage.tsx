@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 export function SettingsPage({ wide = false, children }: { wide?: boolean; children: ReactNode }) {
 	return (
 		<div className="h-full overflow-y-auto">
-			<div className={clsx('mx-auto px-3 py-4 md:px-8 md:py-8', wide ? 'max-w-3xl' : 'max-w-2xl')}>{children}</div>
+			<div className={clsx('mx-auto px-3 py-4 md:px-8 md:py-8', wide ? 'max-w-[1120px]' : 'max-w-2xl')}>{children}</div>
 		</div>
 	);
 }

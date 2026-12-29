@@ -6,10 +6,10 @@ const OPEN_DELAY_MS = 150;
 const CLOSE_DELAY_MS = 120;
 
 /**
- * 标签后面的问号图标：设置项短的补充说明放在这里，不单独占一行灰字。
+ * 图标的补充说明，默认使用问号图标。
  * 鼠标悬停、键盘聚焦时弹出小卡片；触屏没有悬停，点一下打开。点别处或按 Esc 关掉。
  */
-export function HelpTip({ label, children }: { label: string; children: ReactNode }) {
+export function HelpTip({ label, icon, children }: { label: string; icon?: ReactNode; children: ReactNode }) {
 	const [open, setOpen] = useState(false);
 	const timer = useRef<number | undefined>(undefined);
 	const pointer = useRef('mouse');
@@ -39,7 +39,7 @@ export function HelpTip({ label, children }: { label: string; children: ReactNod
 					onBlur={() => change(false)}
 					className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-fg-3 hover:text-fg-2 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-accent"
 				>
-					<CircleQuestionMark size={14} aria-hidden />
+					{icon ?? <CircleQuestionMark size={14} aria-hidden />}
 				</button>
 			</Popover.Trigger>
 			<Popover.Portal>

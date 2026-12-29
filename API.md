@@ -30,7 +30,7 @@
 |---|---|
 | `GET /v1/models` | 读 `models.json`，不含 key（只给末四位作为预览，key 太短时为空；`undecryptable` 为 `true` 时加密保存的 key 解不开，要重新填写） |
 | `PUT /v1/models` | 整个替换 `models.json`；供应商没给 `apiKey` 时沿用原来的，给了的加密后保存 |
-| `GET /v1/providers/:providerId/upstream-models` | 拉取供应商的模型列表，用来挑选要添加的模型 |
+| `GET /v1/providers/:providerId/upstream-models` | 拉取模型列表。可选的 `inputModalities`、`contextWindow`、`maxOutputTokens`、`reasoningLevels` 是上游声明；`vision` 缺省表示未知，`false` 表示输入列表中没有图片 |
 | `POST /v1/models/test` | 测试一个已添加的模型能不能用：`{ provider, model }`（模型名可能带 `/`，所以放在请求体里），用已保存的地址和 key 发一次请求，60 秒超时。能用时返回 `{ ok: true, reply, firstOutputMs, totalMs, usage }`，`reply` 是回复的文字（可能为空），`firstOutputMs`、`usage` 服务没报告时为 `null`；不能用时也正常返回 `{ ok: false, error }`，`error` 是给人看的原因，包括供应商或模型不存在、key 解不开。缺 `provider` 或 `model` 时报错（400）。不算运行，不进时间线 |
 
 `GET /v1/models` 及 `PUT /v1/models` 支持可选 `compactionModel`，形如 `{ "enabled": true, "provider": "p", "model": "small", "reasoning": "low" }`。`reasoning` 可省略。旧客户端 PUT 省略整个字段时保留已有设置。要关闭请提交 `enabled: false` 并保留模型引用，删除关闭状态下的目标模型时同步清除引用。启用时不得删除所选模型或供应商。

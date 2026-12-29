@@ -62,7 +62,7 @@ export function Select({ value, onChange, options, label, title, placeholder, di
 				<RadixSelect.Content
 					position="popper"
 					sideOffset={4}
-					className="z-50 max-h-[min(var(--radix-select-content-available-height),20rem)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-line bg-raised shadow-lg"
+					className="z-50 max-h-[min(var(--radix-select-content-available-height),20rem)] min-w-[var(--radix-select-trigger-width)] max-w-[var(--radix-select-content-available-width)] overflow-hidden rounded-lg border border-line bg-raised shadow-lg [overflow-wrap:anywhere]"
 				>
 					<RadixSelect.Viewport className="p-1">
 						{options.map((option, index) => {
@@ -99,7 +99,7 @@ function Item({ option, size }: { option: ISelectOption; size: 'sm' | 'md' }) {
 			)}
 		>
 			<RadixSelect.ItemText>{option.label}</RadixSelect.ItemText>
-			{option.description && <span className="mt-0.5 w-56 text-[11px] leading-snug text-fg-3">{option.description}</span>}
+			{option.description && <span className="mt-0.5 w-56 max-w-full text-[11px] leading-snug text-fg-3">{option.description}</span>}
 			<RadixSelect.ItemIndicator className="absolute right-2 top-2 inline-flex"><Check size={14} /></RadixSelect.ItemIndicator>
 		</RadixSelect.Item>
 	);

@@ -8,7 +8,7 @@ import { Button, IconButton } from './Button.tsx';
 export function Dialog({ open, onOpenChange, title, children, footer, width = 'w-[420px]', height = '', dense = false, focusInput = true }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
-	title: string;
+	title: ReactNode;
 	children: ReactNode;
 	footer?: ReactNode;
 	width?: string;
@@ -36,7 +36,9 @@ export function Dialog({ open, onOpenChange, title, children, footer, width = 'w
 					className={`fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-line bg-raised shadow-xl outline-none ${width} ${height}`}
 				>
 					<div className={clsx('flex shrink-0 items-center justify-between px-5', dense ? 'pb-1 pt-3' : 'pb-4 pt-5')}>
-						<RadixDialog.Title className="font-semibold">{title}</RadixDialog.Title>
+						<RadixDialog.Title className="min-w-0 font-semibold" title={typeof title === 'string' ? title : undefined}>
+							{typeof title === 'string' ? <span className="line-clamp-2 [overflow-wrap:anywhere]">{title}</span> : title}
+						</RadixDialog.Title>
 						<RadixDialog.Close asChild><IconButton label="关闭"><X size={16} /></IconButton></RadixDialog.Close>
 					</div>
 					<div className={clsx('min-h-0 flex-1 overflow-y-auto px-5', footer ? 'pb-4' : 'pb-5')}>{children}</div>
