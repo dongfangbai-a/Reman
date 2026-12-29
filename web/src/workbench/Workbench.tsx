@@ -416,7 +416,15 @@ function useTabScroll(selectedKey: string | undefined, count: number): { ref: Re
 	useEffect(() => {
 		const element = ref.current;
 		if (!element) return;
-		element.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+		const tab = element.querySelector('[data-selected-tab]');
+		if (tab) {
+			// 看整枚标签（包括关闭按钮），只滚动标签栏；窄到放不下时优先露出右端的「×」。
+			const { left, right, width } = tab.getBoundingClientRect();
+			const visibleLeft = element.getBoundingClientRect().left + element.clientLeft;
+			const visibleRight = visibleLeft + element.clientWidth;
+			const delta = right > visibleRight || width > element.clientWidth ? right - visibleRight : Math.min(0, left - visibleLeft);
+			if (delta !== 0) element.scrollLeft += delta;
+		}
 		element.dispatchEvent(new Event('scroll'));
 	}, [selectedKey, count]);
 
@@ -451,6 +459,7 @@ function Tab({ item, creator, selected, unseen, outputting, name, renaming, onRe
 	const closeLabel = terminal ? '关闭终端' : item.kind === 'file' ? '关闭文件' : item.kind === 'git' ? '关闭 Git' : item.kind === 'context' ? '关闭上下文预览' : '关闭后台任务';
 	return (
 		<div
+			data-selected-tab={selected ? '' : undefined}
 			draggable={!renaming}
 			title={terminal ? `${name ? `${terminal.terminalId}\n` : ''}${terminal.cwd}\n${terminal.title} · ${terminalStatus(terminal)}` : item.kind === 'file' ? item.path : item.kind === 'git' ? `Git 仓库：${item.root}` : item.kind === 'context' ? `${creator?.name ?? '未知成员'}的上下文预览` : `${creator?.name ?? '未知成员'}的后台任务`}
 			onDragStart={onDragStart}
