@@ -75,8 +75,23 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
 - 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、在浏览器中打开当前实例、切换到其他正在运行的实例和退出：在浏览器中打开会把同一个地址 `http://127.0.0.1:{端口}/#token=…` 交给系统默认浏览器，令牌可复用，浏览器里的页面和桌面壳里的页面可以同时连同一个运行时。日志目录和数据目录在帮助菜单里，打开的是当前实例的目录。非当前实例可以在实例管理页停止后再启动；当前实例不能停止，要重启就退出后重新打开。
-- 运行时由桌面壳启动。第一次启动传 `--port 0` 让系统分配空闲端口，实际端口记在数据目录的 `desktop-port`；之后启动优先沿用这个端口（被别的程序占了才换新的并重记）。网页端的本地存储（主题、通知开关、草稿等）按源（含端口）分开存，端口稳定重开桌面端才不会回到默认。实际端口和 token 从数据目录的 `runtime.json` 读取。
+- 桌面壳用实例的固定端口或传 `--port 0` 自动选端口。无论固定还是自动，成功监听后都会把实际端口记到该实例的 `desktop-port`；自动模式下次优先尝试它，被占用才换新端口。网页端的本地存储（主题、草稿等）按源（含端口）分开存。桌面壳从该实例的 `runtime.json` 读取当前端口和 token，正常退出时该文件会删除。
 - 日志在各自数据目录的 `logs/desktop.log`。
+
+## 不打开桌面端启动运行时
+
+Windows 安装包自带 `remrt`。安装时可选择把它加入当前用户的 PATH，改动后重新打开终端。不选择也可以使用完整路径，默认是 `$env:LOCALAPPDATA\Programs\Reman\runtime\cli\remrt.exe`（某些安装布局在 `resources\runtime\cli` 下）。
+
+```powershell
+remrt init --data-dir "F:\RemanData\example"    # 只初始化，不启动；目录必须不存在或为空
+remrt start --data-dir "F:\RemanData\example"   # 终端打印实际端口和浏览器链接；Ctrl+C 停止
+Set-Location "F:\RemanData\example"
+remrt start --port 6200                         # 没指定 --data-dir 时使用当前目录
+```
+
+- `start` 只接受带 Reman 数据库标记的实例。新版本创建的实例有这个标记；已存在的无标记旧实例继续按原有方式启动，不由 `remrt` 补标记或初始化。
+- `--port <非零端口>` 严格使用指定值，端口占用时退出，不改上次记录。省略端口或传 `--port 0` 时优先使用此实例的 `desktop-port`；没有有效记录或端口已被占用时，交给系统分配。成功启动后更新记录，不修改桌面端的固定端口配置。
+- 同一个目录不能同时启动两个运行时。`remrt` 启动的是独立进程，不由桌面壳启动或停止；更新或卸载该安装前，先在启动它的终端按 Ctrl+C 停止这些实例。
 
 ## 多运行时实例
 
@@ -102,7 +117,7 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 - 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
 - 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
 - 安装器和卸载器图标用 `icons/icon.ico`。
-- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
+- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 命令行工具（可选将 `remrt` 加入 PATH）→ 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
 
 ## 文件拖放
 

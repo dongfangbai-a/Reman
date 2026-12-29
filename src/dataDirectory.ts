@@ -1,6 +1,8 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+export const RUNTIME_DATABASE_FILE = 'runtime.sqlite';
+
 /**
  * 不写 --data-dir 时的数据目录。放本机的应用数据目录，不放会随账户同步的地方：数据库和成员的工作目录可能很大。
  * 网页端的开发服务器也用它找运行时，所以单独放一个文件。

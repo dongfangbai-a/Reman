@@ -38,7 +38,8 @@ Linux 的 `~/.local/share/reman`（设了 `XDG_DATA_HOME` 时在它下面），`
 | `logs/desktop.log` | 桌面壳收集的运行时标准输出与错误输出 |
 | `debug/model-requests/` | 可选的开发调试记录，含敏感数据。默认不生成，见[模型请求记录](#模型请求记录) |
 | `runtime.sqlite` | 数据库：成员、群聊、消息、时间线、运行、审批、后台任务、定时 |
-| `access-token`、`runtime.json` | 访问令牌；`runtime.json` 记录当前运行时的端口、令牌和进程 |
+| `access-token`、`runtime.json` | 访问令牌；`runtime.json` 记录当前运行时的端口、令牌和进程，正常退出时删除 |
+| `desktop-port` | 最近一次成功监听的端口；桌面端或 `remrt` 以自动模式启动时优先尝试它 |
 | `secret-key` | 加密配置里密钥的钥匙，第一次启动时生成；丢了或换了，配置里的密钥要重新填 |
 | `runtime.lock` | 数据目录的锁，保证同一时间只有一个运行时 |
 

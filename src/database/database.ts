@@ -2,8 +2,12 @@ import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import type { EventHub } from '../common/events.ts';
 import { SCHEMA_SQL, SCHEMA_V40_ADDITIONS, SCHEMA_V41_ADDITIONS, SCHEMA_V42_ADDITIONS, SCHEMA_V43_ADDITIONS, SCHEMA_V44_ADDITIONS, SCHEMA_V45_ADDITIONS, SCHEMA_V46_ADDITIONS, SCHEMA_VERSION } from './schema.ts';
+
+/** SQLite 文件身份，与表结构版本无关。只在初始化新库时写入。 */
+export const REMAN_APPLICATION_ID = 0x524D414E; // RMAN
 
 /**
  * 准备好的语句最多留这么多条。SQL 大多是写死的，几百条以内；按 IN 列表长度拼出来的会有很多种，靠这个上限挡住。
@@ -79,9 +83,9 @@ const TIMELINE_INDEXES_V38 = [
 	'CREATE INDEX timeline_items_seen_request_idx ON timeline_items (seen_request_id) WHERE seen_request_id IS NOT NULL',
 ] as const;
 
-function assertSupportedVersion(from: number): void {
+export function assertSupportedVersion(from: number): void {
 	if (from > SCHEMA_VERSION) throw new Error(`这个数据目录是更新版本的 Reman 创建的（表结构 ${from}，当前支持到 ${SCHEMA_VERSION}）`);
-	if (from < 37 || from >= SCHEMA_VERSION) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
+	if (from < 37) throw new Error(`不支持从表结构版本 ${from} 迁移到 ${SCHEMA_VERSION}`);
 }
 
 /** 先把 WAL 写回主文件，再原子替换起始库备份。 */
@@ -286,6 +290,14 @@ function migrate(db: DatabaseSync, path: string, from: number, log?: RuntimeLog)
 	}
 }
 
+function assertInitializedReman(db: DatabaseSync, version: number): void {
+	if (db.prepare('PRAGMA application_id').get()?.['application_id'] !== REMAN_APPLICATION_ID) throw new Error('数据库缺少 Reman 标记或标记不符');
+	if (version === 0 || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'members'").get()) {
+		throw new Error('Reman 数据库未初始化，不能用 start 建库');
+	}
+	assertSupportedVersion(version);
+}
+
 function enableForeignKeys(db: DatabaseSync): void {
 	db.exec('PRAGMA foreign_keys = ON');
 	if (db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys'] !== 1) throw new Error('无法重新启用数据库外键约束');
@@ -314,25 +326,39 @@ export class Database {
 		this.events = events;
 	}
 
+	/** 持有数据目录锁时，以 SQLite 当前视图检查身份、表结构和版本；不迁移、不初始化。 */
+	static assertExistingReman(path: string): void {
+		const db = new DatabaseSync(path, { readOnly: true });
+		try { assertInitializedReman(db, schemaVersion(db)); }
+		finally { db.close(); }
+	}
+
 	/** 打开数据库；旧表结构按版本升级，升级失败保留原库。传 ':memory:' 用于测试。 */
-	static open(path: string, events: EventHub, log?: RuntimeLog): Database {
-		const db = new DatabaseSync(path);
+	static open(path: string, events: EventHub, log?: RuntimeLog, existingRemanOnly = false): Database {
+		const target = existingRemanOnly ? pathToFileURL(path) : path;
+		// mode=rw 不带 SQLite 的 CREATE 标记，即使预检后文件消失也不会重新建库。
+		if (target instanceof URL) target.searchParams.set('mode', 'rw');
+		const db = new DatabaseSync(target);
 		try {
 			const version = schemaVersion(db);
 			const hasTables = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1`).get() !== undefined;
 			const isNew = !hasTables && version === 0;
+			if (existingRemanOnly) assertInitializedReman(db, version);
 			if (!isNew && version !== SCHEMA_VERSION) migrate(db, path, version, log);
 			enableForeignKeys(db);
+			if (isNew) {
+				// 新库的身份和初始版本必须先提交到主文件，CLI 识别时不打开 WAL。
+				if (path !== ':memory:') db.exec('PRAGMA journal_mode = DELETE');
+				db.exec('BEGIN IMMEDIATE');
+				db.exec(SCHEMA_SQL);
+				db.exec(`PRAGMA application_id = ${REMAN_APPLICATION_ID}`);
+				db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+				db.exec('COMMIT');
+			}
 			if (path !== ':memory:') {
 				db.exec('PRAGMA journal_mode = WAL');
 				// WAL 下 NORMAL 不在每次提交时同步写盘，避免阻塞运行时主线程。
 				db.exec('PRAGMA synchronous = NORMAL');
-			}
-			if (isNew) {
-				db.exec('BEGIN IMMEDIATE');
-				db.exec(SCHEMA_SQL);
-				db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-				db.exec('COMMIT');
 			}
 			return new Database(db, events);
 		} catch (error) {

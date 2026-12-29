@@ -78,6 +78,8 @@ const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface IRuntimeOptions {
 	readonly log?: RuntimeLog;
+	/** 独立启动只打开已初始化且带标记的 Reman 数据库，不创建文件或表。 */
+	readonly existingRemanDatabaseOnly?: boolean;
 	/** 数据目录：除了 workspaces 以外，成员改里面的文件、读令牌和密钥都要审批。不给时不保护。 */
 	readonly dataDirectory?: string;
 	/** 成员目录：每个 AI 成员一个文件夹。 */
@@ -212,7 +214,7 @@ export class Runtime {
 		this.events = new EventHub();
 		this.unattendedEnabled = options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1';
 		const unattended = () => this.unattendedEnabled;
-		this.db = Database.open(databasePath, this.events, this.log);
+		this.db = Database.open(databasePath, this.events, this.log, options.existingRemanDatabaseOnly);
 		const { workspacesDirectory, eventRoutesDirectory, eventLogsDirectory } = options;
 		const customToolsDirectory = options.customToolsDirectory ?? (options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'custom-tools'));
 		const builtinCustomToolsDirectory = options.builtinCustomToolsDirectory ?? BUILTIN_CUSTOM_TOOLS_DIRECTORY;

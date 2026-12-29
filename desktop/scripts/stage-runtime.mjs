@@ -1,4 +1,5 @@
-import { cpSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -29,6 +30,22 @@ const copy = (from, to = from, filter) => {
 };
 
 copy('src', 'src', source => !/\.test\.(ts|tsx)$/.test(source));
+// PATH 只暴露独立的 remrt 启动器，不把内置 Node 或整个运行时资源目录加入 PATH。
+const cli = join(stage, 'cli');
+mkdirSync(cli, { recursive: true });
+// 静态链接 MSVC 运行库，干净的 Windows 无需预装 VC++ Redistributable。
+// MSVC 仍可能生成 PDB；在组装目录外编译，只复制 exe。
+const cliBuild = mkdtempSync(join(tmpdir(), 'reman-cli-'));
+try {
+	const executable = join(cliBuild, 'remrt.exe');
+	const builtCli = spawnSync('rustc', ['--edition=2021', '-C', 'opt-level=2', '-C', 'target-feature=+crt-static',
+		'-C', 'debuginfo=0', '-C', 'strip=symbols',
+		join(desktop, 'src-tauri', 'windows', 'remrt.rs'), '-o', executable], { stdio: 'inherit' });
+	if (builtCli.error || builtCli.status !== 0) throw new Error(`编译 remrt 失败：${builtCli.error?.message ?? `退出码 ${builtCli.status}`}`);
+	cpSync(executable, join(cli, 'remrt.exe'));
+} finally {
+	rmSync(cliBuild, { recursive: true, force: true });
+}
 copy('skills');
 copy('custom-tools');
 copy('vendor', 'vendor', source => !source.endsWith(`${sep}vendor${sep}ripgrep${sep}rg.exe`));
