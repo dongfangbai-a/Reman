@@ -151,6 +151,29 @@ export function bucketLabel(start: number, granularity: UsageGranularity, timeZo
 	return `${date.month}/${date.day}`;
 }
 
+/** 首末刻度靠边，其余对准柱心。柱子数量不能整除时，按实际间距减少刻度，不省略末尾时间。 */
+export function trendAxisLabels(points: readonly { start: number }[], granularity: UsageGranularity, timeZone: string, width: number) {
+	const clockOnly = granularity === 'hour' && width < 420;
+	const limit = width < 420 && !clockOnly ? 4 : 7;
+	for (let size = Math.min(points.length, limit); size > 0; size--) {
+		const labels: { index: number; text: string }[] = [];
+		let nextLeft = 0;
+		for (let i = 0; i < size; i++) {
+			const index = size === 1 ? 0 : Math.round(i * (points.length - 1) / (size - 1));
+			const { start } = points[index]!;
+			const text = clockOnly ? bucketClock(start, timeZone) : bucketLabel(start, granularity, timeZone);
+			// 11px 等宽数字按每字符 7px 预留，包含回拨时的时区后缀，无需测量 DOM。
+			const length = text.length * 7;
+			const left = i === 0 ? 0 : i === size - 1 ? width - length : (index + 0.5) / points.length * width - length / 2;
+			if (size > 2 && left < nextLeft) break;
+			labels.push({ index, text });
+			nextLeft = left + length + 8;
+		}
+		if (labels.length === size) return labels;
+	}
+	return [];
+}
+
 /** tooltip 的完整时间范围；end 是不含的下一桶边界。 */
 export function bucketRangeLabel(start: number, end: number, granularity: UsageGranularity, timeZone: string): string {
 	const from = dateParts(start, timeZone);

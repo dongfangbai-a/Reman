@@ -1,8 +1,11 @@
+import * as Popover from '@radix-ui/react-popover';
+import { ChevronDown, X } from 'lucide-react';
 import { Fragment, memo } from 'react';
 import clsx from 'clsx';
 import type { IUsageKindGroup, IUsageSummary } from '../../api/types.ts';
 import { cacheFacts } from '../../lib/cacheUsage.ts';
 import { formatPercent } from '../../lib/format.ts';
+import { IconButton } from '../../ui/Button.tsx';
 import { completeCacheCoverage, completeTokenCoverage, formatUsageTokens, totalTokens, totalUsageValue, uncachedInput, usageValue } from './helpers.ts';
 
 const CACHED_COLOR = 'var(--c-usage-cached)';
@@ -45,8 +48,11 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 	const summary = `总 Token ${totalLabel}，${segments.map(segment => `${segment.label} ${segment.labelValue}`).join('，')}`;
 
 	return (
-		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
-			<h2 className="font-semibold">Token 构成</h2>
+		<section className="@container min-w-0 rounded-xl border border-line bg-raised p-4 shadow-xs">
+			<div className="flex items-center justify-between gap-2">
+				<h2 className="font-semibold">Token 构成</h2>
+				{facts.length > 0 && <CachePopover facts={facts} />}
+			</div>
 			<div className="mt-3 flex items-center gap-5 @max-[22rem]:gap-3 @max-[19.5rem]:flex-col">
 				<div className="relative size-[7.25rem] shrink-0 @max-[22rem]:size-26 @max-[19.5rem]:size-28">
 					<svg viewBox="0 0 120 120" className="size-full -rotate-90" role="img" aria-label={summary}>
@@ -86,21 +92,37 @@ export const TokenComposition = memo(function TokenComposition({ totals }: { rea
 					))}
 				</div>
 			</div>
-			{facts.length > 0 && <details className="mt-3 border-t border-line pt-2 text-xs text-fg-2">
-				<summary className="cursor-pointer hover:text-fg">缓存明细</summary>
-				<CacheDetails facts={facts} />
-			</details>}
 		</section>
 	);
 });
 
+function CachePopover({ facts }: { facts: ReturnType<typeof cacheFacts> }) {
+	return (
+		<Popover.Root>
+			<Popover.Trigger className="group -my-1 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs text-usage-pick hover:bg-usage-fill focus-visible:outline-2 focus-visible:outline-accent data-[state=open]:bg-usage-fill">
+				缓存明细<ChevronDown size={14} aria-hidden className="group-data-[state=open]:rotate-180" />
+			</Popover.Trigger>
+			<Popover.Portal>
+				<Popover.Content aria-label="缓存明细" align="end" sideOffset={6} collisionPadding={12}
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-4 shadow-lg">
+					<div className="flex items-center justify-between">
+						<h3 className="font-semibold">缓存明细</h3>
+						<Popover.Close asChild><IconButton label="关闭缓存明细" className="-my-1 size-7"><X size={15} /></IconButton></Popover.Close>
+					</div>
+					<CacheDetails facts={facts} />
+				</Popover.Content>
+			</Popover.Portal>
+		</Popover.Root>
+	);
+}
+
 function CacheDetails({ facts }: { facts: ReturnType<typeof cacheFacts> }) {
 	return (
 		<div className="mt-2 text-xs text-fg-2">
-			<dl className="space-y-1 tabular-nums">
-				{facts.map(([name, value]) => <div key={name} className="flex flex-wrap justify-between gap-x-3"><dt>{name}</dt><dd>{value}</dd></div>)}
+			<dl className="space-y-2 tabular-nums">
+				{facts.map(([name, value]) => <div key={name} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5"><dt>{name}</dt><dd className="ml-auto text-right font-medium text-fg">{value}</dd></div>)}
 			</dl>
-			<p className="mt-2 text-fg-3">缓存读写已计入输入。三项数据齐全时，输入减去缓存读写即为普通输入。</p>
+			<p className="mt-3 border-t border-line pt-2 leading-5 text-usage-aux">缓存读写已计入输入。三项数据齐全时，输入减去缓存读写即为普通输入。</p>
 		</div>
 	);
 }
@@ -120,7 +142,7 @@ export const RequestComposition = memo(function RequestComposition({ totals, byK
 	const responseShare = completed > 0 ? rows[0]!.requests / completed : 0;
 
 	return (
-		<section className="@container flex min-w-0 flex-col justify-center rounded-xl border border-line bg-raised p-4 shadow-xs">
+		<section className="@container min-w-0 rounded-xl border border-line bg-raised p-4 shadow-xs only:col-span-full">
 			<div className="flex items-baseline justify-between gap-2">
 				<h2 className="font-semibold">请求构成</h2>
 				<span className="text-xs text-usage-aux">成功 {completed.toLocaleString()} 次</span>

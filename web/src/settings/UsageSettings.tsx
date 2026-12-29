@@ -100,7 +100,7 @@ export function UsageSettings() {
 							<UsageKpiCards totals={data.totals} previous={data.previous} />
 							<div className="grid grid-cols-1 gap-4 @[72rem]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
 								<UsageTrendChart series={data.series} granularity={data.granularity} until={data.until} timeZone={data.timeZone} />
-								<div className="grid grid-cols-1 gap-4 @[48rem]:grid-cols-2 @[72rem]:grid-cols-1 @[72rem]:grid-rows-2">
+								<div className="grid grid-cols-1 content-start gap-4 @[48rem]:grid-cols-2 @[72rem]:grid-cols-1">
 									<TokenComposition totals={data.totals} />
 									<RequestComposition totals={data.totals} byKind={data.byKind} />
 								</div>
@@ -157,10 +157,10 @@ function UsageSkeleton() {
 				))}
 			</div>
 			<div className="grid grid-cols-1 gap-4 @[72rem]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-				<div className="min-w-0 h-80 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
+				<div className="min-h-80 min-w-0 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
 				<div className="grid grid-cols-1 gap-4 @[48rem]:grid-cols-2 @[72rem]:grid-cols-1">
-					<div className="h-52 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
-					<div className="h-52 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
+					<div className="h-46 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
+					<div className="h-43 animate-pulse rounded-xl border border-line bg-raised shadow-xs motion-reduce:animate-none" />
 				</div>
 			</div>
 			<div className="grid grid-cols-1 gap-4 @[72rem]:grid-cols-2">

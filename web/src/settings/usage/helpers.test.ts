@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
 	averageTokens, bucketClock, bucketLabel, bucketRangeLabel, deltaText, formatUsageTokens, hitRate, outputShare, percentDelta, pointsDelta,
-	successRate, tokenShare, totalTokens, totalUsageValue, uncachedInput, weekdayNameOf,
+	successRate, tokenShare, totalTokens, totalUsageValue, trendAxisLabels, uncachedInput, weekdayNameOf,
 } from './helpers.ts';
 
 test('用量文案计算：合计、命中率、成功率、占比和平均，分母为 0 返回 null', () => {
@@ -69,6 +69,26 @@ test('小时标签：夏令时回拨那天重复的 01:00 带时区缩写区分'
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 6), Date.UTC(2026, 10, 1, 7), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 01:00 CDT – 01:00 CST');
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 7), Date.UTC(2026, 10, 1, 8), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 01:00 CST – 02:00');
 	assert.equal(bucketRangeLabel(Date.UTC(2026, 10, 1, 8), Date.UTC(2026, 10, 1, 9), 'hour', 'America/Chicago'), '2026 年 11 月 1 日 02:00 – 03:00');
+});
+
+test('趋势横轴保留实际首末时间，窄屏只写钟点，空序列和单柱不重复标签', () => {
+	const points = Array.from({ length: 24 }, (_, i) => ({ start: Date.UTC(2026, 11, 28, 16 + i) }));
+	const wide = trendAxisLabels(points, 'hour', 'UTC', 814);
+	assert.deepEqual(wide[0], { index: 0, text: '12/28 16:00' });
+	assert.deepEqual(wide.at(-1), { index: 23, text: '12/29 15:00' });
+	assert.deepEqual(trendAxisLabels(points, 'hour', 'UTC', 284).at(-1), { index: 23, text: '15:00' });
+	assert.deepEqual(trendAxisLabels(points.slice(-1), 'hour', 'UTC', 284), [{ index: 0, text: '15:00' }]);
+	assert.deepEqual(trendAxisLabels([], 'hour', 'UTC', 284), []);
+});
+
+test('趋势横轴的刻度按柱心间距避让，给回拨时的时区后缀留出空间', () => {
+	const points = Array.from({ length: 24 }, (_, i) => ({ start: Date.UTC(2026, 10, 1, i - 16) }));
+	const labels = trendAxisLabels(points.slice(-10), 'hour', 'UTC', 469);
+	assert.ok(labels.length >= 3 && labels.length < 6);
+	assert.equal(labels.at(-1)?.index, 9);
+	const dst = trendAxisLabels(points, 'hour', 'America/Chicago', 284);
+	assert.deepEqual(dst.at(-1), { index: 23, text: '01:00 CST' });
+	assert.ok(dst.length < trendAxisLabels(points, 'hour', 'UTC', 284).length);
 });
 
 test('用量数字：十亿以上写成 B，以下沿用 k、M，不会出现 1000M', () => {
