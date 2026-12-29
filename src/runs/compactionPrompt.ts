@@ -113,6 +113,7 @@ Return only one valid JSON object. Its only top-level fields are the required ar
 		limit: (limit: number, hardLimit: number) => `- Memory is limited to ${limit} characters. You may go over for now, but after your edits it must not exceed ${hardLimit} characters; when over the limit you may also merge or trim existing memory.`,
 		empty: 'Memory is currently empty.',
 		same: (chars: number) => `The current memory is the same as the "# Your memory" section at the start, ${chars} characters.`,
+		inNotice: (chars: number) => `The latest full memory is in the Memory section of the runtime update above (${chars} characters). Use that text for memory edits.`,
 		current: (chars: number, text: string) => `Current memory (${chars} characters, this is authoritative):\n${text}`,
 	},
 	problems: {

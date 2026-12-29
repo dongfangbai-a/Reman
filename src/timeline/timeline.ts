@@ -277,6 +277,8 @@ export interface INoticePart {
 	readonly text: string;
 	readonly brief: string;
 	readonly value: string;
+	/** 通讯录实体在已授权或此前可见的快照中的标签，用于恢复移除通知。 */
+	readonly label?: string;
 	readonly correction?: boolean;
 }
 
@@ -760,6 +762,17 @@ export class Timeline {
 			SELECT item.item_id, item.content_number, item.kind, item.request_id, item.seen_request_id,
 				CASE WHEN item.kind IN ('summary', 'omission') THEN item.payload_json END AS payload_json
 			FROM timeline_items item`, memberId, through);
+	}
+
+	/** 只取当前可见的结构化记忆说明；历史原文不随模型回放的投影改变。 */
+	visibleMemoryNotices(memberId: string): Extract<TimelineItem, { kind: 'change_notice' }>[] {
+		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM}
+			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind = 'change_notice'
+			AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(item.payload_json) THEN
+				CASE WHEN json_type(item.payload_json, '$.parts') = 'array' THEN json_extract(item.payload_json, '$.parts') END END) AS part
+				WHERE CASE WHEN part.type = 'object' THEN json_extract(part.value, '$.key') END = 'memory')
+			ORDER BY item.item_id`, memberId);
+		return rows.map(row => this.toItem(row)).filter(item => item.kind === 'change_notice');
 	}
 
 	/** 完整组装一次取到位置和正文。原始行只用来排位置，解析后的条目直接用于分组和回放。 */

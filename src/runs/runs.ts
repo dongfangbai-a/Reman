@@ -877,8 +877,9 @@ export class Runs {
 		} catch {
 			return 'model';
 		}
-		const units = this.context.unitInfos(member.memberId);
-		if (this.optimizer.inputTokens(member, this.context.prefix(member), units) < settings.tokens) return 'below';
+		const snapshot = this.snapshots.current(member);
+		const units = this.context.unitInfos(member.memberId, snapshot.memoryReplay);
+		if (this.optimizer.inputTokens(member, snapshot.prefix, units, snapshot.tools) < settings.tokens) return 'below';
 		if (!this.optimizer.canOptimize(member.memberId, windowOf(model), units)) return 'nothing';
 		return undefined;
 	}
@@ -915,7 +916,7 @@ export class Runs {
 		}
 		const snapshot = this.snapshots.current(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const base = this.context.build(memberId);
+		const base = this.context.build(memberId, undefined, snapshot.memoryReplay);
 		const built = { ...base, units: [...base.units, ...this.context.previewNotices(memberId, snapshot)] };
 		const input = this.context.input(prefix, built);
 		const kinds = this.context.inputKinds(built);
@@ -944,10 +945,10 @@ export class Runs {
 		const through = this.timeline.latestItemId(memberId);
 		const reusable = this.started && !this.db.inTransaction;
 		// 快照可以包含来自配置、记忆文件和终端的未落库变更，不能仅用事件序号判断。
-		const key = fingerprint([contextWindow, prefix, snapshot.memory, snapshot.tools, snapshot.notices]);
+		const key = fingerprint([contextWindow, prefix, snapshot.memory, snapshot.tools, snapshot.notices, [...snapshot.memoryReplay]]);
 		let state = reusable ? this.hotUsage.get(memberId) : undefined;
 		if (!state || state.key !== key || state.through !== through || state.imagesUntil <= Date.now()) {
-			const units = [...this.context.unitInfos(memberId), ...this.context.previewNotices(memberId, snapshot)];
+			const units = [...this.context.unitInfos(memberId, snapshot.memoryReplay), ...this.context.previewNotices(memberId, snapshot)];
 			const measured = this.optimizer.measured(member, prefix, units, snapshot.tools);
 			const pending = this.activities.get(memberId)?.phase === 'tools'
 				? units.findLast(u => u.kind === 'request') : undefined;
@@ -1197,9 +1198,13 @@ export class Runs {
 				if (wake.resume) this.db.run('UPDATE member_states SET pending_resume = 0 WHERE member_id = ?', memberId);
 				return false;
 			}
-			if (cooling && this.optimizer.inputTokens(member, this.context.prefix(member)) >= this.contextWindow(member) * OPTIMIZE_RATIO) {
-				this.compaction.defer(memberId);
-				return false;
+			if (cooling) {
+				const snapshot = this.snapshots.current(member);
+				const units = this.context.unitInfos(memberId, snapshot.memoryReplay);
+				if (this.optimizer.inputTokens(member, snapshot.prefix, units, snapshot.tools) >= this.contextWindow(member) * OPTIMIZE_RATIO) {
+					this.compaction.defer(memberId);
+					return false;
+				}
 			}
 			const through = this.timeline.latestItemId(memberId);
 			if (expired) this.compaction.claim(memberId, through);
@@ -1490,7 +1495,7 @@ export class Runs {
 			if (trigger === 'before_request' && previousWindow !== max && !this.isOptimizationPhase(this.continuation(runId))) this.omitOverflow(member, max, through);
 			previousWindow = max;
 			const snapshot = this.snapshots.prepare(member);
-			const built = this.context.build(memberId, through);
+			const built = this.context.build(memberId, through, snapshot.memoryReplay);
 			const prefix = this.context.prefix(member, snapshot);
 			const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
 			const inputTokens = measured.tokens;
@@ -1527,7 +1532,7 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.build(memberId, this.continuation(runId)?.through).units;
+		const units = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay).units;
 		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) return;
 		await this.optimizeOnce(runId, member, model, { prefix, units, inputTokens: this.optimizer.inputTokens(member, prefix, units, snapshot.tools), snapshot }, signal, 'manual');
 	}
@@ -1542,7 +1547,7 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.build(memberId, this.continuation(runId)?.through).units;
+		const units = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay).units;
 		// 判断之后到开始之前成员又收到了内容，能处理的没有了：这次机会作废。
 		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) {
 			const state = this.idleStates.get(memberId);
@@ -1593,19 +1598,21 @@ export class Runs {
 		let progress = initial;
 		let target = initialTarget;
 		let packet = built;
+		let packetMemory = context.snapshot.knownMemory;
 		let owner = member;
 		let tools = context.snapshot.tools;
 		let sent = initial.sent ?? (target && optimizationAttempt(target, conversation, built));
 		let refresh = rebuild && !initial.returned;
-		const refreshPacket = () => {
+		const refreshPacket = (refreshModel: boolean) => {
 			owner = this.members.requireAi(memberId);
-			const conversation = this.models.resolve(owner.model);
-			target = this.models.resolveCompaction(owner.compactionModel, conversation, this.effectiveReasoning(owner, conversation.defaultReasoning));
-			const snapshot = this.snapshots.prepare(owner, undefined, true);
-			const { units } = this.context.build(memberId, this.continuation(runId)!.through);
+			const currentConversation = refreshModel ? this.models.resolve(owner.model) : conversation;
+			if (refreshModel || !target) target = this.models.resolveCompaction(owner.compactionModel, currentConversation, this.effectiveReasoning(owner, currentConversation.defaultReasoning));
+			const snapshot = this.snapshots.prepare(owner, undefined, refreshModel);
+			packetMemory = snapshot.knownMemory;
+			const { units } = this.context.build(memberId, this.continuation(runId)!.through, snapshot.memoryReplay);
 			const prefix = this.context.prefix(owner, snapshot);
-			packet = this.optimizationInput(owner, conversation, { prefix, units, inputTokens: this.optimizer.inputTokens(owner, prefix, units, snapshot.tools), snapshot }, target, progress);
-			sent = optimizationAttempt(target, conversation, packet);
+			packet = this.optimizationInput(owner, currentConversation, { prefix, units, inputTokens: this.optimizer.inputTokens(owner, prefix, units, snapshot.tools), snapshot }, target, progress);
+			sent = optimizationAttempt(target, currentConversation, packet);
 			tools = snapshot.tools;
 			refresh = false;
 			onAttempt(sent);
@@ -1629,8 +1636,9 @@ export class Runs {
 			const proposal = firstProposal()!;
 			const low = proposal.lowReduction;
 			const reason = low && compactionPrompt.lowReduction(low.freedPercent, low.afterPercent);
-			const mode = requests[0]?.retryMode;
-			if (!mode) throw new RecoveryProofError();
+			const initialMode = requests[0]?.retryMode;
+			if (!initialMode) throw new RecoveryProofError();
+			const mode = packetMemory !== progress.memoryBefore && initialMode === 'full' ? 'feedback_only' : initialMode;
 			const crossModel = !sent || !sameModel(first.sent.target, sent.target);
 			const reported = first.sent.inputProof && first.sent.inputProof === sent?.inputProof ? first.response.usage?.inputTokens : undefined;
 			return this.optimizer.retryInput(base, first.response.output, proposal, reason, reported, mode, crossModel);
@@ -1650,7 +1658,7 @@ export class Runs {
 				const images = { count: 0, base64Bytes: 0 };
 				const state = this.continuation(runId)!;
 				if (id === null) {
-					if (refresh || !target) refreshPacket();
+					if (refresh || !target || this.optimizer.memoryChanged(memberId, packetMemory)) refreshPacket(refresh || !target);
 					const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
 					if (!input) throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
 					id = this.requestTransaction(() => {
@@ -1670,8 +1678,8 @@ export class Runs {
 						await this.snapshots.waitForSandbox();
 						signal.throwIfAborted();
 						this.memberFiles?.assertReady(memberId);
-						const rebuilding = rebuildInputs;
-						if (rebuilding || !target) refreshPacket();
+						const rebuilding = rebuildInputs || !target || this.optimizer.memoryChanged(memberId, packetMemory);
+						if (rebuilding) refreshPacket(rebuildInputs || !target);
 						rebuildInputs = true;
 						const actual = target!;
 						if (packet.overBudget) throw new ModelError('compaction_budget', '当前配置无法装入已安排的整理范围', false);
@@ -1737,9 +1745,10 @@ export class Runs {
 			};
 			if (attempt === 1 && (proposal.contextInvalid || low)) {
 				const previous = sent;
-				if (!target) refreshPacket();
+				if (!target || this.optimizer.memoryChanged(memberId, packetMemory)) refreshPacket(!target);
 				const crossModel = !sameModel(previous.target, sent!.target);
-				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, previous.inputProof && previous.inputProof === sent?.inputProof ? response.usage?.inputTokens : undefined, undefined, crossModel);
+				const retryMode = packetMemory !== progress.memoryBefore && !proposal.memoryOnly ? 'feedback_only' : undefined;
+				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, previous.inputProof && previous.inputProof === sent?.inputProof ? response.usage?.inputTokens : undefined, retryMode, crossModel);
 				if (!retry) {
 					if (low) return { proposal, requestId: id, inputEstimate: estimate, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案', sent: previous };
 					throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
@@ -1946,7 +1955,7 @@ export class Runs {
 				const snapshot = this.snapshots.prepare(next, { reusableTokens: reliable ? tokens : undefined });
 				const prefix = this.context.prefix(next, snapshot);
 				// prepare 可能恢复说明或追加计划。后值必须包含同一范围内最终会发送的条目。
-				const afterUnits = this.context.build(memberId, state.through).units;
+				const afterUnits = this.context.build(memberId, state.through, snapshot.memoryReplay).units;
 				const after = this.optimizer.estimate(next, prefix, afterUnits, snapshot.tools);
 				this.optimizer.estimates.retain(next, prefix, snapshot.tools, context.units, afterUnits);
 				const measured = this.optimizer.measured(next, prefix, afterUnits, snapshot.tools);
@@ -2031,8 +2040,9 @@ export class Runs {
 			return false;
 		}
 		const max = windowOf(model);
-		const units = this.context.unitInfos(memberId);
-		return this.optimizer.inputTokens(member, this.context.prefix(member), units) >= max * OPTIMIZE_RATIO
+		const snapshot = this.snapshots.current(member);
+		const units = this.context.unitInfos(memberId, snapshot.memoryReplay);
+		return this.optimizer.inputTokens(member, snapshot.prefix, units, snapshot.tools) >= max * OPTIMIZE_RATIO
 			&& this.optimizer.canOptimize(memberId, max, units);
 	}
 
@@ -2200,7 +2210,7 @@ export class Runs {
 		const member = this.members.requireAi(memberId);
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member, undefined, true);
-		return { member, model, built: this.context.build(memberId, through), prefix: this.context.prefix(member, snapshot), tools: snapshot.tools };
+		return { member, model, built: this.context.build(memberId, through, snapshot.memoryReplay), prefix: this.context.prefix(member, snapshot), tools: snapshot.tools };
 	}
 
 	private isOptimizationPhase(state: IRunContinuation | undefined): boolean {

@@ -7,7 +7,7 @@ import { planNoteText } from '../plans/plans.ts';
 import { resourceImage, type Resources } from '../resources/resources.ts';
 import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IContextShapeRow, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { memorySection, type ContextSnapshots, type IContextSnapshot } from './snapshots.ts';
-import { ESTIMATE_VERSION, estimateTokens, unitTokens, type IUnitTokens } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateTokens, fingerprint, unitTokens, type IUnitTokens } from './tokens.ts';
 
 const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\n\nKeywords: ${keywords.join(', ')}` : '';
 
@@ -66,6 +66,7 @@ interface IPlacedUnit {
 	readonly foreign: boolean;
 	readonly origin?: IModelRef;
 	readonly runId: number;
+	readonly noticeText?: string;
 }
 
 /** 上下文里一条输入的来源；预览据此判断类型和颜色，不解析消息文字。 */
@@ -151,11 +152,11 @@ export class ContextBuilder {
 	 * 拼一次上下文，同时记下拼到了哪一条。
 	 * 每个单元的估算也在这里算好存进缓存：之后按形状取用量（unitInfos）不用再读内容。
 	 */
-	build(memberId: string, through?: number): IBuiltContext {
+	build(memberId: string, through?: number, memoryReplay = this.snapshots.memoryReplay(memberId)): IBuiltContext {
 		const cache = this.unitCache(memberId);
-		const { units, messages } = this.unitsWithMessages(memberId, cache, through);
+		const { units, messages } = this.unitsWithMessages(memberId, cache, memoryReplay, through);
 		cache.units.clear();
-		for (const unit of units) cache.units.set(unitKey(unit), cachedUnit(unit));
+		for (const unit of units) cache.units.set(unitKey(unit, memoryReplay.get(unit.itemIds[0]!)), cachedUnit(unit));
 		return { units, messages, seenThroughItemId: through ?? this.timeline.latestItemId(memberId) };
 	}
 
@@ -201,23 +202,23 @@ export class ContextBuilder {
 	 * 只读在上下文里的条目，按写进时间线、请求发出时存下的位置排，耗时和时间线多长无关（运行时设计第 5 部分「上下文里的先后」）。
 	 */
 	units(memberId: string): ContextUnit[] {
-		return this.unitsWithMessages(memberId, this.unitCache(memberId)).units;
+		return this.unitsWithMessages(memberId, this.unitCache(memberId), this.snapshots.memoryReplay(memberId)).units;
 	}
 
 	/**
 	 * 每个单元的形状和估算，按模型看到的先后排，和 units() 的顺序一样。
 	 * 估算有缓存：缓存里没有的单元才读它的内容来算（见 unitCache）。上下文用量、能不能压缩用这个，不必每次读全部内容。
 	 */
-	unitInfos(memberId: string): IUnitShape[] {
+	unitInfos(memberId: string, memoryReplay = this.snapshots.memoryReplay(memberId)): IUnitShape[] {
 		const cache = this.unitCache(memberId);
-		const entries = this.placedUnits(memberId, cache, this.timeline.inContextShape(memberId));
-		const keys = entries.map(unitKey);
+		const entries = this.placedUnits(memberId, cache, this.timeline.inContextShape(memberId), memoryReplay);
+		const keys = entries.map(entry => unitKey(entry, entry.noticeText));
 		// 缓存里没有的单元才读内容，一次读完：冷缓存时和拼一遍上下文的代价一样，之后只读新增的那几个单元。
 		// 图片资源在时间线之外，可以丢失或恢复，只为这些单元重验资源头。
 		const missing = entries.filter((_, index) => cache.units.get(keys[index]!)?.tokens.images !== false);
 		if (missing.length > 0) {
 			const units = this.readUnits(memberId, missing, cache).units;
-			for (const unit of units) cache.units.set(unitKey(unit), cachedUnit(unit));
+			for (const unit of units) cache.units.set(unitKey(unit, memoryReplay.get(unit.itemIds[0]!)), cachedUnit(unit));
 		}
 		// 已经不在上下文里的单元不留着：压缩、拿出上下文后缓存和上下文一样大。
 		const current = new Set(keys);
@@ -250,9 +251,9 @@ export class ContextBuilder {
 	}
 
 	/** 拼上下文时一次取完收到的消息；build 和预览判来源类型共用这一份。 */
-	private unitsWithMessages(memberId: string, cache: IUnitCache, through?: number): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
+	private unitsWithMessages(memberId: string, cache: IUnitCache, memoryReplay: ReadonlyMap<number, string | null>, through?: number): { readonly units: ContextUnit[]; readonly messages: ReadonlyMap<number, IMessage> } {
 		const { rows, items } = this.timeline.inContext(memberId, through);
-		return this.readUnits(memberId, this.placedUnits(memberId, cache, rows, items), cache, items);
+		return this.readUnits(memberId, this.placedUnits(memberId, cache, rows, memoryReplay, items), cache, items);
 	}
 
 	/**
@@ -272,7 +273,7 @@ export class ContextBuilder {
 	 * 在上下文里的单元的位置和形状，按模型看到的先后排：收到的内容按「模型什么时候看到」排，一次请求发出后才到的消息排在这次请求的输出后面；
 	 * 摘要和省略说明排在它们替代的最早一条内容的位置。完整组装传入同批已解析的条目，轻量查询只传形状。
 	 */
-	private placedUnits(memberId: string, cache: IUnitCache, rows: readonly IContextShapeRow[], items?: ReadonlyMap<number, TimelineItem>): IPlacedUnit[] {
+	private placedUnits(memberId: string, cache: IUnitCache, rows: readonly IContextShapeRow[], memoryReplay: ReadonlyMap<number, string | null>, items?: ReadonlyMap<number, TimelineItem>): IPlacedUnit[] {
 		const target = cache.model;
 
 		// 形状不对的输出和工具结果读出来会降级成一条「不可读」的变动说明：它不是这次请求的一部分，按收到的内容进上下文
@@ -314,8 +315,10 @@ export class ContextBuilder {
 					place: places.get(anchor)!, at: anchor, before: true, foreign: false, runId: 0,
 				});
 			} else {
+				const noticeText = row.kind === 'change_notice' ? memoryReplay.get(row.item_id) : undefined;
+				if (noticeText === null) continue;
 				placed.push({
-					kind: 'incoming', number: row.content_number, requestId: null, itemIds: [row.item_id],
+					kind: 'incoming', number: row.content_number, requestId: null, itemIds: [row.item_id], noticeText,
 					place: placeOf(row), at: row.content_number, before: false, foreign: false, runId: 0,
 				});
 			}
@@ -342,7 +345,7 @@ export class ContextBuilder {
 
 	/** 把一个单元的内容拼成它在上下文里的输入，并估算 token。items 和 messages 是已经读出来的。 */
 	private materialize(memberId: string, entry: IPlacedUnit, items: ReadonlyMap<number, TimelineItem>, messages: ReadonlyMap<number, IMessage>, cache: IUnitCache): ContextUnit {
-		const previous = cache.units.get(unitKey(entry));
+		const previous = cache.units.get(unitKey(entry, entry.noticeText));
 		const vision = cache.model?.vision;
 		if (entry.kind === 'request') {
 			const group = entry.itemIds.map(itemId => items.get(itemId) as RunItem);
@@ -356,7 +359,7 @@ export class ContextBuilder {
 		const number = entry.number!;
 		if (entry.kind === 'incoming') {
 			const incoming = item as IncomingItem;
-			const input = this.incomingInput(memberId, incoming, incoming.kind === 'message' ? messages.get(incoming.messageId) : undefined);
+			const input = this.incomingInput(memberId, incoming, incoming.kind === 'message' ? messages.get(incoming.messageId) : undefined, entry.noticeText);
 			return { kind: 'incoming', number, requestId: null, items: [incoming], itemIds: entry.itemIds, input, tokens: this.replayTokens('incoming', true, input, vision, previous) };
 		}
 		const input = entry.kind === 'summary' ? summaryMessage((item as SummaryItem).summary, number) : omissionInput((item as OmissionItem).omission, number);
@@ -391,7 +394,10 @@ export class ContextBuilder {
 
 	incomingSize(viewerMemberId: string, item: TimelineItem) {
 		if (!isIncoming(item) || item.contextState !== 'visible') return { tokens: 0, images: false };
-		const input = this.incomingInput(viewerMemberId, item);
+		const noticeText = item.kind === 'change_notice' && Array.isArray(item.notice.parts) && item.notice.parts.some(part => part?.key === 'memory')
+			? this.snapshots.memoryReplay(viewerMemberId).get(item.itemId) : undefined;
+		if (noticeText === null) return { tokens: 0, images: false };
+		const input = this.incomingInput(viewerMemberId, item, undefined, noticeText);
 		const images = hasImages(input);
 		const measured = images ? this.resources.describe(input, this.currentModel(this.members.requireAi(viewerMemberId))?.vision, true) : input;
 		return { tokens: estimateTokens(measured), images };
@@ -401,9 +407,9 @@ export class ContextBuilder {
 	 * 收到的一条内容在上下文里的样子：第一条是只有编号的用户消息（带着时间时写在编号后面），第二条是正文。
 	 * 用户直接说的话开头写明来源，消息的来源由说明行带着；图片附件跟在文字中间。
 	 */
-	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage): object[] {
+	private incomingInput(viewerMemberId: string, item: IncomingItem, message?: IMessage, noticeText?: string): object[] {
 		const number = numberMessage(item.contentNumber, item.time?.text);
-		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(this.incomingText(viewerMemberId, item))];
+		if (item.kind !== 'message' && item.kind !== 'user_input') return [number, userMessage(noticeText ?? this.incomingText(viewerMemberId, item))];
 		const source = item.kind === 'user_input' ? USER_INPUT_SOURCE : undefined;
 		const parts = item.kind === 'message'
 			? this.describer.messageParts(viewerMemberId, message ?? this.messages.get(item.messageId)!)
@@ -495,8 +501,9 @@ function inputKind(value: object): ContextInputKind {
 }
 
 /** 键只定位候选；工具组中间项也可能移出。正式组装仍用完整回放指纹核对内容。 */
-function unitKey({ kind, requestId, itemIds }: Pick<IUnitShape, 'kind' | 'requestId' | 'itemIds'>): string {
-	return requestId === null ? `${kind}:${itemIds[0]}` : `r:${requestId}:${itemIds.join(',')}`;
+function unitKey({ kind, requestId, itemIds }: Pick<IUnitShape, 'kind' | 'requestId' | 'itemIds'>, noticeText?: string | null): string {
+	const base = requestId === null ? `${kind}:${itemIds[0]}` : `r:${requestId}:${itemIds.join(',')}`;
+	return noticeText == null ? base : `${base}:${fingerprint(noticeText)}`;
 }
 
 /** 只留计量，不持有原条目、输入或图片正文。 */

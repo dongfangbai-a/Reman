@@ -271,6 +271,11 @@ export class Optimizer {
 			ORDER BY item_id DESC LIMIT 1`, memberId, ESTIMATE_VERSION, target.ref.provider, target.ref.model, target.scope, CALIBRATION_MIN, CALIBRATION_MAX, target.window, Number.MAX_SAFE_INTEGER);
 	}
 
+	/** 记忆改变时，下一次真正发送前要重建输入，不能沿用已过时的全文。 */
+	memoryChanged(memberId: string, previous: string): boolean {
+		return this.memories.read(memberId) !== previous;
+	}
+
 	/**
 	 * 压缩请求：沿用对话的分组和快照，按目标模型准备输入，末尾追加任务。请求不超过压缩窗口的八成。
 	 * 放不下时按先后从最早的开始带，带到放不下为止（分段压缩），至少带一组能处理的。
@@ -291,8 +296,9 @@ export class Optimizer {
 		const { freedPercent, afterPercent } = this.lastCompleted(member.memberId)?.lowReduction ?? {};
 		const feedback = typeof freedPercent === 'number' && typeof afterPercent === 'number' && Number.isFinite(freedPercent) && Number.isFinite(afterPercent)
 			? compactionPrompt.previousReduction(clampPercent(freedPercent), clampPercent(afterPercent)) : undefined;
-		const memoryBefore = this.memories.read(member.memberId);
+		const memoryBefore = snapshot.knownMemory;
 		const memory = memoryTask(memoryBefore, snapshot.memory);
+		const noticeId = snapshot.memoryNoticeId;
 		const fixed = this.fixedTokens(member, prefix, snapshot.tools);
 		const before = fixed + totalTokens(units);
 		// 分组和校验始终引用原始单元。按目标模型重放时只替换要发的输入和预算，不改变内容编号或对话侧估算。
@@ -339,11 +345,13 @@ export class Optimizer {
 			return Math.max(required + instruction, prior > 1 ? Math.ceil(prior * (adjusted + instruction)) : 0,
 				Math.ceil(cap * (carried + instruction)));
 		};
+		const memoryIndex = noticeId === undefined ? -1 : candidates.findIndex(group => group.units.some(unit => unit.itemIds.includes(noticeId)));
+		const memoryInNotice = memoryIndex < 0 ? memory : memoryTask(memoryBefore, snapshot.memory, true);
 		const measure = (count: number) => {
 			const { carried, end, eligible, boundary, summaries } = totals[count]!;
 			const partial = original?.partial ?? count < groups.length;
 			const share = summaries / contextWindow > SUMMARY_SHARE_LIMIT ? summaries / contextWindow : undefined;
-			const task = developerMessage(this.taskText(memory, feedback, { boundary, partial, share, included: count, eligible }));
+			const task = developerMessage(this.taskText(memoryIndex >= 0 && memoryIndex < count ? memoryInNotice : memory, feedback, { boundary, partial, share, included: count, eligible }));
 			const instruction = estimateTokens([task]);
 			const predicted = (separate ? carried : terms.cumulative[end]!) + instruction;
 			return { partial, share, task, firstEstimate: carried + instruction, measured: budget(count, instruction), predicted };
@@ -352,7 +360,8 @@ export class Optimizer {
 		let plan = measure(count);
 		if (!original && plan.measured > limit && count > 1) {
 			// 越过实报边界可能跳变。从后往前找，先用最短指令排除，再核实际指令；不假定单调。
-			const minTask = estimateTokens([developerMessage(this.taskText(memory, feedback, { partial: true }))]);
+			const minInstruction = (text: string) => estimateTokens([developerMessage(this.taskText(text, feedback, { partial: true }))]);
+			const minTask = Math.min(minInstruction(memory), minInstruction(memoryInNotice));
 			while (--count > 0) {
 				if (count > 1 && budget(count, minTask) > limit) continue;
 				plan = measure(count);
@@ -853,13 +862,13 @@ function percent(share: number): string {
 }
 
 /** 压缩请求里关于记忆的说明。记忆的当前内容和开头的快照一样时只写字数，免得重复。 */
-function memoryTask(current: string, snapshot: string): string {
+function memoryTask(current: string, snapshot: string, inNotice = false): string {
 	const t = compactionPrompt.memory;
 	const state = !current
 		? t.empty
 		: current === snapshot
 			? t.same(current.length)
-			: t.current(current.length, current);
+			: inNotice ? t.inNotice(current.length) : t.current(current.length, current);
 	return [t.heading(MAX_MEMORY_EDITS), t.keep, t.ops, t.limit(MEMORY_LIMIT, MEMORY_HARD_LIMIT), `- ${state}`].join('\n');
 }
 

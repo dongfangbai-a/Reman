@@ -2,7 +2,7 @@ import { isRecord } from '../common/json.ts';
 import type { Database } from '../database/database.ts';
 import type { Groups } from '../groups/groups.ts';
 import type { IMember, Members } from '../members/members.ts';
-import type { IMemorySnapshot, Memories } from '../members/memory.ts';
+import { MEMORY_LIMIT, type IMemorySnapshot, type Memories } from '../members/memory.ts';
 import type { IFunctionTool } from '../models/client.ts';
 import type { Sandbox } from '../sandbox/sandbox.ts';
 import type { Skills } from '../skills/skills.ts';
@@ -71,6 +71,12 @@ export interface IContextSnapshot {
 	readonly tools: readonly IFunctionTool[];
 	readonly prefix: readonly [object, object];
 	readonly memory: string;
+	/** 本次准备时文件的最新全文，与开头及通知的投影同步观察。 */
+	readonly knownMemory: string;
+	/** 回放中已单独说明最新记忆的条目（如有），供整理避免重复全文。 */
+	readonly memoryNoticeId?: number;
+	/** 只覆盖需移除过时记忆的可见说明；null 表示整条不回放。时间线原文不动。 */
+	readonly memoryReplay: ReadonlyMap<number, string | null>;
 	readonly notices: readonly IChangeNotice[];
 }
 
@@ -148,12 +154,23 @@ export class ContextSnapshots {
 			}
 			if (decision.memoryFileValue !== undefined) members.saveMemory(memberId, decision.memoryFileValue);
 			memories.persist(memberId, decision.memoryState);
-			return { ...decision, notices: [] };
+			const memory = active.get('memory');
+			return { ...decision, notices: [], memoryNoticeId: memory && rememberedMemory(memory.part) === decision.knownMemory ? memory.itemId : undefined };
 		});
 	}
 
 	forget(memberId: string): void {
 		this.parsed.delete(memberId);
+	}
+
+	/** 未同时准备前缀的读者（如用量估算）也按当前记忆筛选，只读相关条目。 */
+	memoryReplay(memberId: string): ReadonlyMap<number, string | null> {
+		const { timeline, memories } = this.dependencies;
+		const items = timeline.visibleMemoryNotices(memberId);
+		if (!items.length) return new Map();
+		const memory = memories.observe(memberId).snapshot;
+		const baseline = this.load(memberId)?.active.find(([key]) => key === 'memory')?.[1];
+		return projectMemory(items, baseline, needsWarningRefresh(memory) ? null : replayMemory(memory)).replay;
 	}
 
 	private resolve(member: IMember, compaction?: { readonly reusableTokens: number | undefined }, currentTools = false): IDecision {
@@ -186,7 +203,7 @@ export class ContextSnapshots {
 			else if (old.name !== member.name || old.baseRules !== BASE_RULES || (old.timeRules !== null && old.timeRules !== TIME_RULES)
 				|| old.a !== identity(member.memberId, old.name, runtimeRules(old.timeRules !== null))) position = RULES;
 			else if (prompt !== old.prompt || (memory.pending === 'user' && memory.opening !== memory.known)
-				|| old.b !== settings(old.state, old.prompt, memory.opening)) position = SETTINGS;
+				|| needsWarningRefresh(memory, !!compaction) || old.b !== settings(old.state, old.prompt, memory.opening)) position = SETTINGS;
 			if (compaction) {
 				const facts = diff(old.state, state);
 				const pending = [facts.some(fact => fact.position === TOOLS), facts.some(fact => fact.position === RULES),
@@ -218,13 +235,13 @@ export class ContextSnapshots {
 			},
 		};
 		const nextMemory = position <= SETTINGS ? { ...memory, opening: memory.known, pending: null, notified: null } : memory;
-		const { notices, active, placements, consumeTerminals, terminals } = this.notices(member.memberId, opening, state, previous, nextMemory, !!compaction);
+		const { notices, active, placements, consumeTerminals, terminals, memoryReplay } = this.notices(member.memberId, opening, state, previous, nextMemory, !!compaction);
 		const notified = active.get('memory');
 		return {
-			tools: opening.tools, prefix: [developerMessage(opening.a), userMessage(opening.b)], memory: nextMemory.opening,
-			notices, placements, consumeTerminals, memoryFileValue: fileValue,
+			tools: opening.tools, prefix: [developerMessage(opening.a), userMessage(opening.b)], memory: nextMemory.opening, knownMemory: nextMemory.known,
+			notices, placements, consumeTerminals, memoryReplay, memoryNoticeId: notified?.itemId && rememberedMemory(notified.part) === nextMemory.known ? notified.itemId : undefined, memoryFileValue: fileValue,
 			stored: { opening, observed: stabilizeState(previous?.observed, state), active: [...active], terminals },
-			memoryState: { ...nextMemory, notified: notified && notified.part.value === JSON.stringify(nextMemory.known) ? nextMemory.known : null },
+			memoryState: { ...nextMemory, notified: notified ? rememberedMemory(notified.part) : null },
 		};
 	}
 
@@ -241,14 +258,11 @@ export class ContextSnapshots {
 		const active = new Map<string, IActive>();
 		const append: INoticePart[] = [];
 		const restore = new Map<number, INoticePart[]>();
+		const sync = new Set<string>();
 		const actual = new Map(diff(opening.state, state).map(fact => [fact.key, fact]));
-		const events = previous ? diff(previous.observed, state) : [];
-		const changed = new Map(events.map(fact => [fact.key, fact]));
-		if (memory.opening !== memory.known && (compacted || (previousActive.has('memory') && memory.notified === memory.known))) {
-			const text = memory.known ? `The following is your latest full memory and supersedes the memory at the start.\n\n${memory.known}`
-				: 'Your long-term memory is now empty. This supersedes the memory at the start.';
-			actual.set('memory', fact('memory', SETTINGS, 'Memory', text, '更新长期记忆', memory.known));
-		}
+		const changed = new Map((previous ? diff(previous.observed, state) : []).map(fact => [fact.key, fact]));
+		// shell 停用已有工具通知；若仍需纠正沙箱说明，也算真实变化而非整理同步。
+		if (previous?.observed.environment.hasShell && !state.environment.hasShell) changed.set('sandbox', effectiveFact('sandbox', state)!);
 		const consumeTerminals: string[] = [];
 		const termIds = new Set([...known.map(row => row.terminal_id), ...terminalState.keys(), ...sessions.keys()]);
 		for (const id of termIds) {
@@ -281,50 +295,70 @@ export class ContextSnapshots {
 		}
 		const keys = new Set([...actual.keys(), ...changed.keys(), ...previousActive.keys()]);
 		for (const key of keys) {
+			if (key === 'memory') continue;
 			const saved = previousActive.get(key);
 			const needed = actual.get(key);
 			const update = changed.get(key);
-			const conflicts = [...(saved?.conflicts ?? [])].filter(visible);
-			const oldVisible = saved && visible(saved.itemId);
-			let part: INoticePart | undefined = needed;
-			if (!needed) {
-				if (key.startsWith('terminal:') || key === 'sandbox' && !state.environment.hasShell) continue;
-				if (key === 'memory' && memory.pending === 'member' && !compacted) {
-					if (oldVisible && !saved.part.correction && !conflicts.includes(saved.itemId)) conflicts.push(saved.itemId);
-					if (conflicts.length > 0 && saved) active.set(key, { ...saved, conflicts });
-					continue;
-				}
-				if (oldVisible && !saved.part.correction) conflicts.push(saved.itemId);
-				if (conflicts.length > 0) part = correction(key, saved?.part, update);
-			}
+			const terminal = key.startsWith('terminal:');
+			if (terminal && !needed) continue;
+			const oldVisible = saved !== undefined && visible(saved.itemId);
+			const conflicts = new Set((saved?.conflicts ?? []).filter(visible));
+			if (oldVisible) conflicts.add(saved.itemId);
+			// 最后一条仍然正确就沿用；保留更早的可见声明，以免整理摘掉后又露出旧冲突。
+			const lastId = [...conflicts].reduce((latest, id) => Math.max(latest, id), 0);
+			const lastItem = items.get(lastId);
+			const lastPart = lastId === saved?.itemId ? saved.part : lastItem?.kind === 'change_notice' && Array.isArray(lastItem.notice.parts)
+				? lastItem.notice.parts.find(candidate => candidate?.key === key) : undefined;
+			const part = terminal ? needed : effectiveFact(key, state, update?.label ?? saved?.part.label ?? legacyLabel(saved?.part)
+				?? lastPart?.label ?? legacyLabel(lastPart) ?? needed?.label ?? openingLabel(key, opening.state));
 			if (!part) continue;
-			if (saved && samePart(saved.part, part)) {
-				active.set(key, { ...saved, conflicts });
-				if (!oldVisible) {
-					const parts = restore.get(saved.itemId) ?? [];
-					parts.push(saved.part);
-					restore.set(saved.itemId, parts);
-				}
+			const matches = saved !== undefined && sameFact(saved.part, part);
+			const matchesLast = lastPart && (sameFact(lastPart, part) || lastPart.value === 'opening' && !needed);
+			if (matchesLast && (!terminal || oldVisible)) {
+				conflicts.delete(lastId);
+				active.set(key, { itemId: lastId, part: lastPart, conflicts: [...conflicts] });
 				continue;
 			}
-			if (oldVisible && !saved.part.correction && !conflicts.includes(saved.itemId)) conflicts.push(saved.itemId);
-			active.set(key, { itemId: 0, part, conflicts });
-			append.push(part);
+			if (!needed && !lastId) continue;
+			if (compacted && !update && !terminal) sync.add(key);
+			const next = { ...part, brief: sync.has(key) ? synchronizedBrief(part, this.dependencies.tools) : update?.brief ?? part.brief };
+			active.set(key, { itemId: 0, part: next, conflicts: [...conflicts] });
+			if (saved && (matches || saved.part.value === 'opening') && !oldVisible) {
+				const parts = restore.get(saved.itemId) ?? [];
+				parts.push(next);
+				restore.set(saved.itemId, parts);
+			} else append.push(next);
+		}
+		// 「最后一次已同步」由持久化条目 ID 确定，不按文字向更古老的通知回找。
+		const prior = previousActive.get('memory');
+		const baseline = replayMemory(memory, compacted);
+		const { replay: memoryReplay, latest } = projectMemory(timeline.visibleMemoryNotices(memberId), prior, baseline);
+		if (latest) active.set('memory', latest);
+		else if (memory.opening !== memory.known && (compacted || memory.notified === memory.known)) {
+			const part = memoryFact(memory.known);
+			active.set('memory', { itemId: 0, part, conflicts: [] });
+			if (compacted && (prior?.part.value === part.value || memory.pending !== 'compaction')) sync.add('memory');
+			if (prior?.part.value === part.value && !visible(prior.itemId)) {
+				const parts = restore.get(prior.itemId) ?? [];
+				parts.push(part);
+				restore.set(prior.itemId, parts);
+			} else append.push(part);
 		}
 		const notices: IChangeNotice[] = [];
 		const placements: string[][] = [];
 		for (const [id, parts] of [...restore].sort(([a], [b]) => a - b)) {
 			const item = items.get(id);
 			const original = item?.kind === 'change_notice' ? item.notice : undefined;
-			const ordered = original?.parts?.flatMap(part => parts.filter(candidate => candidate.key === part.key)) ?? parts;
-			notices.push(original?.parts?.length === ordered.length ? original : renderNotice(ordered));
+			const ordered = Array.isArray(original?.parts) ? original.parts.flatMap(part => parts.filter(candidate => candidate.key === part?.key)) : parts;
+			for (const part of parts) if (!ordered.includes(part)) ordered.push(part);
+			notices.push(renderNotice(ordered, sync));
 			placements.push(ordered.map(part => part.key));
 		}
 		if (append.length) {
-			notices.push(renderNotice(append));
+			notices.push(renderNotice(append, sync));
 			placements.push(append.map(part => part.key));
 		}
-		return { notices, placements, active, consumeTerminals, terminals: [...terminalState] };
+		return { notices, placements, active, consumeTerminals, terminals: [...terminalState], memoryReplay };
 	}
 
 	private load(memberId: string): IStored | undefined {
@@ -394,7 +428,60 @@ export function choosePosition(forced: Position, pending: readonly boolean[], co
 }
 
 export function memorySection(memory: string): string | undefined {
-	return memory ? `# Your memory\nThis is what you wrote down yourself.\n\n${memory}` : undefined;
+	return memory ? `# Your memory\n${fullMemory('This is what you wrote down yourself.', memory)}` : undefined;
+}
+
+function fullMemory(intro: string, memory: string): string {
+	const warning = memory.length > MEMORY_LIMIT
+		? `Your memory contains ${memory.length} characters, exceeding the limit of ${MEMORY_LIMIT}.\nUse manage_memory to merge or trim it yourself.\n\n` : '';
+	return `${warning}${intro}\n\n${memory}`;
+}
+
+function memoryFact(memory: string): IFact {
+	return fact('memory', SETTINGS, 'Memory', memory ? fullMemory('The following is your latest full memory.', memory)
+		: 'Your long-term memory is now empty.', memory ? '更新长期记忆' : '清空长期记忆', memory);
+}
+
+type MemoryNotice = ReturnType<Timeline['visibleMemoryNotices']>[number];
+
+function rememberedMemory(part: INoticePart): string | null {
+	if (part.correction) return null;
+	try {
+		const value: unknown = JSON.parse(part.value);
+		return typeof value === 'string' ? value : null;
+	} catch { return null; }
+}
+
+/** 只在同步点刷新仍带旧警告的 B，不因此刷新 Tools 或 A。待同步的成员自改仍沿用原样基线。 */
+function needsWarningRefresh(memory: IMemorySnapshot, compacted = false): boolean {
+	return memory.opening.length > MEMORY_LIMIT && memory.opening !== memory.known
+		&& (compacted || memory.pending === 'user' || memory.notified === memory.known);
+}
+
+function replayMemory(memory: IMemorySnapshot, compacted = false): string | null {
+	if (memory.opening === memory.known) return null;
+	return memory.notified === memory.known || (!compacted && memory.pending === 'member') ? memory.notified : null;
+}
+
+function projectMemory(items: readonly MemoryNotice[], baseline: IActive | undefined, text: string | null) {
+	const replay = new Map<number, string | null>();
+	const current = text !== null && baseline && rememberedMemory(baseline.part) === text ? memoryFact(text) : undefined;
+	const legacy = text ? `The following is your latest full memory and supersedes the memory at the start.\n\n${text}`
+		: 'Your long-term memory is now empty. This supersedes the memory at the start.';
+	let latest: IActive | undefined;
+	for (const item of items) {
+		const parts = item.notice.parts;
+		if (!Array.isArray(parts) || !parts.every(part => isRecord(part) && ['key', 'title', 'text', 'brief', 'value'].every(key => typeof part[key] === 'string'))) continue;
+		const keep = current && item.itemId === baseline?.itemId ? parts.findIndex(part => part.key === 'memory' && part.value === current.value
+			&& !part.correction && (part.text === current.text || part.text === legacy)) : -1;
+		if (keep >= 0) latest = baseline;
+		// 兼容旧版已同步全文，原样回放；仅在缺失超限提示时更新对应的记忆段。
+		const selected: INoticePart[] = parts.flatMap((part, index) => part.key !== 'memory' ? [part]
+			: index !== keep ? [] : [current && text !== null && text.length > MEMORY_LIMIT ? current : part]);
+		if (selected.length === parts.length && selected.every((part, index) => part.text === parts[index]!.text)) continue;
+		replay.set(item.itemId, selected.length ? renderNotice(selected).text : null);
+	}
+	return { replay, latest };
 }
 
 function identity(memberId: string, name: string, rules: string): string {
@@ -420,54 +507,101 @@ function addressBook(state: IState): string {
 
 interface IFact extends INoticePart { readonly position: Position }
 
-function fact(key: string, position: Position, title: string, text: string, brief: string, value: unknown): IFact {
-	return { key, position, title, text, brief, value: JSON.stringify(value) };
+function fact(key: string, position: Position, title: string, text: string, brief: string, value: unknown, label?: string): IFact {
+	return { key, position, title, text, brief, value: JSON.stringify(value), ...(label !== undefined && { label }) };
+}
+
+/** 同一个有效状态无论如何进入上下文，正文都由这里生成。 */
+function effectiveFact(key: string, state: IState, priorLabel?: string): IFact | undefined {
+	const colon = key.indexOf(':');
+	const kind = colon < 0 ? key : key.slice(0, colon);
+	const id = key.slice(colon + 1);
+	const env = state.environment;
+	switch (kind) {
+		case 'tool':
+		case 'skill': {
+			const summary = kind === 'tool' ? state.tools.find(([name]) => name === id)?.[1].summary : state.listing.skills.find(([name]) => name === id)?.[1];
+			const text = summary === undefined ? `- ${id} is not available.` : kind === 'tool'
+				? `Available tool:\n- ${id}: ${summary}\nUse more_tools describe to read its definition and more_tools call to run it.`
+				: `Available skill:\n- ${id}: ${summary}\nUse read_skill with its name to read the complete skill.`;
+			return fact(key, TOOLS, 'Tools and skills', text, `${summary === undefined ? '已停用' : '可用'} ${kind} ${id}`, summary ?? null);
+		}
+		case 'time': return fact(key, RULES, 'Time awareness', state.timeAware
+			? 'Time awareness enabled. The runtime will periodically include the receipt time after the content number. Not every item has a time; the latest timestamp is closest to now. These timestamps tell you when something happened. Unless the user or another member has given a deadline, an old timestamp is not a reason to rush, lower your standard, or finish early.'
+			: 'Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.',
+			state.timeAware ? '开启时间感知' : '关闭时间感知', state.timeAware);
+		case 'directory': return fact(key, SETTINGS, 'Environment', `- Working directory: ${env.directory}.`, `工作目录：${env.directory}`, env.directory);
+		case 'shell': return fact(key, SETTINGS, 'Environment', `- Shell: ${env.shell.label}; commands use ${env.shell.syntax} syntax.${env.shell.hint ? `\n- ${env.shell.hint}` : ''}`, `Shell：${env.shell.label}`, env.shell);
+		case 'os': return fact(key, SETTINGS, 'Environment', `- Operating system: ${env.os}`, `操作系统：${env.os}`, env.os);
+		case 'sandbox': return fact(key, SETTINGS, 'Environment', env.hasShell ? describeSandbox(env.sandbox) : '- The shell tool is not available; shell sandbox restrictions do not apply to terminals.',
+			env.hasShell ? env.sandbox ? '启用命令沙箱' : '停用命令沙箱' : '命令沙箱不适用', env.hasShell ? env.sandbox : null);
+		case 'contact': {
+			const contact = state.contacts.find(([memberId]) => memberId === id)?.[1];
+			const label = contact ?? priorLabel ?? id;
+			const name = label.split(` (${id}, `)[0]!;
+			return fact(key, SETTINGS, 'Contacts', `- You ${contact ? 'can' : 'cannot'} message ${label} directly.`,
+				contact ? `可与${name}私聊` : `不可与${name}私聊`, contact ?? null, label);
+		}
+		case 'group': {
+			const group = state.groups.find(([groupId]) => groupId === id)?.[1];
+			const label = group?.label ?? priorLabel ?? id;
+			const text = group ? [`Group chat ${label}`, `- Creator: ${group.members.find(([memberId]) => memberId === group.ownerId)?.[1] ?? group.ownerId}`,
+				`- Following: ${group.watching ? 'Yes' : 'No'}`, `- Members: ${group.members.map(([, member]) => member).join(', ')}`].join('\n')
+				: `You are not in group chat ${label}.`;
+			return fact(key, SETTINGS, 'Contacts', text, group ? `群聊状态：${groupName(label, id)}` : `不在群聊：${groupName(label, id)}`,
+				group ? [label, group.ownerId, group.watching, [...group.members].sort()] : null, label);
+		}
+		default: return undefined;
+	}
+}
+
+function openingLabel(key: string, state: IState): string | undefined {
+	if (key.startsWith('contact:')) return state.contacts.find(([id]) => id === key.slice(8))?.[1];
+	if (key.startsWith('group:')) return state.groups.find(([id]) => id === key.slice(6))?.[1].label;
+	return undefined;
+}
+
+function groupName(label: string, id: string): string {
+	const suffix = `" (${id})`;
+	return label.startsWith('"') && label.endsWith(suffix) ? label.slice(1, -suffix.length) : label;
+}
+
+/** 老快照没有独立标签；只取当时已发给本成员的文本或值，绝不从无权限的成员列表补名。 */
+function legacyLabel(part: INoticePart | undefined): string | undefined {
+	if (!part || !/^(contact|group):/.test(part.key)) return undefined;
+	let value: unknown;
+	try { value = JSON.parse(part.value); } catch { return undefined; }
+	if (part.key.startsWith('contact:')) return typeof value === 'string' ? value : /^- Can no longer message directly: (.+)$/.exec(part.text)?.[1];
+	return Array.isArray(value) && typeof value[0] === 'string' ? value[0] : /^You are no longer in group chat (.+)\.$/.exec(part.text)?.[1];
 }
 
 function diff(before: IState, now: IState): IFact[] {
 	const facts: IFact[] = [];
-	const toolFacts = (key: 'tool' | 'skill', previous: Entries<string>, current: Entries<string>) => {
-		for (const [name, summary] of difference(previous, current)) {
-			const type = key === 'tool' ? 'tool' : 'skill';
-			const title = 'Tools and skills';
-			const text = summary === undefined ? `- ${name} is no longer available.` : key === 'tool'
-				? `New tools:\n- ${name}: ${summary}\nUse more_tools describe to read its definition and more_tools call to run it.`
-				: `New skills:\n- ${name}: ${summary}`;
-			facts.push(fact(`${key}:${name}`, TOOLS, title, text, `${summary === undefined ? '已停用' : '可用'} ${type} ${name}`, summary ?? null));
-		}
+	const add = (key: string, label?: string, brief?: string) => {
+		const part = effectiveFact(key, now, label)!;
+		facts.push(brief ? { ...part, brief } : part);
 	};
-	toolFacts('tool', before.tools.map(([name, info]) => [name, info.summary]), now.tools.map(([name, info]) => [name, info.summary]));
-	toolFacts('skill', before.listing.skills, now.listing.skills);
-	if (now.timeAware !== before.timeAware) facts.push(fact('time', RULES, 'Time awareness', now.timeAware
-		? 'Time awareness enabled. The runtime will periodically include the receipt time after the content number.'
-		: 'Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.',
-		now.timeAware ? '开启时间感知' : '关闭时间感知', now.timeAware));
+	for (const [id] of difference(before.tools.map(([name, info]) => [name, info.summary]), now.tools.map(([name, info]) => [name, info.summary]))) add(`tool:${id}`);
+	for (const [id] of difference(before.listing.skills, now.listing.skills)) add(`skill:${id}`);
+	if (now.timeAware !== before.timeAware) add('time');
 	const current = now.environment;
 	const old = before.environment;
-	if (current.directory !== old.directory) facts.push(fact('directory', SETTINGS, 'Environment', `- Working directory changed to ${current.directory}.`, `工作目录改为 ${current.directory}`, current.directory));
-	if (!equal(current.shell, old.shell)) facts.push(fact('shell', SETTINGS, 'Environment', `- The shell tool and terminals now use ${current.shell.label}.\n- Use ${current.shell.syntax} syntax.${current.shell.hint ? ` ${current.shell.hint}` : ''}`, `shell 改用 ${current.shell.label}`, current.shell));
-	if (current.os !== old.os) facts.push(fact('os', SETTINGS, 'Environment', `- Operating system: ${current.os}`, `操作系统 ${current.os}`, current.os));
-	if (current.hasShell && (!old.hasShell || current.sandbox !== old.sandbox)) facts.push(fact('sandbox', SETTINGS, 'Environment', describeSandbox(current.sandbox), current.sandbox ? '启用命令沙箱' : '停用命令沙箱', current.sandbox));
+	if (current.directory !== old.directory) add('directory', undefined, `工作目录改为 ${current.directory}`);
+	if (!equal(current.shell, old.shell)) add('shell', undefined, `Shell 改用 ${current.shell.label}`);
+	if (current.os !== old.os) add('os');
+	if (current.hasShell && (!old.hasShell || current.sandbox !== old.sandbox)) add('sandbox');
 	for (const [id, label, previous] of difference(before.contacts, now.contacts)) {
-		facts.push(fact(`contact:${id}`, SETTINGS, 'Contacts', label ? `- Can now message directly: ${label}` : `- Can no longer message directly: ${previous}`,
-			label ? '新增可私聊成员' : '不再可私聊', label ?? null));
+		const name = (label ?? previous ?? id).split(` (${id}, `)[0]!;
+		add(`contact:${id}`, previous, label ? `${previous ? '私聊成员信息变更' : '新增可私聊成员'}：${name}` : `不再可私聊：${name}`);
 	}
 	for (const [id, group, previous] of difference(before.groups, now.groups, sameGroup)) {
-		const text = group ? [`Group chat ${group.label}`, `- Creator: ${group.members.find(([key]) => key === group.ownerId)?.[1] ?? group.ownerId}`, `- Following: ${group.watching ? 'Yes' : 'No'}`, `- Members: ${group.members.map(([, label]) => label).join(', ')}`].join('\n')
-			: `You are no longer in group chat ${previous?.label ?? id}.`;
-		facts.push(fact(`group:${id}`, SETTINGS, 'Contacts', text, '群聊状态变更', group ? [group.label, group.ownerId, group.watching, [...group.members].sort()] : null));
+		const label = group?.label ?? previous?.label ?? id;
+		add(`group:${id}`, label, `${!group ? '退出群聊' : previous ? '群聊状态变更' : '加入群聊'}：${groupName(label, id)}`);
 	}
 	return facts;
 }
 
-function correction(key: string, saved: INoticePart | undefined, update: IFact | undefined): INoticePart {
-	const title = update?.title ?? saved?.title ?? 'Environment';
-	const subject = key === 'memory' ? 'your long-term memory' : key === 'time' ? 'time awareness' : key === 'sandbox' ? 'the shell sandbox state'
-		: key === 'directory' ? 'the working directory' : key === 'shell' ? 'the shell' : key === 'os' ? 'the operating system' : key.replace(':', ' ');
-	return { key, title, correction: true, value: 'opening', brief: '当前状态以开头为准', text: `For ${subject}, the opening of the context is current. Disregard earlier updates about it.` };
-}
-
-function renderNotice(parts: readonly INoticePart[]): IChangeNotice {
+function renderNotice(parts: readonly INoticePart[], sync: ReadonlySet<string> = new Set()): IChangeNotice {
 	const sections = new Map<string, string[]>();
 	for (const part of parts) {
 		const lines = sections.get(part.title) ?? [];
@@ -477,11 +611,31 @@ function renderNotice(parts: readonly INoticePart[]): IChangeNotice {
 	const titles = [...sections];
 	const text = titles.length === 1 ? `Runtime update | ${titles[0]![0]}\n${titles[0]![1].join('\n')}`
 		: ['Runtime update', ...titles.map(([title, lines]) => `## ${title}\n${lines.join('\n')}`)].join('\n\n');
-	return { text, brief: [...new Set(parts.map(part => part.brief))].join('；'), parts };
+	const briefs = (selected: readonly INoticePart[]) => [...new Set(selected.map(part => part.brief))].join('；');
+	const normal = briefs(parts.filter(part => !sync.has(part.key)));
+	const restored = briefs(parts.filter(part => sync.has(part.key)));
+	return { text, brief: [normal, restored && `整理后同步：${restored}`].filter(Boolean).join('；'), parts };
 }
 
-function samePart(left: INoticePart, right: INoticePart): boolean {
-	return left.value === right.value && left.text === right.text && left.correction === right.correction;
+function synchronizedBrief(part: INoticePart, tools: Tools): string {
+	if (part.key.startsWith('tool:')) {
+		const id = part.key.slice(5);
+		const label = tools.get(id)?.label;
+		return `工具 ${label ? `${label}（${id}）` : id}${part.value === 'null' ? '不可用' : '可用'}`;
+	}
+	if (part.key.startsWith('skill:')) return `技能 ${part.key.slice(6)}${part.value === 'null' ? '不可用' : '可用'}`;
+	if (part.key === 'time') return `时间感知已${part.value === 'true' ? '开启' : '关闭'}`;
+	if (part.key === 'sandbox' && part.value !== 'null') return `命令沙箱已${part.value === 'true' ? '启用' : '停用'}`;
+	return part.brief;
+}
+
+function sameFact(left: INoticePart, right: INoticePart): boolean {
+	if (left.value !== right.value) return false;
+	if (left.key === 'sandbox' || left.key.startsWith('terminal:')) return left.text === right.text;
+	if (left.value === 'null' && (left.key.startsWith('contact:') || left.key.startsWith('group:'))) {
+		return (left.label ?? legacyLabel(left) ?? left.key.split(':')[1]) === right.label;
+	}
+	return true;
 }
 
 function equal(left: unknown, right: unknown): boolean {
@@ -518,7 +672,7 @@ function validStorage(value: unknown): value is IStored {
 	const text = (value: unknown): value is string => typeof value === 'string';
 	const id = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 	const part = (value: unknown) => isRecord(value) && ['key', 'title', 'text', 'brief', 'value'].every(key => text(value[key]))
-		&& (value.correction === undefined || typeof value.correction === 'boolean');
+		&& (value.label === undefined || text(value.label)) && (value.correction === undefined || typeof value.correction === 'boolean');
 	const entries = (value: unknown, test: (entry: unknown) => boolean): boolean => Array.isArray(value)
 		&& value.every(entry => Array.isArray(entry) && entry.length === 2 && text(entry[0]) && test(entry[1]))
 		&& new Set(value.map(entry => entry[0])).size === value.length;

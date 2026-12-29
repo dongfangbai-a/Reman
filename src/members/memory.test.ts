@@ -104,12 +104,15 @@ for (const synced of [false, true]) {
 			assert.equal(runtime.memories.stored(id)?.pending, null);
 			assert.equal(runtime.memories.stored(id)?.notified, null);
 			assert.deepEqual(snapshots.prepare(ai).prefix[1], opening);
-			assert.match(memoryNotices().at(-1)!.text, /Disregard earlier updates/);
+			assert.equal(memoryNotices().length, 1);
+			assert.equal(snapshots.current(ai).memoryReplay.get(oldNotice.id), null);
 		}
 		runtime.memories.write(id, 'M2 成员改动', false);
 		assert.equal(runtime.memories.stored(id)?.pending, 'member');
 		assert.equal(runtime.memories.stored(id)?.notified, null);
 		assert.deepEqual(snapshots.prepare(ai).prefix[1], opening);
+		assert.equal(memoryNotices().length, 1);
+		assert.equal(snapshots.current(ai).memoryReplay.get(oldNotice.id), null);
 		runtime.timeline.setContextState(id, [oldNotice.id], 'pruned', null);
 		compact();
 		assert.equal(memoryNotices().filter(notice => notice.text.includes('原全文')).length, 1);

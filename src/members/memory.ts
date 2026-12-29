@@ -23,6 +23,7 @@ export interface IMemorySnapshot {
 	readonly opening: string;
 	readonly known: string;
 	readonly pending: MemorySource | null;
+	/** 最近同步到追加通知的基线；成员自改待同步时保留，外部覆盖或回到开头时失效。 */
 	readonly notified: string | null;
 }
 
@@ -137,7 +138,7 @@ function memoryState(saved: IMemorySnapshot | undefined, known: string, source: 
 		return saved.known === known && saved.pending === null && saved.notified === null
 			? saved : { opening: known, known, pending: null, notified: null };
 	}
-	return known === saved.known ? saved : { ...saved, known, pending: source, notified: null };
+	return known === saved.known ? saved : { ...saved, known, pending: source, notified: source === 'member' ? saved.notified : null };
 }
 
 /** 对记忆执行一个修改，返回新内容。原文找不到或不止一处时报错，并在报错里附上当前全文。 */

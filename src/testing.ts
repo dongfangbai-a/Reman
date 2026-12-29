@@ -121,7 +121,7 @@ export function openingOf(input: readonly object[]): string {
 
 /** 请求开头「# Your memory」一节的正文，没有这一节时是 undefined。 */
 export function memoryOf(input: readonly object[]): string | undefined {
-	return /^# Your memory\nThis is what you wrote down yourself\.\n\n([\s\S]*?)\n\n# Runtime environment\n/m.exec(openingOf(input))?.[1];
+	return /^# Your memory\n(?:Your memory contains \d+ characters, exceeding the limit of \d+\.\nUse manage_memory to merge or trim it yourself\.\n\n)?This is what you wrote down yourself\.\n\n([\s\S]*?)\n\n# Runtime environment\n/m.exec(openingOf(input))?.[1];
 }
 
 /** 去掉上下文里只有内容编号的消息（连同写在编号后面的时间），方便对比。时间单独在「时间」的测试里看。 */

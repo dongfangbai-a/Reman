@@ -2,15 +2,15 @@ import { SHELL_SANDBOX_RULES } from './environment.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
 import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
-import { addAi, isCompaction, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
+import { addAi, compactionTaskOf, isCompaction, memoryOf, openingOf, temporaryDirectory, testModels, testRuntime, timelineOf, withoutNumbers } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
-import { choosePosition, type ContextSnapshots } from './snapshots.ts';
+import { choosePosition, memorySection, type ContextSnapshots } from './snapshots.ts';
 import { ModelError } from '../models/client.ts';
 import { ModelConfig } from '../models/config.ts';
 import { scriptDeclarations } from '../tools/runToolScript.ts';
@@ -76,17 +76,17 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	assert.deepEqual(second!.tools, first!.tools);
 	assert.equal(openingOf(second!.input), openingOf(first!.input));
 	const text = lastText(second!)!;
-	assert.match(text, /browser is no longer available/);
+	assert.match(text, /browser is not available/);
 	assert.match(text, /drafts: 写草稿的方法/);
 	assert.ok(text.includes(`Group chat "项目组" (${group.groupId})`));
-	assert.ok(text.includes(`- Can now message directly: 李四 (${other.memberId}, human)`));
+	assert.ok(text.includes(`- You can message 李四 (${other.memberId}, human) directly.`));
 	assert.equal(notices(runtime, host.memberId)[0]?.wakes, false);
 
 	// 浏览器恢复后更正此前的停用说明，其他没有净变化的项目不重复提醒。
 	configure(['notes'], ['browser']);
 	configure(['notes', 'drafts'], []);
 	await send('再问一次');
-	assert.match(lastText(model.requests.at(-1)!)!, /tool browser, the opening of the context is current/);
+	assert.match(lastText(model.requests.at(-1)!)!, /Available tool:\n- browser: /);
 	assert.deepEqual(model.requests.at(-1)!.tools, first!.tools);
 
 	await send('最后一次');
@@ -133,7 +133,7 @@ test('运行时变动：多类变化合为一条，保留权限、沙箱规则�
 	assert.ok(text.includes('PowerShell') && text.includes(directory));
 	assert.ok(text.includes('Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.'));
 	assert.ok(text.includes(`- Creator: 沈安 (${memberId}, AI) [you]\n- Following: Yes`));
-	assert.ok(text.includes(`- Can now message directly: 张三 (${human}, human)`));
+	assert.ok(text.includes(`- You can message 张三 (${human}, human) directly.`));
 	assert.deepEqual(model.requests[1]!.input.slice(0, first.input.length), first.input);
 	assert.deepEqual(model.requests[1]!.tools, first.tools);
 	assert.equal(lastText(model.requests[1]!), text);
@@ -166,12 +166,70 @@ test('通讯录变动：区分群成员变化、私聊权限变化和自己不�
 	groups.updateMembers(owner, groupId, [], [me]);
 	await send();
 	const [updated, removed] = notices(runtime, me);
-	assert.ok(updated!.text.includes(`- Can now message directly: 陈屿 (${next}, AI)`));
-	assert.ok(updated!.text.includes(`- Can no longer message directly: 林岚 (${old}, AI)`));
+	assert.ok(updated!.text.includes(`- You can message 陈屿 (${next}, AI) directly.`));
+	assert.ok(updated!.text.includes(`- You cannot message 林岚 (${old}, AI) directly.`));
 	assert.ok(updated!.text.includes(`Group chat "项目组" (${groupId})`));
 	const roster = updated!.text.split('\n').find(line => line.startsWith('- Members:'))!;
 	for (const label of [`张三 (${owner}, human)`, `沈安 (${me}, AI) [you]`, `陈屿 (${next}, AI)`]) assert.ok(roster.includes(label));
-	assert.ok(removed!.text.includes(`You are no longer in group chat "项目组" (${groupId}).`));
+	assert.ok(removed!.text.includes(`You are not in group chat "项目组" (${groupId}).`));
+});
+
+test('通讯录的真实变化、整理同步、普通历史纠正共用当前事实，并保留此前授权的名称', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '明月', { directMessage: 'all' });
+	const { memberId: peer } = addAi(runtime, '李四');
+	const { memberId: hidden } = addAi(runtime, '未授权');
+	const { memberId: owner } = runtime.members.createHuman('张三');
+	const { groupId } = runtime.groups.create(owner, '项目组', [memberId]);
+	const member = () => runtime.members.requireAi(memberId);
+	const snapshots = snapshotsOf(runtime);
+	const prepare = () => snapshots.prepare(member());
+	const compact = () => snapshots.prepare(member(), { reusableTokens: 30_000 });
+	const prune = () => runtime.timeline.setContextState(memberId, [runtime.timeline.latestItemId(memberId)], 'pruned', null);
+	prepare();
+	runtime.memberFolders.update(peer, { definition: { directMessage: 'all' } });
+	runtime.groups.setWatching(groupId, memberId, true, 'self');
+	prepare();
+	const first = notices(runtime, memberId).at(-1)!;
+	assert.match(first.brief, /新增可私聊成员：李四/);
+	assert.doesNotMatch(first.brief, /整理后同步/);
+	assert.ok(first.text.includes(`- You can message 李四 (${peer}, AI) directly.`));
+	assert.ok(first.text.includes(`Group chat "项目组" (${groupId})\n- Creator: 张三 (${owner}, human)\n- Following: Yes`));
+	assert.ok(!first.text.includes(hidden));
+	prune();
+	compact();
+	const restored = notices(runtime, memberId).at(-1)!;
+	assert.equal(restored.text, first.text);
+	assert.equal(restored.brief, '整理后同步：可与李四私聊；群聊状态：项目组');
+	compact();
+	assert.equal(notices(runtime, memberId).length, 2);
+
+	// 保持 ID/权限，模拟名称变化；不是一次新的私聊授权。
+	runtime.db.run('UPDATE members SET name = ? WHERE member_id = ?', '李华', peer);
+	prune();
+	compact();
+	const [groupSync, renamed] = notices(runtime, memberId).slice(-2);
+	assert.equal(groupSync?.brief, '整理后同步：群聊状态：项目组');
+	assert.ok(renamed && renamed.text.includes(`- You can message 李华 (${peer}, AI) directly.`));
+	assert.equal(renamed.brief, '私聊成员信息变更：李华');
+
+	// 名称已变成不可见的新值时撤销授权，只能用之前看到的名字。
+	runtime.db.run('UPDATE members SET definition_json = ?, name = ? WHERE member_id = ?', JSON.stringify({ directMessage: 'none' }), '保密新名', peer);
+	runtime.groups.updateMembers(owner, groupId, [], [memberId]);
+	prepare();
+	const revoked = notices(runtime, memberId).at(-1)!;
+	assert.ok(revoked.text.includes(`- You cannot message 李华 (${peer}, AI) directly.`));
+	assert.ok(revoked.text.includes(`You are not in group chat "项目组" (${groupId}).`));
+	assert.doesNotMatch(revoked.text, /保密新名|Disregard earlier updates/);
+	assert.doesNotMatch(revoked.brief, /整理后同步/);
+	prune();
+	prepare();
+	const corrected = notices(runtime, memberId).at(-1)!;
+	assert.equal(corrected.text, revoked.text);
+	assert.doesNotMatch(corrected.brief, /整理后同步/);
+	prepare();
+	assert.equal(notices(runtime, memberId).length, 6);
 });
 
 test('上下文预览不生成、不存下快照：之后改了工具，下一次请求仍用新的', async t => {
@@ -265,7 +323,7 @@ test('靠前整理可采用工具变动，单独换模型保留前缀并通知�
 	assert.deepEqual(switched.tools, beforeSwitch.tools);
 	assert.deepEqual(switched.input.slice(0, 2), beforeSwitch.input.slice(0, 2));
 	assert.equal(switched.promptCacheKey, beforeSwitch.promptCacheKey);
-	assert.match(lastText(switched)!, /browser is no longer available/);
+	assert.match(lastText(switched)!, /browser is not available/);
 	await runtime.close();
 });
 
@@ -390,7 +448,7 @@ test('时间感知：关了之后收到的内容不带时间，下次请求前�
 	// 开关回到 A 的状态时追加更正，新消息立即恢复时间标记。
 	runtime.memberFolders.update(host.memberId, { definition: { model: { provider: 'test', name: 'b' } } });
 	await send('四');
-	assert.match(lastText(model.requests[3]!)!, /time awareness, the opening of the context is current/);
+	assert.match(lastText(model.requests[3]!)!, /Time awareness enabled\. The runtime will periodically include the receipt time/);
 	assert.equal(rules(model.requests[3]!), rules(model.requests[0]!));
 	const [fourth, fourthTime] = received(model.requests[3]!).at(-1)!;
 	assert.equal(fourth, '四');
@@ -518,7 +576,7 @@ test('停机修改成员文件后重启，已保存前缀和外部变动按各�
 	assert.deepEqual(next.input[0], first.input[0]);
 	assert.match(JSON.stringify(next.input[1]), /停机期间修改的记忆/);
 	assert.deepEqual(next.input.slice(2, first.input.length), first.input.slice(2));
-	assert.match(lastText(next), /New tools:[\s\S]*shell[\s\S]*Time awareness disabled/);
+	assert.match(lastText(next), /Available tool:[\s\S]*shell[\s\S]*Time awareness disabled/);
 	await send();
 	assert.equal(notices(runtime, member.memberId).length, 1);
 });
@@ -645,7 +703,10 @@ test('沙箱状态只追加说明，B 按实际成本在 20000 和 20001 之间�
 			assert.equal(notices(runtime, member.memberId).length, 1);
 		} else {
 			assert.deepEqual(next.prefix, first.prefix);
-			assert.deepEqual(notices(runtime, member.memberId)[1], { ...original.notice, wakes: false });
+			const restored = notices(runtime, member.memberId)[1]!;
+			assert.equal(restored.text, original.notice.text);
+			assert.equal(restored.brief, '整理后同步：命令沙箱已启用');
+			assert.equal(restored.wakes, false);
 		}
 	}
 });
@@ -698,7 +759,7 @@ test('仅改变工具注册顺序时保持快照和工具数组原样', async t 
 	assert.deepEqual(notices(runtime, member.memberId), []);
 });
 
-test('B 更新保留 A 和工具，整理后按原文放回仍需要的说明', async t => {
+test('B 更新保留 A 和工具，整理后用相同正文同步仍需要的说明', async t => {
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());
 	const { memberId } = addAi(runtime, '明月', { tools: [] });
@@ -709,7 +770,7 @@ test('B 更新保留 A 和工具，整理后按原文放回仍需要的说明', 
 	const preview = snapshots.current(member());
 	assert.deepEqual(preview.prefix, first.prefix);
 	assert.deepEqual(preview.tools, first.tools);
-	assert.match(preview.notices[0]!.text, /New tools:[\s\S]*shell/);
+	assert.match(preview.notices[0]!.text, /Available tool:[\s\S]*shell/);
 	assert.equal(runtime.timeline.all(memberId).length, 0);
 	snapshots.prepare(member());
 	const update = runtime.timeline.all(memberId).find(item => item.kind === 'change_notice')!;
@@ -723,7 +784,8 @@ test('B 更新保留 A 和工具，整理后按原文放回仍需要的说明', 
 	assert.equal(restored.wakes, false);
 	assert.notEqual(restored.itemId, update.itemId);
 	assert.equal(restored.contentNumber, update.contentNumber + 1);
-	assert.deepEqual(restored.kind === 'change_notice' ? restored.notice : undefined, original);
+	assert.equal(restored.kind === 'change_notice' ? restored.notice.text : undefined, original?.text);
+	assert.equal(restored.kind === 'change_notice' ? restored.notice.brief : undefined, '整理后同步：工具 执行命令（shell）可用；时间感知已关闭；命令沙箱已停用');
 
 	runtime.memberFolders.update(memberId, { prompt: '  长期职责  ' });
 	const second = snapshots.prepare(member());
@@ -735,11 +797,11 @@ test('B 更新保留 A 和工具，整理后按原文放回仍需要的说明', 
 	timeline.setContextState(memberId, timeline.all(memberId).filter(item => item.kind === 'change_notice').map(item => item.itemId), 'pruned', null);
 	snapshots.prepare(member(), { reusableTokens: 30_000 });
 	const latest = timeline.all(memberId).at(-1);
-	assert.ok(latest?.kind === 'change_notice' && latest.notice.text.includes('New tools:'));
+	assert.ok(latest?.kind === 'change_notice' && latest.notice.text.includes('Available tool:'));
 	assert.doesNotMatch(latest.notice.text, /Shell sandbox/);
 });
 
-test('工具更正在旧说明仍可见时原样放回，旧说明离开后不再放回', async t => {
+test('旧工具说明仍冲突时整理补回当前事实，旧说明离开后不重复补发', async t => {
 	const runtime = testRuntime(t);
 	t.after(() => runtime.close());
 	const { memberId } = addAi(runtime, '明月', { tools: ['browser'] });
@@ -752,11 +814,13 @@ test('工具更正在旧说明仍可见时原样放回，旧说明离开后不�
 	runtime.memberFolders.update(memberId, { definition: { tools: ['browser'] } });
 	prepare();
 	const correction = notices(runtime, memberId)[1]!;
-	assert.match(correction.text, /tool browser, the opening of the context is current/);
+	assert.match(correction.text, /Available tool:\n- browser: /);
 	for (let round = 0; round < 2; round++) {
 		runtime.timeline.setContextState(memberId, [runtime.timeline.latestItemId(memberId)], 'pruned', null);
 		prepare();
-		assert.deepEqual(notices(runtime, memberId)[2 + round], correction);
+		const restored = notices(runtime, memberId)[2 + round]!;
+		assert.equal(restored.text, correction.text);
+		assert.equal(restored.brief, '整理后同步：工具 使用浏览器（browser）可用');
 	}
 	runtime.timeline.setContextState(memberId, [disabled, runtime.timeline.latestItemId(memberId)], 'pruned', null);
 	prepare();
@@ -825,6 +889,321 @@ test('整理区分记忆尚未通知、清空和非空全文', async t => {
 	const current = snapshots.prepare(member, { reusableTokens: 0 });
 	assert.match(openingOf(current.prefix), /新全文/);
 	assert.equal(runtime.memories.stored(id)?.notified, null);
+});
+
+test('整理摘除含有效记忆的混合通知，只用一条相同正文同步所有仍有效的部分', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '明月', { directMessage: 'all' });
+	const { memberId: peer } = addAi(runtime, '李四');
+	const member = () => runtime.members.requireAi(memberId);
+	const snapshots = snapshotsOf(runtime);
+	const compact = () => snapshots.prepare(member(), { reusableTokens: 30_000 });
+	runtime.memories.write(memberId, '初始记忆', 'user');
+	snapshots.prepare(member());
+	runtime.memories.write(memberId, '最新记忆', 'compaction');
+	runtime.memberFolders.update(peer, { definition: { directMessage: 'all' } });
+	compact();
+	const original = notices(runtime, memberId)[0]!;
+	assert.match(original.brief, /新增可私聊成员：李四；更新长期记忆/);
+	runtime.timeline.setContextState(memberId, [runtime.timeline.latestItemId(memberId)], 'pruned', null);
+	compact();
+	const [, restored] = notices(runtime, memberId);
+	assert.equal(restored?.text, original.text);
+	assert.equal(restored?.brief, '整理后同步：可与李四私聊；更新长期记忆');
+	compact();
+	assert.equal(notices(runtime, memberId).length, 2);
+});
+
+test('过时记忆只从模型回放移除：混合条目、最新全文、预览、重启和重试', async t => {
+	const model = new FakeModel();
+	let runtime: Runtime;
+	t.after(() => runtime.close());
+	const directory = temporaryDirectory(t);
+	const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
+		...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(), modelClient: model,
+	});
+	runtime = open();
+	const { memberId } = addAi(runtime, '明月', { directMessage: 'all' });
+	const { memberId: peer } = addAi(runtime, '李四');
+	const member = () => runtime.members.requireAi(memberId);
+	const prepare = (reusableTokens?: number) => snapshotsOf(runtime).prepare(member(), reusableTokens === undefined ? undefined : { reusableTokens });
+	const preview = async () => (await runtime.runs.contextPreview(memberId)).items.map(item => item.value);
+	const memoryFile = join(runtime.memberFolders.directory, '明月', 'memory.md');
+	const rows = () => runtime.db.all<{ item_id: number; payload_json: string }>("SELECT item_id, payload_json FROM timeline_items WHERE member_id = ? AND kind = 'change_notice' ORDER BY item_id", memberId);
+	const full = '当前全文绝不重复';
+	const expired = '同步前保留的已发全文';
+	runtime.memories.write(memberId, '开头基线', true);
+	const baseline = prepare().prefix;
+	runtime.memories.write(memberId, expired, 'compaction');
+	runtime.memberFolders.update(peer, { definition: { directMessage: 'all' } });
+	prepare(30_000);
+	const [mixed] = rows();
+	assert.match(mixed!.payload_json, /同步前保留的已发全文/);
+	assert.match(mixed!.payload_json, /You can message/);
+	assert.match(JSON.stringify(await preview()), /同步前保留的已发全文/);
+
+	// 模拟旧快照保留的纠正文案（只有记忆的条目连编号都不回放）。
+	const legacyText = 'For your long-term memory, the opening of the context is current. Disregard earlier updates about it.';
+	const legacyId = runtime.timeline.appendChangeNotice(memberId, { text: `Runtime update | Memory\n${legacyText}`, brief: '历史纠正',
+		parts: [{ key: 'memory', title: 'Memory', value: 'opening', text: legacyText, brief: '历史纠正', correction: true }] });
+	const legacy = runtime.timeline.getMany(memberId, [legacyId]).get(legacyId)!;
+	runtime.memories.write(memberId, full, 'member');
+	const delayed = prepare();
+	assert.deepEqual(delayed.prefix, baseline);
+	assert.equal(delayed.notices.length, 0);
+	assert.equal(delayed.memoryReplay.get(legacyId), null);
+	assert.equal(delayed.memoryReplay.has(mixed!.item_id), false);
+	assert.equal(runtime.memories.stored(memberId)?.notified, expired);
+	const pending = await preview();
+	assert.match(JSON.stringify(pending), /同步前保留的已发全文/);
+	assert.doesNotMatch(JSON.stringify(pending), /当前全文绝不重复|Disregard earlier updates/);
+	assert.ok(!JSON.stringify(pending).includes(`[content ${legacy.contentNumber}]`));
+	assert.equal(rows().length, 2);
+
+	prepare(30_000);
+	const latest = rows().at(-1)!;
+	assert.match(latest.payload_json, /The following is your latest full memory/);
+	assert.match(latest.payload_json, /整理后同步：更新长期记忆/);
+	prepare(30_000);
+	assert.equal(rows().length, 3);
+	const beforeAttempt = await preview();
+	assert.equal(JSON.stringify(beforeAttempt).split(full).length - 1, 1);
+	assert.doesNotMatch(JSON.stringify(beforeAttempt), /同步前保留的已发全文|Disregard earlier updates/);
+	assert.match(JSON.stringify(beforeAttempt), new RegExp(`You can message 李四 \\(${peer}, AI\\) directly\\.`));
+	assert.deepEqual(beforeAttempt.slice(0, 2), baseline);
+	const beforeFailure = rows();
+	model.script = () => { throw new ModelError('server', 'fake upstream failure', false); };
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '输入' });
+	const expected = await preview();
+	await runtime.runs.idle();
+	assert.deepEqual(model.requests.at(-1)!.input, expected);
+	assert.deepEqual(rows(), beforeFailure);
+	await runtime.close();
+	runtime = open();
+	assert.deepEqual(await preview(), expected);
+	model.script = () => [say('重试成功')];
+	runtime.runs.start();
+	await runtime.runs.idle();
+	runtime.runs.retry(memberId);
+	await runtime.runs.idle();
+	assert.deepEqual(model.requests.at(-1)!.input, expected);
+	assert.deepEqual(rows(), beforeFailure);
+	assert.equal(readFileSync(memoryFile, 'utf8'), `${full}\n`);
+
+	const inOpening = prepare(0);
+	assert.equal(memoryOf(inOpening.prefix), full);
+	assert.equal(rows().length, 3);
+	const after = JSON.stringify(await preview());
+	assert.equal(after.split(full).length - 1, 1);
+	assert.doesNotMatch(after, /Runtime update \| Memory|Disregard earlier updates|同步前保留的已发全文/);
+	assert.match(after, /You can message 李四/);
+	assert.deepEqual(rows(), beforeFailure);
+});
+
+test('成员正常改记忆时沿用已发送的基线、调用和结果，空闲重启后仍只在整理同步', async t => {
+	let runtime: Runtime;
+	t.after(() => runtime.close());
+	const directory = temporaryDirectory(t);
+	const model = new FakeModel();
+	const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
+		...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(), modelClient: model,
+	});
+	runtime = open();
+	const { memberId } = addAi(runtime, '明月');
+	const member = () => runtime.members.requireAi(memberId);
+	const snapshots = () => snapshotsOf(runtime);
+	const compact = () => snapshots().prepare(member(), { reusableTokens: 30_000 });
+	const preview = async () => (await runtime.runs.contextPreview(memberId)).items.map(item => item.value);
+	const baseline = '长期偏好甲';
+	const updated = `${baseline}\n长期偏好乙`;
+	runtime.memories.write(memberId, '开头 A', 'user');
+	const opening = snapshots().prepare(member()).prefix;
+	runtime.memories.write(memberId, baseline, 'compaction');
+	compact();
+	const baselineId = runtime.timeline.latestItemId(memberId);
+	const original = notices(runtime, memberId)[0]!;
+	model.script = () => model.requests.length === 1
+		? [{ type: 'function_call', call_id: 'memory-add', name: 'manage_memory', arguments: JSON.stringify({ action: 'add', text: '长期偏好乙' }) }]
+		: [say('已记录')];
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '记住我的另一条长期偏好' });
+	await runtime.runs.idle();
+	assert.equal(runtime.memories.read(memberId), updated);
+	assert.equal(runtime.memories.stored(memberId)?.notified, baseline);
+	assert.equal(runtime.memories.stored(memberId)?.pending, 'member');
+	const [first, second] = model.requests;
+	assert.ok(first && second);
+	assert.deepEqual(second.input.slice(0, first.input.length), first.input);
+	assert.match(JSON.stringify(second.input), /长期偏好甲/);
+	assert.match(JSON.stringify(second.input), /manage_memory[\s\S]*长期偏好乙[\s\S]*Added/);
+	assert.ok(!JSON.stringify(second.input).includes(JSON.stringify(updated).slice(1, -1)));
+	for (let i = 0; i < 3; i++) assert.deepEqual(snapshots().prepare(member()).prefix, opening);
+	assert.equal(notices(runtime, memberId).length, 1);
+	const idle = await preview();
+	await runtime.close();
+	runtime = open();
+	assert.deepEqual(await preview(), idle);
+	assert.deepEqual(snapshots().prepare(member()).prefix, opening);
+	assert.equal(notices(runtime, memberId).length, 1);
+	const synced = compact();
+	assert.deepEqual(synced.prefix, opening);
+	assert.equal(synced.memoryReplay.get(baselineId), null);
+	assert.equal(runtime.memories.stored(memberId)?.notified, updated);
+	assert.equal(notices(runtime, memberId)[0]?.text, original.text);
+	assert.ok(notices(runtime, memberId)[1]?.text.endsWith(updated));
+	const after = await preview();
+	assert.equal(JSON.stringify(after).split(JSON.stringify(updated).slice(1, -1)).length - 1, 1);
+	for (let i = 0; i < 3; i++) compact();
+	assert.deepEqual(await preview(), after);
+	assert.equal(notices(runtime, memberId).length, 2);
+});
+
+for (const intermediate of ['C', 'A']) {
+	test(`A → B → ${intermediate} → B：成员自改和整理都不从旧位置复活已退役的 B 通知`, async t => {
+		const runtime = testRuntime(t);
+		t.after(() => runtime.close());
+		const { memberId } = addAi(runtime, '明月');
+		const member = () => runtime.members.requireAi(memberId);
+		const snapshots = snapshotsOf(runtime);
+		const prepare = () => snapshots.prepare(member());
+		const compact = () => snapshots.prepare(member(), { reusableTokens: 30_000 });
+		runtime.memories.write(memberId, 'A', 'user');
+		const opening = prepare().prefix;
+		runtime.memories.write(memberId, 'B', 'compaction');
+		compact();
+		const oldId = runtime.timeline.latestItemId(memberId);
+		runtime.memories.write(memberId, intermediate, 'compaction');
+		compact();
+		const previousId = runtime.timeline.latestItemId(memberId);
+		runtime.memories.write(memberId, 'B', 'member');
+		const delayed = prepare();
+		assert.deepEqual(delayed.prefix, opening);
+		assert.equal(delayed.memoryReplay.get(oldId), null);
+		assert.equal(delayed.memoryNoticeId, undefined);
+		assert.equal(runtime.memories.stored(memberId)?.notified, intermediate === 'C' ? 'C' : null);
+		if (intermediate === 'C') assert.equal(delayed.memoryReplay.has(previousId), false);
+		assert.equal(runtime.timeline.latestItemId(memberId), previousId);
+		const synced = compact();
+		assert.equal(synced.memoryReplay.get(oldId), null);
+		assert.ok(synced.memoryNoticeId! > previousId);
+		assert.equal(runtime.memories.stored(memberId)?.notified, 'B');
+		assert.equal(compact().memoryNoticeId, synced.memoryNoticeId);
+		assert.equal(runtime.timeline.latestItemId(memberId), synced.memoryNoticeId);
+	});
+}
+
+for (const next of ['短记忆', '甲'.repeat(3002), '']) {
+	test(`曾超限的开头同步新记忆（${next.length} 字）时只刷新 B，不保留旧提醒`, async t => {
+		let runtime: Runtime;
+		t.after(() => runtime.close());
+		const directory = temporaryDirectory(t);
+		const model = new FakeModel();
+		const open = () => new Runtime(join(directory, 'runtime.sqlite'), {
+			...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testModels(), modelClient: model,
+		});
+		runtime = open();
+		const { memberId } = addAi(runtime, '明月');
+		const member = () => runtime.members.requireAi(memberId);
+		const snapshots = () => snapshotsOf(runtime);
+		const preview = async () => (await runtime.runs.contextPreview(memberId)).items.map(item => item.value);
+		runtime.memories.write(memberId, '乙'.repeat(3001), 'user');
+		const before = snapshots().prepare(member());
+		assert.match(openingOf(before.prefix), /3001 characters, exceeding the limit/);
+		runtime.memories.write(memberId, next, 'compaction');
+		const after = snapshots().prepare(member(), { reusableTokens: 30_000 });
+		assert.deepEqual(after.tools, before.tools);
+		assert.deepEqual(after.prefix[0], before.prefix[0]);
+		assert.equal(memoryOf(after.prefix), next || undefined);
+		const actual = JSON.stringify(await preview());
+		assert.ok(!actual.includes('3001 characters, exceeding the limit'));
+		assert.equal(actual.split('Use manage_memory to merge or trim it yourself.').length - 1, next.length > 3000 ? 1 : 0);
+		if (next.length > 3000) assert.match(actual, /3002 characters, exceeding the limit/);
+		assert.equal(notices(runtime, memberId).length, 0);
+		await runtime.close();
+		runtime = open();
+		assert.equal(JSON.stringify(await preview()), actual);
+		for (let i = 0; i < 3; i++) {
+			assert.deepEqual(snapshots().prepare(member(), { reusableTokens: 30_000 }).prefix, after.prefix);
+		}
+		runtime.runs.start();
+		runtime.timeline.appendUserInput(memberId, { text: '继续' });
+		const expected = await preview();
+		await runtime.runs.idle();
+		assert.deepEqual(model.requests.at(-1)!.input, expected);
+		assert.equal(notices(runtime, memberId).length, 0);
+	});
+}
+
+test('记忆容量提醒只出现在两个标题之后、引导语之前，整理读取的仍是原始全文', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '明月');
+	const member = () => runtime.members.requireAi(memberId);
+	const snapshots = snapshotsOf(runtime);
+	const exact = '甲'.repeat(3000);
+	const oversized = '乙'.repeat(3001);
+	const warning = 'Your memory contains 3001 characters, exceeding the limit of 3000.\nUse manage_memory to merge or trim it yourself.\n\n';
+	assert.equal(memorySection(exact), `# Your memory\nThis is what you wrote down yourself.\n\n${exact}`);
+	assert.equal(memorySection(oversized), `# Your memory\n${warning}This is what you wrote down yourself.\n\n${oversized}`);
+	assert.equal(memorySection(''), undefined);
+	runtime.memories.write(memberId, exact, 'user');
+	snapshots.prepare(member());
+	runtime.memories.write(memberId, oversized, 'compaction');
+	snapshots.prepare(member(), { reusableTokens: 30_000 });
+	assert.equal(notices(runtime, memberId).at(-1)!.text, `Runtime update | Memory\n${warning}The following is your latest full memory.\n\n${oversized}`);
+	assert.equal(notices(runtime, memberId).at(-1)!.wakes, false);
+	assert.equal(runtime.memories.read(memberId).length, 3001);
+	assert.equal(readFileSync(join(runtime.memberFolders.directory, '明月', 'memory.md'), 'utf8'), `${oversized}\n`);
+	const send = async (text: string) => {
+		runtime.timeline.appendUserInput(memberId, { text });
+		await runtime.runs.idle();
+	};
+	runtime.runs.start();
+	model.script = request => isCompaction(request) ? [say(JSON.stringify({ ops: [{ op: 'prune', ids: [2] }], memory: [] }))]
+		: { output: [say('好')], usage: { inputTokens: model.requests.length === 2 ? 75_000 : 3_000, cachedTokens: 0, outputTokens: 1 } };
+	await send('早期正文'.repeat(1600));
+	await send('最新正文');
+	const optimizer = model.requests.find(isCompaction)!;
+	assert.ok(optimizer);
+	assert.match(compactionTaskOf(optimizer)!, /latest full memory is in the Memory section of the runtime update above \(3001 characters\)/);
+	assert.equal(memoryOf(optimizer.input), exact);
+	assert.equal(JSON.stringify(optimizer.input).split(oversized).length - 1, 1);
+	const adopted = snapshots.prepare(member(), { reusableTokens: 0 });
+	assert.equal(memoryOf(adopted.prefix), oversized);
+	assert.equal(notices(runtime, memberId).length, 1);
+});
+
+test('整理重问使用最新记忆，不重放首份方案里的旧全文', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '明月');
+	const oldMemory = '不再有效的首份整理记忆';
+	const newMemory = '需要用于重问的当前全文';
+	runtime.memories.write(memberId, oldMemory, 'user');
+	let attempts = 0;
+	model.script = request => {
+		if (!isCompaction(request)) return { output: [say('好')], usage: { inputTokens: model.requests.length === 2 ? 75_000 : 3_000, outputTokens: 1 } };
+		if (++attempts === 1) {
+			runtime.memories.write(memberId, newMemory, 'user');
+			return [say(`无效方案引用了${oldMemory}`)];
+		}
+		return [say(JSON.stringify({ ops: [{ op: 'prune', ids: [1] }], memory: [] }))];
+	};
+	runtime.runs.start();
+	for (const text of ['早期正文'.repeat(1600), '最新正文']) {
+		runtime.timeline.appendUserInput(memberId, { text });
+		await runtime.runs.idle();
+	}
+	const [first, retry] = model.requests.filter(isCompaction);
+	assert.equal(memoryOf(first!.input), oldMemory);
+	assert.equal(memoryOf(retry!.input), newMemory);
+	assert.ok(!JSON.stringify(retry!.input).includes(oldMemory));
+	assert.equal(runtime.memories.read(memberId), newMemory);
+	assert.equal(runtime.timeline.all(memberId).find(item => item.kind === 'optimization')?.optimization.status, 'completed');
 });
 
 test('失败重试沿用已提交说明，成功前不推进已读位置', async t => {
@@ -1000,7 +1379,7 @@ for (const hadShell of [false, true]) {
 		} else {
 			assert.deepEqual(next.prefix[1], first.prefix[1]);
 			const original = notices(runtime, memberId)[0]!;
-			assert.match(original.text, /New tools:[\s\S]*shell/);
+			assert.match(original.text, /Available tool:[\s\S]*shell/);
 			assert.ok(original.text.includes(SHELL_SANDBOX_RULES));
 			runtime.memberFolders.update(memberId, { prompt: '只刷新 B' });
 			const profile = snapshots.prepare(member());
@@ -1010,7 +1389,7 @@ for (const hadShell of [false, true]) {
 			const toolNotice = runtime.timeline.all(memberId).find(item => item.kind === 'change_notice' && item.notice.text === original.text)!;
 			runtime.timeline.setContextState(memberId, [toolNotice.itemId], 'pruned', null);
 			snapshots.prepare(member(), { reusableTokens: 30_000 });
-			assert.match(notices(runtime, memberId).at(-1)!.text, /New tools:[\s\S]*shell/);
+			assert.match(notices(runtime, memberId).at(-1)!.text, /Available tool:[\s\S]*shell/);
 			assert.ok(!notices(runtime, memberId).at(-1)!.text.includes(SHELL_SANDBOX_RULES));
 		}
 	});
