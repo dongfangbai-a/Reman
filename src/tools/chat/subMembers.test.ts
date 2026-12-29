@@ -291,6 +291,7 @@ test('下属创建提交前回滚，双方配置、归属、审批和暂存都�
 	runtime = open();
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS, 'shell'] });
 	runtime.tools.setPolicy(parent.memberId, 'shell', 'ask');
+	const section = runtime.memberPage.createSection('项目组', parent.memberId);
 	const path = join(runtime.memberFolders.directory, parent.name, 'member.json');
 	const original = readFileSync(path, 'utf8');
 	const revision = runtime.events.currentRevision;
@@ -301,6 +302,7 @@ test('下属创建提交前回滚，双方配置、归属、审批和暂存都�
 		if (args[0].startsWith('INSERT INTO pending_file_operations') && args[2] === 'sub_member_create') {
 			const child = runtime.db.get<{ member_id: string }>('SELECT member_id FROM members WHERE created_by_member_id = ?', parent.memberId)!;
 			childId = child.member_id;
+			assert.deepEqual(runtime.memberPage.sections()[0]?.memberIds, [parent.memberId, childId]);
 			assert.equal(runtime.tools.list(childId).find(tool => tool.name === 'shell')?.policy, 'ask');
 			assert.equal(runtime.members.canDirectMessage(runtime.members.requireAi(parent.memberId), runtime.members.requireAi(childId)), true);
 			throw new Error('interrupted before commit');
@@ -315,6 +317,7 @@ test('下属创建提交前回滚，双方配置、归属、审批和暂存都�
 	assert.equal(runtime.events.currentRevision, revision);
 	for (let attempt = 0; attempt < 2; attempt++) {
 		assert.deepEqual(runtime.members.list().map(member => member.memberId), [parent.memberId]);
+		assert.deepEqual(runtime.memberPage.sections(), [section]);
 		assert.equal(readFileSync(path, 'utf8'), original);
 		assert.equal(runtime.db.get('SELECT 1 FROM tool_policies WHERE member_id = ?', childId), undefined);
 		assert.equal(runtime.db.get('SELECT 1 FROM pending_file_operations'), undefined);
@@ -409,4 +412,38 @@ test('并发下属创建合并名单，创建者恢复保留归属，同名重�
 	const replacement = addAi(runtime, owner.name, { tools: [SUB_MEMBERS] });
 	assert.deepEqual((await call(replacement.memberId, { action: 'list' })).value, []);
 	for (const id of ids) assert.equal(runtime.members.requireAi(id).deleted, false);
+});
+
+test('新下属沿用创建者当时的列表分组，和工作目录无关，后来可独立移动', async t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const section = runtime.memberPage.createSection('项目组', parent.memberId);
+	const other = runtime.memberPage.createSection(parent.defaultWorkingDirectory!);
+	const tool = runtime.tools.get(SUB_MEMBERS)!;
+	const call = (args: Record<string, unknown>) => runtime.tools.runWithValue(tool, { memberId: parent.memberId, signal, workingDirectory: parent.defaultWorkingDirectory! }, args);
+	const create = async () => {
+		const created = await call({ action: 'create' });
+		assert.equal(created.result.isError, false, created.result.output);
+		return (created.value as { member_id: string }).member_id;
+	};
+	const events: string[] = [];
+	runtime.events.subscribe(({ event }) => events.push(event.type));
+	const child = await create();
+	assert.deepEqual(runtime.memberPage.sections().map(row => row.memberIds), [[parent.memberId, child], []]);
+	assert.equal(events.filter(type => type === 'memberSections.changed').length, 1);
+	assert.deepEqual(runtime.groups.listActive(), []);
+
+	runtime.memberPage.moveMember(parent.memberId, null);
+	events.length = 0;
+	const ungrouped = await create();
+	assert.deepEqual(runtime.memberPage.sections().map(row => row.memberIds), [[child], []]);
+	assert.ok(!events.includes('memberSections.changed'));
+	assert.notEqual(ungrouped, child);
+
+	runtime.memberPage.moveMember(child, other.sectionId);
+	runtime.memberPage.moveMember(parent.memberId, section.sectionId);
+	const updated = await call({ action: 'update', member_id: child, description: '新任务' });
+	assert.equal(updated.result.isError, false, updated.result.output);
+	assert.deepEqual(runtime.memberPage.sections().map(row => row.memberIds), [[parent.memberId], [child]]);
 });

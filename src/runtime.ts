@@ -331,7 +331,7 @@ export class Runtime {
 			createSearchHistoryTool(this.messages, this.timeline, describer),
 			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
-			createSubMembersTool({ db: this.db, members: this.members, folders: () => this.memberFolders,
+			createSubMembersTool({ db: this.db, members: this.members, memberPage: this.memberPage, folders: () => this.memberFolders,
 				fileOperations: this.memberFiles, workspaces, tools: () => this.tools, skills: this.skills }),
 			createManageRemindersTool(this.reminders),
 			createRunToolScriptTool(() => ({ tools: this.tools, executor })),

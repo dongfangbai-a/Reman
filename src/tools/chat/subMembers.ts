@@ -6,6 +6,7 @@ import { DEFINITION_FILE, parseDefinition, ruleNames, type IMemberDefinition, ty
 import { PendingFileOperationError, type MemberFileOperations } from '../../members/fileOperations.ts';
 import type { MemberFolders, IMemberFiles } from '../../members/folders.ts';
 import { suggestMemberName } from '../../members/memberNames.ts';
+import type { MemberPage } from '../../members/memberPage.ts';
 import type { IMember, Members } from '../../members/members.ts';
 import type { Workspaces } from '../../members/workspaces.ts';
 import type { Skills } from '../../skills/skills.ts';
@@ -21,6 +22,7 @@ type Action = typeof ACTIONS[number];
 interface ISubMembers {
 	readonly db: Database;
 	readonly members: Members;
+	readonly memberPage: MemberPage;
 	readonly folders: () => MemberFolders;
 	readonly fileOperations: MemberFileOperations;
 	readonly workspaces: Workspaces;
@@ -44,7 +46,7 @@ interface IArguments {
 }
 
 export function createSubMembersTool(deps: ISubMembers): ITool {
-	const { db, members, folders, fileOperations, workspaces, skills } = deps;
+	const { db, members, memberPage, folders, fileOperations, workspaces, skills } = deps;
 	const requireOwner = (ownerId: string, targetId: string) => {
 		const owned = db.get(`SELECT 1 FROM members WHERE member_id = ? AND created_by_member_id = ? AND purged_at IS NULL`, targetId, ownerId);
 		if (!owned || ownerId === targetId) throw notFound(`No subordinate member with ID ${targetId}.`);
@@ -201,6 +203,7 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 								], ([child]) => {
 									pin(child!);
 									if (!members.canDirectMessage(members.requireAi(owner.memberId), members.requireAi(child!.memberId))) throw invalid('Private messaging could not be established.');
+									memberPage.placeNewSubordinate(child!.memberId, owner.memberId);
 								})[0]!;
 								break;
 							} catch (error) {
