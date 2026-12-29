@@ -9,13 +9,15 @@ import { suggestMemberName } from '../../members/memberNames.ts';
 import type { MemberPage } from '../../members/memberPage.ts';
 import type { IMember, Members } from '../../members/members.ts';
 import type { Workspaces } from '../../members/workspaces.ts';
+import { REASONING_LEVELS } from '../../models/compaction.ts';
+import { isModelRef, sameModel, type IModelRef, type ModelConfig } from '../../models/config.ts';
 import type { Skills } from '../../skills/skills.ts';
-import type { ITool, IToolInfo, ToolPolicy, Tools } from '../tools.ts';
+import type { ITool, IToolExecutionCheck, IToolInfo, ToolPolicy, Tools } from '../tools.ts';
 
 export const SUB_MEMBERS = 'sub_members';
 const EXCLUDED_TOOLS = new Set([SUB_MEMBERS, 'manage_group']);
 const ACTIONS = ['catalog', 'list', 'get', 'create', 'update', 'delete'] as const;
-const EDITABLE = ['description', 'prompt', 'subdirectory', 'tools', 'skills'] as const;
+const EDITABLE = ['description', 'prompt', 'subdirectory', 'tools', 'skills', 'model', 'reasoning'] as const;
 const STRICTNESS: Record<ToolPolicy, number> = { allow: 0, auto: 1, ask: 2 };
 type Action = typeof ACTIONS[number];
 
@@ -28,6 +30,7 @@ interface ISubMembers {
 	readonly workspaces: Workspaces;
 	readonly tools: () => Tools;
 	readonly skills: Skills;
+	readonly models: ModelConfig;
 }
 
 interface IAllocation {
@@ -43,10 +46,27 @@ interface IArguments {
 	readonly subdirectory?: string;
 	readonly tools?: string[];
 	readonly skills?: string[];
+	readonly model?: IModelRef;
+	readonly reasoning?: typeof REASONING_LEVELS[number];
 }
 
 export function createSubMembersTool(deps: ISubMembers): ITool {
-	const { db, members, memberPage, folders, fileOperations, workspaces, skills } = deps;
+	const { db, members, memberPage, folders, fileOperations, workspaces, skills, models } = deps;
+	const approvedDefaults = new WeakMap<IToolExecutionCheck, IModelRef>();
+	const modelFor = (args: IArguments): IModelRef | undefined => {
+		if (args.model === undefined && args.action !== 'create') return undefined;
+		const catalog = models.subMemberModels();
+		if (args.model) {
+			if (!catalog.models.some(entry => sameModel(entry, args.model))) {
+				throw invalid('Cannot assign this model. Choose an assignable model from catalog or ask the user to check Settings → Models.');
+			}
+			return args.model;
+		}
+		if (catalog.default_model) return catalog.default_model;
+		throw invalid(catalog.models.length > 0
+			? 'No default model for new subordinates. Specify a model from catalog or ask the user to set the default in Settings → Models.'
+			: 'No assignable model is available. Ask the user to enable member allocation for a usable model in Settings → Models.');
+	};
 	const requireOwner = (ownerId: string, targetId: string) => {
 		const owned = db.get(`SELECT 1 FROM members WHERE member_id = ? AND created_by_member_id = ? AND purged_at IS NULL`, targetId, ownerId);
 		if (!owned || ownerId === targetId) throw notFound(`No subordinate member with ID ${targetId}.`);
@@ -90,6 +110,9 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 		tools: deps.tools().list(member.memberId).filter(tool => tool.configurable && tool.enabled)
 			.map(tool => ({ name: tool.name, ...(tool.policies.length > 0 && { policy: tool.policy }) })),
 		skills: member.skills,
+		model: member.model,
+		reasoning: member.reasoningEffort,
+		effective_reasoning: member.reasoningEffort ?? models.defaultReasoning() ?? null,
 	});
 	const validate = (ownerId: string, raw: Record<string, unknown>) => {
 		const args = readArguments(raw);
@@ -101,7 +124,7 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 			checkList(args.tools, allocation.tools, 'tools');
 			checkList(args.skills, allocation.skills, 'skills');
 		}
-		return { args, owner, target };
+		return { args, owner, target, model: modelFor(args) };
 	};
 	const directoryFor = (owner: IMember, args: IArguments) => args.action === 'create' || args.subdirectory !== undefined
 		? resolveDirectory(workspaces.directory(owner.memberId), args.subdirectory) : undefined;
@@ -114,6 +137,8 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 			"After creation, use the name and member_id returned by create. Do not choose or preassign names or redefine a member's identity.",
 			'The runtime records who created each member, enables two-way direct messaging, and sets tool approval policies. Each member has independent memory and context, with no inheritance from its creator.',
 			'Use catalog to see assignable tools and skills, including new-member defaults you do not have. sub_members and manage_group cannot be assigned.',
+			'Catalog also lists models authorized for assignment and default_model for new subordinates. If no default is set, choose an authorized model explicitly. A new subordinate stores its model, rather than following later changes to the default.',
+			'Get, create, and update return model and reasoning as configured (null if unspecified), and effective_reasoning including the current global default (null if left to the provider).',
 			'Use description to summarize the role and prompt to set long-term responsibilities, area of expertise, and working style. Send temporary assignments with send_message.',
 		].join('\n'),
 		progressive: true, defaultPolicy: 'ask', enabledByDefault: false,
@@ -126,29 +151,41 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 				subdirectory: { type: 'string', description: "Use . for your current working directory or give a relative path to an existing subdirectory. Omit to use your current working directory on create or keep the member's directory on update." },
 				tools: { type: 'array', items: { type: 'string' }, description: 'Tool or group names from catalog. On create, [] assigns no configurable tools. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing tools outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
 				skills: { type: 'array', items: { type: 'string' }, description: 'Skill names from catalog. On create, [] assigns no skills. On update, replace the catalog-listed portion only. [] clears that portion and preserves existing skills outside catalog. Passing any name outside catalog rejects the whole call, even if already enabled.' },
+				model: { type: 'object', additionalProperties: false, required: ['provider', 'model'], properties: {
+					provider: { type: 'string', description: 'Provider ID from catalog.' },
+					model: { type: 'string', description: 'Exact model name from catalog.' },
+				}, description: 'Authorized model for create or update. Omit to use the subordinate default on create or keep the current model on update.' },
+				reasoning: { type: 'string', enum: REASONING_LEVELS, description: 'Reasoning effort for create or update. Omit to follow the global default on create or keep the current setting on update.' },
 			},
 		},
 		returns: 'any',
 		format: value => JSON.stringify(value, null, 2),
 		refuseReason(context, raw) { validate(context.memberId, raw); return undefined; },
 		async captureExecution(context, raw) {
-			const { args, owner } = validate(context.memberId, raw);
+			const { args, owner, model } = validate(context.memberId, raw);
 			const directory = directoryFor(owner, args);
 			if (directory === undefined) return undefined;
-			return { protectedReasons: [], verify: async () => {
+			const check = { protectedReasons: [], verify: async () => {
 				const { owner } = validate(context.memberId, raw);
 				if (directory !== directoryFor(owner, args)) throw invalid('The working directory changed while this call was awaiting approval.');
 			} };
+			if (args.action === 'create' && !args.model && model) approvedDefaults.set(check, model);
+			return check;
 		},
 		execute(context, raw) {
 			context.signal.throwIfAborted();
-			const { args, owner, target } = validate(context.memberId, raw);
+			const { args, owner, target, model } = validate(context.memberId, raw);
+			const approvedDefault = context.executionCheck && approvedDefaults.get(context.executionCheck);
+			if (approvedDefault && !sameModel(model, approvedDefault)) {
+				throw invalid('The default model for new subordinates changed while this call was awaiting approval. Check catalog and retry.');
+			}
 			const registry = deps.tools();
 			const manager = folders();
 			switch (args.action) {
 				case 'catalog': {
 					const scope = allocationFor(owner);
 					return {
+						...models.subMemberModels(),
 						tools: [...scope.tools].map(([name, { owner, defaults }]) => ({ name, description: defaults.description.split('\n')[0], enabled_by_default: owner.enabled && defaults.enabled })),
 						skills: [...scope.skills].map(([name, skill]) => ({ name, description: skill.description, enabled_by_default: skill.owner && skill.defaults })),
 					};
@@ -173,6 +210,8 @@ export function createSubMembersTool(deps: ISubMembers): ITool {
 						...(workingDirectory !== undefined && { workingDirectory }),
 						...(nextTools !== undefined && { tools: nextTools }),
 						...(nextSkills !== undefined && { skills: nextSkills }),
+						...(model && { model: { provider: model.provider, name: model.model } }),
+						...(args.reasoning !== undefined && { reasoning: args.reasoning }),
 					};
 					const files: IMemberFiles = { ...(Object.keys(args).some(key => key !== 'prompt' && EDITABLE.includes(key as typeof EDITABLE[number])) || !target ? { definition } : {}), prompt: args.prompt };
 					const pin = (member: IMember) => {
@@ -240,6 +279,10 @@ function readArguments(raw: Record<string, unknown>): IArguments {
 	for (const key of ['tools', 'skills']) {
 		const value = raw[key];
 		if (key in raw && (!Array.isArray(value) || !value.every(name => typeof name === 'string' && name.length > 0))) throw invalid(`${key} must be an array of names.`);
+	}
+	if ('model' in raw && !isModelRef(raw['model'])) throw invalid('model must contain exactly a non-empty provider ID and model name: { provider, model }.');
+	if ('reasoning' in raw && !(REASONING_LEVELS as readonly unknown[]).includes(raw['reasoning'])) {
+		throw invalid(`reasoning must be one of: ${REASONING_LEVELS.join(', ')}.`);
 	}
 	return raw as unknown as IArguments;
 }

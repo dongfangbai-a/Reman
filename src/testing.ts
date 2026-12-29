@@ -104,6 +104,15 @@ export function testModels(models: readonly object[] = [{ model: 'fake' }]): Mod
 	}));
 }
 
+/** 明确授权测试模型用于下属创建；普通测试仍用缺省关闭的配置。 */
+export function testSubMemberModels(): ModelConfig {
+	const ref = { provider: 'test', model: 'fake' };
+	return new ModelConfig(() => ({
+		defaultModel: ref, defaultSubMemberModel: ref,
+		providers: [{ id: ref.provider, baseUrl: 'http://127.0.0.1:1', apiKey: 'test', models: [{ model: ref.model, allowMemberAllocation: true }] }],
+	}));
+}
+
 /** 请求里的时间线部分（压缩请求还有最后的任务说明）：去掉开头的身份和规则、成员设定到通讯录那条用户消息。 */
 export function timelineOf(input: readonly object[]): object[] {
 	return input.filter(raw => {

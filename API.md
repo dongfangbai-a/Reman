@@ -37,6 +37,8 @@
 
 `GET /v1/models` 及 `PUT /v1/models` 支持可选 `defaultReasoning`：成员没在 `member.json` 里指定 `reasoning` 时用的思考强度，取值为 `low`、`medium`、`high`、`xhigh`、`max`。旧客户端 PUT 省略该字段时保留已有设置，提交 `null` 清除。成员自己设置的思考强度优先，没设置时用这个默认值；普通对话请求、上下文预览和跟随对话模型的整理都用成员实际生效的强度。
 
+`GET /v1/models` 的模型条目含 `allowMemberAllocation`（旧配置缺省为 `false`）；旧客户端 PUT 省略它时，只对同一供应商 ID 和模型名保留原授权，显式提交 `false` 撤权。可选 `defaultSubMemberModel: { "provider": "p", "model": "small" }` 独立于 `defaultModel`，必须选已授权模型。PUT 省略时保留，提交 `null` 清除；撤权或删除现有下属默认引用的模型或供应商时会一并清除原选择。不会修改已有成员配置。
+
 ## 成员
 
 AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，`{ "mode": "global" }` 跟随全局，全局关闭时跟随对话。`{ "mode": "custom", "provider": "p", "model": "small", "reasoning": "low" }` 为成员单独指定，独立于全局开关。专用模型不传 `reasoning` 时由供应商决定。只改对话模型的快捷接口保留该设置。完整替换 `definition` 时请带回要保留的字段。

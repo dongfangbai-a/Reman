@@ -152,7 +152,7 @@ test('拉取上游模型列表：带上 key，认出上下文长度和看图能�
 	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
 	t.after(() => server.close());
 	const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-	const models = await fetchUpstreamModels({ id: 'local', name: 'local', baseUrl, endpointMode: 'auto', apiKey: 'secret', models: [{ model: 'plain', displayName: 'plain', contextWindow: undefined, maxOutputTokens: undefined, vision: false }] });
+	const models = await fetchUpstreamModels({ id: 'local', name: 'local', baseUrl, endpointMode: 'auto', apiKey: 'secret', models: [{ model: 'plain', displayName: 'plain', contextWindow: undefined, maxOutputTokens: undefined, vision: false, allowMemberAllocation: false }] });
 	assert.equal(authorization, 'Bearer secret');
 	assert.deepEqual(models, [
 		{ model: 'plain', contextWindow: undefined, vision: undefined, added: true },
@@ -241,4 +241,68 @@ test('压缩供应商的密钥失效时，仅在使用该模型时拒绝，配�
 	assert.throws(() => config.resolveCompaction({ mode: 'global' }, chat, 'low'), /压缩模型.*不可用.*重新填写/);
 	assert.throws(() => config.resolveCompaction({ mode: 'custom', provider: 'second', model: 'b' }, chat, null), /成员设置 → 压缩模型/);
 	assert.doesNotMatch(JSON.stringify(config.list()), /test-cheap|test-chat|enc:v1/);
+});
+
+test('下属模型授权按供应商和模型名独立保存，旧客户端或无关更新不丢授权', () => {
+	const primary = { provider: 'primary', model: 'shared' };
+	const secondary = { provider: 'secondary', model: 'shared' };
+	const common = { baseUrl: 'https://example.test', models: [{ model: 'shared' }] };
+	const providers = [{ id: primary.provider, ...common }, { id: secondary.provider, ...common }];
+	const base = { defaultModel: secondary, defaultReasoning: 'medium', providers };
+	const secrets = Secrets.temporary();
+	const key = secrets.encrypt('test-key-0000000');
+	let stored: unknown = { ...base, providers: providers.map(provider => ({ ...provider, apiKey: key })) };
+	const config = new ModelConfig(() => stored, value => stored = value, secrets);
+	const authorized = { ...providers[0], models: [{ model: primary.model, allowMemberAllocation: true }] };
+	const grant = () => config.update({ ...base, providers: [authorized, providers[1]], defaultSubMemberModel: primary });
+	assert.deepEqual(config.subMemberModels(), { models: [], default_model: null });
+	assert.ok(config.list().providers.every(provider => !provider.models[0]?.allowMemberAllocation));
+	for (const bad of [secondary, { provider: 'other', model: 'shared' }, {}, { ...primary, extra: true }]) {
+		const original = stored;
+		assert.throws(() => config.update({ ...base, defaultSubMemberModel: bad }), /下属成员的默认模型|defaultSubMemberModel/);
+		assert.equal(stored, original);
+	}
+	assert.throws(() => config.update({ ...base, providers: [{ ...authorized, models: [{ model: primary.model, allowMemberAllocation: 'true' }] }, providers[1]] }), /allowMemberAllocation 必须是/);
+	assert.deepEqual(grant().defaultSubMemberModel, primary);
+	assert.deepEqual(config.update(base).defaultSubMemberModel, primary);
+	assert.deepEqual(config.list().providers.map(provider => provider.models[0]?.allowMemberAllocation), [true, false]);
+	assert.deepEqual(config.update({ ...base, providers: [{ ...authorized, models: [...authorized.models, { model: 'new' }] }, providers[1]] })
+		.providers[0]?.models.map(entry => entry.allowMemberAllocation), [true, false]);
+	assert.equal(config.resolve(null).provider.id, secondary.provider);
+	assert.equal(config.resolve(primary).provider.apiKey, 'test-key-0000000');
+	assert.equal((stored as { providers: { apiKey: string }[] }).providers[0]?.apiKey, key);
+	assert.equal(config.update({ ...base, defaultSubMemberModel: null }).defaultSubMemberModel, undefined);
+	assert.equal(Object.hasOwn(stored as object, 'defaultSubMemberModel'), false);
+	assert.equal(config.list().providers[0]?.models[0]?.allowMemberAllocation, true);
+	for (const change of [
+		[{ ...authorized, models: [{ model: primary.model, allowMemberAllocation: false }] }, providers[1]],
+		[{ ...authorized, models: [] }, providers[1]],
+		[providers[1]],
+	]) {
+		grant();
+		assert.equal(config.update({ ...base, providers: change, defaultSubMemberModel: primary }).defaultSubMemberModel, undefined);
+		assert.equal(config.subMemberModels().default_model, null);
+		assert.equal(Object.hasOwn(stored as object, 'defaultSubMemberModel'), false);
+		assert.equal(config.resolve(null).defaultReasoning, 'medium');
+	}
+});
+
+test('下属目录忽略手工配置的失效引用和不可用密钥；普通默认模型不受影响', () => {
+	const primary = { provider: 'primary', model: 'manual' };
+	const secondary = { provider: 'secondary', model: 'shared' };
+	const secrets = Secrets.temporary();
+	const providers = [
+		{ id: primary.provider, baseUrl: 'https://primary.test', apiKey: secrets.encrypt('test-key'), models: [{ model: primary.model }] },
+		{ id: secondary.provider, baseUrl: 'https://secondary.test', apiKey: Secrets.temporary().encrypt('unavailable-key'), models: [{ model: secondary.model, allowMemberAllocation: true }] },
+	];
+	for (const defaultSubMemberModel of [primary, secondary, { model: 'missing' }]) {
+		const config = new ModelConfig(() => ({ defaultModel: primary, defaultSubMemberModel, providers }), undefined, secrets);
+		assert.deepEqual(config.subMemberModels(), { models: [], default_model: null });
+		assert.equal(config.resolve(null).entry.model, primary.model);
+	}
+	let stored: unknown = { defaultModel: primary, defaultSubMemberModel: primary, providers };
+	const config = new ModelConfig(() => stored, value => stored = value, secrets);
+	const granted = { ...providers[0]!, models: [{ model: primary.model, allowMemberAllocation: true }] };
+	assert.equal(config.update({ defaultModel: primary, providers: [granted, providers[1]] }).defaultSubMemberModel, undefined);
+	assert.equal(Object.hasOwn(stored as object, 'defaultSubMemberModel'), false);
 });

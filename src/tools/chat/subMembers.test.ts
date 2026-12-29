@@ -3,16 +3,17 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { IModelClient, IModelRequest } from '../../models/client.ts';
+import { ModelConfig } from '../../models/config.ts';
 import { runtimeDirectories } from '../../dataDirectory.ts';
 import { Runtime } from '../../runtime.ts';
-import { addAi, temporaryDirectory, testModels, testRuntime } from '../../testing.ts';
+import { addAi, temporaryDirectory, testModels, testRuntime, testSubMemberModels } from '../../testing.ts';
 import { SUB_MEMBERS } from './subMembers.ts';
 
 const signal = new AbortController().signal;
 const subMembersSummary = /\bCreate AI members\b.*\bruntime-assigned names and IDs\b.*\bmanage only\b.*\bcreated directly\b/i;
 
 test('下属工具的六个动作遵守归属、配置范围、双向私聊及软删除', async t => {
-	const runtime = testRuntime(t);
+	const runtime = testRuntime(t, { models: testSubMemberModels() });
 	t.after(() => runtime.close());
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS, 'shell', 'manage_group', 'files'], skills: ['manage-members'] });
 	const stranger = addAi(runtime, '浮云', { tools: [SUB_MEMBERS] });
@@ -84,7 +85,7 @@ test('下属工具的六个动作遵守归属、配置范围、双向私聊及�
 
 test('工具和技能的可指定范围取并集，省略清单时按交集，更新保留手工配置', async t => {
 	const directory = temporaryDirectory(t);
-	const runtime = testRuntime(t, { skillDefaultsPath: join(directory, 'skills.json'), toolDefaultsPath: join(directory, 'tools.json') });
+	const runtime = testRuntime(t, { models: testSubMemberModels(), skillDefaultsPath: join(directory, 'skills.json'), toolDefaultsPath: join(directory, 'tools.json') });
 	t.after(() => runtime.close());
 	const skills = ['both', 'owner-only', 'default-only', 'neither'];
 	for (const name of skills) runtime.skills.create(name, name, `# ${name}`);
@@ -128,7 +129,7 @@ test('工具和技能的可指定范围取并集，省略清单时按交集，�
 });
 
 test('取名期间出现同名目录时改名，保留外部目录', async t => {
-	const runtime = testRuntime(t);
+	const runtime = testRuntime(t, { models: testSubMemberModels() });
 	t.after(() => runtime.close());
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
 	const { memberFolders } = runtime;
@@ -203,11 +204,14 @@ test('已有成员看到一次下属身份规则的更新说明，describe 返�
 
 	assert.ok(schema);
 	const parameters = JSON.parse(schema.split('\n\nReturn type in run_tool_script:')[0]!) as {
-		additionalProperties: boolean; properties: Record<string, { description: string }>;
+		additionalProperties: boolean; properties: Record<string, { description: string; additionalProperties?: boolean; required?: string[]; enum?: string[] }>;
 	};
 	assert.equal(parameters.additionalProperties, false);
 	assert.equal(Object.hasOwn(parameters.properties, 'name'), false);
-	const { member_id, description, prompt, subdirectory } = parameters.properties;
+	const { member_id, description, prompt, subdirectory, model, reasoning } = parameters.properties;
+	assert.equal(model?.additionalProperties, false);
+	assert.deepEqual(model?.required, ['provider', 'model']);
+	assert.deepEqual(reasoning?.enum, ['low', 'medium', 'high', 'xhigh', 'max']);
 	assert.match(member_id!.description, /\bmember_id returned by create\b/i);
 	assert.match(description!.description, /\bresponsibilities\b.*\bDo not\b[^.]*\bas a name\b/i);
 	assert.match(prompt!.description, /\blong-term responsibilities\b.*\bexpertise\b.*\bworking style\b/i);
@@ -225,7 +229,7 @@ test('more_tools 转发下属工具，审批期间撤权后不执行写入', asy
 		return { output: count++ === 0 ? [{ type: 'function_call', name: 'more_tools', call_id: 'c1',
 			arguments: JSON.stringify({ action: 'call', tool_name: SUB_MEMBERS, arguments: { action: 'create' } }) }] : [], usage: undefined };
 	} };
-	const runtime = testRuntime(t, { models: testModels(), modelClient: client });
+	const runtime = testRuntime(t, { models: testSubMemberModels(), modelClient: client });
 	t.after(() => runtime.close());
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
 	let approved = 0;
@@ -251,7 +255,7 @@ test('新成员的 more_tools 显示身份摘要，脚本只提示查说明，�
 		return { output: [{ type: 'function_call', name: 'run_tool_script', call_id: 'c1',
 			arguments: JSON.stringify({ script: 'return await tools.sub_members({action: "create", tools: [], skills: []})' }) }], usage: undefined };
 	} };
-	const runtime = testRuntime(t, { models: testModels(), modelClient: client });
+	const runtime = testRuntime(t, { models: testSubMemberModels(), modelClient: client });
 	t.after(() => runtime.close());
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS, 'run_tool_script'] });
 	const approvals: string[] = [];
@@ -287,7 +291,7 @@ test('下属创建提交前回滚，双方配置、归属、审批和暂存都�
 	let runtime: Runtime;
 	t.after(() => runtime.close());
 	const directory = temporaryDirectory(t);
-	const open = () => new Runtime(join(directory, 'runtime.sqlite'), { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null });
+	const open = () => new Runtime(join(directory, 'runtime.sqlite'), { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testSubMemberModels() });
 	runtime = open();
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS, 'shell'] });
 	runtime.tools.setPolicy(parent.memberId, 'shell', 'ask');
@@ -337,7 +341,7 @@ for (const replaceCount of [0, 1, 2]) {
 		let runtime: Runtime;
 		t.after(() => runtime.close());
 		const directory = temporaryDirectory(t);
-		const open = () => new Runtime(join(directory, 'runtime.sqlite'), { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null });
+		const open = () => new Runtime(join(directory, 'runtime.sqlite'), { ...runtimeDirectories(directory), dataDirectory: directory, portableGitDirectory: null, models: testSubMemberModels() });
 		runtime = open();
 		const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
 		const id = parent.memberId;
@@ -392,7 +396,7 @@ for (const replaceCount of [0, 1, 2]) {
 }
 
 test('并发下属创建合并名单，创建者恢复保留归属，同名重建无法访问旧下属', async t => {
-	const runtime = testRuntime(t);
+	const runtime = testRuntime(t, { models: testSubMemberModels() });
 	t.after(() => runtime.close());
 	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
 	const call = (id: string, args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
@@ -415,7 +419,7 @@ test('并发下属创建合并名单，创建者恢复保留归属，同名重�
 });
 
 test('新下属沿用创建者当时的列表分组，和工作目录无关，后来可独立移动', async t => {
-	const runtime = testRuntime(t);
+	const runtime = testRuntime(t, { models: testSubMemberModels() });
 	t.after(() => runtime.close());
 	const parent = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
 	const section = runtime.memberPage.createSection('项目组', parent.memberId);
@@ -447,3 +451,151 @@ test('新下属沿用创建者当时的列表分组，和工作目录无关，�
 	assert.equal(updated.result.isError, false, updated.result.output);
 	assert.deepEqual(runtime.memberPage.sections().map(row => row.memberIds), [[parent.memberId], [child]]);
 });
+
+const modelRef = (provider: string, model: string) => ({ provider, model });
+const firstModel = modelRef('first', 'shared');
+const secondModel = modelRef('second', 'shared');
+const deniedModel = modelRef('private', 'shared');
+function allocationFixture() {
+	const providers = [{ ...firstModel, name: 'FIRST_ALIAS', allow: true }, { ...secondModel, name: 'SECOND_ALIAS', allow: true }, { ...deniedModel, name: 'PRIVATE_ALIAS', allow: false }]
+		.map(({ provider, model, name, allow }) => ({
+			id: provider, name, apiKey: 'test-key-not-for-catalog', baseUrl: 'http://127.0.0.1:1',
+			models: [{ model, displayName: 'PRIVATE_DISPLAY', ...(provider === 'first' && { contextWindow: 200_000, vision: true }), allowMemberAllocation: allow },
+				...(allow ? [] : [{ model: 'PRIVATE_MODEL' }])],
+		}));
+	const base = { defaultModel: deniedModel, defaultReasoning: 'medium', providers };
+	let stored: unknown = base;
+	return { base, config: new ModelConfig(() => stored, value => stored = value) };
+}
+
+test('下属模型目录仅给出已授权模型的最小元数据；普通默认模型从不回退使用', async t => {
+	const { base, config } = allocationFixture();
+	const runtime = testRuntime(t, { models: config });
+	t.after(() => runtime.close());
+	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const call = (args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+		memberId: owner.memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, args);
+	const catalog = await call({ action: 'catalog' });
+	assert.doesNotMatch(catalog.result.output, /ALIAS|DISPLAY|PRIVATE_MODEL|"private"|test-key|127\.0\.0\.1/i);
+	const { models, default_model } = catalog.value as { models: object[]; default_model: unknown };
+	assert.deepEqual(models, [{ ...firstModel, context_window: 200_000, vision: true }, { ...secondModel, context_window: null, vision: false }]);
+	assert.equal(default_model, null);
+	const ownerPath = join(runtime.memberFolders.directory, owner.name, 'member.json');
+	const original = readFileSync(ownerPath, 'utf8');
+	assert.match((await call({ action: 'create' })).result.output, /Specify a model from catalog/);
+	assert.match((await call({ action: 'create', model: deniedModel })).result.output, /Cannot assign/);
+	for (const model of [null, 'shared', { provider: 'first' }, { ...firstModel, name: 'shared' }, { ...firstModel, model: ' ' }]) {
+		assert.match((await call({ action: 'create', model })).result.output, /model must contain exactly/);
+	}
+	assert.match((await call({ action: 'create', model: firstModel, reasoning: 'off' })).result.output, /reasoning must be one of/);
+	config.update({ ...base, providers: base.providers.map(provider => ({ ...provider,
+		models: provider.models.map(entry => ({ ...entry, allowMemberAllocation: false })),
+	})) });
+	assert.match((await call({ action: 'create' })).result.output, /No assignable model is available.*Settings/);
+	const empty = (await call({ action: 'catalog' })).value as { models: object[]; default_model: unknown };
+	assert.deepEqual([empty.models, empty.default_model], [[], null]);
+	assert.equal(readFileSync(ownerPath, 'utf8'), original);
+	assert.deepEqual(runtime.members.list().map(member => member.memberId), [owner.memberId]);
+	assert.equal(runtime.db.get('SELECT 1 FROM pending_file_operations'), undefined);
+	const manual = addAi(runtime, '浮云');
+	assert.equal(manual.model, null);
+	assert.equal(runtime.models.resolve(manual.model).provider.id, deniedModel.provider);
+});
+
+test('下属创建固定模型，撤权不影响已配置成员或局部更新，思考强度可独立调整', async t => {
+	const { base, config } = allocationFixture();
+	config.update({ ...base, defaultSubMemberModel: firstModel });
+	const runtime = testRuntime(t, { models: config });
+	t.after(() => runtime.close());
+	const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+	const other = addAi(runtime, '浮云', { tools: [SUB_MEMBERS], model: { provider: deniedModel.provider, name: deniedModel.model } });
+	const call = (args: Record<string, unknown>, memberId = owner.memberId) => runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+		memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, args);
+	const succeeds = async (args: Record<string, unknown>) => {
+		const result = await call(args);
+		assert.equal(result.result.isError, false, result.result.output);
+		return result.value as { member_id: string; name: string; model: unknown; reasoning: unknown; effective_reasoning: unknown; prompt: string };
+	};
+	const child = await succeeds({ action: 'create', prompt: '原职责' });
+	const path = join(runtime.memberFolders.directory, child.name, 'member.json');
+	const saved = () => JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+	assert.deepEqual(saved()['model'], { provider: firstModel.provider, name: firstModel.model });
+	assert.equal(Object.hasOwn(saved(), 'reasoning'), false);
+	assert.deepEqual([child.model, child.reasoning, child.effective_reasoning], [firstModel, null, 'medium']);
+	config.update({ ...base, defaultReasoning: 'high', defaultSubMemberModel: secondModel });
+	const target = { member_id: child.member_id };
+	const get = () => succeeds({ action: 'get', ...target });
+	const fetched = await get();
+	assert.deepEqual([fetched.model, fetched.effective_reasoning], [firstModel, 'high']);
+	assert.deepEqual((await succeeds({ action: 'create' })).model, secondModel);
+	const revoked = { ...base, providers: base.providers.map(provider => provider.id === firstModel.provider
+		? { ...provider, models: provider.models.map(model => ({ ...model, allowMemberAllocation: false })) } : provider) };
+	config.update(revoked);
+	assert.deepEqual((await succeeds({ action: 'update', ...target, description: '局部更新' })).model, firstModel);
+	assert.equal(runtime.models.resolve(runtime.members.requireAi(child.member_id).model).provider.id, firstModel.provider);
+	const old = saved();
+	for (const args of [{ model: firstModel, prompt: '不能写入' }, { model: deniedModel, reasoning: 'max' }, { model: secondModel, reasoning: null }]) {
+		assert.equal((await call({ action: 'update', ...target, ...args })).result.isError, true);
+		assert.deepEqual(saved(), old);
+		assert.equal((await get()).prompt, '原职责');
+	}
+	for (const id of [owner.memberId, other.memberId]) {
+		assert.match((await call({ action: 'update', member_id: id, model: secondModel })).result.output, /No subordinate/);
+	}
+	assert.match((await call({ action: 'update', ...target, reasoning: 'max' }, other.memberId)).result.output, /No subordinate/);
+	for (const reasoning of ['low', 'medium', 'high', 'xhigh', 'max']) {
+		const changed = await succeeds({ action: 'update', ...target, reasoning });
+		assert.deepEqual([changed.model, changed.reasoning, changed.effective_reasoning], [firstModel, reasoning, reasoning]);
+		assert.equal(saved()['reasoning'], reasoning);
+	}
+	assert.equal((await succeeds({ action: 'update', ...target, model: secondModel })).reasoning, 'max');
+	assert.deepEqual(saved()['model'], { provider: secondModel.provider, name: secondModel.model });
+	config.update({ ...revoked, defaultSubMemberModel: null, defaultReasoning: null });
+	const explicit = await succeeds({ action: 'create', model: secondModel, reasoning: 'low' });
+	assert.deepEqual([explicit.model, explicit.reasoning, explicit.effective_reasoning], [secondModel, 'low', 'low']);
+	const noEffort = await succeeds({ action: 'create', model: secondModel });
+	assert.deepEqual([noEffort.reasoning, noEffort.effective_reasoning], [null, null]);
+});
+
+
+for (const action of ['create', 'update'] as const) {
+	test(`下属 ${action} 审批期间${action === 'create' ? '切换默认模型' : '删除显式模型供应商'}时不写入`, async t => {
+		const { config, base } = allocationFixture();
+		config.update({ ...base, defaultSubMemberModel: firstModel });
+		let args: Record<string, unknown> = { action };
+		let calls = 0;
+		const client: IModelClient = { async respond() {
+			return { output: calls++ === 0 ? [{ type: 'function_call', name: 'more_tools', call_id: 'allocation',
+				arguments: JSON.stringify({ action: 'call', tool_name: SUB_MEMBERS, arguments: args }) }] : [], usage: undefined };
+		} };
+		const runtime = testRuntime(t, { models: config, modelClient: client });
+		t.after(() => runtime.close());
+		const owner = addAi(runtime, '明月', { tools: [SUB_MEMBERS] });
+		if (action === 'update') {
+			const created = await runtime.tools.runWithValue(runtime.tools.get(SUB_MEMBERS)!, {
+				memberId: owner.memberId, signal, workingDirectory: owner.defaultWorkingDirectory!,
+			}, { action: 'create' });
+			assert.equal(created.result.isError, false, created.result.output);
+			args = { action, member_id: (created.value as { member_id: string }).member_id, model: secondModel, prompt: '不能写入', reasoning: 'max' };
+		}
+		const files = () => runtime.members.list().map(member => readFileSync(join(runtime.memberFolders.directory, member.name, 'member.json'), 'utf8'));
+		const before = files();
+		let approved = 0;
+		runtime.events.subscribe(({ event }) => {
+			if (event.type !== 'approval.changed' || approved > 0 || runtime.approvals.list({ pendingOnly: true }).length === 0) return;
+			approved++;
+			if (action === 'create') config.update({ ...base, defaultSubMemberModel: secondModel });
+			else config.update({ ...base, providers: base.providers.filter(provider => provider.id !== secondModel.provider) });
+			runtime.approvals.approve(event.approvalId);
+		});
+		runtime.runs.start();
+		runtime.timeline.appendUserInput(owner.memberId, { text: '管理协作者' });
+		await runtime.runs.idle();
+		assert.equal(approved, 1);
+		assert.match(JSON.stringify(runtime.timeline.all(owner.memberId)), action === 'create' ? /default model.*changed while/ : /Cannot assign this model/);
+		assert.deepEqual(files(), before);
+		if (action === 'update') assert.equal(runtime.members.requireAi(args['member_id'] as string).prompt, '');
+	});
+}

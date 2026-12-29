@@ -11,8 +11,9 @@ import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
 import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
+import { ModelConfig, type IModelList } from '../models/config.ts';
 import type { ContextSnapshots } from '../runs/snapshots.ts';
-import { addAi, isCompaction, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import { addAi, isCompaction, isolateHome, temporaryDirectory, testModels, testRuntime, testSubMemberModels } from '../testing.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -757,13 +758,46 @@ test('新建成员的位置、外层覆盖 definition；改 files 写回工作�
 	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 404);
 });
 
+test('模型设置 API 保留未提交的下属授权，撤权清理下属默认且不改普通成员', async t => {
+	const ref = { provider: 'test', model: 'fake' };
+	const provider = { id: ref.provider, baseUrl: 'http://127.0.0.1:1', models: [{ model: ref.model }] };
+	let stored: unknown = { defaultModel: ref, providers: [{ ...provider, apiKey: 'test-key' }] };
+	const models = new ModelConfig(() => stored, value => stored = value);
+	const runtime = testRuntime(t, { models });
+	const server = new RuntimeServer(runtime, 'secret');
+	const url = `http://127.0.0.1:${await server.listen()}/v1/models`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const requestModels = async (body?: object, status = 200) => {
+		const response = await fetch(url, { headers, ...(body && { method: 'PUT', body: JSON.stringify(body) }) });
+		const text = await response.text();
+		assert.equal(response.status, status, text);
+		assert.doesNotMatch(text, /test-key/);
+		return JSON.parse(text) as IModelList;
+	};
+	const modelSettings = (allowed: boolean) => ({ ...provider, models: [{ model: ref.model, allowMemberAllocation: allowed }] });
+	assert.equal((await requestModels()).providers[0]?.models[0]?.allowMemberAllocation, false);
+	await requestModels({ defaultModel: ref, defaultSubMemberModel: ref, providers: [provider] }, 400);
+	const granted = await requestModels({ defaultModel: ref, defaultSubMemberModel: ref, providers: [modelSettings(true)] });
+	assert.deepEqual(granted.defaultSubMemberModel, ref);
+	assert.deepEqual((await requestModels({ defaultModel: ref, defaultReasoning: 'high', providers: [provider] })).defaultSubMemberModel, ref);
+	assert.equal((await requestModels()).providers[0]?.models[0]?.allowMemberAllocation, true);
+	const manual = addAi(runtime, '浮云');
+	const revoked = await requestModels({ defaultModel: ref, providers: [modelSettings(false)] });
+	assert.equal(revoked.defaultSubMemberModel, undefined);
+	assert.deepEqual(revoked.defaultModel, ref);
+	assert.equal(revoked.defaultReasoning, 'high');
+	assert.equal(runtime.members.requireAi(manual.memberId).model, null);
+	assert.equal(runtime.models.resolve(null).entry.model, ref.model);
+});
+
 test('网页保存、外部文件和下属更新产生相同的 B，正式请求立即采用设定', async t => {
 	const requests: IModelRequest[] = [];
 	const modelClient: IModelClient = { async respond(request) {
 		requests.push(request);
 		return { output: [], usage: undefined };
 	} };
-	const runtime = testRuntime(t, { models: testModels(), modelClient });
+	const runtime = testRuntime(t, { models: testSubMemberModels(), modelClient });
 	const server = new RuntimeServer(runtime, 'secret');
 	const base = `http://127.0.0.1:${await server.listen()}`;
 	t.after(async () => { await server.close(); await runtime.close(); });
