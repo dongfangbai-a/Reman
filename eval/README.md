@@ -42,6 +42,8 @@ node eval/terminal-bench/dsh-bundle.mjs      # 先确认 Node 归档存在
 
 已有包默认复用。源码或依赖变更后先保留需要的旧版本，再决定是否用 `--force` 重建。不要把离线包、运行目录或凭据作为成绩附件。
 
+TB、PB 仅在 Reman 试次的 `models.json` 中给主模型开启 `allowMemberAllocation`，并将同一供应商和模型名设为 `defaultSubMemberModel`。主成员可创建使用该模型的协作者，搜索供应商不参与分配。发题前会核对运行时加载的模型与授权。旧包不支持这些字段，须先保留旧包，再用 `node eval/terminal-bench/bundle.mjs --force` 重建；TB 如指定了 `REMAN_EVAL_BUNDLE`，也要指向兼容的包。
+
 ## 按批次核验
 
 只核对首批文档与仓库内的 JSON 时，不必下载证据。工具按清单从总表重算汇总，并对照分表、价格和文档；这不能证明原始运行的真实性：

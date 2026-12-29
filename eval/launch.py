@@ -33,6 +33,15 @@ def settings(agent, model, context, output, effort, timeout, compact_pct=80):
     return result
 
 
+def reman_models(provider, model, context, max_output):
+    """生成试次的 models.json。只授权主模型，主成员和下属共用同一供应商与模型名。"""
+    ref = dict(provider=provider['id'], model=model)
+    entry = dict(model=model, displayName=model, contextWindow=context, vision=True, allowMemberAllocation=True)
+    if max_output is not None:
+        entry['maxOutputTokens'] = max_output
+    return dict(defaultModel=ref, defaultSubMemberModel=ref.copy(), providers=[dict(provider, models=[entry])])
+
+
 def dsh_usage(lines):
     """按 (turn, step) 取最后一次上报。缺少 usage 或必需分段时对应合计未知。"""
     steps = {}

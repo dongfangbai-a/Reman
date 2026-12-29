@@ -126,6 +126,19 @@ class LaunchTests(unittest.TestCase):
                 for key in ('REMAN_EVAL_MAX_OUTPUT_TOKENS', 'DSH_EVAL_MAX_TOKENS', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'):
                     self.assertNotIn(key, sent)
 
+    def test_reman_trial_models(self):
+        from launch import reman_models
+        provider = dict(id='main', name='显示名', baseUrl='https://gateway.invalid', apiKey=KEY)
+        config = reman_models(provider, 'group/demo', 300000, None)
+        config['providers'].append(dict(id='search', models=[]))
+        ref = dict(provider='main', model='group/demo')
+        self.assertEqual(config['defaultModel'], ref)
+        self.assertEqual(config['defaultSubMemberModel'], ref)
+        granted = [(p['id'], m['model']) for p in config['providers'] for m in p['models'] if m.get('allowMemberAllocation')]
+        self.assertEqual(granted, [('main', 'group/demo')])
+        self.assertNotIn('maxOutputTokens', config['providers'][0]['models'][0])
+        self.assertNotIn('defaultReasoning', config)
+
     def test_pb_simulated_runs(self):
         self.build.mkdir(parents=True)
         now = [0]
@@ -137,7 +150,11 @@ class LaunchTests(unittest.TestCase):
             if command[:2] == ['docker', 'run']:
                 now[0] = 4
             elif 'input' in options:
-                model = json.loads(options['input'])['providers'][0]['models'][0]
+                config = json.loads(options['input'])
+                self.assertEqual(config['defaultSubMemberModel'], dict(provider='auto', model='demo'))
+                self.assertEqual(config['defaultModel'], config['defaultSubMemberModel'])
+                model = config['providers'][0]['models'][0]
+                self.assertIs(model['allowMemberAllocation'], True)
                 self.assertEqual((model['model'], model['contextWindow'], model['maxOutputTokens']), ('demo', 300000, 64000))
                 (next(self.runs.glob('*-reman-*')) / 'reman-data/runtime.sqlite').touch()
             elif '--dump-config' in command[-1]:

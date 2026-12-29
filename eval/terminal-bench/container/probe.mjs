@@ -37,6 +37,15 @@ try {
 		out({ ok: true, revision: state.revision });
 	} else if (action === 'init') {
 		const [provider, model, toolsJson, workingDirectory, reasoning] = args;
+		// 旧离线包无法识别下属授权；建成员、发题前确认运行时实际加载的配置，错误里不带配置内容。
+		const config = await call('GET', '/v1/models');
+		const matches = ref => ref?.provider === provider && ref?.model === model;
+		const granted = config.providers.flatMap(p => p.models.filter(m => m.allowMemberAllocation === true)
+			.map(m => ({ provider: p.id, model: m.model, unusable: p.apiKey.undecryptable })));
+		if (config.error || !matches(config.defaultModel) || !matches(config.defaultSubMemberModel)
+			|| granted.length !== 1 || !matches(granted[0]) || granted[0].unusable) {
+			throw new Error('试次模型配置不符：主模型须是唯一可分配的可用模型且为下属默认模型。请检查 models.json 和 Reman 离线包版本。');
+		}
 		const definition = {
 			model: { provider, name: model },
 			// 思考强度显式给定，不依赖运行时的默认值。

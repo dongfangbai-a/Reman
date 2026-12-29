@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parent))
-from launch import dsh_input, dsh_patch, dsh_usage, settings
+from launch import dsh_input, dsh_patch, dsh_usage, reman_models, settings
 BUILD = HERE.parents[1] / "eval" / ".cache" / "build"
 RUNS = HERE.parent / "evidence" / "programbench"
 
@@ -395,24 +395,10 @@ def wait_for_members(name: str, ai_id: str, deadline: float) -> str:
 def bootstrap_reman(name: str, prompt_file: Path, run_dir: Path, params: dict, timing: Timing, key: str) -> dict:
 	bundle = BUILD / 'reman-bundle.tar.gz'
 	provider, model = params['model'].split('/', 1)
-	context, max_tokens = params['context'], params['max_output']
-	models = {
-		"defaultModel": {"provider": provider, "model": model},
-		"providers": [{
-			"id": provider,
-			"name": provider,
-			"baseUrl": params["gateway"],
-			"apiKey": key,
-			"models": [{
-				"model": model,
-				"displayName": model,
-				# 这个值决定压缩时机：运行时的触发点是窗口的 0.7；max_tokens 为空时不写 maxOutputTokens（不设上限）。
-				"contextWindow": context,
-				**({"maxOutputTokens": max_tokens} if max_tokens else {}),
-				"vision": True,
-			}],
-		}],
-	}
+	models = reman_models(
+		dict(id=provider, name=provider, baseUrl=params['gateway'], apiKey=key),
+		model, params['context'], params['max_output'],
+	)
 	# 先解包、再往 /opt/reman 下拷东西：目录不存在时 docker cp 会直接失败。
 	sh(["docker", "cp", str(bundle), f"{name}:/tmp/reman-bundle.tar.gz"])
 	exec_in(name, (

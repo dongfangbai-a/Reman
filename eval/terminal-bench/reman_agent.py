@@ -9,11 +9,14 @@ import asyncio
 import json
 import os
 import shlex
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import override
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from launch import reman_models
 from access import probe_command, relax_command
 from harbor.agents.base import BaseAgent
 from harbor.agents.capabilities import AgentCapabilities
@@ -105,32 +108,21 @@ class RemanRuntimeAgent(BaseAgent):
         output_limit = "" if output_limit.lower() in ("", "none", "0") else output_limit
         if not api_key:
             raise RuntimeError("要设 DEEPSEEK_API_KEY（运行时请求模型用）")
-        providers = [
+        config = reman_models(
             {
                 "id": self._provider,
                 "name": os.environ.get("REMAN_EVAL_PROVIDER_NAME") or self._provider,
                 "baseUrl": os.environ.get("REMAN_EVAL_BASE_URL", "https://api.deepseek.com"),
                 "apiKey": api_key,
-                "models": [
-                    {
-                        "model": self._model,
-                        "displayName": self._model,
-                        # 这个值决定什么时候压缩上下文（运行时的触发点是窗口的 0.7）。
-                        "contextWindow": int(
-                            os.environ.get("REMAN_EVAL_CONTEXT_WINDOW") or 1_000_000
-                        ),
-                        # 一次回复最多多少 token：模型单次能想 384K，不设上限时一份输出就能把窗口撑爆。
-                        # 要完全不限就留空 / 写 none（上面已归一成空串），字段整个不出现。
-                        **({"maxOutputTokens": int(output_limit)} if output_limit else {}),
-                        "vision": True,
-                    }
-                ],
-            }
-        ]
+            },
+            self._model,
+            int(os.environ.get("REMAN_EVAL_CONTEXT_WINDOW") or 1_000_000),
+            int(output_limit) if output_limit else None,
+        )
         # 另加一个供应商给 web 自定义工具的搜索用：有的网关（magpie）只代理模型接口，没有 /v1/tools/search。
         search_provider = os.environ.get("REMAN_EVAL_SEARCH_PROVIDER", "").strip()
         if search_provider:
-            providers.append(
+            config["providers"].append(
                 {
                     "id": search_provider,
                     "name": os.environ.get("REMAN_EVAL_SEARCH_NAME") or search_provider,
@@ -139,11 +131,7 @@ class RemanRuntimeAgent(BaseAgent):
                     "models": [],
                 }
             )
-        return json.dumps(
-            {"defaultModel": {"provider": self._provider, "model": self._model}, "providers": providers},
-            ensure_ascii=False,
-            indent="\t",
-        )
+        return json.dumps(config, ensure_ascii=False, indent="\t")
 
     def _mcp_json(self) -> str | None:
         """把任务给的 MCP 服务器写成运行时认识的 mcp.json（Claude 那种 mcpServers 结构）。"""
