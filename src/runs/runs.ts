@@ -2522,11 +2522,11 @@ function optimizationAttempt(target: ICompactionTarget, conversation: IResolvedM
 		compactionWindow, firstEstimate, separateCalibration, chunkTokens, partialTokens, summaryShare } };
 }
 
-/** 模型的上下文长度，models.json 没写时按默认长度算。 */
 function serviceTierOption(member: IMember): Pick<IModelRequest, 'serviceTier'> {
 	return member.fastMode ? { serviceTier: 'priority' } : {};
 }
 
+/** 模型的上下文长度，models.json 没写时按默认长度算。 */
 function windowOf(model: IResolvedModel): number {
 	return model.entry.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }
