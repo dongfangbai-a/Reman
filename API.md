@@ -491,6 +491,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 | `compactionCooldown.changed` | 成员整理冷却开始、延长、解除或到期（`memberId`），重新查询 `GET /v1/member-states` |
 | `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
 | `modelRequestDebug.changed` | 当前实例切换记录模式、保存或跳过一次记录，重新查询 `GET /v1/model-request-debug`。事件不含正文或路径。 |
+| `notificationSettings.changed` | 当前实例通知设置已保存，重新查询 `GET /v1/notification-settings` |
 | `unattended.changed` | 当前实例的无人值守模式已切换，重新查询 `GET /v1/unattended` |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |
 | `task.changed` | 后台任务变了（`memberId`、`taskId`） |
@@ -512,7 +513,7 @@ AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。
 
 ## 通知流
 
-`GET /v1/notifications/stream` 是桌面壳和浏览器共用的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（运行时内自增）、`kind`（`approval`、`takeover`、`message`、`failure`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。
+`GET /v1/notifications/stream` 是桌面壳和浏览器共用的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（运行时内自增）、`kind`（`approval`、`takeover`、`message`、`failure`、`member_stop`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。
 
 SSE 事件的 `id` 是 `<epoch>:<notification.id>`，`epoch` 和 `/v1/state` 里的 `events.epoch` 一致。重连时 `Last-Event-ID` 优先于 URL 的 `after`：
 

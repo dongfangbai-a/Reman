@@ -3,6 +3,7 @@ import type { INotificationSettings, INotificationSettingsSnapshot as INotificat
 import { usePreferences } from '../stores.ts';
 import { api } from './client.ts';
 import { queryKeys } from './keys.ts';
+import { readNotificationSettings, updateNotificationSettings } from './notificationSettingsClient.ts';
 
 export type { INotificationSettings } from '../../../src/notifications/settings.ts';
 
@@ -15,8 +16,8 @@ export const DEFAULT_NOTIFICATION_SETTINGS: INotificationSettings = {
 };
 
 /** 第一次从服务端读通知设置时，把旧版本存在 localStorage 里的偏好迁移过去。 */
-async function fetchNotificationSettings(): Promise<INotificationSettingsResponse> {
-	const response = await api<INotificationSettingsResponse>('GET', '/v1/notification-settings');
+async function fetchNotificationSettings(signal?: AbortSignal): Promise<INotificationSettingsResponse> {
+	const response = await readNotificationSettings(signal);
 	if (response.initialized) return response;
 	const legacy = usePreferences.getState();
 	const settings: Partial<INotificationSettings> = {
@@ -25,17 +26,15 @@ async function fetchNotificationSettings(): Promise<INotificationSettingsRespons
 		messageNotifications: legacy.messageNotifications,
 		notifyHumans: legacy.notifyHumans ? [...legacy.notifyHumans] : null,
 	};
-	return api<INotificationSettingsResponse>('PUT', '/v1/notification-settings', settings);
+	await api('PUT', '/v1/notification-settings', settings, {}, signal);
+	return readNotificationSettings(signal);
 }
 
 export function useNotificationSettings() {
-	return useQuery({ queryKey: queryKeys.notificationSettings, queryFn: fetchNotificationSettings, staleTime: Infinity });
+	return useQuery({ queryKey: queryKeys.notificationSettings, queryFn: ({ signal }) => fetchNotificationSettings(signal), staleTime: Infinity });
 }
 
 export function useUpdateNotificationSettings() {
 	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (settings: Partial<INotificationSettings>) => api<INotificationSettingsResponse>('PUT', '/v1/notification-settings', settings),
-		onSuccess: response => queryClient.setQueryData(queryKeys.notificationSettings, response),
-	});
+	return useMutation({ mutationFn: (settings: Partial<INotificationSettings>) => updateNotificationSettings(queryClient, settings) });
 }

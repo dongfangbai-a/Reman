@@ -9,6 +9,7 @@ import { api } from '../api/client.ts';
 import { useGroups, useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { useMemberStates } from '../api/member.ts';
+import { setMemberStopReminder } from '../api/notificationSettingsClient.ts';
 import { useNotificationSettings } from '../api/notifications.ts';
 import { useMemberOverview, useMemberSections, useMembers } from '../api/queries.ts';
 import { useRuntimePlatform } from '../api/system.ts';
@@ -384,8 +385,7 @@ export function MemberList() {
 		if (enabled && !isDesktop() && !await requestNotificationPermission()) {
 			throw new Error('浏览器未允许系统通知，请先在浏览器的网站设置中允许');
 		}
-		const updated = await api<NonNullable<typeof notifications.data>>('PUT', `/v1/members/${memberId}/stop-reminder`, { enabled });
-		queryClient.setQueryData(queryKeys.notificationSettings, updated);
+		await setMemberStopReminder(queryClient, memberId, enabled);
 	});
 
 	const row = (member: IMember, sectionId?: string) => (

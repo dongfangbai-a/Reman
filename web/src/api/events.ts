@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { queryKeys, refKey } from './keys.ts';
 import { clearStream, clearStreams, flushDeltas, patchTimeline, queueDelta, useStreams } from './member.ts';
 import { patchMemberState, refreshMemberStates } from './memberStates.ts';
+import { refreshNotificationSettings } from './notificationSettingsClient.ts';
 import { patchMemberOverview } from './queries.ts';
 import { applyPortableGitProgress, emitTerminalOutput } from './system.ts';
 import type { ICallOutputEvent, IMemberActivityEvent, IMemberState, IPortableGitProgressEvent, IRunDeltaEvent, ITerminalOutputEvent, RuntimeEvent } from './types.ts';
@@ -41,7 +42,7 @@ export function subscribeEvents(queryClient: QueryClient): () => void {
 				refreshMemberStates(queryClient, true);
 				refreshMode(queryClient, queryKeys.unattended);
 				refreshMode(queryClient, queryKeys.modelRequestDebug);
-				refreshMode(queryClient, queryKeys.notificationSettings);
+				void refreshNotificationSettings(queryClient);
 			} else {
 				useConnection.setState({ connected: true });
 				reconnected(queryClient, lastEventId !== '');
@@ -193,7 +194,7 @@ const HANDLERS: { readonly [Type in RuntimeEvent['type']]: (queryClient: QueryCl
 	'scheduledRetry.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
 	'unattended.changed': queryClient => refreshMode(queryClient, queryKeys.unattended),
 	'modelRequestDebug.changed': queryClient => refreshMode(queryClient, queryKeys.modelRequestDebug),
-	'notificationSettings.changed': queryClient => refreshMode(queryClient, queryKeys.notificationSettings),
+	'notificationSettings.changed': queryClient => void refreshNotificationSettings(queryClient),
 	'approval.changed': queryClient => invalidate(queryClient, queryKeys.approvals, queryKeys.memberStates),
 	'task.changed': (queryClient, event) => invalidate(queryClient, queryKeys.tasks(event.memberId)),
 	'compactionCooldown.changed': queryClient => invalidate(queryClient, queryKeys.memberStates),
