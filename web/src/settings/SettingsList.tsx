@@ -24,7 +24,7 @@ export function SettingsList() {
 			<header className="flex h-12 shrink-0 items-center border-b border-line px-4">
 				<span className="font-semibold">设置</span>
 			</header>
-			<nav className="py-1">
+			<nav className="min-h-0 flex-1 overflow-y-auto py-1">
 				<Item to="/settings/models" icon={<Cpu size={16} />} label="模型">
 					{models.data?.error && <CircleAlert size={14} className="text-danger" aria-label="模型配置有误" />}
 				</Item>
