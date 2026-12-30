@@ -1,4 +1,5 @@
 import { compactionPrompt } from './compactionPrompt.ts';
+import { checkOperations, MAX_NUMBER_EXAMPLES, type ContextOperation } from './compactionOperations.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { errorMessage } from '../common/errors.ts';
 import { isRecord } from '../common/json.ts';
@@ -60,8 +61,8 @@ export interface IOptimizationRequest {
 	/** 这次可以处理的编号，和每个编号管着的内容，按先后排。 */
 	readonly groups: ReadonlyMap<number, readonly ContextUnit[]>;
 	readonly carriedNumbers: readonly number[];
-	/** 上下文里全部的编号，包括不能处理的。 */
-	readonly numbers: ReadonlySet<number>;
+	/** 所有组（含受保护、分段未带入）的编号及组内条目编号 → 组编号。仅用于校验，不能据此补选。 */
+	readonly numberGroups: ReadonlyMap<number, number>;
 	/** 分段压缩：放不下全部内容，这次按先后只带了最早的一段，这是其中能处理的内容的估算。不分段时是 undefined。 */
 	readonly chunkTokens: number | undefined;
 	/**
@@ -73,10 +74,6 @@ export interface IOptimizationRequest {
 	readonly summaryShare: number | undefined;
 }
 
-type ContextOperation =
-	| { readonly op: 'summarize'; readonly numbers: readonly number[]; readonly summary: string; readonly keywords: readonly string[] }
-	| { readonly op: 'prune'; readonly numbers: readonly number[] };
-
 /** 检查过的压缩方案：合规的操作，和不合规的地方。 */
 export interface ICheckedProposal {
 	readonly context: readonly ContextOperation[];
@@ -84,6 +81,7 @@ export interface ICheckedProposal {
 	readonly problems: readonly string[];
 	/** 只按结构和上下文操作判断重问和回退。记忆问题单独处理。 */
 	readonly contextInvalid: boolean;
+	readonly numberCorrections?: IOptimizationRequestRecord['numberCorrections'];
 	readonly memorySkipped?: boolean;
 	/** 纠错指令空间不足时减少编号示例，时间线仍保留各类前 30 个。 */
 	readonly problemLines?: (limit: number) => string[];
@@ -123,8 +121,6 @@ const RECENT_RATIO = 0.05;
 /** 能处理的摘要超过上下文长度的这个比例时，这次必须合并、精简或删掉其中一部分。 */
 const SUMMARY_SHARE_LIMIT = 0.25;
 const MAX_MEMORY_EDITS = 4;
-const MAX_REPLAY_PROBLEMS = 8;
-const MAX_NUMBER_EXAMPLES = 30;
 const MAX_FEEDBACK_CHARS = 1_500;
 const MAX_REPLAY_TOKENS = 8_192;
 /**
@@ -135,9 +131,6 @@ const CALIBRATION_MIN = 0.1;
 const CALIBRATION_MAX = 3;
 /** 锚点的估算小于这个数时不校准：内容太少时比值只是噪声。 */
 const CALIBRATION_MIN_ESTIMATE = 1000;
-/** 每条摘要最多留几个关键词，每个关键词最长多少字符：再长就是整句话了。 */
-const MAX_KEYWORDS = 10;
-const MAX_KEYWORD_LENGTH = 64;
 /** 校验关键词时，被旧摘要代替的原文每批取多少条：只在前面的内容里没找全时才取，找全了就停。 */
 const ORIGINALS_BATCH = 500;
 
@@ -395,6 +388,13 @@ export class Optimizer {
 				sharedUnits++;
 			}
 		}
+		const numberGroups = new Map<number, number>();
+		for (const group of groups) {
+			numberGroups.set(group.number, group.number);
+			for (const unit of group.units) for (const item of unit.items) {
+				if (item.contentNumber !== group.number) numberGroups.set(item.contentNumber, group.number);
+			}
+		}
 		return {
 			input: [...prefix, ...carried, task], images: carriedUnits.some(unit => unit.tokens.images), sharedUnits, memoryBefore, inputProof,
 			inputTokens, contextWindow, before, compactionWindow, compactionScale: scale, separateCalibration: separate || !!target?.dedicated,
@@ -403,7 +403,7 @@ export class Optimizer {
 			overBudget: !processable.length || !Number.isSafeInteger(measured) || measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			carriedNumbers: included.map(group => group.number),
-			numbers: new Set(groups.map(group => group.number)),
+			numberGroups,
 			chunkTokens: partial ? processable.reduce((sum, group) => sum + tokensOf(group), 0) : undefined,
 			// 分段时记下这次实际带上来的输入的估算：折算时的分母要和请求报告的实际是同一份输入。
 			partialTokens: partial ? firstEstimate : undefined,
@@ -412,7 +412,9 @@ export class Optimizer {
 	}
 
 	/** 先检查压缩，再试算长期记忆。只接受包含 ops 和 memory 两个数组的 JSON 对象。 */
-	check(memberId: string, request: Pick<IOptimizationRequest, 'groups' | 'numbers' | 'summaryShare' | 'chunkTokens' | 'before' | 'inputTokens' | 'contextWindow'>, output: readonly IModelOutputItem[], allowMemory = true): ICheckedProposal {
+	check(memberId: string, request: Pick<IOptimizationRequest, 'groups' | 'numberGroups' | 'summaryShare' | 'chunkTokens' | 'before' | 'inputTokens' | 'contextWindow'>,
+		output: readonly IModelOutputItem[], { attempt = 1, allowMemory = true }: { attempt?: 1 | 2; allowMemory?: boolean } = {},
+	): ICheckedProposal {
 		const pr = compactionPrompt.problems;
 		const reject = (message: string): ICheckedProposal => ({ context: [], memory: [], contextInvalid: true, problems: [message] });
 		const calls = output.filter(item => item.type === 'function_call');
@@ -445,44 +447,13 @@ export class Optimizer {
 		if (!Array.isArray(ops) || !Array.isArray(memory) || extraFields) {
 			return { ...reject(pr.invalidStructure), omitReplay: true };
 		}
-		const context: ContextOperation[] = [];
-		const problems = new ContextProblems();
 		if (!ops.length) return reject(pr.missingCompaction);
-		const used = new Set<number>();
-		for (const op of ops) {
-			if (!isRecord(op) || (op.op !== 'summarize' && op.op !== 'prune')) {
-				problems.count('invalidOps');
-				continue;
-			}
-			const numbers = readContentNumbers(op['ids']);
-			if (!numbers) {
-				problems.count('idsNeedNumbers');
-				continue;
-			}
-			let invalid = false;
-			for (const number of numbers) {
-				if (!request.groups.has(number)) {
-					const kind = request.numbers.has(number) ? 'notProcessable' : 'notExist';
-					problems.number(kind, number);
-				} else if (used.has(number)) {
-					problems.number('duplicated', number);
-				} else continue;
-				invalid = true;
-			}
-			if (invalid) continue;
-			if (op['op'] === 'summarize') {
-				const summary = typeof op['summary'] === 'string' ? op['summary'].trim() : '';
-				if (!summary) {
-					problems.count('emptySummary');
-					continue;
-				}
-				context.push({ op: 'summarize', numbers, summary, keywords: readKeywords(op['keywords']) });
-			} else {
-				context.push({ op: 'prune', numbers });
-			}
-			numbers.forEach(number => used.add(number));
+		const { context, problems, numberCorrections, rejected } = checkOperations(ops, request, attempt);
+		if (rejected || !context.length) {
+			// 仍向纠错请求反馈记忆问题，但整份未通过时不允许单独写入记忆。
+			const issues = rejected ? this.checkMemory(memberId, memory, allowMemory).problems : [];
+			return { context: [], memory: [], ...problems.result(issues, rejected ?? pr.noUsableContext) };
 		}
-		if (!context.length) return { context: [], memory: [], ...problems.result([], pr.noUsableContext) };
 		const unitsOf = (operation: ContextOperation) => operation.numbers.flatMap(number => request.groups.get(number)!);
 		if (request.summaryShare !== undefined && !context.some(operation => unitsOf(operation).some(unit => unit.kind === 'summary'))) {
 			problems.general.push(pr.summariesUnhandled(percent(request.summaryShare)));
@@ -494,12 +465,14 @@ export class Optimizer {
 		const written = estimateTokens(summaries);
 		if (summaries.length && written >= replaced * MAX_SUMMARY_RATIO) {
 			problems.general.unshift(pr.summariesNotShorter);
-			return { context: [], memory: [], ...problems.result([]) };
 		}
+		if (problems.general.length) return { context: [], memory: [], ...problems.result([]) };
 		const edits = this.checkMemory(memberId, memory, allowMemory);
-		const checked = { context, memory: edits.operations, ...problems.result(edits.problems) };
+		const checked = { context, memory: edits.operations, ...problems.result(edits.problems),
+			...(numberCorrections.length ? { numberCorrections } : {}) };
 		// 记忆整组跳过也照常判断压缩幅度，有效的压缩操作仍可作为备选。
-		if (request.chunkTokens === undefined && !checked.contextInvalid) {
+		if (request.chunkTokens === undefined && (!checked.contextInvalid || attempt === 2)) {
+			const used = new Set(context.flatMap(operation => operation.numbers));
 			let remaining = 0;
 			for (const [number, units] of request.groups) if (!used.has(number)) remaining += totalTokens(units);
 			const lowReduction = assessReduction(request, replaced - written, remaining);
@@ -761,62 +734,6 @@ function simulateMemory(text: string, edits: readonly (MemoryOperation | undefin
 	return { text, problems };
 }
 
-type NumberProblem = 'notExist' | 'notProcessable' | 'duplicated';
-type OperationProblem = 'invalidOps' | 'idsNeedNumbers' | 'emptySummary';
-
-/** 同类编号按首次出现顺序去重。分类总数用于校验，展示条数不影响重问和错误计数。 */
-class ContextProblems {
-	readonly general: string[] = [];
-	private readonly numbers = new Map<NumberProblem, Set<number>>();
-	private readonly counts = new Map<OperationProblem, number>();
-
-	count(kind: OperationProblem): void {
-		this.counts.set(kind, (this.counts.get(kind) ?? 0) + 1);
-	}
-
-	number(kind: NumberProblem, id: number): void {
-		let ids = this.numbers.get(kind);
-		if (!ids) {
-			ids = new Set();
-			this.numbers.set(kind, ids);
-		}
-		ids.add(id);
-	}
-
-	result(memoryProblems: string[], conclusion?: string) {
-		const pr = compactionPrompt.problems;
-		const general = conclusion ? [conclusion, ...this.general] : this.general;
-		const counted = [...this.counts].map(([kind, count]) => pr[kind](count));
-		const numbered = [...this.numbers].map(([kind, ids]) => {
-			const examples: number[] = [];
-			for (const id of ids) {
-				examples.push(id);
-				if (examples.length === MAX_NUMBER_EXAMPLES) break;
-			}
-			return { label: pr[kind](ids.size), count: ids.size, examples };
-		});
-		const problemLines = (limit: number) => [
-			...general, ...counted,
-			...numbered.map(({ label, count, examples }) => {
-				const shown = examples.slice(0, limit);
-				return shown.length ? label + pr.numberList(shown.join(pr.listSeparator), count - shown.length) : label;
-			}),
-			...memoryProblems,
-		];
-		const problems = problemLines(MAX_NUMBER_EXAMPLES);
-		let contextCount = this.general.length;
-		for (const count of this.counts.values()) contextCount += count;
-		for (const ids of this.numbers.values()) contextCount += ids.size;
-		const total = contextCount + memoryProblems.length;
-		return {
-			problems, contextInvalid: contextCount > 0, memorySkipped: memoryProblems.length > 0,
-			...(numbered.length ? { problemLines } : {}),
-			...(total !== problems.length ? { problemCount: total } : {}),
-			omitReplay: contextCount > MAX_REPLAY_PROBLEMS,
-		};
-	}
-}
-
 function validRatio(ratio: unknown): ratio is number {
 	return typeof ratio === 'number' && ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX;
 }
@@ -899,37 +816,6 @@ export function distribute<K extends string>(parts: Readonly<Record<K, number>>,
 		remainder--;
 	}
 	return result;
-}
-
-/**
- * 摘要的关键词：去掉空的、过长的和重复的（不区分大小写），最多留前 10 个。缺了或格式不对时没有关键词，不算不合规：
- * 关键词只是查找的辅助。
- */
-function readKeywords(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	const seen = new Set<string>();
-	const keywords: string[] = [];
-	for (const item of value) {
-		const keyword = typeof item === 'string' ? item.trim() : '';
-		if (!keyword || keyword.length > MAX_KEYWORD_LENGTH || seen.has(keyword.toLowerCase())) continue;
-		seen.add(keyword.toLowerCase());
-		keywords.push(keyword);
-		if (keywords.length === MAX_KEYWORDS) break;
-	}
-	return keywords;
-}
-
-/** 只兼容纯正整数字符串，不从其他文字中猜编号。任一编号无效就拒绝整项。 */
-function readContentNumbers(ids: unknown): number[] | undefined {
-	if (!Array.isArray(ids) || !ids.length) return undefined;
-	const numbers = new Set<number>();
-	for (const id of ids) {
-		const value = typeof id === 'string' ? id.trim() : id;
-		const number = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value;
-		if (!Number.isSafeInteger(number) || number <= 0) return undefined;
-		numbers.add(number);
-	}
-	return [...numbers];
 }
 
 /** 给用户看的思考：每段用摘要，没有摘要时用原文；加密的内容不要。 */

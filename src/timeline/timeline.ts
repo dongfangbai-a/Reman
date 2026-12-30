@@ -155,6 +155,11 @@ interface IPruning {
 	readonly counts: IContentCounts;
 }
 
+/** 仅记录本次校验做的编号修正，原始模型输出不变。 */
+export type NumberCorrection =
+	| { readonly kind: 'duplicate' | 'missing'; readonly number: number }
+	| { readonly kind: 'covered'; readonly number: number; readonly group: number };
+
 /** 压缩记录里的一次请求：思考的文字（摘要，没有时用原文）、输出的原文（没收到时是 null）、不合规的地方、自动重试过的错误、用量。 */
 export interface IOptimizationRequestRecord extends ICacheUsage {
 	readonly cacheDiagnostic?: ICacheDiagnostic;
@@ -164,7 +169,9 @@ export interface IOptimizationRequestRecord extends ICacheUsage {
 	readonly retryMode?: 'full' | 'feedback_only' | 'context_only';
 	/** 记忆校验失败，整组记忆修改不执行。压缩部分仍可采用。 */
 	readonly memorySkipped?: boolean;
-	/** 校验问题总数（编号按分类去重），不含整体诊断。 */
+	/** 通过编号检查时自动消除的冗余或缺号，每次出现各记一条。 */
+	readonly numberCorrections?: readonly NumberCorrection[];
+	/** 未修正的问题总次数，不含整体诊断。 */
 	readonly problemCount?: number;
 	readonly error?: string;
 	readonly requestId: number;

@@ -1780,7 +1780,9 @@ export class Runs {
 				SELECT estimated_input_tokens AS estimate, predicted_input_tokens AS predicted, input_budget_tokens AS budget,
 				context_window AS window, provider, model, output_duration_ms AS duration FROM model_requests WHERE request_id = ?`, id)!;
 			const estimate = facts.estimate ?? sent.metrics.firstEstimate;
-			const proposal = this.optimizer.check(memberId, { ...built, ...sent.metrics }, response.output, requests[0]?.retryMode !== 'context_only');
+			const proposal = this.optimizer.check(memberId, { ...built, ...sent.metrics }, response.output, {
+				attempt, allowMemory: requests[0]?.retryMode !== 'context_only',
+			});
 			const low = proposal.lowReduction;
 			const retryReason = attempt === 1 && low ? compactionPrompt.lowReduction(low.freedPercent, low.afterPercent) : undefined;
 			const existing = requests[index]!;
@@ -1795,6 +1797,7 @@ export class Runs {
 				...cacheUsage(response.usage?.inputTokens, response.usage?.cachedTokens, response.usage?.cacheWriteTokens,
 					response.usage?.cacheWrite30mTokens, response.usage?.cacheWrite12hTokens),
 				...(response.cacheDiagnostic && { cacheDiagnostic: response.cacheDiagnostic }),
+				...(proposal.numberCorrections && { numberCorrections: proposal.numberCorrections }),
 				...(retryReason ? { retryReason } : {}), ...(proposal.problemCount ? { problemCount: proposal.problemCount } : {}), ...(proposal.memorySkipped ? { memorySkipped: true } : {}),
 			};
 			if (attempt === 1 && (proposal.contextInvalid || low)) {

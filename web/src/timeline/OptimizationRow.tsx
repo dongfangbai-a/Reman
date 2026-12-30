@@ -16,7 +16,7 @@ import { liveOptimizationBlocks, proposalOps, opsText, type CompactionCard, type
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 import { countsText, MemoryOperations } from './TimelineRows.tsx';
 import {
-	conversationUsage, currentIssueText, hasOptimizationSteps, issueLabel, optimizationAmounts, optimizationModel,
+	conversationUsage, currentIssueText, hasOptimizationSteps, issueLabel, numberCorrectionText, optimizationAmounts, optimizationModel,
 	optimizationStageLabel, optimizationTotals, retryCountText, tokenCount,
 } from './runPresentation.ts';
 import { Pre, StepDetails, StepLine } from './ToolCard.tsx';
@@ -272,6 +272,7 @@ function RequestSteps({ request, problems, openedThinking, label, live }: {
 	request: IOptimizationRequestRecord; problems: ProblemsKind; openedThinking: Set<number>; label?: string; live?: boolean;
 }) {
 	const count = request.problemCount ?? request.problems.length;
+	const corrections = numberCorrectionText(request.numberCorrections);
 	const amounts = optimizationAmounts(request);
 	const loss = cacheLossDetails(request.cacheDiagnostic);
 	const problemLabel = {
@@ -302,6 +303,7 @@ function RequestSteps({ request, problems, openedThinking, label, live }: {
 			{loss.reason && <div className="flex gap-x-1 py-0.5 text-xs text-fg-2"><span className="shrink-0">损失原因 ·</span>{loss.reason}</div>}
 			{request.reasoning && <ThinkingStep text={request.reasoning} contextState="visible" requestId={request.requestId} opened={openedThinking} />}
 			{request.output !== null && <OutputStep output={request.output} />}
+			{corrections && <div className="break-words py-0.5 pl-[18px] text-xs text-fg-2">{corrections}</div>}
 			{request.retryReason && <div className="py-0.5 pl-[18px] text-xs text-warning">{request.retryReason}</div>}
 			{count > 0 && (
 				<>

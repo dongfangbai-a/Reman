@@ -362,7 +362,7 @@ for (const mode of ['first', 'second', 'before_request'] as const) test(`整理�
 		assert.ok(!('text' in requestBody(request)));
 		if (index === 1 && mode === 'second') return prune([9999]);
 		if (index === (mode === 'first' || beforeRequest ? 1 : 2)) throw wait(8);
-		if (!beforeRequest) return prune(targets);
+		if (!beforeRequest) return prune(mode === 'second' ? [...targets, 9999] : targets);
 		const input = request.input.flatMap(item => 'content' in item && Array.isArray(item.content) ? item.content.map(part => String(part?.text ?? '')) : []);
 		const task = input.find(text => text.startsWith('[Context compaction task]')) ?? '';
 		const boundary = Number(/Content numbered (\d+) and after/.exec(task)?.[1] ?? Infinity);
@@ -391,7 +391,11 @@ for (const mode of ['first', 'second', 'before_request'] as const) test(`整理�
 	assert.equal(calls.length, mode === 'first' || beforeRequest ? 2 : 3, details);
 	assert.match(JSON.stringify(calls.at(-1)?.input), /重启后的整理规则/);
 	assert.doesNotMatch(JSON.stringify(calls.at(-1)?.input), /晚到事件/);
-	if (mode === 'second') assert.ok(JSON.stringify(calls.at(-1)?.input).includes(compactionPrompt.retryHead), '续发的是第二份方案请求');
+	if (mode === 'second') {
+		assert.ok(JSON.stringify(calls.at(-1)?.input).includes(compactionPrompt.retryHead), '续发的是第二份方案请求');
+		assert.deepEqual(records[0]!.requests[1]!.numberCorrections, [{ kind: 'missing', number: 9999 }]);
+		assert.equal(f.runtime.timeline.all(f.memberId).filter(it => it.contextState === 'pruned').length, targets.length);
+	}
 	const run = f.runtime.runs.list(f.memberId)[0]!;
 	assert.deepEqual([run.runId, run.status, run.requestCount, run.automaticRetries], [saved.run_id, 'completed', mode === 'first' ? 1 : 2, 1], `${run.error ?? ''} ${details}`);
 	assert.equal(records.length, 1);

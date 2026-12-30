@@ -22,7 +22,7 @@ For each matter, first identify what you will need to answer questions, make dec
 	- summarize 用一条摘要代替一条或多条内容，留在工作上下文中，与长期记忆分开。ids 为内容编号中的数字，summary 为摘要正文，keywords 为 1 到 10 个关键词。
 	- prune 从工作上下文中直接移除整组内容，不留摘要。
 	- 同一内容编号只能出现在一个操作中。
-	- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。包含无效编号的整项操作会被跳过。
+	- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。编号冲突会使相关操作全部失效，多次编号错误会使整份方案被拒绝。
 	- 摘要合计必须显著短于所替代和删除的内容。简短但重要的信息可保留原文，或与同一事项的其他内容一起摘要。
 	- 关键词供日后查找被代替内容的原文：须原样取自被代替的内容（消息、工具调用及结果、你的输出），不取自思考；选择日后查找原文时会用到的具体词语，如文件名、函数名、命令、错误信息片段、ID、专有名词，不用泛化的词语。
 	**/
@@ -31,7 +31,7 @@ For each matter, first identify what you will need to answer questions, make dec
 - summarize replaces one or more items with a single summary in your working context, separate from long-term memory. Put the content numbers in ids, the text in summary and 1 to 10 keywords in keywords.
 - prune removes entire groups from the working context without a summary.
 - The same content number may appear in only one operation.
-- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. An invalid number invalidates the entire operation containing it.
+- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. Conflicts invalidate all affected operations. Repeated numbering errors can invalidate the entire plan.
 - The summaries together must be substantially shorter than the content replaced and deleted. Keep short, important items verbatim or summarize them with related material on the same matter.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 	/*
@@ -124,7 +124,9 @@ Return only one valid JSON object. Its only top-level fields are the required ar
 		idsNeedNumbers: (count: number) => `Operations missing valid content numbers: ${count}`,
 		notProcessable: (count: number) => `Ineligible content numbers in summarize or prune operations (${count})`,
 		notExist: (count: number) => `Nonexistent content numbers in summarize or prune operations (${count})`,
-		duplicated: (count: number) => `Content numbers repeated across operations (${count})`,
+		duplicated: (count: number) => `Content numbers repeated across conflicting operations (${count})`,
+		redundant: (count: number) => `Redundant content numbers (${count})`,
+		numberLimit: (total: number, missing: number) => `Plan rejected: ${total} redundant or nonexistent number occurrences (${missing} nonexistent). Use only eligible group numbers, once each`,
 		numberList: (numbers: string, remaining: number) => `: ${numbers}${remaining ? ` (${remaining} more not shown)` : ''}`,
 		emptySummary: (count: number) => `Empty summaries: ${count}`,
 		invalidOps: (count: number) => `Invalid operations in ops (${count}). Only summarize and prune are allowed`,

@@ -4020,7 +4020,7 @@ test('不依赖上游 Schema：本地严格区分两个数组，旧格式、错�
 	assert.equal(check({ ops: [prune], memory: memoryEdits(5) }).memory.length, 0);
 });
 
-test('整理只兼容纯正整数字符串，任一编号无效就跳过整项，不占用同项的有效编号', async t => {
+test('整理只兼容纯正整数字符串，任一编号格式非法就跳过整项，不占用同项的有效编号', async t => {
 	const { build, optimizer, memberId } = await calibratedSetup(t, 2, 74_000, 0);
 	const request = build(100_000);
 	const [a, b] = request.groups.keys();
@@ -4029,6 +4029,7 @@ test('整理只兼容纯正整数字符串，任一编号无效就跳过整项�
 	const result = optimizer.check(memberId, request, proposal([valid]));
 	assert.deepEqual(result.problems, []);
 	assert.deepEqual(result.context, [{ op: 'prune', numbers: [a, b] }]);
+	assert.deepEqual(result.numberCorrections, [{ kind: 'duplicate', number: a }]);
 
 	// 夹杂字符的数字恰好指向可处理的内容，不能靠范围校验兜底。
 	for (const id of ['-' + a, '+' + a, '0' + a, 'ID' + a, a + 'a', '#' + a, '[content ' + a + ']', 'I2D1', 'AAA',
@@ -4041,6 +4042,166 @@ test('整理只兼容纯正整数字符串，任一编号无效就跳过整项�
 		assert.deepEqual(checked.context, [{ op: 'prune', numbers: [b] }], JSON.stringify(id));
 		assert.deepEqual(checked.problems, [compactionPrompt.problems.idsNeedNumbers(2)], JSON.stringify(id));
 	}
+});
+
+test('编号容错：工具结果只由同项已选的组覆盖，首问即可修正，不跨操作补选', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', contextWindow: 100_000 }]), modelClient: model, recentRatio: 0 });
+	t.after(() => runtime.close());
+	const human = runtime.members.createHuman('张三');
+	const { memberId } = addAi(runtime, '沈安');
+	const { optimizer, context } = runtime.runs as unknown as { optimizer: Optimizer; context: ContextBuilder };
+	model.script = (_, index) => index ? [] : [sendCall('a', human, '收到'), sendCall('b', human, '完成')];
+	runtime.runs.start();
+	for (const text of [LONG_ORDER, LONG_ORDER, '追加']) {
+		runtime.timeline.appendUserInput(memberId, { text });
+		await runtime.runs.idle();
+	}
+	const member = runtime.members.requireAi(memberId);
+	const request = optimizer.request(member, context.prefix(member), 100_000)!;
+	const items = runtime.timeline.all(memberId);
+	const group = items.find(item => item.kind === 'model_output')!.contentNumber;
+	const result = items.filter(item => item.kind === 'tool_result').at(-1)!.contentNumber;
+	const first = items[0]!.contentNumber;
+	assert.equal(request.numberGroups.get(result), group);
+	assert.ok(!request.groups.has(result));
+	const plan = { op: 'summarize', ids: [result, first, group], summary: '会议室已预订', keywords: ['会议室'] };
+	for (const attempt of [1, 2] as const) {
+		const checked = optimizer.check(memberId, request, proposal([plan]), { attempt });
+		assert.deepEqual(checked.numberCorrections, [{ kind: 'covered', number: result, group }]);
+		assert.deepEqual(checked.context[0]?.numbers, [first, group]);
+		assert.equal(checked.contextInvalid, false);
+		const incomplete = { ...plan, ids: [first, result] };
+		const unselected = optimizer.check(memberId, request, proposal([incomplete]), { attempt });
+		assert.deepEqual(unselected.context, []);
+		assert.equal(unselected.numberCorrections, undefined);
+		assert.ok(unselected.problems.includes(`${compactionPrompt.problems.notProcessable(1)}: ${result}`));
+		// 不能只跳过摘要，却让另一项摘除它指向的原文。两种顺序和相反角色也一样。
+		for (const overlap of [[incomplete, { op: 'prune', ids: [group] }], [{ ...plan, ids: [group] }, { op: 'prune', ids: [result] }],
+			[{ ...plan, ids: [group] }, incomplete]]) {
+			for (const ops of [overlap, [...overlap].reverse()]) {
+				const other = optimizer.check(memberId, request, proposal(ops), { attempt });
+				assert.deepEqual(other.context, []);
+				assert.ok(other.problems.includes(`${compactionPrompt.problems.duplicated(1)}: ${group}`));
+				assert.equal(other.numberCorrections, undefined);
+			}
+		}
+		const over = optimizer.check(memberId, request, proposal([{ ...plan, ids: [group, result, result, result, result] }, { op: 'prune', ids: [first] }]), { attempt });
+		assert.deepEqual(over.context, []);
+		assert.equal(over.problemCount, 4);
+	}
+});
+
+test('编号容错：每份独立限三处，只有纠错能过滤一个真正缺号；空项、越限和未带入的组不能放行', async t => {
+	const { optimizer, memberId, build } = await calibratedSetup(t, 3, 78_200);
+	const request = build(100_000);
+	const [a, b, c, d] = request.groups.keys();
+	assert.ok(a && b && c && d && request.partialTokens);
+	const outside = [...request.numberGroups.keys()].find(n => !request.carriedNumbers.includes(n))!;
+	assert.ok(outside);
+	const prune = (...ids: number[]) => ({ op: 'prune', ids });
+	const check = (ops: object[], attempt: 1 | 2 = 2) => optimizer.check(memberId, request, proposal(ops, memoryEdits(1)), { attempt });
+	const mixed = [prune(a, a, b), prune(b, c, 99999)];
+	assert.ok(check(mixed, 1).contextInvalid);
+	const fixed = check(mixed);
+	assert.equal(fixed.contextInvalid, false);
+	assert.deepEqual(fixed.context.flatMap(op => op.numbers), [a, b, c]);
+	assert.deepEqual(fixed.numberCorrections?.map(c => c.kind).sort(), ['duplicate', 'duplicate', 'missing']);
+	assert.equal(fixed.memory.length, 1);
+	const empty = check([prune(99999)]);
+	assert.ok(empty.contextInvalid && !empty.context.length && !empty.memory.length && !empty.numberCorrections);
+	const excluded = check([prune(a, outside), prune(d)]);
+	assert.deepEqual(excluded.context, [{ op: 'prune', numbers: [d] }]);
+	assert.equal(excluded.numberCorrections, undefined);
+	assert.deepEqual(excluded.problems, [`${compactionPrompt.problems.notProcessable(1)}: ${outside}`]);
+	for (const attempt of [1, 2] as const) {
+		const exact = check([prune(a, a, a, a)], attempt);
+		assert.ok(!exact.contextInvalid && exact.numberCorrections?.length === 3);
+		for (const bad of [[prune(a, a, a, a, a)], [prune(a, a), prune(b, b), prune(c, c, c)],
+			[prune(a), prune(a), prune(a), prune(a), prune(a)], [...mixed, prune(c)], [prune(a, 99999, 99999)], [prune(a, 99998), prune(b, 99999)]]) {
+			const refused = check([...bad, prune(d)], attempt);
+			assert.match(refused.problems[0]!, /Plan rejected/);
+			assert.ok(refused.contextInvalid && !refused.context.length && !refused.memory.length && !refused.numberCorrections);
+		}
+	}
+});
+
+test('编号容错：跨摘要、摘要与摘除冲突不看先后，连锁冲突全部排除，其他操作照常校验', async t => {
+	const { optimizer, memberId, build } = await calibratedSetup(t, 2, 74_000, 0);
+	const request = build(100_000);
+	const [a, b, c, d, e, f] = request.groups.keys();
+	assert.ok(a && b && c && d && e && f);
+	const prune = (...ids: number[]) => ({ op: 'prune', ids });
+	const summary = (...ids: number[]) => ({ op: 'summarize', ids, summary: '摘要' });
+	const ops = [summary(a, b), summary(b, c), prune(c, d), prune(d, e), summary(f)];
+	for (const order of [ops, [...ops].reverse(), [...ops.slice(2), ...ops.slice(0, 2)]]) {
+		for (const attempt of [1, 2] as const) {
+			const checked = optimizer.check(memberId, request, proposal(order), { attempt });
+			assert.equal(checked.contextInvalid, true);
+			assert.deepEqual(checked.context.flatMap(op => op.numbers).sort(), [d, e, f].sort());
+			assert.deepEqual(checked.context.find(op => op.op === 'summarize')?.numbers, [f]);
+			assert.ok(checked.problems.some(line => line.includes(compactionPrompt.problems.duplicated(2))));
+			assert.ok(checked.problems.some(line => line.includes(compactionPrompt.problems.redundant(1))));
+			assert.equal(checked.numberCorrections, undefined);
+		}
+	}
+	const all = optimizer.check(memberId, request, proposal([prune(a), summary(a), summary(a, b)], memoryEdits(1)), { attempt: 2 });
+	assert.deepEqual([all.context, all.memory], [[], []]);
+	// 无效操作的体积不能用来抵消剩余摘要；旧摘要处理要求也必须按最终操作集核对。
+	const long = { ...summary(f), summary: 'x'.repeat(Math.ceil(request.groups.get(f)![0]!.tokens.other * 3.6)) };
+	const length = optimizer.check(memberId, request, proposal([summary(a, b), prune(a, c, d, e), long], memoryEdits(1)), { attempt: 2 });
+	assert.equal(length.problems[0], compactionPrompt.problems.summariesNotShorter);
+	assert.deepEqual([length.context, length.memory], [[], []]);
+	const old = optimizer.check(memberId, { ...request, summaryShare: 0.31 }, proposal([prune(d)], memoryEdits(1)), { attempt: 2 });
+	assert.equal(old.problems[0], compactionPrompt.problems.summariesUnhandled('31%'));
+	assert.deepEqual([old.context, old.memory], [[], []]);
+});
+
+test('编号容错：首问只需去重时不额外请求，按实际范围写摘要和摘除且保留原始输出', async t => {
+	let original = '';
+	const { runtime, memberId, records } = await beforeRequestSetup(t, (_, _i, req) => {
+		if (!isCompaction(req)) return [];
+		const ids = processable(req);
+		original = JSON.stringify({ ops: [
+			{ op: 'summarize', ids: [ids[0], ...ids.slice(0, 6)], summary: '此前讨论已结束。' },
+			{ op: 'prune', ids: ids.slice(6, 12) }, { op: 'prune', ids: ids.slice(10, 14) },
+		], memory: [] });
+		return [say(original)];
+	});
+	const result = records()[0]!;
+	assert.equal(result.status, 'completed');
+	assert.equal(result.requests.length, 1);
+	assert.equal(result.requests[0]!.output, original);
+	assert.equal(result.requests[0]!.numberCorrections?.length, 3);
+	assert.deepEqual(result.requests[0]!.problems, []);
+	const entries = runtime.timeline.all(memberId);
+	assert.equal(entries.filter(item => item.contextState === 'summarized').length, 6);
+	assert.equal(entries.filter(item => item.contextState === 'pruned').length, 8);
+	assert.equal(entries.find(item => item.kind === 'pruning')?.pruning.counts.messages, 8);
+});
+
+for (const mode of ['局部冲突', '整份超限', '低压缩回退'] as const) test(`编号容错：纠错落地与记忆同份，最多两问：${mode}`, async t => {
+	let attempts = 0;
+	const { runtime, memberId, records } = await beforeRequestSetup(t, (_, _i, req) => {
+		if (!isCompaction(req)) return [];
+		const ids = processable(req);
+		const overflow = { op: 'prune', ids: Array(5).fill(ids[0]) };
+		if (++attempts === 1) return proposal([mode === '低压缩回退' ? { op: 'prune', ids: [ids[0]] } : overflow], [{ op: 'memory_add', text: '首问' }]);
+		const ops = mode === '局部冲突' ? [
+			{ op: 'prune', ids: ids.slice(0, 2) }, { op: 'summarize', ids: ids.slice(1, 3), summary: '不应执行' },
+		] : [overflow];
+		return proposal([...ops, { op: 'prune', ids: ids.slice(3, 16) }], [{ op: 'memory_add', text: '第二问' }]);
+	});
+	const result = records()[0]!;
+	assert.equal(attempts, 2);
+	assert.equal(result.requests.length, 2);
+	assert.equal(result.status, mode === '整份超限' ? 'failed' : 'completed');
+	assert.equal(result.appliedRequestId, mode === '整份超限' ? undefined : result.requests[mode === '低压缩回退' ? 0 : 1]!.requestId);
+	const items = runtime.timeline.all(memberId);
+	assert.equal(items.filter(item => item.contextState === 'pruned').length, mode === '局部冲突' ? 13 : mode === '低压缩回退' ? 1 : 0);
+	assert.equal(items.filter(item => item.kind === 'summary').length, 0);
+	if (mode === '局部冲突') assert.ok(items.slice(0, 3).every(item => item.contextState === 'visible'));
+	assert.equal(runtime.memories.read(memberId), mode === '局部冲突' ? '第二问' : mode === '低压缩回退' ? '首问' : '');
 });
 
 test('普通纠错按校准后 5% 和 8192 token 限制回放，合法备选仍按剩余窗口判断', async t => {
@@ -4068,7 +4229,7 @@ test('重问按类别合并错误，保留完整纠正要求。工具调用过�
 	const { optimizer, build, memberId } = await calibratedSetup(t, 2, 74_000);
 	const request = build(100_000);
 	const id = [...request.groups.keys()][0]!;
-	const hidden = [...request.numbers].filter(n => !request.groups.has(n));
+	const hidden = [...request.numberGroups.keys()].filter(n => !request.groups.has(n));
 	const many = proposal([
 		{ op: 'prune', ids: [id] },
 		{ op: 'prune', ids: [id, ...hidden.slice(0, 7), 90001, 90002, 90003, 90004, 90005] },
@@ -4076,11 +4237,12 @@ test('重问按类别合并错误，保留完整纠正要求。工具调用过�
 	]);
 	const checked = optimizer.check(memberId, request, many);
 	assert.ok(checked.problemCount! > 8);
-	assert.equal(checked.problems.length, 5);
+	assert.equal(checked.problems.length, 6);
+	assert.equal(checked.problems[0], compactionPrompt.problems.numberLimit(6, 5));
 	assert.ok(checked.problems.some(line => line.includes('Nonexistent content numbers in summarize or prune operations (5): 90001, 90002, 90003, 90004, 90005')));
 	assert.ok(checked.problems.some(line => line.includes('Operations missing valid content numbers: 2')));
 	assert.ok(checked.problems.some(line => line.includes('Ineligible content numbers')));
-	assert.ok(checked.problems.some(line => line.includes('Content numbers repeated across operations')));
+	assert.ok(checked.problems.some(line => line.includes(compactionPrompt.problems.redundant(1))));
 	assert.equal(optimizer.retryInput(request, many, checked)?.mode, 'feedback_only');
 	const output = [think('rs_1'), sendCall('c1', { memberId: 'M_TEST', name: '测试' }, '过长'.repeat(10_000))];
 	const retry = optimizer.retryInput(request, output, { problems: ['长'.repeat(4_000)] })!;
@@ -4141,8 +4303,11 @@ for (const count of [5, 589]) {
 		assert.equal(runtime.memories.read(memberId), '定稿\n新增');
 		const entries = runtime.timeline.all(memberId);
 		assert.equal(entries.filter(item => item.kind === 'memory_change').length, 1);
-		assert.equal(entries.filter(item => item.contextState === 'pruned').length, 13);
-		assert.equal(entries[0]!.contextState, 'visible');
+		assert.equal(entries.filter(item => item.contextState === 'pruned').length, 14);
+		assert.equal(entries[0]!.contextState, 'pruned');
+		assert.deepEqual(result.requests[1]!.numberCorrections, [{ kind: 'missing', number: 99999 }]);
+		assert.deepEqual(result.requests[1]!.problems, []);
+		assert.ok(result.requests[1]!.output!.includes('99999'));
 	});
 }
 
@@ -4190,16 +4355,17 @@ test('额外顶层字段优先提示，旧式和双数组纯记忆都保留专�
 	}
 });
 
-test('编号按首次出现去重，30 个以内全部列出，超过列前 30 个和剩余数量，结论不多算一次', async t => {
+test('编号示例按首次出现去重，超过列前 30 个和剩余数量，错误按出现次数累计，结论不多算一次', async t => {
 	const { optimizer, memberId, build } = await calibratedSetup(t, 2, 74_000);
 	const request = build(100_000);
 	for (const count of [1, 2, 29, 30, 31, 500]) {
 		const numbers = Array.from({ length: count }, (_, i) => 99999 - i);
 		const output = proposal([{ op: 'prune', ids: numbers }, { op: 'prune', ids: numbers.slice(0, 3) }]);
 		const checked = optimizer.check(memberId, request, output);
-		assert.equal(checked.problemCount ?? checked.problems.length, count);
+		const occurrences = count + Math.min(3, count);
+		assert.equal(checked.problemCount ?? checked.problems.length, occurrences);
 		assert.deepEqual(checked.problems, [
-			'No summarize or prune operation can be applied',
+			compactionPrompt.problems.numberLimit(occurrences, occurrences),
 			`Nonexistent content numbers in summarize or prune operations (${count}): ${numbers.slice(0, 30).join(', ')}${count > 30 ? ` (${count - 30} more not shown)` : ''}`,
 		]);
 		const retry = optimizer.retryInput(request, output, checked)!;
@@ -4215,11 +4381,12 @@ test('三类长编号共同超过纠错预算时保留所有类型和计数，�
 	const protectedIds = numbers(2000000000000000);
 	const missing = numbers(3000000000000000);
 	const units = [...original.groups.values()][0]!;
-	const request = { ...original, groups: new Map(usable.map(id => [id, units])), numbers: new Set([...usable, ...protectedIds]) };
-	const output = proposal([{ op: 'prune', ids: usable }, { op: 'prune', ids: [...missing, ...protectedIds, ...usable] }], memoryEdits(5));
+	const request = { ...original, groups: new Map(usable.map(id => [id, units])), numberGroups: new Map([...usable, ...protectedIds].map(id => [id, id])) };
+	const output = proposal([{ op: 'summarize', ids: usable, summary: '测试' }, { op: 'prune', ids: [...missing, ...protectedIds, ...usable] }], memoryEdits(5));
 	const checked = optimizer.check(memberId, request, output);
 	assert.equal(checked.problemCount, 112);
-	for (const line of checked.problems.slice(0, 3)) assert.equal(line.match(/[0-9]{16}/g)!.length, 30);
+	assert.equal(checked.problems[0], compactionPrompt.problems.numberLimit(37, 37));
+	for (const line of checked.problems.slice(1, 4)) assert.equal(line.match(/[0-9]{16}/g)!.length, 30);
 	const retry = optimizer.retryInput(request, output, checked)!;
 	const text: string = (retry.input.at(-1) as any).content[0].text;
 	assert.ok(text.length <= 1500 && text.endsWith(compactionPrompt.retryTail));

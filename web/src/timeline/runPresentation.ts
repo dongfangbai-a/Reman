@@ -172,9 +172,17 @@ export function optimizationAmounts(request: IOptimizationRequestRecord) {
 	return amounts;
 }
 
+/** 按模型原始输出逐次记录，与未解决的校验问题分开展示。 */
+export function numberCorrectionText(corrections: IOptimizationRequestRecord['numberCorrections']): string | undefined {
+	if (!corrections?.length) return;
+	const details = corrections.map(item => item.kind === 'covered' ? `${item.number} 已由 ${item.group} 覆盖`
+		: item.kind === 'duplicate' ? `去掉重复编号 ${item.number}` : `忽略不存在的编号 ${item.number}`);
+	return `校验时自动修正 ${corrections.length} 处编号：${details.join('；')}`;
+}
+
 export function hasOptimizationSteps(request: IOptimizationRequestRecord): boolean {
 	return !!(optimizationAmounts(request).length || request.reasoning || typeof request.output === 'string' || request.retryReason || request.retryMode
-		|| (request.problemCount ?? request.problems.length) > 0 || request.formatFallbackRequestIds?.length);
+		|| request.numberCorrections?.length || (request.problemCount ?? request.problems.length) > 0 || request.formatFallbackRequestIds?.length);
 }
 
 export function optimizationStageLabel(index: number, request: IOptimizationRequestRecord, appliedRequestId?: number): string {

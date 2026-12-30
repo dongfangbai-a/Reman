@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, optimizationStageLabel, optimizationUsage, hasCacheWrites, usageDetails, usageMetrics, retryAfterHint } from './runPresentation.ts';
+import { conversationUsage, optimizationModel, optimizationAmounts, optimizationTotals, attemptFacts, attemptResult, currentIssueText, issueLabel, hasOptimizationSteps, numberCorrectionText, optimizationStageLabel, optimizationUsage, hasCacheWrites, usageDetails, usageMetrics, retryAfterHint } from './runPresentation.ts';
 
 const usage = { successfulRequests: 10, inputTokens: 1_000_000, cachedTokens: 900_000, outputTokens: 20_000, inputReports: 10, cachedReports: 10, outputReports: 10 };
 
@@ -141,6 +141,14 @@ test('顶部提示只说明当前问题，保留等待建议和结果不明时�
 	assert.equal(currentIssueText('failed', { category: 'quota' }, true), '额度不足，请检查账户或切换模型。');
 	assert.match(currentIssueText('failed', { category: 'rate_limit' }, true, null), /限流.*已停止自动重试/);
 	assert.equal(currentIssueText('interrupted', { code: 'result_unknown' }, false), '上次请求结果未确认。');
+});
+
+test('整理校验单列自动修正次数，展示覆盖关系，兼容无修正的历史记录', () => {
+	assert.equal(numberCorrectionText(undefined), undefined);
+	assert.equal(numberCorrectionText([]), undefined);
+	assert.equal(numberCorrectionText([
+		{ kind: 'covered', number: 14, group: 11 }, { kind: 'missing', number: 99 }, { kind: 'duplicate', number: 23 },
+	]), '校验时自动修正 3 处编号：14 已由 11 覆盖；忽略不存在的编号 99；去掉重复编号 23');
 });
 
 test('整理方案按初次和重新整理标示，只有失败事实的空方案不展开一块', () => {
