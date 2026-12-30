@@ -20,6 +20,11 @@ function event(response: ServerResponse, type: string, data: object): void {
 	response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
 }
 
+/** 先把写出的内容刷到连接再断开，模拟收到成功终态后连接被对端切断；直接 socket.end() 在 Node 24.24 的 fetch 里会在收到响应前就报 fetch failed。 */
+function dropConnection(response: ServerResponse): void {
+	response.write('', () => response.socket?.end());
+}
+
 async function setup(t: TestContext, reply: (response: ServerResponse, call: number) => void, timeout?: number, options: { key?: string; log?: RuntimeLog } = {}) {
 	const bytes: number[] = [];
 	const upstream = createServer(async (request, response) => {
@@ -360,7 +365,7 @@ test('响应头前断开仍重试，第二次完成后断开不再重发；诊�
 		event(res, 'response.completed', { response: { status: 'completed', id: 'resp_private',
 			output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '仅此一条' }] }],
 			usage: { input_tokens: 100, output_tokens: 17, input_tokens_details: { cached_tokens: 45 } } } });
-		res.socket?.end();
+		dropConnection(res);
 	}, undefined, { log, key });
 	const debug = runtime.requestDebug;
 	debug.change('summary', debug.state.version);
@@ -410,7 +415,7 @@ test('首次完成后断开：运行时只交付一次工具调用，后续请�
 			const item = { type: 'function_call', call_id: 'call1', name: 'send_message', arguments: JSON.stringify({ target_name: peer.name, target: peer.memberId, text: '仅发送一次' }) };
 			event(res, 'response.output_item.done', { output_index: 0, item });
 			event(res, 'response.completed', { response: { status: 'completed', output: [item], usage: { input_tokens: 50, output_tokens: 7 } } });
-			res.socket?.end();
+			dropConnection(res);
 		} else {
 			event(res, 'response.completed', { response: { status: 'completed', output: [], usage: ZERO } });
 			res.end();
