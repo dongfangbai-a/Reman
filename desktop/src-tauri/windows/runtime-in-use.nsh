@@ -1,5 +1,5 @@
 ; Check only the embedded Node executable in this installation. Never stop it:
-; an independent remrt may be processing work outside the desktop shell.
+; the reman CLI may be running an instance outside the desktop shell.
 !macro CheckBundledRuntimeUnlocked
   Push $0
   Push $1
@@ -21,7 +21,7 @@
       System::Call 'kernel32::CloseHandle(p r1)'
     ${ElseIf} $2 != 2
     ${AndIf} $2 != 3
-      StrCpy $4 "无法更新或卸载 Reman：安装目录中的运行时文件无法写入（Windows 错误 $2）。请在启动它的终端按 Ctrl+C 停止 remrt，再重试。$\r$\n$0"
+      StrCpy $4 "无法更新或卸载 Reman：安装目录中的运行时文件无法写入（Windows 错误 $2）。请在启动它的终端按 Ctrl+C 停止 reman start，再重试。$\r$\n$0"
       ${Break}
     ${EndIf}
   ${Next}

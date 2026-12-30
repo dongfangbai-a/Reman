@@ -252,7 +252,7 @@ Page custom PageReinstall PageLeaveReinstall
 
 ; Optional current-user PATH entry for the runtime command.
 !include "${TAURIDIR}\windows\cli-path.nsh"
-Page custom PageRemrtPath PageLeaveRemrtPath
+Page custom PageCliPath PageLeaveCliPath
 
 ; 6. Start menu shortcut page
 !if "${STARTMENUFOLDER}" != ""
@@ -317,10 +317,10 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
-  StrCpy $RemrtPathOptIn 0
-  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
+  StrCpy $CliPathOptIn 0
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
   ${If} $0 != ""
-    StrCpy $RemrtPathOptIn 1
+    StrCpy $CliPathOptIn 1
   ${EndIf}
   ${GetParameters} $InstallerArgs
   ${GetOptions} $InstallerArgs "/P" $PassiveMode
@@ -460,7 +460,7 @@ Section Install
   WriteRegStr SHCTX "Software\Classes\reman\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "Software\Classes\reman\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 
-  Call ApplyRemrtPathChoice
+  Call ApplyCliPathChoice
 
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -630,7 +630,7 @@ Section Uninstall
 
   ; Remove shortcuts and the owned CLI PATH entry if not updating.
   ${If} $UpdateMode <> 1
-    Call un.RemoveOwnedRemrtPath
+    Call un.RemoveOwnedCliPath
     !insertmacro DeleteAppUserModelId
 
     ; Remove start menu shortcut
@@ -679,9 +679,9 @@ Section Uninstall
   ; and if not updating
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    ; A different installation may now own remrt, or its PATH entry may
+    ; A different installation may now own the CLI path, or its PATH entry may
     ; still need cleanup. Do not erase the remaining ownership record.
-    ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
+    ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
     ${If} $0 == ""
       DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
       DeleteRegKey /ifempty SHCTX "${MANUKEY}"

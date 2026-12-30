@@ -7,7 +7,7 @@
 - `src-tauri/`：Tauri/Rust 外壳，负责启动内置运行时、单实例、托盘和窗口。
 - `ui/`：壳自己的启动页，只在运行时页面加载完成前隐藏使用，正常启动不会显示。
 - `scripts/bundle-runtime.mjs`：把运行时源码打成一个入口，减少启动模块数量。
-- `scripts/stage-runtime.mjs`：把运行时源码、打包入口、`web/dist`、生产依赖和 `node.exe` 组装到 `src-tauri/runtime/`。
+- `scripts/stage-runtime.mjs`：把运行时源码、打包入口、`web/dist`、生产依赖、`node.exe` 和命令行启动器 `cli/reman.exe` 组装到 `src-tauri/runtime/`。
 - `src-tauri/runtime/`：组装结果，构建时作为资源打进安装包，不提交。
 
 ## 开发构建
@@ -80,18 +80,27 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 ## 不打开桌面端启动运行时
 
-Windows 安装包自带 `remrt`。安装时可选择把它加入当前用户的 PATH，改动后重新打开终端。不选择也可以使用完整路径，默认是 `$env:LOCALAPPDATA\Programs\Reman\runtime\cli\remrt.exe`（某些安装布局在 `resources\runtime\cli` 下）。
+Windows 安装包提供独立的 `reman` 命令。安装时勾选「将 reman 命令加入当前用户的 PATH」，重新打开终端后即可使用。运行 `reman` 或 `reman --help` 查看用法。
+
+在 PowerShell 中初始化并启动一个新实例：
 
 ```powershell
-remrt init --data-dir "F:\RemanData\example"    # 只初始化，不启动；目录必须不存在或为空
-remrt start --data-dir "F:\RemanData\example"   # 终端打印实际端口和浏览器链接；Ctrl+C 停止
-Set-Location "F:\RemanData\example"
-remrt start --port 6200                         # 没指定 --data-dir 时使用当前目录
+reman init --data-dir "F:\RemanData\example"   # 仅初始化，目录须不存在或为空
+reman start --data-dir "F:\RemanData\example"  # 打印访问链接，按 Ctrl+C 停止
 ```
 
-- `start` 只接受带 Reman 数据库标记的实例。新版本创建的实例有这个标记；已存在的无标记旧实例继续按原有方式启动，不由 `remrt` 补标记或初始化。
+也可以直接在已有实例的数据目录中启动：
+
+```powershell
+Set-Location "F:\RemanData\example"
+reman start --port 6200
+```
+
+未勾选 PATH 时，可通过完整路径调用，例如 `& "$env:LOCALAPPDATA\Programs\Reman\runtime\cli\reman.exe" --help`。部分安装布局位于 `resources\runtime\cli`。仅 `cli` 目录加入 PATH，内置的 `node.exe` 不会影响终端中的 Node.js 版本。
+
+- 未指定 `--data-dir` 时使用当前目录。`reman start` 只打开带 Reman 数据库标记的实例，不会自动建库或补标记。无标记的旧实例请按原方式启动。
 - `--port <非零端口>` 严格使用指定值，端口占用时退出，不改上次记录。省略端口或传 `--port 0` 时优先使用此实例的 `desktop-port`；没有有效记录或端口已被占用时，交给系统分配。成功启动后更新记录，不修改桌面端的固定端口配置。
-- 同一个目录不能同时启动两个运行时。`remrt` 启动的是独立进程，不由桌面壳启动或停止；更新或卸载该安装前，先在启动它的终端按 Ctrl+C 停止这些实例。
+- 同一个目录不能同时启动两个运行时。`reman start` 启动的是独立进程，不由桌面壳启动或停止；更新或卸载该安装前，先在启动它的终端按 Ctrl+C 停止这些实例。
 
 ## 多运行时实例
 
@@ -117,7 +126,7 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 - 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
 - 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
 - 安装器和卸载器图标用 `icons/icon.ico`。
-- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 命令行工具（可选将 `remrt` 加入 PATH）→ 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
+- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 命令行工具（可选将 `reman` 加入 PATH）→ 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
 
 ## 文件拖放
 

@@ -7,21 +7,22 @@ import { RUNTIME_DATABASE_FILE } from './dataDirectory.ts';
 import { assertSupportedVersion, Database, REMAN_APPLICATION_ID } from './database/database.ts';
 import { DataDirectoryLock } from './database/lock.ts';
 
-export const REMRT_USAGE = `用法：
-  remrt start [--data-dir <目录>] [--port <端口>]
-  remrt init  [--data-dir <目录>]
+export const CLI_USAGE = `用法：
+  reman --help
+  reman start [--data-dir <目录>] [--port <端口>]
+  reman init  [--data-dir <目录>]
 
-不指定目录时使用当前目录。start 只打开已有的 Reman 实例。
+不指定目录时使用当前目录。init 仅初始化新目录或空目录，start 只启动已初始化的 Reman 实例。
 不指定端口或传 0 时优先沿用上次端口，不可用时自动分配。`;
 
-type RemrtCommand = { readonly action: 'help' }
+type CliCommand = { readonly action: 'help' }
 	| { readonly action: 'init'; readonly dataDirectory: string }
 	| { readonly action: 'start'; readonly dataDirectory: string; readonly port: number };
 
-export function parseRemrtCommand(args: readonly string[], cwd = process.cwd()): RemrtCommand {
+export function parseCliCommand(args: readonly string[], cwd = process.cwd()): CliCommand {
 	const [action, ...options] = args;
 	if (action === undefined || (args.length === 1 && (action === '--help' || action === '-h'))) return { action: 'help' };
-	if (action !== 'start' && action !== 'init') throw new Error(`未知命令：${action}。请运行 remrt --help。`);
+	if (action !== 'start' && action !== 'init') throw new Error(`未知命令：${action}。请运行 reman --help。`);
 	const { values } = parseArgs({ args: options, options: {
 		help: { type: 'boolean', short: 'h' }, 'data-dir': { type: 'string' }, port: { type: 'string' },
 	} });
@@ -30,7 +31,7 @@ export function parseRemrtCommand(args: readonly string[], cwd = process.cwd()):
 	if (dir !== undefined && !dir.trim()) throw new Error('--data-dir 不能为空');
 	const dataDirectory = resolve(cwd, dir ?? '.');
 	if (action === 'init') {
-		if (values.port !== undefined) throw new Error('remrt init 不接受 --port，请在 start 时指定');
+		if (values.port !== undefined) throw new Error('reman init 不接受 --port，请在 start 时指定');
 		return { action, dataDirectory };
 	}
 	const rawPort = values.port;
@@ -55,7 +56,7 @@ export function assertRemanDataDirectory(directory: string): void {
 	}
 	if (size !== header.length || header.toString('ascii', 0, 16) !== 'SQLite format 3\0') throw new Error(`${path} 不是有效的 SQLite 数据库`);
 	if (header.readUInt32BE(68) !== REMAN_APPLICATION_ID) {
-		throw new Error(`${directory} 不是 remrt 支持的 Reman 数据目录（数据库缺少 Reman 标记或标记不符）。旧实例请按原方式启动。`);
+		throw new Error(`${directory} 不是 reman start 支持的数据目录（数据库缺少 Reman 标记或标记不符）。旧实例请按原方式启动。`);
 	}
 	const initializedVersion = header.readUInt32BE(60);
 	if (initializedVersion === 0) throw new Error('Reman 数据库未初始化，不能用 start 建库');

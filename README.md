@@ -78,7 +78,7 @@ npm start
 
 > **请勿分享[访问令牌](SECURITY.md)或含令牌的链接。** 持有者可以用运行时所属系统账户的权限执行命令、读写文件。
 
-[命令行启动与多实例管理](desktop/README.md#不打开桌面端启动运行时) · [端口与数据目录](CONFIG.md#启动与数据目录)
+[命令行启动 `reman start`](desktop/README.md#不打开桌面端启动运行时) · [端口与数据目录](CONFIG.md#启动与数据目录)
 
 ## 项目概况
 
@@ -157,7 +157,7 @@ Reman 是独立的 **AI Agent 运行时（Agent Harness）**。它直接连接�
 |---|---|
 | [使用指南](NOTES.md) | 成员协作、上下文整理、工具与审批、终端接管 |
 | [配置参考](CONFIG.md) | 数据目录、模型、成员、工具、MCP 与外部事件 |
-| [Windows 桌面端](desktop/README.md#安装和运行) | 桌面端安装、`remrt` 命令行与多实例管理 |
+| [Windows 桌面端](desktop/README.md#安装和运行) | 桌面端安装、`reman` 命令行与多实例管理 |
 | [接口参考](API.md) | HTTP 接口、事件流与通知 |
 | [开发指南](DEVELOPMENT.md) | 开发环境、测试、诊断与性能分析 |
 | [基准测试](BENCHMARKS.md) | 评测条件、结果与复核方法 |

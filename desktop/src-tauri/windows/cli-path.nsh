@@ -1,51 +1,51 @@
 !include nsDialogs.nsh
 
 ; Only a PATH entry inserted by this installer is owned (and removable) by Reman.
-!define REMRT_PATH_VALUE "RemrtOwnedPath"
-!ifndef REMRT_ENVIRONMENT_KEY
-  !define REMRT_ENVIRONMENT_KEY "Environment"
+!define CLI_PATH_VALUE "CliOwnedPath"
+!ifndef CLI_ENVIRONMENT_KEY
+  !define CLI_ENVIRONMENT_KEY "Environment"
 !endif
-Var RemrtPathOptIn
-Var RemrtPathCheckbox
-Var RemrtPathEntry
-Var RemrtPathRemove
+Var CliPathOptIn
+Var CliPathCheckbox
+Var CliPathEntry
+Var CliPathRemove
 
-Function PageRemrtPath
+Function PageCliPath
   ${If} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "命令行工具" "选择是否在终端中直接使用 remrt"
+  !insertmacro MUI_HEADER_TEXT "命令行工具" "选择是否在终端中直接使用 reman"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateCheckbox} 0 10u 100% 14u "将 Reman 命令行工具（remrt）加入当前用户的 PATH"
-  Pop $RemrtPathCheckbox
-  ${If} $RemrtPathOptIn = 1
-    ${NSD_Check} $RemrtPathCheckbox
+  ${NSD_CreateCheckbox} 0 10u 100% 14u "将 reman 命令加入当前用户的 PATH"
+  Pop $CliPathCheckbox
+  ${If} $CliPathOptIn = 1
+    ${NSD_Check} $CliPathCheckbox
   ${EndIf}
-  ${NSD_CreateLabel} 0 33u 100% 30u "不勾选时仍可通过安装目录里的 runtime\cli\remrt.exe 使用。更改 PATH 后，请重新打开终端。"
+  ${NSD_CreateLabel} 0 33u 100% 30u "重新打开终端后，运行 reman --help 查看用法。未勾选时仍可通过安装目录中的 runtime\cli\reman.exe 使用。"
   Pop $0
   nsDialogs::Show
 FunctionEnd
 
-Function PageLeaveRemrtPath
-  ${NSD_GetState} $RemrtPathCheckbox $RemrtPathOptIn
+Function PageLeaveCliPath
+  ${NSD_GetState} $CliPathCheckbox $CliPathOptIn
 FunctionEnd
 
 ; Return 0 = failed, 1 = changed, 2 = already in the requested state.
 ; Read and preserve the raw value (including %VAR% references), registry type, and
 ; unrelated entries. If it does not fit in an NSIS string, never write it back truncated.
-!macro DefineRemrtPathEdit PREFIX
-Function ${PREFIX}EditRemrtUserPath
-  ${If} $RemrtPathEntry == ""
+!macro DefineCliPathEdit PREFIX
+Function ${PREFIX}EditCliUserPath
+  ${If} $CliPathEntry == ""
     Push 2
     Return
   ${EndIf}
   IntOp $R2 ${NSIS_MAX_STRLEN} * 2
-  System::Call 'advapi32::RegGetValueW(p 0x80000001, w "${REMRT_ENVIRONMENT_KEY}", w "Path", i 0x10000006, *i .R1, w .R0, *i R2) i .R3'
+  System::Call 'advapi32::RegGetValueW(p 0x80000001, w "${CLI_ENVIRONMENT_KEY}", w "Path", i 0x10000006, *i .R1, w .R0, *i R2) i .R3'
   ${If} $R3 = 2
     StrCpy $R0 ""
     StrCpy $R1 2
@@ -66,8 +66,8 @@ Function ${PREFIX}EditRemrtUserPath
       ${Else}
         StrCpy $R5 ""
       ${EndIf}
-      ${If} $R5 == $RemrtPathEntry
-        ${If} $RemrtPathRemove != 1
+      ${If} $R5 == $CliPathEntry
+        ${If} $CliPathRemove != 1
           Push 2
           Return
         ${EndIf}
@@ -87,11 +87,11 @@ Function ${PREFIX}EditRemrtUserPath
         ${Break}
       ${EndIf}
       ${If} $R4 == ""
-        ${If} $RemrtPathRemove = 1
+        ${If} $CliPathRemove = 1
           Push 2
           Return
         ${EndIf}
-        StrLen $R2 $RemrtPathEntry
+        StrLen $R2 $CliPathEntry
         IntOp $R2 $R2 + $R3
         IntOp $R2 $R2 + 1 ; possible separator
         ${If} $R2 >= ${NSIS_MAX_STRLEN}
@@ -99,9 +99,9 @@ Function ${PREFIX}EditRemrtUserPath
           Return
         ${EndIf}
         ${If} $R0 != ""
-          StrCpy $R0 "$R0;$RemrtPathEntry"
+          StrCpy $R0 "$R0;$CliPathEntry"
         ${Else}
-          StrCpy $R0 "$RemrtPathEntry"
+          StrCpy $R0 "$CliPathEntry"
         ${EndIf}
         ${Break}
       ${EndIf}
@@ -112,9 +112,9 @@ Function ${PREFIX}EditRemrtUserPath
 
   ClearErrors
   ${If} $R1 = 1
-    WriteRegStr HKCU "${REMRT_ENVIRONMENT_KEY}" "Path" $R0
+    WriteRegStr HKCU "${CLI_ENVIRONMENT_KEY}" "Path" $R0
   ${Else}
-    WriteRegExpandStr HKCU "${REMRT_ENVIRONMENT_KEY}" "Path" $R0
+    WriteRegExpandStr HKCU "${CLI_ENVIRONMENT_KEY}" "Path" $R0
   ${EndIf}
   ${If} ${Errors}
     Push 0
@@ -124,18 +124,18 @@ Function ${PREFIX}EditRemrtUserPath
   Push 1
 FunctionEnd
 !macroend
-!insertmacro DefineRemrtPathEdit ""
-!insertmacro DefineRemrtPathEdit "un."
+!insertmacro DefineCliPathEdit ""
+!insertmacro DefineCliPathEdit "un."
 
-Function ApplyRemrtPathChoice
-  ReadRegStr $RemrtPathEntry HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
-  StrCpy $RemrtPathRemove 1
-  ${If} $RemrtPathOptIn = 1
+Function ApplyCliPathChoice
+  ReadRegStr $CliPathEntry HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
+  StrCpy $CliPathRemove 1
+  ${If} $CliPathOptIn = 1
     StrCpy $0 "$INSTDIR\runtime\cli"
-    ${IfNot} ${FileExists} "$0\remrt.exe"
+    ${IfNot} ${FileExists} "$0\reman.exe"
       StrCpy $0 "$INSTDIR\resources\runtime\cli"
     ${EndIf}
-    ${IfNot} ${FileExists} "$0\remrt.exe"
+    ${IfNot} ${FileExists} "$0\reman.exe"
       Goto path_error
     ${EndIf}
     ; A semicolon in the selected install location cannot be a raw PATH entry.
@@ -143,51 +143,51 @@ Function ApplyRemrtPathChoice
     ${If} $1 != ""
       Goto path_error
     ${EndIf}
-    ${If} $RemrtPathEntry == $0
-      StrCpy $RemrtPathRemove 0
+    ${If} $CliPathEntry == $0
+      StrCpy $CliPathRemove 0
     ${EndIf}
   ${EndIf}
-  Call EditRemrtUserPath
+  Call EditCliUserPath
   Pop $1
   ${If} $1 = 0
     Goto path_error
   ${EndIf}
-  ${If} $RemrtPathRemove = 1
-    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
-    ${If} $RemrtPathOptIn = 1
-      StrCpy $RemrtPathRemove 0
-      StrCpy $RemrtPathEntry $0
-      Call EditRemrtUserPath
+  ${If} $CliPathRemove = 1
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
+    ${If} $CliPathOptIn = 1
+      StrCpy $CliPathRemove 0
+      StrCpy $CliPathEntry $0
+      Call EditCliUserPath
       Pop $1
       ${If} $1 = 0
         Goto path_error
       ${ElseIf} $1 = 1
-        WriteRegStr HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}" $RemrtPathEntry
+        WriteRegStr HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}" $CliPathEntry
       ${EndIf}
     ${EndIf}
   ${EndIf}
   Return
 
   path_error:
-    DetailPrint "无法更新用户 PATH；仍可用完整路径运行 remrt.exe。"
+    DetailPrint "无法更新用户 PATH；仍可用完整路径运行 reman.exe。"
     IfSilent +2 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "无法更新用户 PATH（例如 PATH 太长）。原有条目未被截断。仍可用安装目录里的 remrt.exe，或在系统设置里手动管理 PATH。"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "无法更新用户 PATH（例如 PATH 太长）。原有条目未被截断。仍可用安装目录里的 reman.exe，或在系统设置里手动管理 PATH。"
 FunctionEnd
 
-Function un.RemoveOwnedRemrtPath
-  ReadRegStr $RemrtPathEntry HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
-  ${If} $RemrtPathEntry != "$INSTDIR\runtime\cli"
-  ${AndIf} $RemrtPathEntry != "$INSTDIR\resources\runtime\cli"
+Function un.RemoveOwnedCliPath
+  ReadRegStr $CliPathEntry HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
+  ${If} $CliPathEntry != "$INSTDIR\runtime\cli"
+  ${AndIf} $CliPathEntry != "$INSTDIR\resources\runtime\cli"
     Return ; Another installation owns the PATH registration.
   ${EndIf}
-  StrCpy $RemrtPathRemove 1
-  Call un.EditRemrtUserPath
+  StrCpy $CliPathRemove 1
+  Call un.EditCliUserPath
   Pop $1
   ${If} $1 != 0
-    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "${REMRT_PATH_VALUE}"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
   ${Else}
-    DetailPrint "无法从用户 PATH 移除 remrt，请手动清理安装目录的 cli 项。"
+    DetailPrint "无法从用户 PATH 移除 reman，请手动清理安装目录的 cli 项。"
     IfSilent +2 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "无法从用户 PATH 移除 remrt（例如 PATH 太长）。请在系统设置里手动移除此项：$\r$\n$RemrtPathEntry"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "无法从用户 PATH 移除 reman（例如 PATH 太长）。请在系统设置里手动移除此项：$\r$\n$CliPathEntry"
   ${EndIf}
 FunctionEnd

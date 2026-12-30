@@ -10,38 +10,54 @@ import { EventHub } from './common/events.ts';
 import { RUNTIME_DATABASE_FILE } from './dataDirectory.ts';
 import { Database, REMAN_APPLICATION_ID } from './database/database.ts';
 import { SCHEMA_VERSION } from './database/schema.ts';
-import { assertRemanDataDirectory, initRemanDataDirectory, parseRemrtCommand } from './remrt.ts';
+import { assertRemanDataDirectory, initRemanDataDirectory, parseCliCommand } from './cli.ts';
 
 function directory(t: TestContext): string {
-	const path = mkdtempSync(join(tmpdir(), 'remrt-'));
+	const path = mkdtempSync(join(tmpdir(), 'reman-cli-'));
 	t.after(() => rmSync(path, { recursive: true, force: true }));
 	return path;
 }
 
-test('remrt：数据目录和端口独立解析，默认当前目录和自动选端口', () => {
+test('reman：数据目录和端口独立解析，默认当前目录和自动选端口', () => {
 	const cwd = resolve('工作目录');
-	assert.deepEqual(parseRemrtCommand(['start'], cwd), { action: 'start', dataDirectory: cwd, port: 0 });
-	assert.deepEqual(parseRemrtCommand(['start', '--port', '6200'], cwd), { action: 'start', dataDirectory: cwd, port: 6200 });
-	assert.deepEqual(parseRemrtCommand(['start', '--data-dir', '子 目录'], cwd), { action: 'start', dataDirectory: join(cwd, '子 目录'), port: 0 });
-	assert.deepEqual(parseRemrtCommand(['start', '--data-dir', '子目录', '--port=0'], cwd), { action: 'start', dataDirectory: join(cwd, '子目录'), port: 0 });
-	assert.deepEqual(parseRemrtCommand(['init'], cwd), { action: 'init', dataDirectory: cwd });
-	assert.deepEqual(parseRemrtCommand(['--help'], cwd), { action: 'help' });
-	for (const port of ['', '-1', '65536', '1e3', '你好']) assert.throws(() => parseRemrtCommand(['start', `--port=${port}`], cwd), /--port/);
-	assert.throws(() => parseRemrtCommand(['init', '--port=6200'], cwd), /不接受 --port/);
-	assert.throws(() => parseRemrtCommand(['start', '--data-dir='], cwd), /不能为空/);
+	assert.deepEqual(parseCliCommand(['start'], cwd), { action: 'start', dataDirectory: cwd, port: 0 });
+	assert.deepEqual(parseCliCommand(['start', '--port', '6200'], cwd), { action: 'start', dataDirectory: cwd, port: 6200 });
+	assert.deepEqual(parseCliCommand(['start', '--data-dir', '子 目录'], cwd), { action: 'start', dataDirectory: join(cwd, '子 目录'), port: 0 });
+	assert.deepEqual(parseCliCommand(['start', '--data-dir', '子目录', '--port=0'], cwd), { action: 'start', dataDirectory: join(cwd, '子目录'), port: 0 });
+	assert.deepEqual(parseCliCommand(['init'], cwd), { action: 'init', dataDirectory: cwd });
+	for (const args of [['-h'], ['init', '--help'], ['start', '-h']]) assert.deepEqual(parseCliCommand(args, cwd), { action: 'help' });
+	for (const port of ['', '-1', '65536', '1e3', '你好']) assert.throws(() => parseCliCommand(['start', `--port=${port}`], cwd), /--port/);
+	assert.throws(() => parseCliCommand(['init', '--port=6200'], cwd), /reman init 不接受 --port/);
+	assert.throws(() => parseCliCommand(['start', '--data-dir='], cwd), /不能为空/);
 });
 
-function startRemrt(directory: string) {
-	return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./main.ts', import.meta.url)), '--remrt', 'start'], {
+function runCli(directory: string, ...args: string[]) {
+	return spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./main.ts', import.meta.url)), '--cli', ...args], {
 		cwd: directory, encoding: 'utf8', timeout: 10000,
 	});
 }
+
+test('reman：不带参数与 --help 均显示命令用法，不初始化当前目录', t => {
+	const root = directory(t);
+	for (const args of [[], ['--help']]) {
+		const result = runCli(root, ...args);
+		assert.ifError(result.error);
+		assert.equal(result.status, 0, result.stderr);
+		assert.match(result.stdout, /reman init /);
+		assert.match(result.stdout, /reman start /);
+	}
+	const invalid = runCli(root, 'unknown');
+	assert.ifError(invalid.error);
+	assert.equal(invalid.status, 1);
+	assert.match(invalid.stderr, /reman --help/);
+	assert.deepEqual(readdirSync(root), []);
+});
 
 function assertRejectedWithoutRuntimeWrites(directory: string, error: RegExp): void {
 	const before = readdirSync(directory).sort();
 	const models = join(directory, 'models.json');
 	const config = readFileSync(models);
-	const result = startRemrt(directory);
+	const result = runCli(directory, 'start');
 	assert.ifError(result.error);
 	assert.notEqual(result.status, 0);
 	assert.match(result.stderr, error);
@@ -74,7 +90,7 @@ test('只识别有标记的库：空目录、无标记的旧库和不相干的�
 	}
 });
 
-test('remrt init 仅接受新目录或空目录，创建带标记的新库而不启动', async t => {
+test('reman init 仅接受新目录或空目录，创建带标记的新库而不启动', async t => {
 	const root = directory(t);
 	const created = join(root, '新 目录');
 	await initRemanDataDirectory(created);

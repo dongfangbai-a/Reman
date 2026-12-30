@@ -11,7 +11,7 @@ import { Database } from './database/database.ts';
 import { DataDirectoryLock } from './database/lock.ts';
 import { listenOnRuntimePort, writeSavedPort } from './desktopPort.ts';
 import { ModelConfig } from './models/config.ts';
-import { assertRemanDataDirectory, initRemanDataDirectory, parseRemrtCommand, REMRT_USAGE } from './remrt.ts';
+import { assertRemanDataDirectory, initRemanDataDirectory, parseCliCommand, CLI_USAGE } from './cli.ts';
 import { Runtime } from './runtime.ts';
 import { RuntimeServer } from './server/server.ts';
 import { ensureHome } from './shells/home.ts';
@@ -30,9 +30,9 @@ const WEB_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), '..', 'web',
 
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
-	if (args[0] === '--remrt') {
-		const command = parseRemrtCommand(args.slice(1));
-		if (command.action === 'help') { console.log(REMRT_USAGE); return; }
+	if (args[0] === '--cli') {
+		const command = parseCliCommand(args.slice(1));
+		if (command.action === 'help') { console.log(CLI_USAGE); return; }
 		if (command.action === 'init') {
 			await initRemanDataDirectory(command.dataDirectory);
 			console.log(`已初始化 Reman 数据目录：${command.dataDirectory}`);
@@ -47,12 +47,12 @@ async function main(): Promise<void> {
 	return start(dataDirectory, values.port ? Number(values.port) : DEFAULT_PORT, values['shutdown-on-stdin'] ?? false);
 }
 
-async function start(dataDirectory: string, requestedPort: number, shutdownOnStdin: boolean, remrt = false): Promise<void> {
+async function start(dataDirectory: string, requestedPort: number, shutdownOnStdin: boolean, fromCli = false): Promise<void> {
 	// 桌面壳、cmd 启动的运行时没有 HOME（Git Bash 才有）：bash 的 ~ 会变成当前目录。
 	ensureHome();
 	const lock = await DataDirectoryLock.acquire(dataDirectory);
 	const databasePath = join(dataDirectory, RUNTIME_DATABASE_FILE);
-	if (remrt) {
+	if (fromCli) {
 		try { Database.assertExistingReman(databasePath); } catch (error) { lock.release(); throw error; }
 	}
 	const log = new RuntimeLog(dataDirectory);
@@ -66,7 +66,7 @@ async function start(dataDirectory: string, requestedPort: number, shutdownOnStd
 		models.encryptKeys();
 		token = accessToken(join(dataDirectory, TOKEN_FILE));
 		runtime = new Runtime(databasePath, {
-			dataDirectory, log, existingRemanDatabaseOnly: remrt,
+			dataDirectory, log, existingRemanDatabaseOnly: fromCli,
 			...directories,
 			models,
 			secrets,
@@ -92,7 +92,7 @@ async function start(dataDirectory: string, requestedPort: number, shutdownOnStd
 		return;
 	}
 	// 只在桌面客户端首次启动时创建内置成员；评测、脚本和直接 npm start 都不播种。
-	if (!remrt && process.env['REMAN_DESKTOP'] === '1') {
+	if (!fromCli && process.env['REMAN_DESKTOP'] === '1') {
 		try {
 			runtime.seedBuiltinMembers();
 		} catch (error) {
@@ -122,7 +122,7 @@ async function start(dataDirectory: string, requestedPort: number, shutdownOnStd
 	writeSavedPort(savedPortFile, port);
 	console.log(`Reman Runtime 已启动，数据目录 ${dataDirectory}`);
 	if (runtime.unattended.enabled) console.log('REMAN_AUTO_APPROVE=1：无人值守已开启，工具审批自动通过，终端接管请求自动拒绝');
-	if (remrt || process.env['REMAN_DESKTOP'] !== '1') console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
+	if (fromCli || process.env['REMAN_DESKTOP'] !== '1') console.log(`在浏览器里打开: http://127.0.0.1:${port}/#token=${token}`);
 	log.write('runtime.started', { port });
 
 	// 任何退出的路径都尽量把锁放开（进程被强杀时由系统放）。
