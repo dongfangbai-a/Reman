@@ -1,13 +1,6 @@
-export interface IServerNotification {
-	readonly id: number;
-	readonly kind: 'approval' | 'takeover' | 'message' | 'failure';
-	readonly title: string;
-	readonly body: string;
-	readonly tag: string;
-	readonly path?: string;
-	readonly openOverview?: boolean;
-	readonly openTerminalId?: string;
-}
+import type { IDesktopNotification } from '../../../src/notifications/center.ts';
+
+export type IServerNotification = IDesktopNotification;
 
 export function isLoopbackHost(hostname: string): boolean {
 	const name = hostname.trim().toLowerCase();
@@ -18,12 +11,13 @@ export function shouldShowBrowserNotification(input: {
 	readonly supported: boolean;
 	readonly permission: string;
 	readonly foreground: boolean;
+	readonly showInForeground?: boolean;
 	readonly loopback: boolean;
 	readonly desktop: number;
 }): boolean {
-	if (!input.supported || input.permission !== 'granted' || input.foreground) return false;
+	if (!input.supported || input.permission !== 'granted') return false;
 	if (input.loopback && input.desktop > 0) return false;
-	return true;
+	return !input.foreground || input.showInForeground === true;
 }
 
 export interface IChannel {
@@ -471,6 +465,7 @@ export class NotificationLeader {
 			supported: this.deps.isSupported(),
 			permission: this.deps.getPermission(),
 			foreground: this.deps.pageInForeground(),
+			showInForeground: notification.showInForeground,
 			loopback: this.deps.isLoopback(),
 			desktop: this.desktopCount,
 		})) return;

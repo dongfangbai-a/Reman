@@ -1,82 +1,97 @@
-import { autonomyOn, autonomyOff } from './rules.ts';
+import { isRecord } from '../common/json.ts';
+import type { Database } from '../database/database.ts';
 import type { Groups } from '../groups/groups.ts';
 import type { IMember, Members } from '../members/members.ts';
-import type { Memories } from '../members/memory.ts';
+import { MEMORY_LIMIT, type IMemorySnapshot, type Memories } from '../members/memory.ts';
 import type { IFunctionTool } from '../models/client.ts';
-import type { IModelRef } from '../models/config.ts';
 import type { Sandbox } from '../sandbox/sandbox.ts';
 import type { Skills } from '../skills/skills.ts';
-import type { IChangeNotice } from '../timeline/timeline.ts';
-import { SANDBOX_RULES } from '../tools/command/shell.ts';
-import { toolSummary, type Tools } from '../tools/tools.ts';
+import type { Terminals } from '../terminals/terminals.ts';
+import type { IChangeNotice, INoticePart, Timeline } from '../timeline/timeline.ts';
+import { scriptDeclarations } from '../tools/runToolScript.ts';
+import { toolSummary, type IToolListing, type Tools } from '../tools/tools.ts';
 import { listedDescription } from '../tools/work/readSkill.ts';
-import type { Environment, IShellInfo } from './environment.ts';
+import { developerMessage, userMessage } from './context.ts';
+import { describeSandbox, type Environment, type IEnvironmentState } from './environment.ts';
+import { BASE_RULES, runtimeRules, TIME_RULES } from './rules.ts';
+import { estimateTokens } from './tokens.ts';
 
-const formatMemberLabel = (name: string, memberId: string, notes: readonly string[]) => `${name} (${memberId}, ${notes.join(', ')})`;
-
-const formatGroupSummaryLine = (label: string, owner: string, watching: boolean) => `${label} | Creator: ${owner} | Following: ${watching ? 'Yes' : 'No'}`;
-
-const formatGroupJoined = (label: string, owner: string, watching: boolean, members: string) => `New group chat ${label}
-- Creator: ${owner}
-- Following: ${watching ? 'Yes' : 'No'}
-- Members: ${members}`;
-
-/** 变动说明给用户看的概括里，名字多时只写前几个。 */
-const BRIEF_NAMES = 3;
+const FORMAT_VERSION = 1;
+const MAX_EXTRA_TOKENS = 20_000;
+const TOOLS = 0;
+const RULES = 1;
+const SETTINGS = 2;
+const KEEP = 3;
+type Position = typeof TOOLS | typeof RULES | typeof SETTINGS | typeof KEEP;
+type Entries<T> = readonly (readonly [string, T])[];
 
 interface IGroupState {
-	readonly name: string;
-	/** 「群名」(ID)。 */
 	readonly label: string;
-	/** 创建者的成员 ID。创建者不会变：不能退群，被删除时群跟着解散。 */
 	readonly ownerId: string;
 	readonly watching: boolean;
-	/** 群成员 ID 到通讯录里的写法，按群里的顺序。 */
-	readonly members: ReadonlyMap<string, string>;
+	readonly members: Entries<string>;
 }
 
-/** 成员这时能用什么、在什么环境里。每次请求记下，下一次请求拿来比；通讯录也按它写。 */
 interface IState {
-	/** 工具名到用途（说明的第一句）。 */
-	readonly tools: ReadonlyMap<string, string>;
-	/** 能读的技能（配置了、并且存在）到说明。 */
-	readonly skills: ReadonlyMap<string, string>;
-	readonly sandbox: boolean;
-	readonly shell: IShellInfo;
-	readonly workingDirectory: string;
-	/** 开没开时间感知。 */
+	readonly tools: Entries<{ summary: string; group: string | null }>;
+	readonly listing: IToolListing;
+	readonly environment: IEnvironmentState;
 	readonly timeAware: boolean;
-	/** 开没开自主协作。 */
-	readonly autonomy: boolean;
-	/** 所在的群聊，按加入的顺序。 */
-	readonly groups: ReadonlyMap<string, IGroupState>;
-	/** 能私聊的成员 ID 到通讯录里的写法。 */
-	readonly contacts: ReadonlyMap<string, string>;
+	readonly groups: Entries<IGroupState>;
+	readonly contacts: Entries<string>;
 }
+
+interface IOpening {
+	readonly tools: readonly IFunctionTool[];
+	readonly name: string;
+	readonly prompt: string;
+	readonly baseRules: string;
+	readonly timeRules: string | null;
+	readonly a: string;
+	readonly b: string;
+	readonly state: IState;
+}
+
+interface IActive {
+	readonly part: INoticePart;
+	readonly itemId: number;
+	readonly conflicts: readonly number[];
+}
+
+interface IStored {
+	readonly opening: IOpening;
+	readonly observed: IState;
+	readonly active: Entries<IActive>;
+	readonly terminals: Entries<{ state: string; title: string; itemId?: number; runningItemId?: number; exitedItemId?: number }>;
+}
+
+interface ISavedRow { readonly format_version: number; readonly payload: string }
 
 export interface IContextSnapshot {
-	/** 生成快照时成员用的模型；配置有误时是 undefined。 */
-	readonly model: string | undefined;
 	readonly tools: readonly IFunctionTool[];
-	/** 运行规则里要不要提关注群聊：有没有 manage_group。 */
-	readonly canWatch: boolean;
-	/** 有没有 manage-members 技能（自主协作的提示词里要不要补「没有技能」的说明）。 */
-	readonly canCreateMembers: boolean;
-	/** 运行规则里要不要说时间：开没开时间感知。中途改了用变动说明告诉模型，不改规则，免得缓存从最前面断掉。 */
-	readonly timeAware: boolean;
-	/** 运行规则里要不要说自主协作：开没开自主协作。中途改了用变动说明告诉模型，不改规则，免得缓存从最前面断掉。 */
-	readonly autonomy: boolean;
-	/** 开头那条用户消息里的运行环境和通讯录。 */
-	readonly setting: string;
+	readonly prefix: readonly [object, object];
+	readonly memory: string;
+	/** 本次准备时文件的最新全文，与开头及通知的投影同步观察。 */
+	readonly knownMemory: string;
+	/** 回放中已单独说明最新记忆的条目（如有），供整理避免重复全文。 */
+	readonly memoryNoticeId?: number;
+	/** 只覆盖需移除过时记忆的可见说明；null 表示整条不回放。时间线原文不动。 */
+	readonly memoryReplay: ReadonlyMap<number, string | null>;
+	readonly notices: readonly IChangeNotice[];
 }
 
-interface IStored extends IContextSnapshot {
-	/** 生成运行环境和通讯录时，它前面的成员设定和记忆。 */
-	readonly basis: string;
-	state: IState;
+interface IDecision extends IContextSnapshot {
+	readonly stored: IStored;
+	readonly memoryState: IMemorySnapshot;
+	readonly memoryFileValue: string | undefined;
+	readonly consumeTerminals: readonly string[];
+	readonly placements: readonly (readonly string[])[];
 }
 
 export interface ISnapshotDependencies {
+	readonly db: Database;
+	readonly timeline: Timeline;
+	readonly terminals: Terminals;
 	readonly members: Members;
 	readonly groups: Groups;
 	readonly tools: Tools;
@@ -84,273 +99,599 @@ export interface ISnapshotDependencies {
 	readonly memories: Memories;
 	readonly environment: Environment;
 	readonly sandbox: Pick<Sandbox, 'state' | 'check'>;
-	/** 成员现在用的模型，配置有误时是 undefined。 */
-	readonly currentModel: (member: IMember) => IModelRef | undefined;
+	readonly connectingTools: () => ReadonlySet<string>;
 }
 
-/**
- * 上下文里会变的固定内容用快照：工具列表在全部输入前面，运行环境和通讯录在开头那条用户消息的最后，一变后面的内容就都命中不了缓存。
- * 快照只在缓存本来就要断的时候重新生成：换了模型、压缩之后、运行时重启；运行环境和通讯录在它前面的成员设定或记忆变了时也跟着换。
- * 其他时候的变动，每次请求前和上一次请求时的状态比，在时间线里追加一条说明。快照里不写时间，时间由收到的内容带着（运行时设计第 5 部分「时间」）。快照只在内存里：升级后工具的说明和参数可能变了。
- */
+/** 前缀、已观察状态和仍可恢复的说明随成员持久化。 */
 export class ContextSnapshots {
 	private readonly dependencies: ISnapshotDependencies;
-	private readonly stored = new Map<string, IStored>();
+	private readonly parsed = new Map<string, { readonly payload: string; readonly value: IStored }>();
 
 	constructor(dependencies: ISnapshotDependencies) {
 		this.dependencies = dependencies;
 	}
 
-	/** 这时用的快照。还没有时（运行时刚启动、压缩之后）临时生成一份，不存下：估算用量、压缩时用。 */
-	current(member: IMember): IContextSnapshot {
-		const stored = this.stored.get(member.memberId);
-		if (!stored) return this.build(member);
-		const basis = this.basis(member);
-		if (stored.basis === basis) return stored;
-		// 前面的成员设定或记忆变了，缓存已经从那里断了，运行环境和通讯录顺带换成最新的。
-		const now = this.state(member);
-		const next: IStored = {
-			...stored, basis, setting: this.setting(member, now),
-			state: { ...stored.state, shell: now.shell, workingDirectory: now.workingDirectory, groups: now.groups, contacts: now.contacts },
-		};
-		this.stored.set(member.memberId, next);
-		return next;
-	}
-
-	/** 请求前调用：还没有快照、或者换了模型时重新生成并存下。沙箱还在检查时先等检查完，免得一有结果就多一条说明。 */
-	async prepare(member: IMember): Promise<void> {
-		const model = modelKey(this.dependencies.currentModel(member));
-		const stored = this.stored.get(member.memberId);
-		if (stored && stored.model === model) {
-			this.current(member);
-			return;
-		}
-		if (this.dependencies.sandbox.state().kind === 'checking') await this.dependencies.sandbox.check();
-		this.stored.set(member.memberId, this.build(member));
-	}
-
-	/**
-	 * 沙箱还在检查时等它检查完：工具说明和参数按沙箱能不能用来写，等完再拼才和请求前一致。
-	 * 只等，不生成、不存快照（预览用）。检查有结果之前 state() 是 checking，这时工具列表是「没有沙箱」那版。
-	 */
 	async waitForSandbox(): Promise<void> {
 		if (this.dependencies.sandbox.state().kind === 'checking') await this.dependencies.sandbox.check();
 	}
 
-	/** 和上一次请求时比，有变动时返回说明，并记下这次的状态。没有存下的快照时不比。 */
-	changes(member: IMember): IChangeNotice | undefined {
-		const stored = this.stored.get(member.memberId);
-		if (!stored) return undefined;
-		const previous = stored.state;
-		const now = this.state(member);
-		// 沙箱正在检查、安装或卸载时不算变动，有了结果再比。
-		const sandbox = settling(this.dependencies.sandbox.state().kind) ? previous.sandbox : now.sandbox;
-		stored.state = { ...now, sandbox };
-		return describeChanges(previous, stored.state);
+	current(member: IMember): IContextSnapshot {
+		return this.resolve(member);
 	}
 
-	/** 压缩之后调用：下次请求重新生成。 */
-	refresh(memberId: string): void {
-		this.stored.delete(memberId);
+	/** T 的已发范围由整理路径提供。普通准备不会传入这个选项。 */
+	prepare(member: IMember, compaction?: { readonly reusableTokens: number | undefined }, currentTools = false): IContextSnapshot {
+		const { db, timeline, memories, members, terminals } = this.dependencies;
+		const memberId = member.memberId;
+		return db.transaction(() => {
+			const decision = this.resolve(member, compaction, currentTools);
+			const active = new Map(decision.stored.active);
+			const terminalState = new Map(decision.stored.terminals);
+			for (const [index, notice] of decision.notices.entries()) {
+				const itemId = timeline.appendChangeNotice(memberId, notice);
+				for (const key of decision.placements[index]!) {
+					const value = active.get(key);
+					if (value) active.set(key, { ...value, itemId });
+					if (key.startsWith('terminal:')) {
+						const id = key.slice('terminal:'.length);
+						const terminal = terminalState.get(id);
+						if (terminal) terminalState.set(id, { ...terminal, itemId,
+							...(terminal.state === 'running' && { runningItemId: itemId }),
+							...(terminal.state === 'exited' && { exitedItemId: itemId }),
+						});
+					}
+				}
+			}
+			for (const terminalId of decision.consumeTerminals) terminals.consumeState(memberId, terminalId);
+			const value: IStored = { ...decision.stored, active: [...active], terminals: [...terminalState] };
+			const payload = JSON.stringify(value);
+			const previous = db.get<ISavedRow>('SELECT format_version, payload FROM context_snapshots WHERE member_id = ?', memberId);
+			if (previous?.format_version !== FORMAT_VERSION || previous.payload !== payload) {
+				db.run(`INSERT INTO context_snapshots (member_id, format_version, payload, updated_at) VALUES (?, ?, ?, ?)
+					ON CONFLICT(member_id) DO UPDATE SET format_version = excluded.format_version, payload = excluded.payload, updated_at = excluded.updated_at`,
+				memberId, FORMAT_VERSION, payload, Date.now());
+				db.afterCommit(() => this.parsed.set(memberId, { payload, value }));
+			}
+			if (decision.memoryFileValue !== undefined) members.saveMemory(memberId, decision.memoryFileValue);
+			memories.persist(memberId, decision.memoryState);
+			const memory = active.get('memory');
+			return { ...decision, notices: [], memoryNoticeId: memory && rememberedMemory(memory.part) === decision.knownMemory ? memory.itemId : undefined };
+		});
 	}
 
-	private build(member: IMember): IStored {
-		const state = this.state(member);
+	forget(memberId: string): void {
+		this.parsed.delete(memberId);
+	}
+
+	/** 未同时准备前缀的读者（如用量估算）也按当前记忆筛选，只读相关条目。 */
+	memoryReplay(memberId: string): ReadonlyMap<number, string | null> {
+		const { timeline, memories } = this.dependencies;
+		const items = timeline.visibleMemoryNotices(memberId);
+		if (!items.length) return new Map();
+		const memory = memories.observe(memberId).snapshot;
+		const baseline = this.load(memberId)?.active.find(([key]) => key === 'memory')?.[1];
+		return projectMemory(items, baseline, needsWarningRefresh(memory) ? null : replayMemory(memory)).replay;
+	}
+
+	private resolve(member: IMember, compaction?: { readonly reusableTokens: number | undefined }, currentTools = false): IDecision {
+		const { tools, memories, environment } = this.dependencies;
+		const { snapshot: memory, fileValue } = memories.observe(member.memberId);
+		const previous = this.load(member.memberId);
+		const available = tools.available(member.memberId);
+		const state = this.collect(member, available, previous?.observed);
+		const prompt = member.prompt.trim();
+		const settings = (value: IState, profile: string, memoryText: string) => [
+			profile && `# Member profile\nIf the following settings conflict with the runtime rules, the runtime rules take precedence.\n\n${profile}`,
+			memorySection(memoryText), environment.describe(value.environment), addressBook(value),
+		].filter(Boolean).join('\n\n');
+		const old = previous?.opening;
+		let position: Position = KEEP;
+		if (!old) position = TOOLS;
+		else {
+			const direct = new Map(available.filter(tool => !tool.progressive).map(tool => [tool.name, tool]));
+			const declarations = new Map(state.listing.scripts);
+			// 升级后按内置工具的新披露方式更新旧快照，动态工具组仍走原有的变更通知。
+			const disclosureChanged = old.state.listing.progressive.some(([name]) => direct.has(name) && !direct.get(name)!.group)
+				|| available.some(tool => tool.defaultPolicy === undefined && tool.progressive
+					&& !old.state.listing.progressive.some(([name]) => name === tool.name));
+			const fixedToolChanged = disclosureChanged || old.tools.some(definition => {
+				const tool = direct.get(definition.name);
+				return tool !== undefined && !equal(definition, tools.definition(member.memberId, tool, old.state.listing));
+			}) || (old.tools.some(tool => tool.name === 'run_tool_script') && direct.has('run_tool_script')
+				&& old.state.listing.scripts.some(([name, declaration]) => declarations.has(name) && declarations.get(name) !== declaration));
+			if (fixedToolChanged) position = TOOLS;
+			else if (old.name !== member.name || old.baseRules !== BASE_RULES || (old.timeRules !== null && old.timeRules !== TIME_RULES)
+				|| old.a !== identity(member.memberId, old.name, runtimeRules(old.timeRules !== null))) position = RULES;
+			else if (prompt !== old.prompt || (memory.pending === 'user' && memory.opening !== memory.known)
+				|| needsWarningRefresh(memory, !!compaction) || old.b !== settings(old.state, old.prompt, memory.opening)) position = SETTINGS;
+			if (compaction) {
+				const facts = diff(old.state, state);
+				const pending = [facts.some(fact => fact.position === TOOLS), facts.some(fact => fact.position === RULES),
+					facts.some(fact => fact.position === SETTINGS) || memory.opening !== memory.known];
+				const costs = [estimateTokens(old.tools), estimateTokens([developerMessage(old.a)]), estimateTokens([userMessage(old.b)])];
+				position = choosePosition(position, pending, costs, compaction.reusableTokens);
+			}
+		}
+		// 等待后的实际调用使用当前工具声明，工具和权限变化不改变已经提交的调度决定。
+		if (currentTools) {
+			const current = tools.definitions(member.memberId, available, state.listing);
+			if (!old || !equal(old.tools, current)) position = TOOLS;
+		}
+		const opening: IOpening = {
+			tools: position === TOOLS ? tools.definitions(member.memberId, available, state.listing) : old!.tools,
+			name: position <= RULES ? member.name : old!.name,
+			prompt: position <= SETTINGS ? prompt : old!.prompt,
+			baseRules: position <= RULES ? BASE_RULES : old!.baseRules,
+			timeRules: position <= RULES ? state.timeAware ? TIME_RULES : null : old!.timeRules,
+			a: position <= RULES ? identity(member.memberId, member.name, runtimeRules(state.timeAware)) : old!.a,
+			b: position <= SETTINGS ? settings(state, prompt, memory.known) : old!.b,
+			state: {
+				tools: position === TOOLS ? state.tools : old!.state.tools,
+				listing: position === TOOLS ? state.listing : old!.state.listing,
+				timeAware: position <= RULES ? state.timeAware : old!.state.timeAware,
+				environment: position <= SETTINGS ? state.environment : old!.state.environment,
+				groups: position <= SETTINGS ? state.groups : old!.state.groups,
+				contacts: position <= SETTINGS ? state.contacts : old!.state.contacts,
+			},
+		};
+		const nextMemory = position <= SETTINGS ? { ...memory, opening: memory.known, pending: null, notified: null } : memory;
+		const { notices, active, placements, consumeTerminals, terminals, memoryReplay } = this.notices(member.memberId, opening, state, previous, nextMemory, !!compaction);
+		const notified = active.get('memory');
 		return {
-			model: modelKey(this.dependencies.currentModel(member)),
-			tools: this.dependencies.tools.definitions(member.memberId),
-			canWatch: state.tools.has('manage_group'),
-			canCreateMembers: state.skills.has('manage-members'),
-			timeAware: state.timeAware,
-			autonomy: state.autonomy,
-			setting: this.setting(member, state),
-			basis: this.basis(member),
-			state,
+			tools: opening.tools, prefix: [developerMessage(opening.a), userMessage(opening.b)], memory: nextMemory.opening, knownMemory: nextMemory.known,
+			notices, placements, consumeTerminals, memoryReplay, memoryNoticeId: notified?.itemId && rememberedMemory(notified.part) === nextMemory.known ? notified.itemId : undefined, memoryFileValue: fileValue,
+			stored: { opening, observed: stabilizeState(previous?.observed, state), active: [...active], terminals },
+			memoryState: { ...nextMemory, notified: notified ? rememberedMemory(notified.part) : null },
 		};
 	}
 
-	private basis(member: IMember): string {
-		return `${member.prompt}\u0000${this.dependencies.memories.snapshot(member.memberId)}`;
+	private notices(memberId: string, opening: IOpening, state: IState, previous: IStored | undefined, memory: IMemorySnapshot, compacted: boolean) {
+		const { timeline, terminals } = this.dependencies;
+		const previousActive = new Map(previous?.active);
+		const terminalState = new Map(previous?.terminals);
+		const known = terminals.states(memberId);
+		const sessions = new Map(terminals.list().filter(terminal => terminal.createdBy === memberId).map(terminal => [terminal.terminalId, terminal]));
+		const referenced = [...previousActive.values()].flatMap(entry => [entry.itemId, ...entry.conflicts]);
+		for (const entry of terminalState.values()) referenced.push(entry.itemId ?? 0, entry.runningItemId ?? 0, entry.exitedItemId ?? 0);
+		const items = timeline.getMany(memberId, [...new Set(referenced.filter(id => id > 0))]);
+		const visible = (id: number | undefined) => id !== undefined && items.get(id)?.contextState === 'visible';
+		const active = new Map<string, IActive>();
+		const append: INoticePart[] = [];
+		const restore = new Map<number, INoticePart[]>();
+		const sync = new Set<string>();
+		const actual = new Map(diff(opening.state, state).map(fact => [fact.key, fact]));
+		const changed = new Map((previous ? diff(previous.observed, state) : []).map(fact => [fact.key, fact]));
+		// shell 停用已有工具通知；若仍需纠正沙箱说明，也算真实变化而非整理同步。
+		if (previous?.observed.environment.hasShell && !state.environment.hasShell) changed.set('sandbox', effectiveFact('sandbox', state)!);
+		const consumeTerminals: string[] = [];
+		const termIds = new Set([...known.map(row => row.terminal_id), ...terminalState.keys(), ...sessions.keys()]);
+		for (const id of termIds) {
+			const row = known.find(value => value.terminal_id === id);
+			const session = sessions.get(id);
+			const old = terminalState.get(id);
+			const key = `terminal:${id}`;
+			const covers = timeline.terminalObservation(memberId, id);
+			const running = covers?.state === 'running' ? covers.itemId : visible(old?.runningItemId) ? old?.runningItemId : timeline.terminalObservation(memberId, id, 'running')?.itemId;
+			const oldExited = old?.exitedItemId ?? (old?.state === 'exited' ? old.itemId : undefined);
+			const exited = covers?.state === 'exited' ? covers.itemId : visible(oldExited) ? oldExited
+				: covers?.state === 'closed' ? timeline.terminalObservation(memberId, id, 'exited')?.itemId : undefined;
+			const previousState = row?.state ?? old?.state;
+			const state = session?.status ?? (previousState === 'running' || previousState === 'exited' ? 'restarted' : previousState);
+			const observed = { ...(running !== undefined && { runningItemId: running }), ...(exited !== undefined && { exitedItemId: exited }) };
+			if (!state) continue;
+			const title = session?.title ?? old?.title ?? '';
+			if (row && row.state !== 'running') consumeTerminals.push(id);
+			const covered = covers?.state === state;
+			if (state === 'running' || state === 'exited' && session) {
+				terminalState.set(id, { state, title, ...observed, ...(covered ? { itemId: covers.itemId } : old?.itemId !== undefined ? { itemId: old.itemId } : {}) });
+				if (!covered) actual.set(key, fact(key, KEEP, 'Terminals', state === 'running' ? `- Running: ${id} (${title})` : `- ${id} exited. Its terminal screen is still available.`, '终端状态变更', [state, title]));
+			} else if (row?.state === 'restarted' || running !== undefined || exited !== undefined) {
+				terminalState.set(id, { state, title, ...observed });
+				if (!covered) actual.set(key, fact(key, KEEP, 'Terminals', state === 'restarted'
+					? `The runtime restarted. Your previous terminal ${id} is no longer available.` : `Terminal ${id} was closed and is no longer available.`, '旧终端已失效', state));
+			} else {
+				terminalState.delete(id);
+			}
+		}
+		const keys = new Set([...actual.keys(), ...changed.keys(), ...previousActive.keys()]);
+		for (const key of keys) {
+			if (key === 'memory') continue;
+			const saved = previousActive.get(key);
+			const needed = actual.get(key);
+			const update = changed.get(key);
+			const terminal = key.startsWith('terminal:');
+			if (terminal && !needed) continue;
+			const oldVisible = saved !== undefined && visible(saved.itemId);
+			const conflicts = new Set((saved?.conflicts ?? []).filter(visible));
+			if (oldVisible) conflicts.add(saved.itemId);
+			// 最后一条仍然正确就沿用；保留更早的可见声明，以免整理摘掉后又露出旧冲突。
+			const lastId = [...conflicts].reduce((latest, id) => Math.max(latest, id), 0);
+			const lastItem = items.get(lastId);
+			const lastPart = lastId === saved?.itemId ? saved.part : lastItem?.kind === 'change_notice' && Array.isArray(lastItem.notice.parts)
+				? lastItem.notice.parts.find(candidate => candidate?.key === key) : undefined;
+			const part = terminal ? needed : effectiveFact(key, state, update?.label ?? saved?.part.label ?? legacyLabel(saved?.part)
+				?? lastPart?.label ?? legacyLabel(lastPart) ?? needed?.label ?? openingLabel(key, opening.state));
+			if (!part) continue;
+			const matches = saved !== undefined && sameFact(saved.part, part);
+			const matchesLast = lastPart && (sameFact(lastPart, part) || lastPart.value === 'opening' && !needed);
+			if (matchesLast && (!terminal || oldVisible)) {
+				conflicts.delete(lastId);
+				active.set(key, { itemId: lastId, part: lastPart, conflicts: [...conflicts] });
+				continue;
+			}
+			if (!needed && !lastId) continue;
+			if (compacted && !update && !terminal) sync.add(key);
+			const next = { ...part, brief: sync.has(key) ? synchronizedBrief(part, this.dependencies.tools) : update?.brief ?? part.brief };
+			active.set(key, { itemId: 0, part: next, conflicts: [...conflicts] });
+			if (saved && (matches || saved.part.value === 'opening') && !oldVisible) {
+				const parts = restore.get(saved.itemId) ?? [];
+				parts.push(next);
+				restore.set(saved.itemId, parts);
+			} else append.push(next);
+		}
+		// 「最后一次已同步」由持久化条目 ID 确定，不按文字向更古老的通知回找。
+		const prior = previousActive.get('memory');
+		const baseline = replayMemory(memory, compacted);
+		const { replay: memoryReplay, latest } = projectMemory(timeline.visibleMemoryNotices(memberId), prior, baseline);
+		if (latest) active.set('memory', latest);
+		else if (memory.opening !== memory.known && (compacted || memory.notified === memory.known)) {
+			const part = memoryFact(memory.known);
+			active.set('memory', { itemId: 0, part, conflicts: [] });
+			if (compacted && (prior?.part.value === part.value || memory.pending !== 'compaction')) sync.add('memory');
+			if (prior?.part.value === part.value && !visible(prior.itemId)) {
+				const parts = restore.get(prior.itemId) ?? [];
+				parts.push(part);
+				restore.set(prior.itemId, parts);
+			} else append.push(part);
+		}
+		const notices: IChangeNotice[] = [];
+		const placements: string[][] = [];
+		for (const [id, parts] of [...restore].sort(([a], [b]) => a - b)) {
+			const item = items.get(id);
+			const original = item?.kind === 'change_notice' ? item.notice : undefined;
+			const ordered = Array.isArray(original?.parts) ? original.parts.flatMap(part => parts.filter(candidate => candidate.key === part?.key)) : parts;
+			for (const part of parts) if (!ordered.includes(part)) ordered.push(part);
+			notices.push(renderNotice(ordered, sync));
+			placements.push(ordered.map(part => part.key));
+		}
+		if (append.length) {
+			notices.push(renderNotice(append, sync));
+			placements.push(append.map(part => part.key));
+		}
+		return { notices, placements, active, consumeTerminals, terminals: [...terminalState], memoryReplay };
 	}
 
-	private setting(member: IMember, state: IState): string {
-		return [this.dependencies.environment.describe(member.memberId), addressBook(state)].join('\n\n');
+	private load(memberId: string): IStored | undefined {
+		const { db, memories } = this.dependencies;
+		const row = db.get<ISavedRow>('SELECT format_version, payload FROM context_snapshots WHERE member_id = ?', memberId);
+		if (row?.format_version !== FORMAT_VERSION || !memories.stored(memberId)) return undefined;
+		const cached = this.parsed.get(memberId);
+		if (cached?.payload === row.payload) return cached.value;
+		try {
+			const value: unknown = JSON.parse(row.payload);
+			if (!validStorage(value)) return undefined;
+			const ids = [...value.active.flatMap(([, entry]) => [entry.itemId, ...entry.conflicts]), ...value.terminals.flatMap(([, entry]) => [entry.itemId, entry.runningItemId, entry.exitedItemId])]
+				.filter((id): id is number => id !== undefined);
+			if (ids.length && db.get(`SELECT 1 FROM timeline_items WHERE item_id IN (SELECT value FROM json_each(?)) AND member_id <> ? LIMIT 1`, JSON.stringify(ids), memberId)) return undefined;
+			return value;
+		} catch {
+			return undefined;
+		}
 	}
 
-	/** 每次请求前都要算一遍：成员一次全部取出，没配技能时不读技能目录。 */
-	private state(member: IMember): IState {
-		const { tools, skills, sandbox, environment, groups, members } = this.dependencies;
-		const all = member.skills.length > 0 ? skills.snapshot().skills : [];
-		const memberSkills = member.skills.flatMap(name => all.filter(skill => skill.name === name));
+	private collect(member: IMember, available: ReturnType<Tools['available']>, previous: IState | undefined): IState {
+		const { skills, groups, members, environment } = this.dependencies;
+		const skillList = new Map(member.skills.length > 0 ? skills.snapshot().skills.map(skill => [skill.name, skill]) : []);
 		const everyone = new Map(members.list().map(other => [other.memberId, other]));
-		const memberGroups = groups.listForMember(member.memberId).flatMap(group => {
+		const memberGroups: Entries<IGroupState> = groups.listForMember(member.memberId).flatMap(group => {
 			const own = group.members.find(membership => membership.memberId === member.memberId);
 			if (group.dissolved || !own) return [];
-			const entries = group.members.map(membership => {
-				const profile = everyone.get(membership.memberId)!;
-				const label = formatMemberLabel(profile.name, membership.memberId, [profile.type === 'human' ? 'human' : 'AI']);
-				return [membership.memberId, membership.memberId === member.memberId ? `${label} [you]` : label] as const;
+			const entries = group.members.flatMap(({ memberId }) => {
+				const profile = everyone.get(memberId);
+				return profile ? [[memberId, `${memberLabel(profile)}${memberId === member.memberId ? ' [you]' : ''}`] as const] : [];
 			});
-			const labels = new Map(entries);
-			const label = `"${group.name}" (${group.groupId})`;
-			const state: IGroupState = { name: group.name, label, ownerId: group.ownerMemberId, watching: own.watching, members: labels };
-			return [[group.groupId, state] as const];
+			return [[group.groupId, { label: `"${group.name}" (${group.groupId})`, ownerId: group.ownerMemberId, watching: own.watching, members: entries }]];
 		});
-		const contacts = [...everyone.values()]
-			.filter(other => !other.deleted && other.memberId !== member.memberId && members.canDirectMessage(member, other));
+		const contacts: Entries<string> = [...everyone.values()]
+			.filter(other => !other.deleted && other.memberId !== member.memberId && members.canDirectMessage(member, other))
+			.map(other => [other.memberId, memberLabel(other)]);
+		const toolState = new Map(available.map(tool => [tool.name, { summary: toolSummary(tool), group: tool.group ?? null }]));
+		const progressive = new Map(available.filter(tool => tool.progressive).map(tool => [tool.name, toolSummary(tool)]));
+		const connecting = this.dependencies.connectingTools();
+		for (const [name, info] of previous?.tools ?? []) {
+			if (!toolState.has(name) && info.group && connecting.has(info.group) && member.tools?.includes(info.group)) {
+				toolState.set(name, info);
+				const summary = previous?.listing.progressive.find(([key]) => key === name)?.[1];
+				if (summary !== undefined) progressive.set(name, summary);
+			}
+		}
 		return {
-			tools: new Map(tools.available(member.memberId).map(tool => [tool.name, toolSummary(tool)])),
-			skills: new Map(memberSkills.map(skill => [skill.name, listedDescription(skill.description)])),
-			sandbox: sandbox.state().kind === 'ready',
-			shell: environment.shell(),
-			workingDirectory: environment.workingDirectory(member.memberId),
-			timeAware: member.timeAwareness,
-			autonomy: member.autonomy,
-			groups: new Map(memberGroups),
-			contacts: new Map(contacts.map(other => [other.memberId, contactLabel(other)])),
+			tools: [...toolState],
+			listing: { skills: member.skills.flatMap(name => {
+				const skill = skillList.get(name);
+				return skill ? [[name, listedDescription(skill.description)]] : [];
+			}), progressive: [...progressive], scripts: scriptDeclarations(available) },
+			environment: environment.collect(member.memberId, toolState.has('shell')),
+			timeAware: member.timeAwareness, groups: memberGroups, contacts,
 		};
 	}
 }
 
-/** 开头快照里的通讯录，和比较用的状态出自同一份数据。 */
-function addressBook(state: IState): string {
-	const lines = [
-		'# Contacts',
-		'',
-		'## Group chats',
-	];
-	for (const group of state.groups.values()) {
-		const summary = formatGroupSummaryLine(group.label, group.members.get(group.ownerId)!, group.watching);
-		lines.push(`- ${summary}`, `  Members: ${[...group.members.values()].join(', ')}`);
+export function choosePosition(forced: Position, pending: readonly boolean[], costs: readonly number[], reusableTokens: number | undefined): Position {
+	for (const position of [TOOLS, RULES, SETTINGS] as const) {
+		if (position >= forced) break;
+		if (!pending[position] || (forced === KEEP && reusableTokens === undefined)) continue;
+		const tokens = costs.slice(position, forced).reduce((sum, cost) => sum + cost, forced === KEEP ? reusableTokens! : 0);
+		if (tokens <= MAX_EXTRA_TOKENS) return position;
 	}
-	if (state.groups.size === 0) lines.push('None');
+	return forced;
+}
+
+export function memorySection(memory: string): string | undefined {
+	return memory ? `# Your memory\n${fullMemory('This is what you wrote down yourself.', memory)}` : undefined;
+}
+
+function fullMemory(intro: string, memory: string): string {
+	const warning = memory.length > MEMORY_LIMIT
+		? `Your memory contains ${memory.length} characters, exceeding the limit of ${MEMORY_LIMIT}.\nUse manage_memory to merge or trim it yourself.\n\n` : '';
+	return `${warning}${intro}\n\n${memory}`;
+}
+
+function memoryFact(memory: string): IFact {
+	return fact('memory', SETTINGS, 'Memory', memory ? fullMemory('The following is your latest full memory.', memory)
+		: 'Your long-term memory is now empty.', memory ? '更新长期记忆' : '清空长期记忆', memory);
+}
+
+type MemoryNotice = ReturnType<Timeline['visibleMemoryNotices']>[number];
+
+function rememberedMemory(part: INoticePart): string | null {
+	if (part.correction) return null;
+	try {
+		const value: unknown = JSON.parse(part.value);
+		return typeof value === 'string' ? value : null;
+	} catch { return null; }
+}
+
+/** 只在同步点刷新仍带旧警告的 B，不因此刷新 Tools 或 A。待同步的成员自改仍沿用原样基线。 */
+function needsWarningRefresh(memory: IMemorySnapshot, compacted = false): boolean {
+	return memory.opening.length > MEMORY_LIMIT && memory.opening !== memory.known
+		&& (compacted || memory.pending === 'user' || memory.notified === memory.known);
+}
+
+function replayMemory(memory: IMemorySnapshot, compacted = false): string | null {
+	if (memory.opening === memory.known) return null;
+	return memory.notified === memory.known || (!compacted && memory.pending === 'member') ? memory.notified : null;
+}
+
+function projectMemory(items: readonly MemoryNotice[], baseline: IActive | undefined, text: string | null) {
+	const replay = new Map<number, string | null>();
+	const current = text !== null && baseline && rememberedMemory(baseline.part) === text ? memoryFact(text) : undefined;
+	const legacy = text ? `The following is your latest full memory and supersedes the memory at the start.\n\n${text}`
+		: 'Your long-term memory is now empty. This supersedes the memory at the start.';
+	let latest: IActive | undefined;
+	for (const item of items) {
+		const parts = item.notice.parts;
+		if (!Array.isArray(parts) || !parts.every(part => isRecord(part) && ['key', 'title', 'text', 'brief', 'value'].every(key => typeof part[key] === 'string'))) continue;
+		const keep = current && item.itemId === baseline?.itemId ? parts.findIndex(part => part.key === 'memory' && part.value === current.value
+			&& !part.correction && (part.text === current.text || part.text === legacy)) : -1;
+		if (keep >= 0) latest = baseline;
+		// 兼容旧版已同步全文，原样回放；仅在缺失超限提示时更新对应的记忆段。
+		const selected: INoticePart[] = parts.flatMap((part, index) => part.key !== 'memory' ? [part]
+			: index !== keep ? [] : [current && text !== null && text.length > MEMORY_LIMIT ? current : part]);
+		if (selected.length === parts.length && selected.every((part, index) => part.text === parts[index]!.text)) continue;
+		replay.set(item.itemId, selected.length ? renderNotice(selected).text : null);
+	}
+	return { replay, latest };
+}
+
+function identity(memberId: string, name: string, rules: string): string {
+	return `# Identity\n- Name: ${name}\n- Member ID: ${memberId}\n\n${rules}`;
+}
+
+function memberLabel(member: IMember): string {
+	return `${member.name} (${member.memberId}, ${member.type === 'human' ? 'human' : 'AI'})`;
+}
+
+function addressBook(state: IState): string {
+	const lines = ['# Contacts', '', '## Group chats'];
+	for (const [, group] of state.groups) {
+		const creator = group.members.find(([id]) => id === group.ownerId)?.[1] ?? group.ownerId;
+		lines.push(`- ${group.label} | Creator: ${creator} | Following: ${group.watching ? 'Yes' : 'No'}`, `  Members: ${group.members.map(([, label]) => label).join(', ')}`);
+	}
+	if (!state.groups.length) lines.push('None');
 	lines.push('', '## Direct contacts');
-	for (const label of state.contacts.values()) lines.push(`- ${label}`);
-	if (state.contacts.size === 0) lines.push('None');
+	for (const [, label] of state.contacts) lines.push(`- ${label}`);
+	if (!state.contacts.length) lines.push('None');
 	return lines.join('\n');
 }
 
-function modelKey(model: IModelRef | undefined): string | undefined {
-	return model && `${model.provider}/${model.model}`;
+interface IFact extends INoticePart { readonly position: Position }
+
+function fact(key: string, position: Position, title: string, text: string, brief: string, value: unknown, label?: string): IFact {
+	return { key, position, title, text, brief, value: JSON.stringify(value), ...(label !== undefined && { label }) };
 }
 
-function settling(kind: string): boolean {
-	return kind === 'checking' || kind === 'installing' || kind === 'uninstalling';
-}
-
-function contactLabel(member: IMember): string {
-	return formatMemberLabel(member.name, member.memberId, [member.type === 'human' ? 'human' : 'AI']);
-}
-
-/** 两次请求之间的变动：给模型的说明只陈述事实，给用户的概括一句话。没有变动时是 undefined。 */
-function describeChanges(previous: IState, now: IState): IChangeNotice | undefined {
-	const sections: { title: string; text: string }[] = [];
-	const brief: string[] = [];
-	const tools: string[] = [];
-	const addedTools = [...now.tools].filter(([name]) => !previous.tools.has(name));
-	const removedTools = [...previous.tools.keys()].filter(name => !now.tools.has(name));
-	if (addedTools.length > 0) {
-		tools.push(['New progressive tools:', ...addedTools.map(([name, summary]) => `- ${name}: ${summary}`)].join('\n'));
-		brief.push(`新增工具 ${names(addedTools.map(([name]) => name))}`);
-	}
-	if (removedTools.length > 0) {
-		tools.push(['Tools no longer available:', ...removedTools.map(name => `- ${name}`)].join('\n'));
-		brief.push(`工具 ${names(removedTools)} 不再可用`);
-	}
-
-	const addedSkills = [...now.skills].filter(([name]) => !previous.skills.has(name));
-	const removedSkills = [...previous.skills.keys()].filter(name => !now.skills.has(name));
-	if (addedSkills.length > 0) {
-		tools.push(['New skills:', ...addedSkills.map(([name, description]) => `- ${name}: ${description}`)].join('\n'));
-		brief.push(`新增技能 ${names(addedSkills.map(([name]) => name))}`);
-	}
-	if (removedSkills.length > 0) {
-		tools.push(['Skills no longer available:', ...removedSkills.map(name => `- ${name}`)].join('\n'));
-		brief.push(`技能 ${names(removedSkills)} 不再可用`);
-	}
-	if (tools.length) sections.push({ title: 'Tools and skills', text: tools.join('\n\n') });
-
-	const environment: string[] = [];
-	// 沙箱只关系到 shell。新增 shell 时它的说明（more_tools 的 describe）是现在的，已经写了沙箱。
-	if (now.sandbox !== previous.sandbox && now.tools.has('shell') && previous.tools.has('shell')) {
-		environment.push(now.sandbox ? `- Sandbox enabled. ${SANDBOX_RULES}` : '- Commands no longer run in the sandbox.');
-		brief.push(now.sandbox ? '命令改为在沙箱中执行' : '命令不再在沙箱中执行');
-	}
-	const shell = now.shell;
-	if (shell.label !== previous.shell.label || shell.syntax !== previous.shell.syntax || shell.hint !== previous.shell.hint) {
-		environment.push(`- The shell tool and terminals now use ${shell.label}.
-- Use ${shell.syntax} syntax.${shell.hint ? ` ${shell.hint}` : ''}`);
-		brief.push(`shell 改用 ${shell.label}`);
-	}
-	if (now.workingDirectory !== previous.workingDirectory) {
-		environment.push(`- Working directory changed to ${now.workingDirectory}.`);
-		brief.push(`工作目录改为 ${now.workingDirectory}`);
-	}
-	if (environment.length) sections.push({ title: 'Environment', text: environment.join('\n') });
-	if (now.timeAware !== previous.timeAware) {
-		sections.push({ title: 'Time awareness', text: now.timeAware ? 'Time awareness enabled. The runtime will periodically include the receipt time after the content number.' : 'Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.' });
-		brief.push(now.timeAware ? '开启时间感知' : '关闭时间感知');
-	}
-	if (now.autonomy !== previous.autonomy) {
-		const text = now.autonomy ? autonomyOn(now.skills.has('manage-members'), now.tools.has('manage_group')) : autonomyOff;
-		sections.push({ title: 'Autonomous collaboration', text });
-		brief.push(now.autonomy ? '开启自主协作' : '关闭自主协作');
-	}
-
-	const contacts: string[] = [];
-	const joined: string[] = [];
-	const changed: string[] = [];
-	for (const [groupId, group] of now.groups) {
-		const before = previous.groups.get(groupId);
-		if (!before) {
-			const members = [...group.members.values()].join(', ');
-			contacts.push(formatGroupJoined(group.label, group.members.get(group.ownerId)!, group.watching, members));
-			joined.push(`「${group.name}」`);
-			continue;
+/** 同一个有效状态无论如何进入上下文，正文都由这里生成。 */
+function effectiveFact(key: string, state: IState, priorLabel?: string): IFact | undefined {
+	const colon = key.indexOf(':');
+	const kind = colon < 0 ? key : key.slice(0, colon);
+	const id = key.slice(colon + 1);
+	const env = state.environment;
+	switch (kind) {
+		case 'tool':
+		case 'skill': {
+			const summary = kind === 'tool' ? state.tools.find(([name]) => name === id)?.[1].summary : state.listing.skills.find(([name]) => name === id)?.[1];
+			const text = summary === undefined ? `- ${id} is no longer available.` : kind === 'tool'
+				? `Available tool:\n- ${id}: ${summary}\nUse more_tools describe to read its definition and more_tools call to run it.`
+				: `Available skill:\n- ${id}: ${summary}\nUse read_skill with its name to read the complete skill.`;
+			return fact(key, TOOLS, 'Tools and skills', text, `${summary === undefined ? '已停用' : '可用'} ${kind} ${id}`, summary ?? null);
 		}
-		const added = [...group.members].filter(([memberId]) => !before.members.has(memberId)).map(([, label]) => label);
-		const left = [...before.members].filter(([memberId]) => !group.members.has(memberId)).map(([, label]) => label);
-		if (added.length === 0 && left.length === 0) continue;
-		const parts: string[] = [];
-		if (added.length) parts.push(`- Members added: ${added.join(', ')}`);
-		if (left.length) parts.push(`- Members no longer in the group: ${left.join(', ')}`);
-		contacts.push(`Group chat ${group.label}
-${parts.join('\n')}`);
-		changed.push(`「${group.name}」`);
+		case 'time': return fact(key, RULES, 'Time awareness', state.timeAware
+			? 'Time awareness enabled. The runtime will periodically include the receipt time after the content number. Not every item has a time; the latest timestamp is closest to now. These timestamps tell you when something happened. Unless the user or another member has given a deadline, an old timestamp is not a reason to rush, lower your standard, or finish early.'
+			: 'Time awareness disabled. Existing timestamps show when earlier events occurred and do not indicate the current time.',
+			state.timeAware ? '开启时间感知' : '关闭时间感知', state.timeAware);
+		case 'directory': return fact(key, SETTINGS, 'Environment', `- Working directory: ${env.directory}.`, `工作目录：${env.directory}`, env.directory);
+		case 'shell': return fact(key, SETTINGS, 'Environment', `- Shell: ${env.shell.label}; commands use ${env.shell.syntax} syntax.${env.shell.hint ? `\n- ${env.shell.hint}` : ''}`, `Shell：${env.shell.label}`, env.shell);
+		case 'os': return fact(key, SETTINGS, 'Environment', `- Operating system: ${env.os}`, `操作系统：${env.os}`, env.os);
+		case 'sandbox': return fact(key, SETTINGS, 'Environment', env.hasShell ? describeSandbox(env.sandbox) : '- The shell tool is not available; shell sandbox restrictions do not apply to terminals.',
+			env.hasShell ? env.sandbox ? '启用命令沙箱' : '停用命令沙箱' : '命令沙箱不适用', env.hasShell ? env.sandbox : null);
+		case 'contact': {
+			const contact = state.contacts.find(([memberId]) => memberId === id)?.[1];
+			const label = contact ?? priorLabel ?? id;
+			const name = label.split(` (${id}, `)[0]!;
+			return fact(key, SETTINGS, 'Contacts', `- You ${contact ? 'can' : 'cannot'} message ${label} directly.`,
+				contact ? `可与${name}私聊` : `不可与${name}私聊`, contact ?? null, label);
+		}
+		case 'group': {
+			const group = state.groups.find(([groupId]) => groupId === id)?.[1];
+			const label = group?.label ?? priorLabel ?? id;
+			const text = group ? [`Group chat ${label}`, `- Creator: ${group.members.find(([memberId]) => memberId === group.ownerId)?.[1] ?? group.ownerId}`,
+				`- Following: ${group.watching ? 'Yes' : 'No'}`, `- Members: ${group.members.map(([, member]) => member).join(', ')}`].join('\n')
+				: `You are not in group chat ${label}.`;
+			return fact(key, SETTINGS, 'Contacts', text, group ? `群聊状态：${groupName(label, id)}` : `不在群聊：${groupName(label, id)}`,
+				group ? [label, group.ownerId, group.watching, [...group.members].sort()] : null, label);
+		}
+		default: return undefined;
 	}
-	const gone = [...previous.groups].filter(([groupId]) => !now.groups.has(groupId)).map(([, group]) => group);
-	for (const group of gone) contacts.push(`You are no longer in group chat ${group.label}.`);
-	if (joined.length > 0) brief.push(`加入群聊${names(joined)}`);
-	if (changed.length > 0) brief.push(`群聊${names(changed)}成员变动`);
-	if (gone.length > 0) brief.push(`已不在群聊${names(gone.map(group => `「${group.name}」`))}中`);
-
-	const addedContacts = [...now.contacts].filter(([memberId]) => !previous.contacts.has(memberId)).map(([, label]) => label);
-	const removedContacts = [...previous.contacts].filter(([memberId]) => !now.contacts.has(memberId)).map(([, label]) => label);
-	const direct: string[] = [];
-	if (addedContacts.length > 0) {
-		direct.push(`- Can now message directly: ${addedContacts.join(', ')}`);
-		brief.push(`新增可私聊成员 ${names(addedContacts.map(contactName))}`);
-	}
-	if (removedContacts.length > 0) {
-		direct.push(`- Can no longer message directly: ${removedContacts.join(', ')}`);
-		brief.push(`不再可私聊 ${names(removedContacts.map(contactName))}`);
-	}
-	if (direct.length) contacts.push(direct.join('\n'));
-	if (contacts.length) sections.push({ title: 'Contacts', text: contacts.join('\n\n') });
-
-	if (!sections.length) return undefined;
-	const text = sections.length === 1
-		? `Runtime update | ${sections[0]!.title}\n${sections[0]!.text}`
-		: ['Runtime update', ...sections.map(section => `## ${section.title}\n${section.text}`)].join('\n\n');
-	return { text, brief: brief.join('；') };
 }
 
-/** 名字多时只写前几个和总数。 */
-function names(list: readonly string[]): string {
-	return list.length > BRIEF_NAMES ? `${list.slice(0, BRIEF_NAMES).join('、')} 等 ${list.length} 个` : list.join('、');
+function openingLabel(key: string, state: IState): string | undefined {
+	if (key.startsWith('contact:')) return state.contacts.find(([id]) => id === key.slice(8))?.[1];
+	if (key.startsWith('group:')) return state.groups.find(([id]) => id === key.slice(6))?.[1].label;
+	return undefined;
 }
 
-/** 通讯录写法「名字(ID，…)」里的名字。 */
-function contactName(label: string): string {
-	return label.slice(0, label.lastIndexOf(' ('));
+function groupName(label: string, id: string): string {
+	const suffix = `" (${id})`;
+	return label.startsWith('"') && label.endsWith(suffix) ? label.slice(1, -suffix.length) : label;
+}
+
+/** 老快照没有独立标签；只取当时已发给本成员的文本或值，绝不从无权限的成员列表补名。 */
+function legacyLabel(part: INoticePart | undefined): string | undefined {
+	if (!part || !/^(contact|group):/.test(part.key)) return undefined;
+	let value: unknown;
+	try { value = JSON.parse(part.value); } catch { return undefined; }
+	if (part.key.startsWith('contact:')) return typeof value === 'string' ? value : /^- Can no longer message directly: (.+)$/.exec(part.text)?.[1];
+	return Array.isArray(value) && typeof value[0] === 'string' ? value[0] : /^You are no longer in group chat (.+)\.$/.exec(part.text)?.[1];
+}
+
+function diff(before: IState, now: IState): IFact[] {
+	const facts: IFact[] = [];
+	const add = (key: string, label?: string, brief?: string) => {
+		const part = effectiveFact(key, now, label)!;
+		facts.push(brief ? { ...part, brief } : part);
+	};
+	for (const [id] of difference(before.tools.map(([name, info]) => [name, info.summary]), now.tools.map(([name, info]) => [name, info.summary]))) add(`tool:${id}`);
+	for (const [id] of difference(before.listing.skills, now.listing.skills)) add(`skill:${id}`);
+	if (now.timeAware !== before.timeAware) add('time');
+	const current = now.environment;
+	const old = before.environment;
+	if (current.directory !== old.directory) add('directory', undefined, `工作目录改为 ${current.directory}`);
+	if (!equal(current.shell, old.shell)) add('shell', undefined, `Shell 改用 ${current.shell.label}`);
+	if (current.os !== old.os) add('os');
+	if (current.hasShell && (!old.hasShell || current.sandbox !== old.sandbox)) add('sandbox');
+	for (const [id, label, previous] of difference(before.contacts, now.contacts)) {
+		const name = (label ?? previous ?? id).split(` (${id}, `)[0]!;
+		add(`contact:${id}`, previous, label ? `${previous ? '私聊成员信息变更' : '新增可私聊成员'}：${name}` : `不再可私聊：${name}`);
+	}
+	for (const [id, group, previous] of difference(before.groups, now.groups, sameGroup)) {
+		const label = group?.label ?? previous?.label ?? id;
+		add(`group:${id}`, label, `${!group ? '退出群聊' : previous ? '群聊状态变更' : '加入群聊'}：${groupName(label, id)}`);
+	}
+	return facts;
+}
+
+function renderNotice(parts: readonly INoticePart[], sync: ReadonlySet<string> = new Set()): IChangeNotice {
+	const sections = new Map<string, string[]>();
+	for (const part of parts) {
+		const lines = sections.get(part.title) ?? [];
+		lines.push(part.text);
+		sections.set(part.title, lines);
+	}
+	const titles = [...sections];
+	const text = titles.length === 1 ? `Runtime update | ${titles[0]![0]}\n${titles[0]![1].join('\n')}`
+		: ['Runtime update', ...titles.map(([title, lines]) => `## ${title}\n${lines.join('\n')}`)].join('\n\n');
+	const briefs = (selected: readonly INoticePart[]) => [...new Set(selected.map(part => part.brief))].join('；');
+	const normal = briefs(parts.filter(part => !sync.has(part.key)));
+	const restored = briefs(parts.filter(part => sync.has(part.key)));
+	return { text, brief: [normal, restored && `整理后同步：${restored}`].filter(Boolean).join('；'), parts };
+}
+
+function synchronizedBrief(part: INoticePart, tools: Tools): string {
+	if (part.key.startsWith('tool:')) {
+		const id = part.key.slice(5);
+		const label = tools.get(id)?.label;
+		return `工具 ${label ? `${label}（${id}）` : id}${part.value === 'null' ? '不可用' : '可用'}`;
+	}
+	if (part.key.startsWith('skill:')) return `技能 ${part.key.slice(6)}${part.value === 'null' ? '不可用' : '可用'}`;
+	if (part.key === 'time') return `时间感知已${part.value === 'true' ? '开启' : '关闭'}`;
+	if (part.key === 'sandbox' && part.value !== 'null') return `命令沙箱已${part.value === 'true' ? '启用' : '停用'}`;
+	return part.brief;
+}
+
+function sameFact(left: INoticePart, right: INoticePart): boolean {
+	if (left.value !== right.value) return false;
+	if (left.key === 'sandbox' || left.key.startsWith('terminal:')) return left.text === right.text;
+	if (left.value === 'null' && (left.key.startsWith('contact:') || left.key.startsWith('group:'))) {
+		return (left.label ?? legacyLabel(left) ?? left.key.split(':')[1]) === right.label;
+	}
+	return true;
+}
+
+function equal(left: unknown, right: unknown): boolean {
+	return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function difference<T>(before: Entries<T>, now: Entries<T>, same: (left: T | undefined, right: T | undefined) => boolean = equal): [string, T | undefined, T | undefined][] {
+	const old = new Map(before);
+	const current = new Map(now);
+	return [...new Set([...current.keys(), ...old.keys()])].flatMap(key => same(old.get(key), current.get(key)) ? [] : [[key, current.get(key), old.get(key)]]);
+}
+
+function sameGroup(left: IGroupState | undefined, right: IGroupState | undefined): boolean {
+	if (!left || !right) return left === right;
+	return left.label === right.label && left.ownerId === right.ownerId && left.watching === right.watching && difference(left.members, right.members).length === 0;
+}
+
+function stabilizeState(previous: IState | undefined, state: IState): IState {
+	if (!previous) return state;
+	return {
+		...state,
+		tools: difference(previous.tools, state.tools).length === 0 ? previous.tools : state.tools,
+		listing: difference(previous.listing.skills, state.listing.skills).length === 0
+			&& difference(previous.listing.progressive, state.listing.progressive).length === 0
+			&& difference(previous.listing.scripts, state.listing.scripts).length === 0 ? previous.listing : state.listing,
+		groups: difference(previous.groups, state.groups, sameGroup).length === 0 ? previous.groups : state.groups,
+		contacts: difference(previous.contacts, state.contacts).length === 0 ? previous.contacts : state.contacts,
+	};
+}
+
+function validStorage(value: unknown): value is IStored {
+	if (!isRecord(value) || !isRecord(value.opening)) return false;
+	const opening = value.opening;
+	const text = (value: unknown): value is string => typeof value === 'string';
+	const id = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+	const part = (value: unknown) => isRecord(value) && ['key', 'title', 'text', 'brief', 'value'].every(key => text(value[key]))
+		&& (value.label === undefined || text(value.label)) && (value.correction === undefined || typeof value.correction === 'boolean');
+	const entries = (value: unknown, test: (entry: unknown) => boolean): boolean => Array.isArray(value)
+		&& value.every(entry => Array.isArray(entry) && entry.length === 2 && text(entry[0]) && test(entry[1]))
+		&& new Set(value.map(entry => entry[0])).size === value.length;
+	const group = (value: unknown) => isRecord(value) && text(value.label) && text(value.ownerId) && typeof value.watching === 'boolean' && entries(value.members, text);
+	const state = (value: unknown) => {
+		if (!isRecord(value) || !isRecord(value.listing) || !isRecord(value.environment) || !isRecord(value.environment.shell)) return false;
+		const env = value.environment;
+		const shell = env.shell as Record<string, unknown>;
+		return text(env.os) && text(env.directory) && typeof env.hasShell === 'boolean' && typeof env.sandbox === 'boolean'
+			&& text(shell.label) && text(shell.syntax) && (shell.hint === null || text(shell.hint)) && typeof value.timeAware === 'boolean'
+			&& entries(value.tools, item => isRecord(item) && text(item.summary) && (item.group === null || text(item.group)))
+			&& entries(value.listing.skills, text) && entries(value.listing.progressive, text) && entries(value.listing.scripts, text)
+			&& entries(value.groups, group) && entries(value.contacts, text);
+	};
+	return ['a', 'b', 'name', 'prompt', 'baseRules'].every(key => text(opening[key])) && (opening.timeRules === null || text(opening.timeRules))
+		&& Array.isArray(opening.tools) && opening.tools.every(tool => isRecord(tool) && text(tool.name) && tool.type === 'function' && text(tool.description) && isRecord(tool.parameters) && tool.strict === false)
+		&& new Set(opening.tools.map(tool => tool.name)).size === opening.tools.length
+		&& state(opening.state) && state(value.observed)
+		&& entries(value.active, entry => isRecord(entry) && part(entry.part) && id(entry.itemId) && Array.isArray(entry.conflicts) && entry.conflicts.every(id))
+		&& entries(value.terminals, entry => isRecord(entry) && typeof entry.state === 'string' && ['running', 'exited', 'closed', 'restarted'].includes(entry.state)
+			&& text(entry.title) && [entry.itemId, entry.runningItemId, entry.exitedItemId].every(reference => reference === undefined || id(reference)));
 }

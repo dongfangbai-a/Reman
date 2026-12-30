@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { request, type IncomingMessage } from 'node:http';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, type ReadStream } from 'node:fs';
+import { createServer, request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -10,8 +10,11 @@ import { runtimeDirectories } from '../dataDirectory.ts';
 import { Runtime } from '../runtime.ts';
 import { Describer } from '../runs/describe.ts';
 import type { IMemberActivity } from '../runs/runs.ts';
-import type { IModelClient, IModelResponse } from '../models/client.ts';
-import { addAi, isolateHome, temporaryDirectory, testModels, testRuntime } from '../testing.ts';
+import type { IModelClient, IModelRequest, IModelResponse } from '../models/client.ts';
+import { ModelConfig, type IModelList } from '../models/config.ts';
+import type { ContextSnapshots } from '../runs/snapshots.ts';
+import { addAi, isCompaction, isolateHome, temporaryDirectory, testModels, testRuntime, testSubMemberModels } from '../testing.ts';
+import { sendLocalFile } from './files.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -63,7 +66,7 @@ test('用量接口：没有请求时是零，按成员过滤，成员不存在�
 
 	const empty = await call('');
 	assert.equal(empty.status, 200);
-	assert.deepEqual(await empty.json(), { usage: { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0, since: null, until: null, groups: [] } });
+	assert.deepEqual(await empty.json(), { usage: { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0, since: null, until: null, groups: [] } });
 
 	const human = runtime.members.createHuman('张三');
 	assert.equal((await call(`?memberId=${human.memberId}`)).status, 200);
@@ -95,7 +98,7 @@ test('用量看板接口：范围/时区/粒度校验，空库 all 返回空趋�
 	assert.deepEqual(body.usage['series'], []);
 	assert.equal(body.usage['previous'], null);
 	assert.deepEqual(body.usage['byKind'].map((item: { key: string }) => item.key), ['response', 'optimization']);
-	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 });
+	assert.deepEqual(body.usage['totals'], { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0 });
 
 	const week = await call('?range=7d&timeZone=America%2FChicago&granularity=year');
 	assert.equal(week.status, 200);
@@ -126,6 +129,9 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 	mkdirSync(join(web, 'assets'), { recursive: true });
 	writeFileSync(join(web, 'index.html'), '<html>首页</html>');
 	writeFileSync(join(web, 'assets', 'app.js'), 'console.log(1)');
+	writeFileSync(join(web, 'assets', 'office-worker.mjs'), 'export {}');
+	writeFileSync(join(web, 'assets', 'parser.wasm'), Buffer.from([0, 97, 115, 109]));
+	writeFileSync(join(web, 'notices.txt'), 'MIT License');
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret', web);
 	const base = `http://127.0.0.1:${await server.listen()}`;
@@ -136,6 +142,9 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 
 	assert.equal(await (await fetch(`${base}/chat/group/G_1`)).text(), '<html>首页</html>');
 	assert.equal((await fetch(`${base}/assets/app.js`)).headers.get('content-type'), 'text/javascript; charset=utf-8');
+	assert.equal((await fetch(`${base}/assets/office-worker.mjs`)).headers.get('content-type'), 'text/javascript; charset=utf-8');
+	assert.equal((await fetch(`${base}/assets/parser.wasm`)).headers.get('content-type'), 'application/wasm');
+	assert.equal((await fetch(`${base}/notices.txt`)).headers.get('content-type'), 'text/plain; charset=utf-8');
 	assert.equal((await fetch(`${base}/v1/members`)).status, 401);
 
 	const session = await fetch(`${base}/v1/session`, { method: 'POST', headers: { Authorization: 'Bearer secret' } });
@@ -221,7 +230,7 @@ test('时间线接口往前翻页，消息条目带内容；成员状态一次�
 	assert.equal(older.items[0].time.full, true);
 	assert.deepEqual(latest.items.map((item: object) => 'time' in item), [false, false]);
 	// 运行时还没开始调度（未 runs.start）：三条消息还没人处理 → state 是 pending（有会唤醒它的内容），但没在运行。
-	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, state: 'pending', status: 'idle', error: null, activity: null }]);
+	assert.deepEqual((await get('/v1/member-states')).states, [{ memberId: ai.memberId, state: 'pending', status: 'idle', error: null, activity: null, scheduledRetry: null, retry: { runId: null, canRetry: false, canSchedule: false, problem: '运行时尚未开始调度' } }]);
 });
 
 test('暂停的成员手动压缩时，成员状态按运行中报并带着整理上下文的活动，结束后回到已暂停', async t => {
@@ -229,7 +238,7 @@ test('暂停的成员手动压缩时，成员状态按运行中报并带着整�
 	const client: IModelClient = {
 		async respond(request, signal) {
 			// 普通回复立刻返回；压缩请求卡住，看运行中的状态。
-			if (!request.textFormat) return { output: [], usage: undefined };
+			if (!isCompaction(request)) return { output: [], usage: undefined };
 			return await new Promise<IModelResponse>((resolve, reject) => {
 				release = () => resolve({ output: [], usage: undefined });
 				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -328,7 +337,7 @@ test('缓存过期前整理的接口：查状态、改设置写回 member.json�
 	// 运行时启动后还没运行过：没有机会。
 	const initial = await call('GET', ai.memberId);
 	assert.equal(initial.status, 200);
-	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 25, chance: false, idleSince: null, outcome: null });
 
 	const saved = await call('PUT', ai.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
 	assert.equal(saved.status, 200);
@@ -336,13 +345,13 @@ test('缓存过期前整理的接口：查状态、改设置写回 member.json�
 	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 350_000, idleMinutes: 30 } });
 	// 阈值和空闲时间可以不写。
 	const minimal = await call('PUT', ai.memberId, { enabled: true });
-	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
-	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 25 });
+	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 25, chance: false, idleSince: null, outcome: null });
 
 	const bad = await call('PUT', ai.memberId, { enabled: true, tokens: -1 });
 	assert.equal(bad.status, 400);
 	assert.match(bad.body.error.message, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/);
-	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 25 } });
 	assert.equal((await call('PUT', human.memberId, { enabled: true })).status, 400);
 	assert.equal((await call('GET', 'M_NOPE0')).status, 404);
 });
@@ -750,10 +759,148 @@ test('新建成员的位置、外层覆盖 definition；改 files 写回工作�
 	assert.equal((JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8')) as { workingDirectory: null }).workingDirectory, null);
 
 	const memberJson = join(runtime.memberFolders.directory, '沈安', 'member.json');
-	writeFileSync(memberJson, '{"foo":1}');
+	writeFileSync(memberJson, '{"tools":1}');
 	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 400);
 	rmSync(memberJson);
 	assert.equal((await fetch(`${base}/v1/members/${byDefinition.memberId}/working-directory`, { method: 'PUT', headers, body: JSON.stringify({ workingDirectory: null }) })).status, 404);
+});
+
+test('模型设置 API 保留未提交的下属授权，撤权清理下属默认且不改普通成员', async t => {
+	const ref = { provider: 'test', model: 'fake' };
+	const provider = { id: ref.provider, baseUrl: 'http://127.0.0.1:1', models: [{ model: ref.model }] };
+	let stored: unknown = { defaultModel: ref, providers: [{ ...provider, apiKey: 'test-key' }] };
+	const models = new ModelConfig(() => stored, value => stored = value);
+	const runtime = testRuntime(t, { models });
+	const server = new RuntimeServer(runtime, 'secret');
+	const url = `http://127.0.0.1:${await server.listen()}/v1/models`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const requestModels = async (body?: object, status = 200) => {
+		const response = await fetch(url, { headers, ...(body && { method: 'PUT', body: JSON.stringify(body) }) });
+		const text = await response.text();
+		assert.equal(response.status, status, text);
+		assert.doesNotMatch(text, /test-key/);
+		return JSON.parse(text) as IModelList;
+	};
+	const modelSettings = (allowed: boolean) => ({ ...provider, models: [{ model: ref.model, allowMemberAllocation: allowed }] });
+	assert.equal((await requestModels()).providers[0]?.models[0]?.allowMemberAllocation, false);
+	await requestModels({ defaultModel: ref, defaultSubMemberModel: ref, providers: [provider] }, 400);
+	const granted = await requestModels({ defaultModel: ref, defaultSubMemberModel: ref, providers: [modelSettings(true)] });
+	assert.deepEqual(granted.defaultSubMemberModel, ref);
+	assert.deepEqual((await requestModels({ defaultModel: ref, defaultReasoning: 'high', providers: [provider] })).defaultSubMemberModel, ref);
+	assert.equal((await requestModels()).providers[0]?.models[0]?.allowMemberAllocation, true);
+	const manual = addAi(runtime, '浮云');
+	const revoked = await requestModels({ defaultModel: ref, providers: [modelSettings(false)] });
+	assert.equal(revoked.defaultSubMemberModel, undefined);
+	assert.deepEqual(revoked.defaultModel, ref);
+	assert.equal(revoked.defaultReasoning, 'high');
+	assert.equal(runtime.members.requireAi(manual.memberId).model, null);
+	assert.equal(runtime.models.resolve(null).entry.model, ref.model);
+});
+
+test('网页保存、外部文件和下属更新产生相同的 B，正式请求立即采用设定', async t => {
+	const requests: IModelRequest[] = [];
+	const modelClient: IModelClient = { async respond(request) {
+		requests.push(request);
+		return { output: [], usage: undefined };
+	} };
+	const runtime = testRuntime(t, { models: testSubMemberModels(), modelClient });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const owner = addAi(runtime, '明月', { tools: ['sub_members'] });
+	const sub = (args: Record<string, unknown>) => runtime.tools.runWithValue(runtime.tools.get('sub_members')!, {
+		memberId: owner.memberId, signal: new AbortController().signal, workingDirectory: owner.defaultWorkingDirectory!,
+	}, args);
+	const created = await sub({ action: 'create', tools: [], skills: [] });
+	assert.equal(created.result.isError, false, created.result.output);
+	const memberId = (created.value as { member_id: string }).member_id;
+	const child = () => runtime.members.requireAi(memberId);
+	const promptFile = join(runtime.memberFolders.directory, child().name, 'prompt.md');
+	const save = async (body: object) => {
+		const response = await fetch(`${base}/v1/members/${memberId}/files`, {
+			method: 'PUT', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+		});
+		assert.equal(response.status, 200, await response.text());
+	};
+	const send = async () => {
+		runtime.timeline.appendUserInput(memberId, { text: '检查设定' });
+		await runtime.runs.idle();
+		return requests.at(-1)!;
+	};
+	const { snapshots } = runtime.runs as unknown as { snapshots: ContextSnapshots };
+	const profile = '负责检查构建。\n记录复现步骤。';
+	runtime.runs.start();
+	const initial = await send();
+	await save({ prompt: profile });
+	const web = await send();
+	const b = web.input[1];
+	assert.notDeepEqual(b, initial.input[1]);
+	assert.match(JSON.stringify(b), /# Member profile\\nIf the following settings conflict with the runtime rules, the runtime rules take precedence\./);
+	assert.match(JSON.stringify(b), /负责检查构建。\\n记录复现步骤。/);
+	for (const edit of [
+		() => { writeFileSync(promptFile, `  ${profile}\n\n`); runtime.memberFolders.sync(); },
+		async () => { const result = await sub({ action: 'update', member_id: memberId, prompt: profile }); assert.equal(result.result.isError, false, result.result.output); },
+	]) {
+		await save({ prompt: '临时设定' });
+		const intermediate = await send();
+		assert.notDeepEqual(intermediate.input[1], b);
+		await edit();
+		const next = await send();
+		assert.deepEqual(next.input[1], b);
+		assert.deepEqual(next.input[0], initial.input[0]);
+		assert.deepEqual(next.tools, initial.tools);
+	}
+	await save({ prompt: '临时设定' });
+	await send();
+	await save({ prompt: profile });
+	const highCost = snapshots.prepare(child(), { reusableTokens: 30_000 });
+	assert.deepEqual(highCost.tools, initial.tools);
+	assert.deepEqual(highCost.prefix, web.input.slice(0, 2));
+	const saved = runtime.db.get('SELECT payload, updated_at FROM context_snapshots WHERE member_id = ?', memberId);
+	const result = await sub({ action: 'update', member_id: memberId, description: '仅改备注' });
+	assert.equal(result.result.isError, false, result.result.output);
+	await save({ prompt: `  ${profile}\n ` });
+	await save({ prompt: profile });
+	assert.deepEqual((await send()).input[1], b);
+	assert.deepEqual(runtime.db.get('SELECT payload, updated_at FROM context_snapshots WHERE member_id = ?', memberId), saved);
+	await save({ prompt: '' });
+	const cleared = await send();
+	assert.deepEqual(cleared.tools, initial.tools);
+	assert.deepEqual(cleared.input.slice(0, 2), initial.input.slice(0, 2));
+});
+
+test('成员 definition API 只报告未知路径，更新保留文件原值，其他操作参数仍受校验', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => { await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const save = (method: string, path: string, body: object) => fetch(`${base}${path}`, { method, headers, body: JSON.stringify(body) });
+	const created = await save('POST', '/v1/members', { type: 'ai', name: '明月', definition: {
+		autonomy: false, toools: [], notes: { private: 'fixture-private-value' }, model: { provider: 'test', name: 'fake', hint: null }, description: '初始备注',
+	} });
+	assert.equal(created.status, 200);
+	const payload = await created.text();
+	assert.doesNotMatch(payload, /fixture-private-value/);
+	const { member, warnings } = JSON.parse(payload);
+	assert.deepEqual(warnings, ['autonomy', 'toools', 'notes', 'model.hint']);
+	assert.equal(member.description, '初始备注');
+	const path = join(runtime.memberFolders.directory, member.name, 'member.json');
+	const stored = () => JSON.parse(readFileSync(path, 'utf8'));
+	assert.deepEqual(stored().model, { provider: 'test', name: 'fake' });
+	assert.equal('autonomy' in stored(), false);
+	writeFileSync(path, JSON.stringify({ ...stored(), autonomy: false, model: { ...stored().model, hint: ['保留'] } }));
+	const memberPath = `/v1/members/${member.memberId}`;
+	const updated = await save('PUT', `${memberPath}/files`, { definition: { description: '新备注', autonomy: true, model: { provider: 'test', name: 'fake', hint: ['忽略'] } } });
+	assert.equal(updated.status, 200);
+	assert.deepEqual((await updated.json() as { warnings: string[] }).warnings, ['autonomy', 'model.hint']);
+	assert.deepEqual(stored(), { description: '新备注', model: { provider: 'test', name: 'fake', hint: ['保留'] }, autonomy: false });
+	for (const definition of [[], null, { model: { provider: 'test', extra: true } }, { directMessage: { allow: [], deny: [] } }]) {
+		assert.equal((await save('PUT', `${memberPath}/files`, { definition })).status, 400);
+	}
+	assert.equal((await save('PUT', `${memberPath}/idle-compaction`, { enabled: true, unknown: null })).status, 400);
+	assert.equal(stored().description, '新备注');
 });
 
 test('新成员的工具默认设置：存在文件里，新建时写明；改之前还在用默认值的成员先记下当前设置，不跟着变', async t => {
@@ -908,6 +1055,37 @@ test('浏览器禁止访问的网址：运行时的网页端总是禁止，用�
 	assert.deepEqual((await call('GET')).hosts, ['example.com', 'localhost:8888']);
 	assert.equal(changes, 1);
 	assert.equal(runtime.browsers.blocklist.reason(new URL('https://www.example.com/')), 'The user blocked access to example.com');
+});
+
+test('search_history 始终可用，忽略旧设置，禁止配置开关和审批方式', async t => {
+	const directory = temporaryDirectory(t);
+	const toolDefaultsPath = join(directory, 'tool-defaults.json');
+	writeFileSync(toolDefaultsPath, JSON.stringify({ search_history: { enabled: false, policy: 'ask' } }));
+	const runtime = testRuntime(t, { toolDefaultsPath });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	t.after(async () => {
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const call = async (method: string, path: string, body?: object): Promise<any> => (await fetch(`${base}${path}`, { method, headers, body: body && JSON.stringify(body) })).json();
+	const history = (result: { tools: { name: string }[] }) => result.tools.find(tool => tool.name === 'search_history');
+	const fixed = { configurable: false, enabled: true, progressive: true, policy: 'allow', policies: [] };
+	assert.partialDeepStrictEqual(history(await call('GET', '/v1/tools')), fixed);
+	for (const change of [{ enabled: false }, { policy: 'ask' }]) {
+		assert.match((await call('PUT', '/v1/tool-defaults/search_history', change)).error.message, /不支持该设置/);
+	}
+	assert.match((await call('POST', '/v1/members', { type: 'ai', name: '林舟', toolPolicies: { search_history: 'ask' } })).error.message, /不支持该设置/);
+	const { member } = await call('POST', '/v1/members', { type: 'ai', name: '沈安', definition: { tools: [] } });
+	const path = `/v1/members/${member.memberId}/tools`;
+	assert.deepEqual(member.tools, []);
+	assert.equal(runtime.tools.defaultEnabledNames().includes('search_history'), false);
+	await call('PUT', '/v1/tool-defaults/view_image', { enabled: false });
+	assert.deepEqual(JSON.parse(readFileSync(toolDefaultsPath, 'utf8')), { view_image: { enabled: false } });
+	assert.match((await call('PUT', `${path}/search_history`, { policy: 'ask' })).error.message, /不支持该设置/);
+	assert.partialDeepStrictEqual(history(await call('GET', path)), fixed);
+	assert.equal(runtime.db.get('SELECT policy FROM tool_policies WHERE tool_name = ?', 'search_history'), undefined);
 });
 
 test('run_tool_script 只能开关、不用审批：没有审批方式可选，设置审批方式被拒绝', async t => {
@@ -1303,6 +1481,30 @@ test('成员页概览：AI 成员最近的结果和使用者看过没有，真�
 	assert.equal((await overview()).has(ai.memberId), false);
 });
 
+test('本机文件：切走预览中断传输时关闭尚未读完的文件流', { timeout: 5000 }, async t => {
+	const name = '表格.xlsx';
+	const path = join(temporaryDirectory(t), name);
+	const size = 512 * 1024;
+	writeFileSync(path, Buffer.alloc(size));
+	const stopped = Promise.withResolvers<ReadStream>();
+	const server = createServer((req, res) => {
+		res.once('pipe', (stream: ReadStream) => {
+			stream.once('close', () => stopped.resolve(stream));
+			stream.once('data', () => res.destroy());
+		});
+		sendLocalFile(req, res, { kind: 'file', path, name, size, modifiedAt: 0, mime: 'application/octet-stream' }, false);
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const address = server.address();
+	assert.ok(address && typeof address !== 'string');
+	const req = request({ host: '127.0.0.1', port: address.port, headers: { Range: `bytes=0-${size - 1}` } }, response => response.resume());
+	req.on('error', () => {}); // 刻意中断的请求可能在响应头发出前就被重置。
+	req.end();
+	const stream = await stopped.promise;
+	assert.ok(stream.closed && stream.bytesRead < size);
+});
+
 test('本机文件：要完整路径，按范围取内容，HTML 按纯文本发，运行时的敏感文件不返回', async t => {
 	const data = temporaryDirectory(t);
 	const runtime = testRuntime(t, { dataDirectory: data });
@@ -1323,6 +1525,20 @@ test('本机文件：要完整路径，按范围取内容，HTML 按纯文本发
 	const part = await get(`/v1/files/content${query(notes)}`, { Range: 'bytes=0-1' });
 	assert.equal(part.status, 206);
 	assert.equal(await part.text(), '# ');
+
+	// Office 按取到的大小限定读取范围；两次请求之间变大，要能从响应头发现而不是解析截断的包。
+	const book = join(directory, '报告.XLSX');
+	writeFileSync(book, Buffer.alloc(3));
+	const before = await (await get(`/v1/files${query(book)}`)).json() as { size: number; mime: string };
+	assert.equal(before.mime, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+	writeFileSync(book, Buffer.alloc(8));
+	const preview = await get(`/v1/files/content${query(book)}`, { Range: `bytes=0-${before.size - 1}` });
+	assert.equal(preview.status, 206);
+	assert.equal(preview.headers.get('content-range'), 'bytes 0-2/8');
+	assert.equal((await preview.arrayBuffer()).byteLength, 3);
+	const download = await get(`/v1/files/content${query(book)}&download=1`);
+	assert.match(download.headers.get('content-disposition')!, /^attachment;/);
+	assert.equal((await download.arrayBuffer()).byteLength, 8);
 
 	const page = join(directory, 'page.html');
 	writeFileSync(page, '<script>alert(1)</script>');
@@ -1435,6 +1651,139 @@ test('公网访问：配置的域名能访问，写请求接受 https 的 Origin
 	assert.equal((await call('/v1/members', { Authorization: 'Bearer secret', Host: 'human.tail1234.ts.net' })).status, 403);
 });
 
+test('请求调试开关：鉴权、本机开启、正文确认、过期版本和跨端事件；文件接口不提供记录', async t => {
+	const runtime = testRuntime(t);
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const controller = new AbortController();
+	t.after(async () => { controller.abort(); await server.close(); await runtime.close(); });
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const url = `${base}/v1/model-request-debug`;
+	const put = (body: object, forwarded = false) => fetch(url, { method: 'PUT', body: JSON.stringify(body),
+		headers: forwarded ? { ...headers, 'X-Forwarded-For': '203.0.113.1' } : headers });
+	const stream = new TestSse(await fetch(`${base}/v1/events`, { headers, signal: controller.signal }));
+	assert.equal((await fetch(url)).status, 401);
+	assert.equal((await fetch(url, { method: 'PUT', body: '{}' })).status, 401);
+	const initial = runtime.requestDebug.state;
+	assert.equal(initial.mode, 'off');
+	assert.deepEqual(await (await fetch(url, { headers })).json(), initial);
+	const { version } = initial;
+	for (const body of [{ mode: 'full', version }, { mode: 'full', version, confirmContent: 'true' }, { mode: 'raw', version }, { mode: 'summary' }]) {
+		assert.equal((await put(body)).status, 400);
+	}
+	assert.equal((await put({ mode: 'summary', version }, true)).status, 403);
+	assert.equal((await put({ mode: 'full', version, confirmContent: true })).status, 200);
+	const changed = await stream.waitFor(item => item.event === 'modelRequestDebug.changed');
+	assert.deepEqual(JSON.parse(changed.data), { type: 'modelRequestDebug.changed' });
+	assert.equal((await put({ mode: 'off', version })).status, 409);
+	assert.equal(runtime.requestDebug.state.mode, 'full');
+	const path = join(initial.directory!, 'request.json');
+	mkdirSync(initial.directory!, { recursive: true });
+	writeFileSync(path, 'private');
+	for (const route of ['/v1/files', '/v1/files/content']) {
+		assert.equal((await fetch(`${base}${route}?path=${encodeURIComponent(path)}`, { headers })).status, 403);
+	}
+	assert.equal((await put({ mode: 'off', version: runtime.requestDebug.state.version }, true)).status, 200);
+	assert.equal(runtime.requestDebug.state.mode, 'off');
+	assert.equal(readFileSync(path, 'utf8'), 'private');
+});
+
+test('无人值守只影响当前进程的当前实例，重启恢复环境变量，显式选项优先', async t => {
+	const previous = process.env['REMAN_AUTO_APPROVE'];
+	t.after(() => {
+		if (previous === undefined) delete process.env['REMAN_AUTO_APPROVE'];
+		else process.env['REMAN_AUTO_APPROVE'] = previous;
+	});
+	const dataDirectory = temporaryDirectory(t);
+	const open = () => new Runtime(join(dataDirectory, 'runtime.sqlite'), { dataDirectory, ...runtimeDirectories(dataDirectory), portableGitDirectory: null });
+	delete process.env['REMAN_AUTO_APPROVE'];
+	const first = open();
+	assert.equal(first.unattended.enabled, false);
+	const other = testRuntime(t);
+	first.setUnattended(true);
+	assert.equal(other.unattended.enabled, false);
+	await other.close();
+	await first.close();
+	const second = open();
+	assert.equal(second.unattended.enabled, false);
+	assert.notEqual(first.unattended.version, second.unattended.version);
+	await second.close();
+	process.env['REMAN_AUTO_APPROVE'] = '1';
+	const third = open();
+	assert.equal(third.unattended.enabled, true);
+	third.setUnattended(false);
+	assert.equal(third.unattended.enabled, false);
+	await third.close();
+	const fourth = open();
+	assert.equal(fourth.unattended.enabled, true);
+	await fourth.close();
+	const explicit = testRuntime(t, { autoApprove: false });
+	assert.equal(explicit.unattended.enabled, false);
+	await explicit.close();
+});
+
+test('无人值守接口：鉴权、实例版本、跨端事件，只批准确认时选中的待审批且只允许本次', async t => {
+	const runtime = testRuntime(t, { autoApprove: false });
+	const server = new RuntimeServer(runtime, 'secret');
+	const base = `http://127.0.0.1:${await server.listen()}`;
+	const controller = new AbortController();
+	t.after(async () => {
+		controller.abort();
+		await server.close();
+		await runtime.close();
+	});
+	const headers = { Authorization: 'Bearer secret', 'Content-Type': 'application/json' };
+	const url = `${base}/v1/unattended`;
+	const put = (body: object) => fetch(url, { method: 'PUT', headers, body: JSON.stringify(body) });
+	const stream = new TestSse(await fetch(`${base}/v1/events`, { headers, signal: controller.signal }));
+	const initial = runtime.unattended;
+	assert.equal(initial.enabled, false);
+	assert.equal((await fetch(url)).status, 401);
+	assert.equal((await fetch(url, { method: 'PUT', body: JSON.stringify({ ...initial, enabled: true }) })).status, 401);
+	assert.deepEqual(await (await fetch(url, { headers })).json(), initial);
+	for (const body of [{ enabled: true }, { ...initial, enabled: 'true' }, { ...initial, approveIds: [1] },
+		...[[0], [-1], [1.5], ['1'], null, true].map(approveIds => ({ ...initial, enabled: true, approveIds }))]) {
+		assert.equal((await put(body)).status, 400);
+	}
+	assert.deepEqual(runtime.unattended, initial);
+	const { memberId } = addAi(runtime, '沈安');
+	const runId = runtime.db.run(`INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 1)`, memberId).lastId;
+	const ask = (callId: string) => {
+		const result = runtime.approvals.request({
+			memberId, runId, callId, nestedIndex: null, toolName: 'shell', args: {}, reasons: [], protectedReasons: ['受保护'], runKey: 'shell',
+		}, controller.signal);
+		void result.catch(() => undefined);
+		return { result, id: runtime.approvals.list()[0]!.approvalId };
+	};
+	const first = ask('first');
+	const second = ask('second');
+	const later = ask('later');
+	runtime.approvals.deny(second.id, null);
+	const change = { enabled: true, version: initial.version, approveIds: [first.id, second.id, first.id] };
+	const enabled = await put(change);
+	assert.equal(enabled.status, 200);
+	assert.equal(runtime.unattended.enabled, true);
+	assert.notEqual(runtime.unattended.version, initial.version);
+	assert.deepEqual(await enabled.json(), runtime.unattended);
+	assert.deepEqual(await first.result, { approved: true, scope: 'once' });
+	assert.equal((await second.result).approved, false);
+	assert.match(runtime.approvals.list().find(item => item.approvalId === first.id)!.reason!, /无人值守/);
+	const event = await stream.waitFor(item => item.event === 'unattended.changed');
+	assert.ok(event.id);
+	assert.deepEqual(JSON.parse(event.data), { type: 'unattended.changed' });
+	// 旧页面、重复开启都不能顺带允许后来新到的审批。
+	const current = runtime.unattended;
+	assert.equal((await put({ ...change, approveIds: [later.id] })).status, 409);
+	assert.equal((await put({ ...current, approveIds: [later.id] })).status, 200);
+	assert.deepEqual(runtime.unattended, current);
+	assert.deepEqual(runtime.approvals.list({ pendingOnly: true }).map(item => item.approvalId), [later.id]);
+	runtime.approvals.deny(later.id, null);
+	assert.equal((await later.result).approved, false);
+	assert.equal((await put({ ...current, enabled: false })).status, 200);
+	assert.equal((await put(change)).status, 409);
+	assert.equal(runtime.unattended.enabled, false);
+});
+
 test('不用接管的接口：缺成员时 400，终端不在了也照常返回', async t => {
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret');
@@ -1485,15 +1834,24 @@ test('通知设置接口和通知流：读写设置、推送成品通知，未�
 	const initial = await fetch(`${base}/v1/notification-settings`, { headers });
 	assert.equal(initial.status, 200);
 	assert.deepEqual(await initial.json(), {
-		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null }, initialized: false,
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'off', notifyHumans: null, stopReminderMemberIds: [] }, initialized: false,
 	});
 	const updated = await fetch(`${base}/v1/notification-settings`, {
 		method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'all', notifyHumans: [human.memberId] }),
 	});
 	assert.deepEqual(await updated.json(), {
-		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId] }, initialized: true,
+		settings: { inboxNotifications: true, failureNotifications: true, messageNotifications: 'all', notifyHumans: [human.memberId], stopReminderMemberIds: [] }, initialized: true,
 	});
 	assert.equal((await fetch(`${base}/v1/notification-settings`, { method: 'PUT', headers, body: JSON.stringify({ messageNotifications: 'loud' }) })).status, 400);
+	const changeReminder = (memberId: string, enabled: unknown) => fetch(`${base}/v1/members/${memberId}/stop-reminder`, {
+		method: 'PUT', headers, body: JSON.stringify({ enabled }),
+	});
+	assert.equal((await changeReminder(human.memberId, true)).status, 400);
+	assert.equal((await changeReminder(ai.memberId, 'true')).status, 400);
+	const enabled = await changeReminder(ai.memberId, true);
+	assert.equal(enabled.status, 200);
+	assert.deepEqual((await enabled.json() as { settings: { stopReminderMemberIds: string[] } }).settings.stopReminderMemberIds, [ai.memberId]);
+	assert.deepEqual((await (await changeReminder(ai.memberId, false)).json() as { settings: { stopReminderMemberIds: string[] } }).settings.stopReminderMemberIds, []);
 
 	const controller = new AbortController();
 	const stream = await fetch(`${base}/v1/notifications/stream`, { headers: { Authorization: 'Bearer secret' }, signal: controller.signal });
@@ -1588,6 +1946,18 @@ test('通知流协议：epoch:id 补发、after=latest、Last-Event-ID 优先、
 	const initialPresence = await desktop.stream.waitFor(event => presence(event, 1));
 	assert.equal(initialPresence.id, undefined, 'presence 事件不能带 id');
 	await latest.stream.waitForAfter(beforeDesktop, event => presence(event, 1));
+	// 同一条合并出错通知在浏览器和桌面流里具有相同的前台策略，游标补发也保留。
+	assert.equal(notificationBody(third).showInForeground, undefined);
+	runtime.notifications.setStopReminder(ai.memberId, true);
+	const { lastId } = runtime.db.run(`INSERT INTO runs (member_id, kind, status, error, started_at, ended_at) VALUES (?, 'response', 'failed', '失败', 1, 2)`, ai.memberId);
+	runtime.events.emit({ type: 'run.changed', memberId: ai.memberId, runId: lastId });
+	const failure = (event: SseEvent) => isNotification(event) && notificationBody(event).kind === 'failure';
+	const reminder = await latest.stream.waitFor(failure);
+	assert.equal(notificationBody(reminder).showInForeground, true);
+	assert.deepEqual(await desktop.stream.waitFor(failure), reminder);
+	const reconnect = await open('/v1/notifications/stream?client=desktop&after=3');
+	assert.deepEqual(await reconnect.stream.waitFor(isNotification), reminder);
+	reconnect.close();
 	const beforeClose = latest.stream.events.length;
 	desktop.close();
 	await latest.stream.waitForAfter(beforeClose, event => presence(event, 0));
@@ -1664,7 +2034,7 @@ function isNotification(event: SseEvent): boolean {
 	return event.event === 'notification';
 }
 
-function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string } {
+function notificationBody(event: SseEvent): { id: number; kind: string; title: string; body: string; path: string; showInForeground?: boolean } {
 	return JSON.parse(event.data);
 }
 
@@ -1682,7 +2052,7 @@ test('磁盘重启恢复冷却，成员状态保留 pending，运行重试报错
 		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => now,
 		models: testModels([{ model: 'fake', contextWindow: 100_000 }]),
 		modelClient: { async respond(request) {
-			if (request.textFormat) proposals++;
+			if (isCompaction(request)) proposals++;
 			else replies++;
 			return { output: [], usage: undefined };
 		} },

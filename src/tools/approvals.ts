@@ -134,7 +134,7 @@ export class Approvals {
 	}
 
 	/**
-	 * 无人值守（REMAN_AUTO_APPROVE=1）：需要审批的调用直接记一条「已允许」的记录，不等人、也不弹界面。
+	 * 无人值守：需要审批的调用直接记一条「已允许」的记录，不等人、也不弹界面。
 	 * 审批原因和受保护的原因照常记下来，事后能看出哪些调用本来要审批；作用域一律按「只允许这一次」。
 	 */
 	approveUnattended(input: IApprovalRequest): void {
@@ -145,6 +145,11 @@ export class Approvals {
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?)
 		`, memberId, runId, callId, nestedIndex, toolName, JSON.stringify(args), JSON.stringify(reasons), JSON.stringify(protectedReasons), '无人值守自动放行', now, now, now).lastId;
 		this.events.emit({ type: 'approval.changed', memberId, approvalId });
+	}
+
+	/** 只处理开启无人值守时明确勾选且仍在等待的审批，不扩展到同一脚本、运行或终端。 */
+	approvePendingOnce(ids: readonly number[]): void {
+		for (const id of new Set(ids)) this.finish(id, 'approved', '开启无人值守时一并允许');
 	}
 
 	approve(approvalId: number, scope: ApprovalScope = 'once'): void {
@@ -188,20 +193,23 @@ export class Approvals {
 	private finish(approvalId: number, status: Exclude<ApprovalStatus, 'pending'>, reason: string | null, scope: ApprovalScope = 'once'): void {
 		const waiter = this.waiters.get(approvalId);
 		if (!waiter) return;
-		this.waiters.delete(approvalId);
-		clearTimeout(waiter.timer);
 		this.db.transaction(() => {
 			const memberId = this.db.get<{ member_id: string }>('SELECT member_id FROM approvals WHERE approval_id = ?', approvalId)!.member_id;
 			this.db.run('UPDATE approvals SET status = ?, reason = ?, decided_at = ? WHERE approval_id = ?', status, reason, Date.now(), approvalId);
+			// 批量处理时如果外层事务回滚，不撤计时器，也不能让任何一次调用提前执行。
+			this.db.afterCommit(() => {
+				this.waiters.delete(approvalId);
+				clearTimeout(waiter.timer);
+				if (status === 'approved') {
+					waiter.resolve({ approved: true, scope });
+				} else if (status === 'denied') {
+					waiter.resolve({ approved: false, message: reason ? `The user denied this tool call. Reason: ${reason}` : 'The user denied this tool call.' });
+				} else if (status === 'expired') {
+					waiter.resolve({ approved: false, message: 'The approval request timed out without a response. This tool call was automatically denied and did not run. The user may be temporarily unavailable. Do not automatically retry the same call. Continue other work if possible, or report what is blocked and what needs approval.' });
+				}
+			});
 			this.events.emit({ type: 'approval.changed', memberId, approvalId });
 		});
-		if (status === 'approved') {
-			waiter.resolve({ approved: true, scope });
-		} else if (status === 'denied') {
-			waiter.resolve({ approved: false, message: reason ? `The user denied this tool call. Reason: ${reason}` : 'The user denied this tool call.' });
-		} else if (status === 'expired') {
-			waiter.resolve({ approved: false, message: 'The approval request timed out. The tool call was denied.' });
-		}
 	}
 }
 

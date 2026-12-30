@@ -1,16 +1,18 @@
+import type { ReactNode } from 'react';
 import { useModels } from '../api/directory.ts';
 import type { IModelList, IModelRef } from '../api/types.ts';
 import { Select } from '../ui/Select.tsx';
 import { modelKey, REASONING_LABELS } from './aiForm.ts';
 
-/** 模型和思考强度两个下拉框。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示不指定。成员页和对话页的模型标签共用。 */
-export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled, compaction = false }: {
+/** 模型和思考强度两个下拉框。model 是「供应商\n模型」，空表示默认模型；reasoning 空表示不指定：成员对话时跟随默认思考强度（没设置时不发这个参数），压缩思考强度时用供应商默认。成员页和对话页的模型标签共用。 */
+export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled, compaction = false, afterReasoning }: {
 	model: string;
 	reasoning: string;
 	onModel: (model: string) => void;
 	onReasoning: (reasoning: string) => void;
 	disabled?: boolean;
 	compaction?: boolean;
+	afterReasoning?: ReactNode;
 }) {
 	const models = useModels();
 	const options = (models.data?.providers ?? []).flatMap(provider => provider.models.map(entry => ({
@@ -18,6 +20,7 @@ export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled,
 	})));
 	const fallback = models.data?.defaultModel;
 	const defaultLabel = fallback ? options.find(option => option.key === modelKey(fallback.provider, fallback.model))?.label ?? `${fallback.provider} / ${fallback.model}` : '未设置';
+	const defaultReasoning = models.data?.defaultReasoning;
 	const selected = options.find(option => option.key === model);
 	return (
 		<>
@@ -43,11 +46,12 @@ export function ModelSelects({ model, reasoning, onModel, onReasoning, disabled,
 					disabled={disabled}
 					className="w-32 shrink-0"
 					options={[
-						{ value: '', label: '思考：不指定' },
+						{ value: '', label: compaction || !defaultReasoning ? '思考：不指定' : `思考：默认（${REASONING_LABELS[defaultReasoning] ?? defaultReasoning}）` },
 						...Object.entries(REASONING_LABELS).map(([effort, label]) => ({ value: effort, label: `思考：${label}` })),
 						...reasoning && !REASONING_LABELS[reasoning] ? [{ value: reasoning, label: `思考：${reasoning}` }] : [],
 					]}
 				/>
+				{afterReasoning}
 			</div>
 			{models.data?.error && <div className="mt-1 text-xs text-danger">模型配置有误：{models.data.error}</div>}
 		</>

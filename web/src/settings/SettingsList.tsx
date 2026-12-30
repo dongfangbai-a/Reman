@@ -1,12 +1,14 @@
 import clsx from 'clsx';
-import { BookOpen, ChartColumn, CircleAlert, Cloud, Cpu, Globe, Hammer, Inbox, Palette, Plug, SquareTerminal, Wrench } from 'lucide-react';
+import { BookOpen, Bug, ChartColumn, CircleAlert, Cloud, Cpu, Globe, Hammer, Inbox, Palette, Plug, SquareTerminal, Wrench } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router';
+import { useRequestDebug } from '../api/modelRequestDebug.ts';
 import { useCustomTools, useExternal, useMcp, useModels } from '../api/directory.ts';
 
 /** 设置的分类。 */
 export function SettingsList() {
 	const models = useModels();
+	const { data: debug } = useRequestDebug();
 	const mcp = useMcp();
 	const customTools = useCustomTools();
 	const customToolsFailed = !!customTools.data && (!!customTools.data.configError || customTools.data.issues.length > 0 || customTools.data.tools.some(tool => tool.undecryptable));
@@ -22,7 +24,7 @@ export function SettingsList() {
 			<header className="flex h-12 shrink-0 items-center border-b border-line px-4">
 				<span className="font-semibold">设置</span>
 			</header>
-			<nav className="py-1">
+			<nav className="min-h-0 flex-1 overflow-y-auto py-1">
 				<Item to="/settings/models" icon={<Cpu size={16} />} label="模型">
 					{models.data?.error && <CircleAlert size={14} className="text-danger" aria-label="模型配置有误" />}
 				</Item>
@@ -44,6 +46,9 @@ export function SettingsList() {
 				<Item to="/settings/browser" icon={<Globe size={16} />} label="浏览器" />
 				<Item to="/settings/remote" icon={<Cloud size={16} />} label="公网访问" />
 				<Item to="/settings/general" icon={<Palette size={16} />} label="外观和通知" />
+				<Item to="/settings/developer" icon={<Bug size={16} />} label="开发调试">
+					{debug && debug.mode !== 'off' && <span className="size-2 shrink-0 rounded-full bg-danger" role="img" aria-label="有调试功能已开启" title="有调试功能已开启" />}
+				</Item>
 			</nav>
 		</aside>
 	);

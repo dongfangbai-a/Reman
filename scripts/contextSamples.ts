@@ -12,7 +12,7 @@ import { runtimeDirectories } from '../src/dataDirectory.ts';
 import { requestBody, type IFunctionTool, type IModelClient, type IModelRequest, type IModelResponse } from '../src/models/client.ts';
 import { estimateItemTokens, estimateTokens } from '../src/runs/tokens.ts';
 import { Runtime } from '../src/runtime.ts';
-import { memberOfRequest, rememberMember, testModels } from '../src/testing.ts';
+import { isCompaction, memberOfRequest, rememberMember, testModels } from '../src/testing.ts';
 import { MCP_SERVER, SAMPLES, type ISample, type ISampleContext, type Reply } from './contextSampleList.ts';
 
 /** 输入的一项属于哪一段：开头（身份和规则；成员设定、记忆、运行环境和通讯录）、时间线、压缩请求最后的任务说明。 */
@@ -162,7 +162,7 @@ async function runSample(name: string, sample: ISample): Promise<ISampleRecord> 
 		async respond(request: IModelRequest): Promise<IModelResponse> {
 			const memberId = memberOfRequest(request);
 			const record = capture(memberId, request);
-			const reply = (request.textFormat ? proposals : replies).get(memberId)?.shift();
+			const reply = (record.kind === 'optimization' ? proposals : replies).get(memberId)?.shift();
 			await Promise.resolve();
 			try {
 				const result = typeof reply === 'function' ? reply(request) : reply ?? [];
@@ -291,7 +291,8 @@ async function runSample(name: string, sample: ISample): Promise<ISampleRecord> 
 		let toolSet = toolSets.indexOf(toolsJson);
 		if (toolSet === -1) toolSet = toolSets.push(toolsJson) - 1;
 		const callNames = new Map<string, string>();
-		const sectionList = sections(input, !!request.textFormat);
+		const optimization = isCompaction(request);
+		const sectionList = sections(input, optimization);
 		const previous = captured.get(memberId);
 		const inputJson = input.map(item => JSON.stringify(item));
 		// 摘要第一次出现时算它代替了什么：上一次请求时上下文里，被这份摘要代替的那几条内容。之后的请求沿用。
@@ -323,7 +324,7 @@ async function runSample(name: string, sample: ISample): Promise<ISampleRecord> 
 		const record: IRequestRecord = {
 			index: requests.length, memberId, member: memberName(memberId),
 			memberIndex: requests.filter(item => item.memberId === memberId).length + 1,
-			kind: request.textFormat ? 'optimization' : 'response',
+			kind: optimization ? 'optimization' : 'response',
 			notes, params, toolSet, toolsTokens, items,
 			totalTokens: toolsTokens + items.reduce((sum, item) => sum + item.tokens, 0),
 			output: [],

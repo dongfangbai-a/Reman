@@ -8,6 +8,7 @@ import type { IMember } from './members/members.ts';
 import { cacheKeyFor } from './models/cacheKey.ts';
 import type { IModelRequest } from './models/client.ts';
 import { ModelConfig } from './models/config.ts';
+import { compactionPrompt } from './runs/compactionPrompt.ts';
 import { Runtime, type IRuntimeOptions } from './runtime.ts';
 
 /** 测试结束时删掉的临时目录。 */
@@ -46,7 +47,7 @@ const TEST_NOW = Date.UTC(2026, 10, 5, 20, 0);
 export function testRuntime(t: TestContext, options: Partial<IRuntimeOptions> = {}): Runtime {
 	const directory = temporaryDirectory(t);
 	return new Runtime(':memory:', {
-		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, now: () => TEST_NOW, ...options,
+		dataDirectory: directory, ...runtimeDirectories(directory), portableGitDirectory: null, timelineNow: () => TEST_NOW, ...options,
 	});
 }
 
@@ -80,12 +81,35 @@ export function memberOfRequest(request: IModelRequest): string {
 	return memberId;
 }
 
+/** 假模型按 developer 任务说明区分整理和对话。纠错时任务说明仍在，末尾另有校验反馈。 */
+export function compactionTaskOf(request: Pick<IModelRequest, 'input'>): string | undefined {
+	for (const item of request.input) {
+		if (!('role' in item) || item.role !== 'developer' || !('content' in item) || !Array.isArray(item.content)) continue;
+		const text = item.content[0]?.text;
+		if (typeof text === 'string' && text.startsWith(compactionPrompt.taskHead)) return text;
+	}
+	return undefined;
+}
+
+export function isCompaction(request: IModelRequest): boolean {
+	return compactionTaskOf(request) !== undefined;
+}
+
 /** 测试用的模型配置：一个供应商 test，默认用第一个模型。 */
 export function testModels(models: readonly object[] = [{ model: 'fake' }]): ModelConfig {
 	const first = (models[0] as { model: string } | undefined)?.model ?? 'fake';
 	return new ModelConfig(() => ({
 		defaultModel: { provider: 'test', model: first },
 		providers: [{ id: 'test', baseUrl: 'http://127.0.0.1:1', apiKey: 'test', models }],
+	}));
+}
+
+/** 明确授权测试模型用于下属创建；普通测试仍用缺省关闭的配置。 */
+export function testSubMemberModels(): ModelConfig {
+	const ref = { provider: 'test', model: 'fake' };
+	return new ModelConfig(() => ({
+		defaultModel: ref, defaultSubMemberModel: ref,
+		providers: [{ id: ref.provider, baseUrl: 'http://127.0.0.1:1', apiKey: 'test', models: [{ model: ref.model, allowMemberAllocation: true }] }],
 	}));
 }
 
@@ -106,7 +130,7 @@ export function openingOf(input: readonly object[]): string {
 
 /** 请求开头「# Your memory」一节的正文，没有这一节时是 undefined。 */
 export function memoryOf(input: readonly object[]): string | undefined {
-	return /^# Your memory\nThis is what you wrote down yourself\.\n\n([\s\S]*?)\n\n# Runtime environment\n/m.exec(openingOf(input))?.[1];
+	return /^# Your memory\n(?:Your memory contains \d+ characters, exceeding the limit of \d+\.\nUse manage_memory to merge or trim it yourself\.\n\n)?This is what you wrote down yourself\.\n\n([\s\S]*?)\n\n# Runtime environment\n/m.exec(openingOf(input))?.[1];
 }
 
 /** 去掉上下文里只有内容编号的消息（连同写在编号后面的时间），方便对比。时间单独在「时间」的测试里看。 */

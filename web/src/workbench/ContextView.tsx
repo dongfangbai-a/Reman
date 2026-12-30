@@ -9,6 +9,7 @@ import { formatTokens, fullTime, shortTime } from '../lib/format.ts';
 import { CenteredMessage } from '../ui/CenteredMessage.tsx';
 import { CodeScroll } from '../ui/CopyButton.tsx';
 import { IconButton } from '../ui/Button.tsx';
+import { textOf, thinkingLabel } from './contextPreviewText.ts';
 
 /**
  * 工作台里的上下文预览：按正常请求前的逻辑拼出“现在会发给上游什么”，只读，不建请求、不调用上游。
@@ -70,6 +71,7 @@ export function ContextView({ memberId }: { memberId: string }) {
 				{preview.isPending && <CenteredMessage title="正在拼上下文" />}
 				{data && (
 					<div className="space-y-3 p-4">
+						<p className="text-xs text-fg-2 tabular-nums [overflow-wrap:anywhere]">{calibrationNote(data)}</p>
 						<ToolsSection tools={data.tools} tokens={data.toolsTokens} toolTokens={data.toolTokens} />
 						<ParamsSection params={data.params} />
 						<ItemsSection items={data.items} snapshotKey={data.generatedAt} />
@@ -80,23 +82,17 @@ export function ContextView({ memberId }: { memberId: string }) {
 	);
 }
 
-/**
- * 合计是怎么算出来的：标在数字后面，悬停时写清楚。两个「按上次请求」只差两个字，标签上分不出来，
- * 靠悬停：校准是按上次报告的实际 ÷ 估算折算之后的增减；记录是直接用上次报告的实际加新增的估算，不折算。
- */
+/** 标注覆盖依据；逐项数字不是模型的分项报告。 */
 const CALIBRATION_LABELS: Record<IContextPreview['calibrationBasis'], string> = {
-	anchor: '按上次请求校准',
-	record: '按上次请求',
-	scaled: '按整理记录校准',
-	estimate: '估算',
+	anchor: '实报为基准', record: '已核验实报', scaled: '整理后估算', estimate: '按内容估算',
 };
 
 function calibrationNote(data: IContextPreview): string {
-	const total = `各项估算合计约 ${formatTokens(data.totalTokens)} token`;
-	if (data.calibrationBasis === 'anchor') return `按上次请求模型报告的实际输入校准（之后的增减按估算折算），约 ${formatTokens(data.calibratedTokens)} token，和成员页的上下文环同一个数；${total}`;
-	if (data.calibrationBasis === 'record') return `没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）：按库里上次请求报告的实际输入，加上之后新增内容的估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
-	if (data.calibrationBasis === 'scaled') return `根据最近一次整理记录中适用于当前对话模型的校准比值，折算当前上下文约 ${formatTokens(data.calibratedTokens)} token。使用专用模型整理时沿用整理前的对话比值。${total}`;
-	return `没有可参照的实际输入，全部按估算，约 ${formatTokens(data.calibratedTokens)} token；${total}`;
+	const basis = data.calibrationBasis;
+	const note = basis === 'scaled' ? '按整理后保留的内容和新增项估算'
+		: basis === 'estimate' ? '无可复用的完整输入依据，按当前内容估算'
+		: `${basis === 'record' ? '已核验历史请求，' : ''}以普通请求实报为基准，只估新增部分`;
+	return `对话预计占用 ${data.calibratedTokens.toLocaleString()}${data.contextWindow ? ` / ${data.contextWindow.toLocaleString()}` : ''} Token。${note}。下方逐项为原始粗估，含工具共 ${data.totalTokens.toLocaleString()} Token，不是逐项实报。`;
 }
 
 function ItemsSection({ items, snapshotKey }: { items: readonly IContextPreviewItem[]; snapshotKey: number }) {
@@ -205,10 +201,10 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 			const name = callNames.get(String(record['call_id']));
 			return `工具结果${name ? ` ${name}` : ''}：${textOf({ content: record['output'] })}`;
 		}
-		case 'thinking': return `思考：${textOf(record)}`;
+		case 'thinking': return thinkingLabel(record);
 		case 'output': return `输出：${textOf(record)}`;
-		case 'developer': return `开发者：${textOf(record)}`;
-		case 'context': return `上下文：${textOf(record)}`;
+		case 'developer': return `运行规则：${textOf(record)}`;
+		case 'context': return `成员设定：${textOf(record)}`;
 		case 'user_input':
 		case 'direct':
 		case 'group':
@@ -224,47 +220,6 @@ function label(record: Record<string, unknown>, kind: ContextInputKind, callName
 		case 'number': return textOf(record);
 		default: return textOf(record);
 	}
-}
-
-function textOf(record: Record<string, unknown>): string {
-	return oneLine(rawTextOf(record));
-}
-
-/**
- * 一张图片在摘要里写什么。预览时图片内容已经换成占位（见 Resources.describe），image_url 里就是「[Image | image/png | 12.3 KB]」
- * 这样一段文字，直接用；外链（以及理论上才有的 data: 地址）只写「[图片]」，不把 base64 带到页面上。
- * 占位的格式由 resources.test.ts 钉住：新占位以「[Image |」开头，旧占位以「[图片」开头。
- */
-function imageText(part: Record<string, unknown>): string {
-	const url = part['image_url'];
-	return typeof url === 'string' && (url.startsWith('[Image |') || url.startsWith('[图片')) ? url : '[图片]';
-}
-
-function rawTextOf(record: Record<string, unknown>, max = 1200): string {
-	const content = record['content'] ?? record['summary'];
-	if (typeof content === 'string') return content.slice(0, max);
-	if (content === null || content === undefined) return '';
-	if (!Array.isArray(content)) return (JSON.stringify(content) ?? '').slice(0, max);
-	const parts: string[] = [];
-	let used = 0;
-	for (const part of content) {
-		const text = typeof part === 'string' ? part : part && typeof part === 'object' && typeof (part as Record<string, unknown>)['text'] === 'string'
-			? String((part as Record<string, unknown>)['text'])
-			: part && typeof part === 'object' && (part as Record<string, unknown>)['type'] === 'input_image' ? imageText(part as Record<string, unknown>) : '';
-		if (!text) continue;
-		const room = max - used;
-		if (room <= 0) break;
-		parts.push(text.length > room ? text.slice(0, room) : text);
-		used += Math.min(text.length, room);
-	}
-	return parts.join('\n');
-}
-
-/** 单行摘要；只处理开头一段，避免对整段长文本做正则，超过 300 字由 CSS 决定省略。 */
-function oneLine(text: string, max = 300): string {
-	const head = text.length > max * 4 ? text.slice(0, max * 4) : text;
-	const flat = head.replace(/\s+/g, ' ').trim();
-	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 /** 一行默认折叠；展开后才生成完整内容，内容在一个有最大高度的滚动区里。 */

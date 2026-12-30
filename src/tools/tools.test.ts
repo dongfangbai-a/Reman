@@ -74,7 +74,7 @@ test('禁用的工具不发给模型，调用时报错；需要审批的工具�
 	};
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { extraTools: [guarded], approvalTimeoutMs: 50 });
-	removeTool(runtime, ai.memberId, 'search_history');
+	removeTool(runtime, ai.memberId, 'view_image');
 	// 第一次审批批准，第二次拒绝，第三次不处理，等它超时。
 	let asked = 0;
 	runtime.events.subscribe(({ event }) => {
@@ -83,7 +83,7 @@ test('禁用的工具不发给模型，调用时报错；需要审批的工具�
 		if (asked === 1) runtime.approvals.approve(event.approvalId);
 		if (asked === 2) runtime.approvals.deny(event.approvalId, '先别做');
 	});
-	model.script = [[call('c1', 'guarded')], [call('c2', 'guarded')], [call('c3', 'guarded')], [call('c4', 'search_history')]];
+	model.script = [[call('c1', 'guarded')], [call('c2', 'guarded')], [call('c3', 'guarded')], [call('c4', 'view_image', { paths: ['a.png'] })]];
 	runtime.runs.start();
 	send('开始');
 	await runtime.runs.idle();
@@ -93,11 +93,42 @@ test('禁用的工具不发给模型，调用时报错；需要审批的工具�
 		'收到:开始',
 		'调用:guarded', '结果:做完了',
 		'调用:guarded', '结果:The user denied this tool call. Reason: 先别做',
-		'调用:guarded', '结果:The approval request timed out. The tool call was denied.',
-		'调用:search_history', '结果:Tool not enabled for you: search_history',
+		'调用:guarded', '结果:The approval request timed out without a response. This tool call was automatically denied and did not run. The user may be temporarily unavailable. Do not automatically retry the same call. Continue other work if possible, or report what is blocked and what needs approval.',
+		'调用:view_image', '结果:Tool not enabled for you: view_image',
 	]);
 	assert.deepEqual(runtime.approvals.list().map(item => item.status), ['expired', 'denied', 'approved']);
 	await runtime.close();
+});
+
+test('空工具清单仍可渐进式查自己的历史，直接调用和 more_tools 转发都忽略旧审批策略', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { approvalTimeoutMs: 100 });
+	t.after(() => runtime.close());
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [] } });
+	// 模拟升级前给这个成员单独保存的每次审批策略。
+	runtime.db.run('INSERT INTO tool_policies (member_id, tool_name, policy) VALUES (?, ?, ?)', ai.memberId, 'search_history', 'ask');
+	const other = addAi(runtime, '浮云');
+	runtime.runs.pause(other.memberId);
+	runtime.timeline.appendUserInput(other.memberId, { text: '回查另一个成员的内容' });
+	runtime.timeline.appendUserInput(ai.memberId, { text: '回查自己的内容' });
+	leaveContext(runtime, ai.memberId);
+	leaveContext(runtime, other.memberId);
+	const args = { keywords: ['回查'] };
+	model.script = [
+		[call('c1', 'more_tools', { action: 'describe', tool_name: 'search_history' })],
+		[call('c2', 'more_tools', { action: 'call', tool_name: 'search_history', arguments: args })],
+		[call('c3', 'search_history', args)],
+	];
+	runtime.runs.start();
+	send('查查');
+	await runtime.runs.idle();
+	assert.deepEqual(runtime.approvals.list(), []);
+	assert.equal(model.requests.length, 4);
+	const input = describe(model.requests.at(-1)!.input);
+	assert.ok(input.some(line => line.startsWith('结果:Tool | search_history')));
+	const results = input.filter(line => line.startsWith('结果:History search'));
+	assert.equal(results.length, 2);
+	for (const result of results) assert.match(result, /History search \| 1 match[\s\S]*回查自己的内容/);
 });
 
 test('不能做的调用在审批之前直接报错，不请求审批', async t => {
@@ -344,7 +375,7 @@ test('运行停止时每个调用都记下停在哪一步：等审批的没有�
 	].sort());
 	const stopped = runtime.timeline.list(ai.memberId).flatMap(item => item.kind === 'tool_result' ? [`${item.result.name}/${item.result.stopped}`] : []);
 	assert.deepEqual(stopped.sort(), ['guarded/before', 'slow/during', 'wrapped/during']);
-	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.error}`), ['completed/null', 'stopped/已暂停']);
+	assert.deepEqual(runtime.runs.list(ai.memberId).map(run => `${run.status}/${run.error}`), ['completed/null', 'completed/null', 'stopped/已暂停']);
 	await runtime.close();
 });
 
@@ -784,7 +815,8 @@ test('运行时退出时，终端的等待任务按中断处理：下次启动�
 		await after.close();
 	}
 	assert.deepEqual(statuses, ['interrupted']);
-	assert.ok(lastReceived(model.requests.at(-1)!.input).startsWith('Background task | B_* | Tool terminal | Interrupted\nThe runtime exited while this task was running.\n\nOutput before interruption:\n[terminal T_'));
+	assert.match(JSON.stringify(model.requests.at(-1)!.input), /Tool terminal \| Interrupted/);
+	assert.match(lastReceived(model.requests.at(-1)!.input), /previous terminal.*no longer available/);
 });
 
 test('同一次运行里连续只读终端 3 次、程序还在运行时，结果里提示改为等待一次；输入过就重新数', { skip: !isBash }, async t => {
@@ -915,6 +947,120 @@ test('terminal 的 background：等到 idle_ms、看到输入后的反应再转�
 	assert.deepEqual(runtime.tasks.list(ai.memberId).map(task => task.status), ['running']);
 });
 
+/** 只替换工作目录的宿主进程，审批、placement、活动和命令执行入口走真实链路。 */
+function sandboxFixture(t: TestContext) {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 5000 });
+	const ready = Promise.withResolvers<string | undefined>();
+	const host = { isReady: false, ready: ready.promise };
+	const started: string[] = [];
+	const snapshots: string[] = [];
+	const activity = () => runtime.runs.activity(ai.memberId);
+	t.after(async () => { ready.resolve(undefined); await runtime.close(); });
+	Object.assign(runtime.sandbox, {
+		plannedPlacement: async () => ({ sandboxed: true as const }),
+		host: () => host,
+		run: (_directory: string, _shell: string, command: string) => {
+			started.push(command.split('\n').at(-1)!);
+			return { exited: Promise.resolve({ exitCode: 0, signal: null, violations: [] }), kill() {} };
+		},
+	});
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'member.activity' || event.memberId !== ai.memberId || event.activity?.phase !== 'tools') return;
+		snapshots.push(event.activity.calls.map(c => `${c.callId}:${c.sandboxInitializing ?? '-'}`).join(','));
+	});
+	return { model, runtime, ai, ready, host, started, snapshots, activity, start: (...calls: IModelOutputItem[]) => {
+		model.script = [calls, []];
+		runtime.runs.start();
+		send('执行');
+	} };
+}
+
+test('沙箱初始化：通过审批后才计等待；超过阈值推送，重连可见，就绪恢复，同一目录后续命令不再提示', async t => {
+	const { model, runtime, ai, start, snapshots, activity, host, started, ready } = sandboxFixture(t);
+	runtime.tools.setPolicy(ai.memberId, 'shell', 'ask');
+	const pending = Promise.withResolvers<number>();
+	runtime.events.subscribe(({ event }) => { if (event.type === 'approval.changed') pending.resolve(event.approvalId); });
+	const waiting = Promise.withResolvers<void>();
+	const placement = runtime.sandbox.placement.bind(runtime.sandbox);
+	t.mock.method(runtime.sandbox, 'placement', (...args: Parameters<typeof placement>) => {
+		waiting.resolve();
+		return placement(...args);
+	});
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	start(call('first', 'shell', { command: 'echo first' }));
+	model.script[1] = [call('next', 'shell', { command: 'echo next' })];
+	const id = await pending.promise;
+	t.mock.timers.tick(500);
+	assert.deepEqual(snapshots, ['first:-']);
+	runtime.approvals.approve(id, 'run');
+	await waiting.promise;
+	await new Promise(resolve => setImmediate(resolve));
+	const since = activity()?.since;
+	t.mock.timers.tick(299);
+	assert.deepEqual(snapshots, ['first:-']);
+	t.mock.timers.tick(1);
+	assert.deepEqual(snapshots, ['first:-', 'first:true']);
+	assert.equal(activity()?.since, since);
+	assert.deepEqual(started, []);
+	assert.ok(runtime.events.current().some(event => event.type === 'member.activity' && event.activity?.calls[0]?.sandboxInitializing === true));
+	host.isReady = true;
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	t.mock.timers.tick(500);
+	assert.deepEqual(snapshots, ['first:-', 'first:true', 'first:-', '', 'next:-', '']);
+	assert.deepEqual(started, ['echo first', 'echo next']);
+	assert.equal(activity(), undefined);
+	assert.equal(runtime.tasks.list(ai.memberId).length, 0);
+});
+
+test('沙箱初始化：同目录并行命令和脚本中并行子调用分别更新，不能互相清除', async t => {
+	const { start, ready, snapshots, activity, started, runtime } = sandboxFixture(t);
+	start(call('a', 'shell', { command: 'echo a' }), call('b', 'shell', { command: 'echo b' }),
+		call('script', 'run_tool_script', { script: `await Promise.all([tools.shell({command:'echo x'}), tools.shell({command:'echo y'})]);` }));
+	await until(() => activity()?.calls.every(c => c.sandboxInitializing === true || c.sandboxInitializing?.length === 2) === true && activity()?.calls.length === 3);
+	assert.deepEqual(activity()?.calls.map(c => c.sandboxInitializing), [true, true, [0, 1]]);
+	assert.deepEqual(started, []);
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	assert.ok(snapshots.some(s => s.includes('script:1') && !s.includes('script:0,1')));
+	assert.deepEqual(started.sort(), ['echo a', 'echo b', 'echo x', 'echo y']);
+	assert.equal(snapshots.at(-1), '');
+});
+
+test('沙箱初始化：快启动没有额外推送', async t => {
+	const { start, ready, snapshots, runtime, started } = sandboxFixture(t);
+	ready.resolve(undefined);
+	start(call('fast', 'shell', { command: 'echo fast' }));
+	await runtime.runs.idle();
+	assert.deepEqual(started, ['echo fast']);
+	assert.deepEqual(snapshots, ['fast:-', '']);
+});
+
+test('沙箱初始化：慢启动失败清除提示，不发出命令', async t => {
+	const { start, ready, snapshots, runtime, started, model, activity } = sandboxFixture(t);
+	start(call('fail', 'shell', { command: 'echo fail' }));
+	await until(() => activity()?.calls[0]?.sandboxInitializing === true);
+	ready.resolve('模拟失败');
+	await runtime.runs.idle();
+	assert.deepEqual(snapshots, ['fail:-', 'fail:true', 'fail:-', '']);
+	assert.deepEqual(started, []);
+	assert.match(lastResult(model.requests[1]!.input), /启动沙箱失败：模拟失败/);
+});
+
+test('沙箱初始化：等待中停止及时清除，迟到的就绪通知不执行命令、不重复更新', async t => {
+	const { runtime, ai, start, ready, activity, snapshots, started } = sandboxFixture(t);
+	start(call('paused', 'shell', { command: 'echo interrupted' }));
+	await until(() => activity()?.calls[0]?.sandboxInitializing === true);
+	runtime.runs.pause(ai.memberId);
+	assert.ok(!activity()?.calls[0]?.sandboxInitializing);
+	ready.resolve(undefined);
+	await runtime.runs.idle();
+	assert.deepEqual(started, []);
+	assert.deepEqual(snapshots, ['paused:-', 'paused:true', 'paused:-', '']);
+	assert.equal(activity(), undefined);
+});
+
 test('shell 等沙箱进程就绪不计入转后台时间：沙箱初始化慢时立刻完成的命令仍在本次返回', async t => {
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { backgroundAfterMs: 30 });
@@ -998,8 +1144,8 @@ test('run_tool_script：脚本里调用能转后台的工具，没转后台时�
 		format: value => (value as { text: string }).text,
 	};
 	const model = new FakeModel();
-	const { runtime, ai, send } = setup(t, model, { extraTools: [structured] });
-	removeTool(runtime, ai.memberId, 'search_history');
+	const { runtime, send } = setup(t, model, { extraTools: [structured] });
+	t.after(() => runtime.close());
 	model.script = [[call('c1', 'run_tool_script', { script: 'const r = await tools.structured({ text: "a" });\nconsole.log(r.text + r.double);' })], []];
 	runtime.runs.start();
 	send('开始');
@@ -1330,7 +1476,7 @@ test('运行时的数据受保护：改成员配置和技能、读令牌和密�
 		[call('c5', 'shell', { command: `rm -rf "${memberFolder}"` })],
 		[call('c6', 'run_tool_script', { script: `await tools.write_file(${skillFile('SKILL.md')}); await tools.write_file(${skillFile('more.md')}); return 'ok';` })],
 		// 附件会复制一份到资源目录，副本谁都能读，所以发敏感文件和读它一样要审批。
-		[call('c7', 'send_message', { target: human.memberId, text: '', attachments: [join(data, 'members', 'INDEX.md'), join(data, 'secret-key')] })],
+		[call('c7', 'send_message', { target_name: human.name, target: human.memberId, text: '', attachments: [join(data, 'members', 'INDEX.md'), join(data, 'secret-key')] })],
 	];
 	runtime.runs.start();
 	send('改文件');
@@ -1412,6 +1558,72 @@ test('改 member.json 的工作目录时，审批理由写明旧值和新值', a
 	await runtime.close();
 });
 
+test('运行中切换无人值守：已有审批默认保留，后续普通、受保护及脚本调用自动批准，关闭后恢复审批', async t => {
+	let calls = 0;
+	const guarded: ITool = {
+		name: 'guarded', description: '需要审批', defaultPolicy: 'ask',
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => { calls++; return '通过'; },
+	};
+	const refused: ITool = { ...guarded, name: 'blocked', refuseReason: () => '不能执行' };
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { extraTools: [guarded, refused], autoApprove: false, approvalTimeoutMs: 3000 });
+	t.after(() => runtime.close());
+	removeTool(runtime, ai.memberId, 'view_image');
+	const pending: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'approval.changed') return;
+		const item = runtime.approvals.list({ pendingOnly: true }).find(item => item.approvalId === event.approvalId);
+		if (!item) return;
+		pending.push(item.callId);
+		if (item.callId === 'before') {
+			runtime.setUnattended(true);
+			assert.ok(runtime.approvals.hasPending(ai.memberId));
+		}
+		runtime.approvals.deny(item.approvalId, null);
+	});
+	model.script = [
+		[call('before', 'guarded')],
+		[call('during', 'guarded'), call('nested', 'run_tool_script', { script: 'return await tools.guarded({});' })],
+		[call('protected', 'write_file', { path: '.git/hooks/test-hook', content: 'test' })],
+		[call('blocked', 'blocked'), call('disabled', 'view_image', { paths: ['a.png'] })],
+		() => { runtime.setUnattended(false); return [call('after', 'guarded')]; },
+	];
+	runtime.runs.start();
+	send('切换');
+	await runtime.runs.idle();
+	assert.deepEqual(pending, ['before', 'after']);
+	assert.equal(calls, 2);
+	const approvals = runtime.approvals.list();
+	const automatic = approvals.filter(item => item.reason === '无人值守自动放行');
+	assert.deepEqual(automatic.map(item => item.callId).sort(), ['during', 'nested', 'protected']);
+	assert.ok(automatic.every(item => item.status === 'approved'));
+	assert.ok(automatic.find(item => item.callId === 'protected')!.protectedReasons.length > 0);
+	assert.equal(automatic.find(item => item.callId === 'nested')!.nestedIndex, 0);
+	assert.equal(approvals.length, 5);
+	const input = describe(model.requests.at(-1)!.input);
+	assert.ok(input.includes('结果:不能执行'));
+	assert.ok(input.includes('结果:Tool not enabled for you: view_image'));
+});
+
+test('无人值守：脚本中的接管返回明确的拒绝状态，脚本忽略返回值时成员也能看到原因', async t => {
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { autoApprove: true });
+	useTerminal(t, runtime, ai.memberId);
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['terminal', 'run_tool_script'] } });
+	model.script = [[call('c1', 'run_tool_script', { script: `
+		const result = await tools.terminal({ ask_user: '请本人确认' });
+		return [result.askedUser, result.takeoverDeclined];
+	` })]];
+	runtime.runs.start();
+	send('接管');
+	await runtime.runs.idle();
+	assert.match(lastResult(model.requests[1]!.input), /false,\s*"unattended"/);
+	assert.equal(notices(runtime, ai.memberId).filter(item => item.text.includes('automatically declined in unattended mode')).length, 1);
+	assert.deepEqual(runtime.terminals.list()[0]!.takeoverRequests, []);
+	assert.equal(runtime.timeline.all(ai.memberId).some(item => item.kind === 'terminal_event'), false);
+});
+
 test('无人值守（autoApprove）：受保护的调用照样判定为需要审批，直接记一条已允许的记录后执行', async t => {
 	const model = new FakeModel();
 	const { runtime, ai, send, workspace } = setup(t, model, { autoApprove: true });
@@ -1451,12 +1663,12 @@ test('run_tool_script：脚本里同时调用工具、处理工具错误、筛�
 	};
 	const model = new FakeModel();
 	const { runtime, ai, send } = setup(t, model, { extraTools: [echo, boom] });
-	removeTool(runtime, ai.memberId, 'search_history');
+	removeTool(runtime, ai.memberId, 'view_image');
 	const code = [
 		`const results = await Promise.all(['1', '2', '3'].map(text => tools.echo({ text })));`,
 		`await tools.more_tools({ action: 'call', tool_name: 'echo', arguments: { text: '4' } });`,
 		`try { await tools.boom({}); } catch (error) { console.log('捕获:' + error.message); }`,
-		`console.log(typeof tools.search_history, typeof tools.run_tool_script);`,
+		`console.log(typeof tools.view_image, typeof tools.run_tool_script, typeof tools.search_history);`,
 		`return results.filter(result => result !== '回声:2');`,
 	].join('\n');
 	model.script = [[call('c1', 'run_tool_script', { script: code })], [call('c2', 'run_tool_script', { script: 'const a = 1;\nnull.foo;' })]];
@@ -1466,11 +1678,12 @@ test('run_tool_script：脚本里同时调用工具、处理工具错误、筛�
 
 	const description = model.requests[0]!.tools.find(tool => tool.name === 'run_tool_script')!.description;
 	assert.ok(description.includes('echo(args: {\n\t\ttext: string;\n\t}): Promise<string>;'));
+	assert.ok(!description.includes('view_image'));
 	assert.ok(!description.includes('search_history('));
 	assert.equal(maxActive, 3);
 	assert.deepEqual(describe(model.requests.at(-1)!.input), [
 		'收到:开始',
-		'调用:run_tool_script', '结果:捕获:坏了\nundefined undefined\n[\n  "回声:1",\n  "回声:3"\n]',
+		'调用:run_tool_script', '结果:捕获:坏了\nundefined undefined function\n[\n  "回声:1",\n  "回声:3"\n]',
 		'调用:run_tool_script', '结果:Error: TypeError: cannot read property \'foo\' of null\n  at <anonymous> (script.js:2:5)',
 	]);
 	const run = runtime.runs.list(ai.memberId)[0]!;
@@ -1540,7 +1753,11 @@ test('more_tools：渐进式工具只在说明里列出；describe 看完整定�
 	await runtime.runs.idle();
 
 	const moreTool = model.requests[0]!.tools.find(tool => tool.name === 'more_tools')!;
-	assert.match(moreTool.description, /\n\n- manage_background_tasks: .*\n- view_image: .*\n- search_history: .*\n- manage_reminders: .*\n- guarded: 需要审批的工具。$/);
+	assert.match(moreTool.description, /\n\n- manage_background_tasks: .*\n- search_history: .*\n- manage_reminders: .*\n- guarded: 需要审批的工具。$/);
+	const tools = model.requests[0]!.tools;
+	assert.ok(!tools.some(tool => tool.name === 'search_history'));
+	assert.deepEqual(tools.find(tool => tool.name === 'view_image')?.parameters, runtime.tools.get('view_image')!.parameters);
+	assert.match(tools.find(tool => tool.name === 'run_tool_script')!.description, /view_image\(args: \{\s+paths: Array<string>;/);
 	const described = describe(model.requests.at(-1)!.input);
 	assert.deepEqual(described.slice(0, 9), [
 		'收到:开始',
@@ -1553,6 +1770,58 @@ test('more_tools：渐进式工具只在说明里列出；describe 看完整定�
 	assert.equal(described[12], '结果:Added. Memory contains 8 of 3000 characters.');
 	assert.deepEqual(runtime.approvals.list().map(item => `${item.toolName}/${JSON.stringify(item.arguments)}`), ['guarded/{"text":"二"}', 'guarded/{"text":"一"}']);
 	await runtime.close();
+});
+
+test('新增的直接工具通过已声明的 more_tools 审批和执行，停用后的旧定义失效', async t => {
+	let executed = 0;
+	const guarded: ITool = {
+		name: 'guarded', description: '需要审批的直接工具。', defaultPolicy: 'ask', enabledByDefault: false,
+		parameters: { type: 'object', properties: {}, additionalProperties: false },
+		execute: () => { executed++; return '执行完成'; },
+	};
+	const model = new FakeModel();
+	const { runtime, ai, send } = setup(t, model, { extraTools: [guarded] });
+	t.after(() => runtime.close());
+	const approved: string[] = [];
+	runtime.events.subscribe(({ event }) => {
+		if (event.type !== 'approval.changed') return;
+		const pending = runtime.approvals.list({ pendingOnly: true }).find(approval => approval.approvalId === event.approvalId);
+		if (!pending) return;
+		approved.push(pending.toolName);
+		runtime.approvals.approve(event.approvalId);
+	});
+	const indirect = (callId: string, action: 'describe' | 'call') => call(callId, 'more_tools', { action, tool_name: 'guarded' });
+	model.script = [[], [indirect('c1', 'describe')], [indirect('c2', 'call')], [], [call('c3', 'guarded'), indirect('c4', 'call')], []];
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [] } });
+	runtime.runs.start();
+	send('建立前缀');
+	await runtime.runs.idle();
+	const first = model.requests[0]!;
+	assert.ok(first.tools.some(tool => tool.name === 'more_tools'));
+	assert.ok(!first.tools.some(tool => tool.name === 'guarded'));
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: ['guarded'] } });
+	send('查询和使用新增工具');
+	await runtime.runs.idle();
+	for (const request of model.requests) {
+		assert.deepEqual(request.tools, first.tools);
+		assert.deepEqual(request.input.slice(0, 2), first.input.slice(0, 2));
+	}
+	assert.match(JSON.stringify(model.requests[2]!.input), /Tool \| guarded/);
+	assert.equal(executed, 1);
+	assert.deepEqual(approved, ['guarded']);
+	// 重新建立的快照已包含 guarded，停用后请求仍带旧定义，执行器重新检查权限。
+	runtime.db.run('DELETE FROM context_snapshots WHERE member_id = ?', ai.memberId);
+	await runtime.runs.contextPreview(ai.memberId);
+	const snapshots = (runtime.runs as unknown as { snapshots: { prepare(member: typeof ai): void } }).snapshots;
+	snapshots.prepare(runtime.members.requireAi(ai.memberId));
+	runtime.memberFolders.update(ai.memberId, { definition: { tools: [] } });
+	send('尝试已停用的工具');
+	await runtime.runs.idle();
+	assert.ok(model.requests[4]!.tools.some(tool => tool.name === 'guarded'));
+	const results = runtime.timeline.all(ai.memberId).flatMap(item => item.kind === 'tool_result' && item.result.isError ? [item.result.output] : []);
+	assert.deepEqual(results, ['Tool not enabled for you: guarded', 'Tool not enabled for you: guarded']);
+	assert.equal(executed, 1);
+	assert.deepEqual(approved, ['guarded']);
 });
 
 /** 2×2 的红色 PNG。 */
@@ -1686,7 +1955,7 @@ test('消息附件：图片进收到的人的上下文，其他文件只给路�
 	const human = runtime.members.findByName('张三')!;
 	mkdirSync(workspace, { recursive: true });
 	writeFileSync(join(workspace, 'report.md'), '# 报告');
-	model.script = [[call('c1', 'send_message', { target: human.memberId, text: '', attachments: ['report.md'] })]];
+	model.script = [[call('c1', 'send_message', { target_name: human.name, target: human.memberId, text: '', attachments: ['report.md'] })]];
 	const image = runtime.attachments.save('C:\\图片\\a.png', PNG);
 	const file = runtime.attachments.save('doc.pdf', pdf(['Hello']));
 	assert.deepEqual([image.kind, image.name, file.kind, file.mimeType], ['image', 'a.png', 'file', 'application/pdf']);
@@ -1719,9 +1988,9 @@ test('时间线里直接说话带附件：上下文里来源行下面写正文�
 	const { runtime, ai } = setup(t, model, { models: config });
 	const image = runtime.attachments.save('a.png', PNG);
 	const file = runtime.attachments.save('doc.pdf', pdf(['Hello']));
-	runtime.runs.start();
 	runtime.timeline.appendUserInput(ai.memberId, { text: '看看这两个', attachmentIds: [image.attachmentId, file.attachmentId] });
 	runtime.timeline.appendUserInput(ai.memberId, { text: '', attachmentIds: [file.attachmentId] });
+	runtime.runs.start();
 	await runtime.runs.idle();
 
 	const timeline = timelineOf(model.requests[0]!.input) as Record<string, any>[];
@@ -1771,7 +2040,7 @@ test('查历史不查上下文里看得到的内容：自己发的消息按发�
 	const model = new FakeModel();
 	const { runtime, human, ai } = setup(t, model, {});
 	const image = runtime.attachments.save('cat.png', PNG);
-	model.script = [[call('c1', 'send_message', { target: human.memberId, text: '会议纪要发你了' })]];
+	model.script = [[call('c1', 'send_message', { target_name: human.name, target: human.memberId, text: '会议纪要发你了' })]];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: ai.memberId }, '看看这张图', [], [image.attachmentId]);
 	await runtime.runs.idle();

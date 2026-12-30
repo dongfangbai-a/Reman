@@ -1,7 +1,7 @@
 import { invalid } from '../common/errors.ts';
-import { MORE_TOOLS_NAME, toolSummary, type ITool, type Tools } from './tools.ts';
+import { MORE_TOOLS_NAME, toolSummary, type ITool, type IToolListing, type Tools } from './tools.ts';
 
-const moreToolsDescription = ['View and call progressive tools. Below are only tool names and what they are for; before using a tool whose parameters you have not seen, look them up with describe and do not guess.', 'After looking a tool up you can call it with call, or call it directly.'].join('\n');
+const moreToolsDescription = ['View and call available tools. Progressive tools listed below include only names and purposes; before using a tool whose parameters you have not seen, look them up with describe and do not guess.', 'After looking a tool up you can call it with more_tools call, including tools absent from the current request definitions.'].join('\n');
 
 /**
  * 渐进式提供的工具：说明里只列名字和用途，describe 返回完整定义，call 执行目标工具。
@@ -9,11 +9,15 @@ const moreToolsDescription = ['View and call progressive tools. Below are only t
  * 看过完整定义后，模型也可以直接调用目标工具。
  * 能查看和调用成员能用的任何工具，不限于渐进式的：工具列表是快照，之后新增的直接提供的工具在重新生成快照之前不在列表里，靠它调用。
  */
+function describeListing({ progressive }: Pick<IToolListing, 'progressive'>): string {
+	return [moreToolsDescription, '', ...progressive.map(([name, summary]) => `- ${name}: ${summary}`)].join('\n');
+}
+
 export function createMoreTools(tools: () => Tools): ITool {
 	return {
 		name: MORE_TOOLS_NAME,
 		label: '使用更多工具',
-		description: 'View and call progressive tools.',
+		description: 'View and call currently available tools.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -26,9 +30,9 @@ export function createMoreTools(tools: () => Tools): ITool {
 		},
 		// describe 返回说明文字，call 返回目标工具的结果。
 		returns: 'any',
+		describeListing,
 		describe(memberId) {
-			const progressive = tools().available(memberId).filter(tool => tool.progressive);
-			return [moreToolsDescription, '', ...progressive.map(tool => `- ${tool.name}: ${toolSummary(tool)}`)].join('\n');
+			return describeListing({ progressive: tools().available(memberId).filter(tool => tool.progressive).map(tool => [tool.name, toolSummary(tool)]) });
 		},
 		execute(context, args) {
 			const name = args['tool_name'];

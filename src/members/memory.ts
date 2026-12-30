@@ -1,8 +1,8 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { EventHub } from '../common/events.ts';
-import { invalid } from '../common/errors.ts';
+import { errorMessage, invalid, notFound } from '../common/errors.ts';
+import type { Database } from '../database/database.ts';
 import { MEMORY_FILE } from './definition.ts';
+import type { MemberFileOperations } from './fileOperations.ts';
 import type { Members } from './members.ts';
 
 export const MEMORY_UPDATE_FAILED = 'The memory update failed. ';
@@ -17,92 +17,128 @@ export type MemoryOperation =
 	| { readonly op: 'add'; readonly text: string }
 	| { readonly op: 'replace'; readonly oldText: string; readonly newText: string };
 
-/**
- * 成员自己记下的长期记忆，存在成员文件夹的 memory.md；数据库里另存一份，成员删除后恢复时用。
- * 上下文开头放的是快照：为了不打断缓存，只在压缩之后、用户改了记忆、运行时重启时按文件重新生成；
- * 成员自己用工具改的不刷新，改了什么它在那次工具调用里看得到。
- */
+export type MemorySource = 'user' | 'member' | 'compaction';
+
+export interface IMemorySnapshot {
+	readonly opening: string;
+	readonly known: string;
+	readonly pending: MemorySource | null;
+	/** 最近同步到追加通知的基线；成员自改待同步时保留，外部覆盖或回到开头时失效。 */
+	readonly notified: string | null;
+}
+
+/** 文件保存当前记忆，成员行保存恢复备份，快照单独跟踪模型所见。 */
 export class Memories {
-	private readonly directory: string;
+	private readonly writes = new Map<string, string>();
+
+	private readonly db: Database;
 	private readonly members: Members;
 	private readonly events: EventHub;
-	private readonly snapshots = new Map<string, string>();
-	/** 运行时最近一次写入或读到的文件内容，用来分辨文件是不是在运行时之外被改了。 */
-	private readonly known = new Map<string, string>();
+	private readonly files: MemberFileOperations;
 
-	constructor(directory: string, members: Members, events: EventHub) {
-		this.directory = directory;
+	constructor(db: Database, members: Members, events: EventHub, files: MemberFileOperations) {
+		this.db = db;
 		this.members = members;
 		this.events = events;
+		this.files = files;
 	}
 
-	/** 记忆的当前内容，没有时是空字符串。 */
+	stored(memberId: string): IMemorySnapshot | undefined {
+		const saved = this.db.get<IMemorySnapshot>('SELECT opening, known, pending, notified FROM memory_snapshots WHERE member_id = ?', memberId);
+		if (saved && typeof saved.opening === 'string' && typeof saved.known === 'string'
+			&& (saved.notified === null || typeof saved.notified === 'string')
+			&& (saved.pending === null || ['user', 'member', 'compaction'].includes(saved.pending))) return saved;
+		return undefined;
+	}
+
+	observe(memberId: string): { readonly snapshot: IMemorySnapshot; readonly fileValue: string | undefined } {
+		const saved = this.stored(memberId);
+		const fileValue = this.readCurrentFile(memberId);
+		const snapshot = fileValue === undefined
+			? saved ?? memoryState(undefined, this.members.backup(memberId).memory)
+			: memoryState(saved, fileValue);
+		return { snapshot, fileValue };
+	}
+
+	persist(memberId: string, next: IMemorySnapshot): void {
+		this.db.run(`INSERT INTO memory_snapshots (member_id, opening, known, pending, notified) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(member_id) DO UPDATE SET opening = excluded.opening, known = excluded.known, pending = excluded.pending, notified = excluded.notified
+			WHERE opening IS NOT excluded.opening OR known IS NOT excluded.known OR pending IS NOT excluded.pending OR notified IS NOT excluded.notified`,
+		memberId, next.opening, next.known, next.pending, next.notified);
+	}
+
+	/** 读取失败或成员目录缺失时保留已提交的记忆。 */
 	read(memberId: string): string {
-		return this.readFile(memberId);
+		return this.readCurrentFile(memberId) ?? this.stored(memberId)?.known ?? this.members.backup(memberId).memory;
 	}
 
-	/** 上下文开头用的快照。 */
-	snapshot(memberId: string): string {
-		let snapshot = this.snapshots.get(memberId);
-		if (snapshot === undefined) {
-			snapshot = this.readFile(memberId);
-			this.snapshots.set(memberId, snapshot);
-			this.known.set(memberId, snapshot);
-		}
-		return snapshot;
-	}
-
-	/** 下次用到快照时按文件重新生成。 */
-	refresh(memberId: string): void {
-		this.snapshots.delete(memberId);
-	}
-
-	/** 写入记忆，空内容删掉文件。refresh 为 true 时同时刷新快照（压缩、用户修改）；成员用工具改的不刷新。 */
-	write(memberId: string, content: string, refresh: boolean): void {
-		const text = normalize(content);
-		const path = this.path(memberId);
-		if (text) writeFileSync(path, `${text}\n`, 'utf8');
-		else rmSync(path, { force: true });
-		this.known.set(memberId, text);
-		this.members.saveMemory(memberId, text);
-		if (refresh) this.refresh(memberId);
-		this.events.emit({ type: 'member.changed', memberId });
-	}
-
-	/** 成员文件夹同步之后调用：文件在运行时之外被改了（用户直接改文件），刷新快照。数据库里存的那份跟着更新。 */
-	checkExternalChanges(): void {
-		const active = new Set<string>();
-		for (const member of this.members.list()) {
-			if (member.type !== 'ai' || member.deleted) continue;
-			const memberId = member.memberId;
-			active.add(memberId);
-			const content = this.readFile(memberId);
-			this.members.saveMemory(memberId, content);
-			const known = this.known.get(memberId);
-			if (content === known) continue;
-			this.known.set(memberId, content);
-			if (known === undefined) continue;
-			this.refresh(memberId);
-			this.events.emit({ type: 'member.changed', memberId });
-		}
-		for (const memberId of [...this.known.keys()]) {
-			if (active.has(memberId)) continue;
-			this.known.delete(memberId);
-			this.snapshots.delete(memberId);
-		}
-	}
-
-	private readFile(memberId: string): string {
+	/** 事务内优先读取本次暂存值。undefined 表示未取得可信的文件内容。 */
+	private readCurrentFile(memberId: string): string | undefined {
+		const staged = this.writes.get(memberId);
+		if (staged !== undefined) return staged;
+		const member = this.members.requireAi(memberId);
+		if (this.files.isBlocked(memberId)) return undefined;
 		try {
-			return normalize(readFileSync(this.path(memberId), 'utf8'));
-		} catch {
-			return '';
+			const value = this.files.readInMemberDirectory(member.name, MEMORY_FILE);
+			return value === undefined ? undefined : normalize(value ?? '');
+		} catch (error) {
+			console.warn(`读取成员「${member.name}」的记忆失败：${errorMessage(error)}`);
+			return undefined;
 		}
 	}
 
-	private path(memberId: string): string {
-		return join(this.directory, this.members.requireAi(memberId).name, MEMORY_FILE);
+	/** 空内容删除文件；SQLite 提交后完成文件替换才发布事件。 */
+	write(memberId: string, content: string, source: MemorySource | boolean): void {
+		this.files.assertReady(memberId);
+		const member = this.members.requireAi(memberId);
+		const before = this.files.readInMemberDirectory(member.name, MEMORY_FILE);
+		if (before === undefined) throw notFound(`成员文件夹「${member.name}」不存在`);
+		const previous = normalize(before ?? '');
+		const text = normalize(content);
+		const saved = this.stored(memberId);
+		const current = memoryState(saved, previous);
+		const pending = source === true ? 'user' : source === false ? 'member' : source;
+		this.files.apply(pending === 'compaction' ? 'compaction_memory' : 'memory', [{
+			memberId, name: member.name, files: [{ file: MEMORY_FILE, before, after: text ? `${text}\n` : null }],
+		}], () => {
+			this.writes.set(memberId, text);
+			const clear = () => { this.writes.delete(memberId); };
+			this.db.afterCommit(clear, clear);
+			this.members.saveMemory(memberId, text);
+			if (text !== previous || (saved && current !== saved)) {
+				const source = current.pending === 'user' ? 'user' : pending;
+				this.persist(memberId, memoryState(current, text, source));
+			}
+			this.events.emit({ type: 'member.changed', memberId });
+		});
 	}
+
+	/** 对账数据库里留存的基线，包括运行时关闭期间的文件修改。 */
+	checkExternalChanges(): void {
+		this.db.transaction(() => {
+			for (const member of this.members.list()) {
+				if (member.type !== 'ai' || member.deleted) continue;
+				const known = this.readCurrentFile(member.memberId);
+				if (known === undefined) continue;
+				this.members.saveMemory(member.memberId, known);
+				const saved = this.stored(member.memberId);
+				if (!saved) continue;
+				const current = memoryState(saved, known);
+				if (current === saved) continue;
+				this.persist(member.memberId, current);
+				this.events.emit({ type: 'member.changed', memberId: member.memberId });
+			}
+		});
+	}
+}
+
+function memoryState(saved: IMemorySnapshot | undefined, known: string, source: MemorySource = 'user'): IMemorySnapshot {
+	if (!saved) return { opening: known, known, pending: null, notified: null };
+	if (known === saved.opening) {
+		return saved.known === known && saved.pending === null && saved.notified === null
+			? saved : { opening: known, known, pending: null, notified: null };
+	}
+	return known === saved.known ? saved : { ...saved, known, pending: source, notified: source === 'member' ? saved.notified : null };
 }
 
 /** 对记忆执行一个修改，返回新内容。原文找不到或不止一处时报错，并在报错里附上当前全文。 */

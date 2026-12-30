@@ -1,5 +1,7 @@
 # ProgramBench 选题
 
+> 2026-11 历史记录，保留当时的实验条件和选题依据。现行运行说明见 [README.md](README.md)，完整批次见 [BENCHMARKS.md](../../BENCHMARKS.md)。
+
 数据来自官方榜单的逐题结果（[claude-opus-5-xhigh](https://programbench.com/run/claude-opus-5-xhigh/)，198 条实例）：
 **9 道完全解出**（% Resolved = 100%）、167 道部分解出、22 道 0 分。
 整场总花费 $10,107、51,359 次模型调用。

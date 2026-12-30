@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { CircleAlert, Code, Download, Eye, FileText, LoaderCircle, RotateCw } from 'lucide-react';
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../api/client.ts';
 import type { ILocalFileInfo } from '../api/types.ts';
 import { Markdown } from '../chat/Markdown.tsx';
@@ -10,9 +10,13 @@ import { formatSize, shortTime } from '../lib/format.ts';
 import { highlight } from '../lib/highlight.ts';
 import { IconButton } from '../ui/Button.tsx';
 import { CenteredMessage } from '../ui/CenteredMessage.tsx';
+import { loadCode } from '../ui/ErrorBoundary.tsx';
 import { fileContentUrl } from './FileLink.tsx';
+import { officeFormat, officeSizeError } from './office.ts';
 import { directoryOf } from './paths.ts';
 import { fileViewState, reloadFile, saveFileViewState, useFileReloads } from './tabs.ts';
+
+const OfficeView = lazy(() => loadCode(() => import('./OfficeView.tsx')));
 
 /** 文本最多显示开头这么多字节，超出的可以下载看全部。 */
 const MAX_TEXT_BYTES = 1024 * 1024;
@@ -44,7 +48,10 @@ export function FileView({ path }: { path: string }) {
 	const markContentError = useCallback(() => setContentError(true), []);
 	useEffect(() => setContentError(false), [path, reloads]);
 	const file = info.data;
-	const loading = !file && !info.isError;
+	// 重开或刷新 Office 标签时不能沿用上次缓存的大小决定是否读正文。
+	const office = file?.kind === 'file' ? officeFormat(file.mime) : undefined;
+	const loading = (!file || (office !== undefined && info.isFetching)) && !info.isError;
+	const blocked = office && officeSizeError(office, file?.size);
 	const showLoading = useDelayedTrue(loading);
 	const failed = info.isError || contentError;
 	const downloadUrl = file?.kind === 'file' ? fileContentUrl(path, { download: true }) : undefined;
@@ -92,8 +99,12 @@ export function FileView({ path }: { path: string }) {
 			</div>
 			<div ref={scroll.ref} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-auto">
 				{info.isError && <CenteredMessage title="无法打开文件" detail={info.error.message} />}
-				{/* 文件变了也不换掉整块：读到新内容前先显示原来的，看到的位置不被挤回开头。 */}
-				{file && <FileContent key={reloads} file={file} source={source} onError={markContentError} />}
+				{file && !office && <FileContent key={reloads} file={file} source={source} onError={markContentError} />}
+				{file && office && !loading && !info.isError && (blocked
+					? <CenteredMessage title={blocked} detail="可下载后使用本机办公软件打开" action={{ label: '下载原文件', onClick: download.download }} />
+					: <Suspense fallback={<CenteredMessage title="正在加载预览组件…" />}>
+						<OfficeView key={`${reloads}:${file.modifiedAt}:${file.size}`} file={file} format={office} onError={markContentError} />
+					</Suspense>)}
 			</div>
 		</>
 	);

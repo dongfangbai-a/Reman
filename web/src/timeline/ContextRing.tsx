@@ -103,6 +103,7 @@ export function ContextRing({ memberId, usage }: { memberId: string; usage: ICon
 							<div key={category.key} className={clsx('h-full shrink-0', category.color)} style={{ width: `${usage.categories[category.key] / usage.contextWindow * 100}%` }} />
 						))}
 					</div>
+					<div className="mt-2 text-xs text-fg-3 tabular-nums">预计 {usage.usedTokens.toLocaleString()} Token · 下方按估算分摊</div>
 					<div className="mt-2.5 space-y-1">
 						{CATEGORIES.map(category => (
 							<div key={category.key} className="flex items-center gap-2">

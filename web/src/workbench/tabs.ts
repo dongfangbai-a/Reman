@@ -83,10 +83,18 @@ export function reloadFile(path: string): void {
 	useFileReloads.setState(state => ({ [path]: (state[path] ?? 0) + 1 }));
 }
 
+/** Office 标签只记页码或工作表、缩放和表内位置，不保留解析器或文件内容。 */
+export interface IOfficePosition {
+	readonly index: number;
+	readonly scale?: number;
+	readonly offset?: { readonly x: number; readonly y: number };
+}
+
 /** 一个文件标签看到的位置和「源码」切换。 */
 export interface IFileViewState {
 	readonly scrollTop: number;
 	readonly source: boolean;
+	readonly office?: IOfficePosition;
 }
 
 /** 各个文件标签看到的位置，按路径记，只在内存里：切走再回来、收起再展开工作台都停在原处，刷新页面后从头开始。 */

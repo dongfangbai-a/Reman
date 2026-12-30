@@ -1,5 +1,139 @@
 /** 表结构版本。旧库按版本迁移，迁移失败保留原库；0.1.0 起改表结构的规矩见 DEVELOPMENT.md 的「表结构」。 */
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 46;
+
+/** v40 的新增结构，迁移与新建库共用。后续版本在这里保留 v40 的定义。 */
+export const SCHEMA_V40_ADDITIONS = `
+ALTER TABLE members ADD COLUMN created_by_member_id TEXT REFERENCES members(member_id);
+CREATE INDEX members_created_by_idx ON members (created_by_member_id);
+
+CREATE TABLE context_snapshots (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	format_version INTEGER NOT NULL,
+	payload TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE memory_snapshots (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	opening TEXT NOT NULL,
+	known TEXT NOT NULL,
+	pending TEXT,
+	notified TEXT
+);
+
+CREATE TABLE terminal_states (
+	terminal_id TEXT PRIMARY KEY NOT NULL,
+	member_id TEXT NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+	state TEXT NOT NULL CHECK (state IN ('running', 'exited', 'closed', 'restarted'))
+);
+CREATE INDEX terminal_states_member_idx ON terminal_states (member_id, state);
+CREATE INDEX timeline_items_optimization_idx ON timeline_items (member_id, item_id) WHERE kind = 'optimization';
+
+CREATE TABLE pending_file_operations (
+	operation_id TEXT PRIMARY KEY NOT NULL,
+	kind TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+`;
+
+/** v41：请求摘要与异常尝试。旧请求的新增字段保留 NULL。 */
+export const SCHEMA_V41_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN attempt_count INTEGER CHECK (attempt_count >= 0);
+ALTER TABLE model_requests ADD COLUMN attempt_started_at INTEGER;
+ALTER TABLE model_requests ADD COLUMN context_window INTEGER;
+ALTER TABLE model_requests ADD COLUMN estimated_input_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN body_bytes INTEGER;
+ALTER TABLE model_requests ADD COLUMN image_count INTEGER;
+ALTER TABLE model_requests ADD COLUMN image_base64_bytes INTEGER;
+ALTER TABLE model_requests ADD COLUMN failure_category TEXT;
+ALTER TABLE model_requests ADD COLUMN retry_reason TEXT;
+ALTER TABLE model_requests ADD COLUMN retry_after_at INTEGER;
+CREATE TABLE model_request_attempts (
+	request_id INTEGER NOT NULL REFERENCES model_requests(request_id) ON DELETE CASCADE,
+	attempt INTEGER NOT NULL CHECK (attempt >= 1),
+	started_at INTEGER NOT NULL,
+	ended_at INTEGER,
+	status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'stopped', 'interrupted')),
+	category TEXT,
+	basis TEXT,
+	evidence_json TEXT,
+	decision_json TEXT,
+	summary TEXT,
+	PRIMARY KEY (request_id, attempt)
+) WITHOUT ROWID;
+`;
+
+/** v42：与可选请求诊断分开保存唤醒、运行阶段和定时检查。 */
+export const SCHEMA_V42_ADDITIONS = `
+ALTER TABLE member_states ADD COLUMN wake_consumed_through_item_id INTEGER NOT NULL DEFAULT 0 CHECK (wake_consumed_through_item_id >= 0);
+ALTER TABLE member_states ADD COLUMN backlog_checked_through_item_id INTEGER NOT NULL DEFAULT 0 CHECK (backlog_checked_through_item_id >= 0);
+ALTER TABLE member_states ADD COLUMN pending_backlog_through_item_id INTEGER CHECK (pending_backlog_through_item_id > 0);
+ALTER TABLE member_states ADD COLUMN pending_resume INTEGER NOT NULL DEFAULT 0 CHECK (pending_resume IN (0, 1));
+ALTER TABLE member_states ADD COLUMN legacy_wake_boundary INTEGER CHECK (legacy_wake_boundary >= 0);
+ALTER TABLE member_states ADD COLUMN idle_compaction_json TEXT;
+ALTER TABLE runs ADD COLUMN start_reason TEXT;
+ALTER TABLE runs ADD COLUMN stop_reason TEXT;
+ALTER TABLE runs ADD COLUMN input_through_item_id INTEGER CHECK (input_through_item_id >= 0);
+ALTER TABLE model_request_attempts ADD COLUMN provider TEXT;
+ALTER TABLE model_request_attempts ADD COLUMN model TEXT;
+
+CREATE TABLE run_continuations (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES member_states(member_id) ON DELETE CASCADE,
+	run_id INTEGER NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE,
+	request_id INTEGER REFERENCES model_requests(request_id) ON DELETE CASCADE,
+	phase TEXT NOT NULL CHECK (phase IN ('prepare', 'request', 'calling', 'waiting', 'tools', 'completed', 'failed', 'optimization_prepare', 'optimization_returned')),
+	through_item_id INTEGER NOT NULL CHECK (through_item_id >= 0),
+	next_at INTEGER,
+	retry_json TEXT,
+	progress TEXT,
+	CHECK ((phase = 'waiting') = (next_at IS NOT NULL AND retry_json IS NOT NULL)),
+	CHECK (phase NOT IN ('request', 'calling', 'waiting', 'tools', 'optimization_returned') OR request_id IS NOT NULL)
+);
+CREATE INDEX run_continuations_request_idx ON run_continuations (request_id);
+
+CREATE TABLE scheduled_retries (
+	member_id TEXT PRIMARY KEY NOT NULL REFERENCES member_states(member_id) ON DELETE CASCADE,
+	created_at INTEGER NOT NULL,
+	due_at INTEGER NOT NULL CHECK (due_at > created_at AND due_at <= 8640000000000000),
+	revision TEXT NOT NULL UNIQUE
+);
+CREATE INDEX scheduled_retries_due_idx ON scheduled_retries (due_at, member_id);
+`;
+
+/** v43：仅存供应商实际报告的缓存写入量。旧记录及未报告的字段保持 NULL。 */
+export const SCHEMA_V43_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN cache_write_30m_tokens INTEGER CHECK (cache_write_30m_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN cache_write_12h_tokens INTEGER CHECK (cache_write_12h_tokens >= 0);
+`;
+
+/** v44：成员唯一的输入覆盖证明；用量明细及最终尝试的预测。历史请求缺少证明时不补造。 */
+export const SCHEMA_V44_ADDITIONS = `
+ALTER TABLE member_states ADD COLUMN input_anchor_json TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_version INTEGER;
+ALTER TABLE model_requests ADD COLUMN predicted_input_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN input_budget_tokens INTEGER;
+ALTER TABLE model_requests ADD COLUMN estimate_basis TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_reason TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_scope TEXT;
+ALTER TABLE model_requests ADD COLUMN estimate_partial INTEGER;
+ALTER TABLE model_requests ADD COLUMN reasoning_tokens INTEGER CHECK (reasoning_tokens >= 0);
+ALTER TABLE model_requests ADD COLUMN replay_proof TEXT;
+`;
+
+/** v45：分别保存发送时选择的快速档与上游报告的档位。旧记录未知。 */
+export const SCHEMA_V45_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN requested_fast_mode INTEGER CHECK (requested_fast_mode IN (0, 1));
+ALTER TABLE model_requests ADD COLUMN response_service_tier TEXT;
+ALTER TABLE model_request_attempts ADD COLUMN requested_fast_mode INTEGER CHECK (requested_fast_mode IN (0, 1));
+ALTER TABLE model_request_attempts ADD COLUMN response_service_tier TEXT;
+`;
+
+/** v46：最终成功尝试从首个输出信号到完成事件的毫秒数。旧记录没有相应时钟，不回填。 */
+export const SCHEMA_V46_ADDITIONS = `
+ALTER TABLE model_requests ADD COLUMN output_duration_ms INTEGER;
+`;
 
 export const SCHEMA_SQL = `
 CREATE TABLE members (
@@ -310,4 +444,11 @@ CREATE TABLE timeline_views (
 	member_id TEXT PRIMARY KEY REFERENCES members(member_id),
 	viewed_through_item_id INTEGER NOT NULL
 );
+${SCHEMA_V40_ADDITIONS}
+${SCHEMA_V41_ADDITIONS}
+${SCHEMA_V42_ADDITIONS}
+${SCHEMA_V43_ADDITIONS}
+${SCHEMA_V44_ADDITIONS}
+${SCHEMA_V45_ADDITIONS}
+${SCHEMA_V46_ADDITIONS}
 `;

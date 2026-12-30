@@ -114,6 +114,28 @@ export class Messages {
 		this.attachments = attachments;
 	}
 
+	/** 工具在审批和导入附件前预检，真正发送时在事务内按同一规则再次核对。 */
+	resolveRecipients(senderMemberId: string, target: ConversationTarget, mentions: readonly string[] | 'all') {
+		const sender = this.members.require(senderMemberId);
+		if (target.kind === 'direct') {
+			if (mentions === 'all' || mentions.length > 0) throw invalid('私聊不能点名');
+			if (target.memberId === senderMemberId) throw invalid('无法与自己私聊');
+			const peer = this.members.require(target.memberId);
+			if (!this.members.canDirectMessage(sender, peer)) throw forbidden(`你与 ${peer.name} 之间无法私聊`);
+			return { kind: 'direct' as const, name: peer.name, memberId: peer.memberId };
+		}
+		const group = this.groups.requireMember(target.groupId, senderMemberId);
+		const recipients = group.members.filter(membership => membership.memberId !== senderMemberId);
+		const mentioned = new Set(mentions === 'all' ? recipients.map(membership => membership.memberId) : mentions);
+		if (mentions !== 'all' && mentioned.size) {
+			const otherIds = new Set(recipients.map(membership => membership.memberId));
+			for (const memberId of mentioned) {
+				if (!otherIds.has(memberId)) throw invalid(`点名的 ${memberId} 不是该群聊中的其他成员`);
+			}
+		}
+		return { kind: 'group' as const, name: group.name, group, recipients, mentioned };
+	}
+
 	/**
 	 * 发一条消息。真人从网页端发，AI 成员通过 send_message 工具发，走的都是这里。
 	 * 群聊里 mentions 是被点名的成员 ID，或者 'all' 表示所有人；私聊不能点名。
@@ -130,13 +152,10 @@ export class Messages {
 		if (attachmentIds.length > MAX_ATTACHMENTS) throw invalid(`一条消息最多 ${MAX_ATTACHMENTS} 个附件`);
 		return this.db.transaction(() => {
 			for (const attachmentId of attachmentIds) this.attachments.require(attachmentId);
-			const sender = this.members.require(senderMemberId);
+			const destination = this.resolveRecipients(senderMemberId, target, mentions);
 			const now = Date.now();
-			if (target.kind === 'direct') {
-				if (mentions === 'all' || mentions.length > 0) throw invalid('私聊不能点名');
-				if (target.memberId === senderMemberId) throw invalid('无法与自己私聊');
-				const peer = this.members.require(target.memberId);
-				if (!this.members.canDirectMessage(sender, peer)) throw forbidden(`你与 ${peer.name} 之间无法私聊`);
+			if (destination.kind === 'direct') {
+				const peer = destination;
 				const key = directKey(senderMemberId, peer.memberId);
 				const messageId = this.insert(key, senderMemberId, peer.memberId, null, text, false, external, senderItemId, now, attachmentIds);
 				this.db.run('INSERT INTO message_recipients (message_id, member_id, conversation_key) VALUES (?, ?, ?)', messageId, peer.memberId, key);
@@ -145,13 +164,8 @@ export class Messages {
 				this.events.emit({ type: 'message.created', messageId, conversation, memberIds: [senderMemberId, peer.memberId] });
 				return this.require(messageId);
 			}
-			const group = this.groups.requireMember(target.groupId, senderMemberId);
-			const recipients = group.members.filter(membership => membership.memberId !== senderMemberId);
+			const { group, recipients, mentioned } = destination;
 			const mentionAll = mentions === 'all';
-			const mentioned = new Set(mentionAll ? recipients.map(membership => membership.memberId) : mentions);
-			for (const memberId of mentioned) {
-				if (!recipients.some(membership => membership.memberId === memberId)) throw invalid(`点名的 ${memberId} 不是该群聊中的其他成员`);
-			}
 			const key = groupKey(group.groupId);
 			const messageId = this.insert(key, senderMemberId, null, group.groupId, text, mentionAll, external, senderItemId, now, attachmentIds);
 			for (const membership of recipients) {

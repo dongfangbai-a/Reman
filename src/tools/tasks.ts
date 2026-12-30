@@ -1,3 +1,4 @@
+import type { ITerminalObservation } from '../timeline/timeline.ts';
 import type { EventHub } from '../common/events.ts';
 import { errorMessage, invalid, notFound } from '../common/errors.ts';
 import { newId, wrongKind } from '../common/ids.ts';
@@ -98,9 +99,11 @@ export class Tasks {
 		this.db.transaction(() => {
 			for (const row of this.db.all<ITaskRow>(`SELECT * FROM tasks WHERE status = 'running'`)) {
 				this.db.run(`UPDATE tasks SET status = 'interrupted', ended_at = COALESCE(ended_at, ?) WHERE task_id = ?`, Date.now(), row.task_id);
+				const latest = this.db.get<{ status: string }>("SELECT status FROM runs WHERE member_id = ? AND kind = 'response' ORDER BY run_id DESC LIMIT 1", row.member_id);
+				const wake = !latest || latest.status === 'completed';
 				this.timeline.appendTaskResult(row.member_id, {
-					taskId: row.task_id, toolName: row.tool_name, status: 'interrupted', output: row.output ?? '', stoppedOutput: stoppedOutput(row.output),
-				}, true);
+					taskId: row.task_id, toolName: row.tool_name, status: 'interrupted', output: row.output ?? '', stoppedOutput: stoppedOutput(row.output), recoveredOnStartup: true,
+				}, wake);
 				this.events.emit({ type: 'task.changed', memberId: row.member_id, taskId: row.task_id });
 			}
 		});
@@ -125,7 +128,7 @@ export class Tasks {
 		const settled = running.then(result => ({ result }), (error: unknown) => ({ error }));
 		task.done = Promise.all([settled, options.recorded]).then(([outcome]) => {
 			if ('result' in outcome) {
-				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output, outcome.result.notices);
+				this.finish(taskId, task, outcome.result.isError ? 'failed' : 'completed', outcome.result.output, outcome.result.notices, outcome.result.terminals);
 				return;
 			}
 			const stopped = task.cancelledBy !== undefined || this.closing;
@@ -209,7 +212,7 @@ export class Tasks {
 		task.controller.abort(new Error('已取消'));
 	}
 
-	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string, notices: readonly string[] = []): void {
+	private finish(taskId: string, task: IActiveTask, status: 'completed' | 'failed', output: string, notices: readonly string[] = [], terminals?: readonly ITerminalObservation[]): void {
 		this.active.delete(taskId);
 		if (this.closing) {
 			// 状态留着「运行中」，下次启动时改成中断、告诉成员。
@@ -233,7 +236,7 @@ export class Tasks {
 			const wokeFromIdle = delivery === 'wake' && (!this.isRunning(row.member_id) || this.isIdleCompacting(row.member_id));
 			if (!awaited && delivery !== 'none') {
 				this.timeline.appendTaskResult(row.member_id, {
-					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks,
+					taskId, toolName: row.tool_name, status: finalStatus, output, remainingTasks, ...(terminals?.length && { terminals }),
 					...wokeFromIdle && { wokeFromIdle: true as const },
 					...task.cancelledBy && { stoppedOutput: stoppedOutput(output) },
 					...task.cancelledBy === 'member' && { cancelledByMember: true },

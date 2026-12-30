@@ -22,7 +22,7 @@ For each matter, first identify what you will need to answer questions, make dec
 	- summarize 用一条摘要代替一条或多条内容，留在工作上下文中，与长期记忆分开。ids 为内容编号中的数字，summary 为摘要正文，keywords 为 1 到 10 个关键词。
 	- prune 从工作上下文中直接移除整组内容，不留摘要。
 	- 同一内容编号只能出现在一个操作中。
-	- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。包含无效编号的整项操作会被跳过。
+	- ids 只能写编号消息里方括号中的数字；不得写其他数字，多个编号间不存在必然的递增规律，不得按规律推测、补充或编造编号，也不能按差值推算或补齐下一个编号。编号冲突会使相关操作全部失效，多次编号错误会使整份方案被拒绝。
 	- 摘要合计必须显著短于所替代和删除的内容。简短但重要的信息可保留原文，或与同一事项的其他内容一起摘要。
 	- 关键词供日后查找被代替内容的原文：须原样取自被代替的内容（消息、工具调用及结果、你的输出），不取自思考；选择日后查找原文时会用到的具体词语，如文件名、函数名、命令、错误信息片段、ID、专有名词，不用泛化的词语。
 	**/
@@ -31,7 +31,7 @@ For each matter, first identify what you will need to answer questions, make dec
 - summarize replaces one or more items with a single summary in your working context, separate from long-term memory. Put the content numbers in ids, the text in summary and 1 to 10 keywords in keywords.
 - prune removes entire groups from the working context without a summary.
 - The same content number may appear in only one operation.
-- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. An invalid number invalidates the entire operation containing it.
+- ids may only contain the numbers in square brackets in the content-number messages; do not write any other number. There is no regular step between the numbers, so do not infer, fill in or invent numbers from a pattern, and do not work out or fill in the next number from the gap. Conflicts invalidate all affected operations. Repeated numbering errors can invalidate the entire plan.
 - The summaries together must be substantially shorter than the content replaced and deleted. Keep short, important items verbatim or summarize them with related material on the same matter.
 - Keywords are for finding the original text later: they must be taken verbatim from the replaced content (messages, tool calls and their results, your output), never from thinking; pick the concrete words you would search for later, such as file names, function names, commands, fragments of error messages, IDs, proper nouns — not generic words.`,
 	/*
@@ -59,25 +59,31 @@ For each matter, first identify what you will need to answer questions, make dec
 - Summaries of images and files should describe what is visible or what the file is for, and must not claim to have seen information that is not there. When content with images is summarized, note the image's file name or path in the summary so it can be found again.
 - Earlier summaries follow the same standard: once a matter is finished, its old summary and later content may be merged into one; summaries of finished matters can be trimmed further, and ones that lost their value can be deleted. When re-summarizing, keep the still-useful concrete information and the original wording from the old summary.`,
 	/*
-	只输出一个 JSON 对象，格式为 {"ops": [压缩操作, ...], "memory": []}。两个数组都必填，不得添加其他顶层字段。不要调用任何工具，不写其他文字。
-	ops 只允许以下操作：
-	- {"op": "summarize", "ids": [编号, ...], "summary": "摘要正文", "keywords": ["关键词", ...]}
-	- {"op": "prune", "ids": [编号, ...]}
-	仅当确需维护长期记忆时，才在 memory 中填写以下操作：
-	- {"op": "memory_add", "text": "添加的内容"}
-	- {"op": "memory_replace", "old_text": "原文", "new_text": "新的内容"}
-	不要把历史、工作进度、日志或一次性结论逐条写进记忆。
-	输出前检查 ops 非空、每项有可处理的编号、摘要合计显著缩短。逐组复核准备 prune 的内容，尤其是 ops 全为 prune 时。确认整份方案生效后，每条仍有用的信息在上下文中都有保留。若会丢失，改用 summarize 或保留原文。确认没有遗漏时，允许零摘要。
+	输出类型定义（所有字段均必填，不加其他字段）：Plan 的 ops 由 Summarize 或 Prune 组成，memory 由 MemoryAdd 或 MemoryReplace 组成。各项字段类型见下文。
+	ops、每个 ids 数组和每条 summary 都非空。不要把记忆当日志。逐组复核准备 prune 的内容。若整份方案生效后会丢失仍有用的信息，改用 summarize 或保留原文。确认没有遗漏时，允许零摘要。
+	示例仅说明结构。示例中 ids 里的 AAA、BBB 等表示内容编号。实际方案中，ids 里的值是本次上下文中真实存在且允许处理的内容编号，类型为正整数。操作数量和每项涉及的内容数量由实际内容决定，与示例无关。
+	{"ops":[
+	{"op":"summarize","ids":[AAA,BBB],"summary":"用户要求 CSV 采用不带 BOM 的 UTF-8。","keywords":["CSV","BOM"]},
+	{"op":"summarize","ids":[CCC,DDD,EEE],"summary":"我修复了 client.ts 的超时问题。测试通过，尚未部署。","keywords":["client.ts"]},
+	{"op":"prune","ids":[FFF,GGG]}
+	],"memory":[]}
+	只输出一个合法的 JSON 对象，顶层只能有 ops 和 memory 两个数组，都必填。不要调用任何工具，不要用 Markdown，不要写解释。
 	**/
-	output: `Output one JSON object of the form {"ops": [compaction operation, ...], "memory": []}. Both arrays are required. No other top-level fields are allowed. Do not call any tool or output any other text.
-Only these operations belong in ops:
-- {"op": "summarize", "ids": [number, ...], "summary": "summary text", "keywords": ["keyword", ...]}
-- {"op": "prune", "ids": [number, ...]}
-Only if long-term memory needs updating, put these operations in memory:
-- {"op": "memory_add", "text": "content to add"}
-- {"op": "memory_replace", "old_text": "original text", "new_text": "new content"}
-Never turn history, work progress, logs or one-off conclusions into a series of memory edits.
-Check that ops is nonempty, each operation targets eligible numbers and the summaries substantially reduce the total. Review each group marked for prune, especially if ops contains only prune operations. Verify that each useful fact will remain in context after the whole plan takes effect. If any would be lost, use summarize or keep the original. Zero summaries are fine if nothing useful is lost.`,
+	output: `Schema (all fields required, no extras):
+Plan = {"ops": (Summarize | Prune)[], "memory": (MemoryAdd | MemoryReplace)[]}
+Summarize = {"op": "summarize", "ids": integer[], "summary": string, "keywords": string[]}
+Prune = {"op": "prune", "ids": integer[]}
+MemoryAdd = {"op": "memory_add", "text": string}
+MemoryReplace = {"op": "memory_replace", "old_text": string, "new_text": string}
+ops, ids and summary must be nonempty. Never use memory as a log. Review each prune. Keep or summarize useful facts the plan would lose. Zero summaries are fine if nothing useful is lost.
+
+Example (structure only). AAA, BBB, etc. in ids represent content numbers. Actual ids are positive integers from eligible content-number messages in this context. Operation counts and group sizes depend on the content, not the example.
+{"ops":[
+{"op":"summarize","ids":[AAA,BBB],"summary":"The user wants CSV in UTF-8 without a BOM.","keywords":["CSV","BOM"]},
+{"op":"summarize","ids":[CCC,DDD,EEE],"summary":"I fixed a timeout in client.ts. Tests passed; deployment is pending.","keywords":["client.ts"]},
+{"op":"prune","ids":[FFF,GGG]}
+],"memory":[]}
+Return only one valid JSON object. Its only top-level fields are the required arrays ops and memory. Do not call any tool. No Markdown or explanations.`,
 
 	toolNotRun: 'No tool may be called in this compaction task, so nothing was run.',
 	lowReduction: (freed: number, after: number) => `Your proposal would reduce the context by only about ${freed}%, leaving it at about ${after}% of the window. Much of the eligible content remains untouched. The proposal is on hold. Compact more old summaries of completed work, old tool output and content no longer needed verbatim.`,
@@ -89,7 +95,7 @@ Check that ops is nonempty, each operation targets eligible numbers and the summ
 	retryWithoutMemory: (count: number) => `The previous plan contained only ${count} long-term memory edits. It was rejected and its output is omitted. Return only the two top-level arrays ops and memory. Use eligible content numbers for at least one summarize or prune operation in ops. Prioritize finished work, old summaries and repeated tool output. Do not modify long-term memory this time. Return "memory": [].`,
 	replayOmitted: 'The previous output is omitted. Regenerate the plan from the original context and the issues below.',
 	retryMemory: (max: number) => `If needed, include up to ${max} additions or replacements in memory. Otherwise return an empty array.`,
-	retryTail: 'Output the complete corrected plan as one JSON object, in the required format. Do not call any tool and do not write any other text.',
+	retryTail: 'Output the complete corrected plan as one valid JSON object with only the ops and memory arrays. Do not call any tool. No Markdown fences or explanations.',
 
 	scope: {
 		counts: (included: number, eligible: number) => `This input includes ${included} numbered groups. ${eligible} are eligible for compaction.`,
@@ -107,16 +113,20 @@ Check that ops is nonempty, each operation targets eligible numbers and the summ
 		limit: (limit: number, hardLimit: number) => `- Memory is limited to ${limit} characters. You may go over for now, but after your edits it must not exceed ${hardLimit} characters; when over the limit you may also merge or trim existing memory.`,
 		empty: 'Memory is currently empty.',
 		same: (chars: number) => `The current memory is the same as the "# Your memory" section at the start, ${chars} characters.`,
+		inNotice: (chars: number) => `The latest full memory is in the Memory section of the runtime update above (${chars} characters). Use that text for memory edits.`,
 		current: (chars: number, text: string) => `Current memory (${chars} characters, this is authoritative):\n${text}`,
 	},
 	problems: {
 		invalidJson: 'The output is not the required JSON format',
+		refusal: 'The model declined to provide a compaction plan',
 		toolCalled: (names: string) => `The output called tools (${names}); no tool may be called in this task`,
 		noUsableContext: 'No summarize or prune operation can be applied',
 		idsNeedNumbers: (count: number) => `Operations missing valid content numbers: ${count}`,
 		notProcessable: (count: number) => `Ineligible content numbers in summarize or prune operations (${count})`,
 		notExist: (count: number) => `Nonexistent content numbers in summarize or prune operations (${count})`,
-		duplicated: (count: number) => `Content numbers repeated across operations (${count})`,
+		duplicated: (count: number) => `Content numbers repeated across conflicting operations (${count})`,
+		redundant: (count: number) => `Redundant content numbers (${count})`,
+		numberLimit: (total: number, missing: number) => `Plan rejected: ${total} redundant or nonexistent number occurrences (${missing} nonexistent). Use only eligible group numbers, once each`,
 		numberList: (numbers: string, remaining: number) => `: ${numbers}${remaining ? ` (${remaining} more not shown)` : ''}`,
 		emptySummary: (count: number) => `Empty summaries: ${count}`,
 		invalidOps: (count: number) => `Invalid operations in ops (${count}). Only summarize and prune are allowed`,

@@ -11,7 +11,7 @@ import { queryKeys } from '../api/keys.ts';
 import { setTimelineFollowing, useContextUsage, useMemberStates, usePendingApprovals, useRuns, useStreams, useStreamText, useTasks, useTimeline } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import type { IMember, IMemberFolderState, IMemberState, IRunStats } from '../api/types.ts';
-import { OPTIMIZING, useStep, type IStep } from '../chat/activity.tsx';
+import { useStep, type IStep } from '../chat/activity.tsx';
 import { DropHint, useFileDrop, type IComposerHandle } from '../chat/Composer.tsx';
 import { DirectoryPill } from '../chat/DirectoryPill.tsx';
 import { Markdown } from '../chat/Markdown.tsx';
@@ -38,20 +38,19 @@ import { IdleCompactionPill } from './IdleCompactionPill.tsx';
 import { LiveOptimizationRow, OptimizationRow, type IRecordRetry } from './OptimizationRow.tsx';
 import { collectMarkers } from './markers.ts';
 import { ProcessBlock, SentMessage, type IBlockContext } from './ProcessBlock.tsx';
-import { buildRows, reuseRows, type Row } from './rows.ts';
+import { buildRows, LIVE_KEY, liveProcessKey, reuseRows, type Row } from './rows.ts';
 import { TimelineInput } from './TimelineInput.tsx';
 import { TimelineMarkers, type IJumpState } from './TimelineMarkers.tsx';
+import { currentIssueText } from './runPresentation.ts';
+import { ScheduledRetryButton, ScheduledRetryDialog } from './ScheduledRetry.tsx';
 import { ChangeNoticeRow, EventRow, ExternalEventRow, LiveRunRow, MemoryChangeRow, MessageRow, OmissionRow, OutputRow, PlanNoteRow, PruningRow, ReminderRow, RunRow, SummaryRow, UserInputRow } from './TimelineRows.tsx';
 
 /** 往下滚到离底部这么近时接着跟着新内容滚到底。 */
 const BOTTOM_SLACK = 40;
 /** 离顶部这么近时加载更早的。 */
 const TOP_SLACK = 120;
-/** 运行刚开始、还没有输出时那一段过程的标识。 */
-const LIVE_KEY = 'live';
 /** 进行中的压缩记录的标识。 */
 const LIVE_OPTIMIZATION_KEY = 'optimization:live';
-const THINKING: IStep = { verb: '正在思考' };
 
 /** 一个 AI 成员的时间线：成员页的中间（center）和视角页右边的时间线一栏（column）用同一个组件。 */
 export function TimelineView({ memberId, mode }: { memberId: string; mode: 'center' | 'column' }) {
@@ -110,7 +109,7 @@ function FolderNotice({ folder }: { folder: IMemberFolderState }) {
 
 function retryProblem(state: IMemberState | undefined) {
 	const cooldown = state?.compactionCooldown;
-	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : undefined;
+	return cooldown?.blocksReplies ? `整理冷却至 ${fullTime(cooldown.until)}，可先手动整理上下文` : state?.retry.problem ?? undefined;
 }
 
 /**
@@ -125,6 +124,7 @@ const RING_SLACK = 4;
 function Header({ member, state, mode }: { member: IMember; state: IMemberState | undefined; mode: 'center' | 'column' }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
+	const [scheduleOpen, setScheduleOpen] = useState(false);
 	const status = state?.status ?? 'idle';
 	const usage = useContextUsage(member.memberId, !member.deleted);
 	const optimizeProblem = usage.data?.optimizeProblem ?? null;
@@ -155,21 +155,22 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 	const act = async (path: string) => {
 		setError(undefined);
 		try {
-			await api('POST', `/v1/members/${member.memberId}/${path}`);
+			await api('POST', `/v1/members/${member.memberId}/${path}`, path === 'retry' && state?.retry.runId != null ? { runId: state.retry.runId } : undefined);
 			if (path === 'restore') await queryClient.invalidateQueries({ queryKey: queryKeys.members });
 		} catch (caught) {
 			setError(errorMessage(caught));
+			if (path === 'retry') void queryClient.invalidateQueries({ queryKey: queryKeys.memberStates });
 		}
 	};
 	return (
 		<header className="shrink-0 border-b border-line">
-			<div className={clsx('@container flex h-12 items-center gap-2 pl-4', HEADER_RIGHT)}>
+			<div className={clsx('@container flex h-12 items-center gap-1 pl-3 md:gap-2 md:pl-4', HEADER_RIGHT)}>
 				{mode === 'center' && <BackButton to="/" />}
 				<div className="relative shrink-0">
 					<Avatar member={member} size={24} />
 					{!member.deleted && <StatusDot status={status} className="absolute -bottom-0.5 -right-0.5 size-2 ring-2 ring-page" />}
 				</div>
-				<span ref={nameRef} className="min-w-0 truncate font-semibold">{member.name}</span>
+				<span ref={nameRef} className="min-w-8 truncate font-semibold">{member.name}</span>
 				{/* 窄时（两侧栏占了地方、手机）先让出地方给名字：不写状态，头像上的圆点和下面的出错原因已经表示了。手机上模型标签移到了输入框底部一行，状态也只留头像上的圆点。 */}
 				<span className="flex shrink-0 items-center gap-1 text-xs @max-[30rem]:hidden max-md:hidden">
 					<span className={status === 'failed' && !member.deleted ? 'text-danger' : 'text-fg-3'}>{member.deleted ? '已删除' : STATUS_LABELS[status]}</span>
@@ -188,6 +189,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 				<div ref={spacerRef} className="flex-1" />
 				{member.deleted && <Button className="shrink-0" onClick={() => void act('restore')}><ArchiveRestore size={15} />恢复</Button>}
 				<div className="flex shrink-0 items-center gap-0.5">
+					{!member.deleted && state?.scheduledRetry && <ScheduledRetryButton plan={state.scheduledRetry} onClick={() => setScheduleOpen(true)} />}
 					{!member.deleted && (member.paused
 						? <IconButton label="恢复" onClick={() => void act('resume')}><Play size={16} /></IconButton>
 						: <IconButton label="暂停" onClick={() => void act('pause')}><Pause size={16} /></IconButton>)}
@@ -211,10 +213,18 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 					/>
 				</div>
 			</div>
-			{(status === 'failed' || status === 'interrupted') && state?.error && (
-				<div className={clsx('flex items-start gap-2 border-t px-4 py-2 text-[13px]', status === 'failed' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-line bg-hover text-fg-2')}>
-					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{STATUS_LABELS[status]}：{state.error}</span>
-					<TextButton tone="danger" problem={retryProblem(state)} className="underline underline-offset-2 hover:decoration-2" onClick={() => void act('retry')}>重试</TextButton>
+			{!member.deleted && state && (status === 'failed' || status === 'interrupted' || state.retry.canRetry || state.retry.canSchedule) && (
+				<div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line bg-hover px-4 py-2 text-[13px] text-fg-2">
+					<div className="flex min-w-0 flex-[1_1_20rem] items-start gap-2">
+						{status === 'failed' ? <CircleAlert aria-hidden size={15} className="mt-0.5 shrink-0 text-danger" /> : status === 'interrupted' ? <TriangleAlert aria-hidden size={15} className="mt-0.5 shrink-0 text-warning" /> : null}
+						<span className="min-w-0 [overflow-wrap:anywhere]">
+							{status === 'failed' || status === 'interrupted' ? currentIssueText(status, state.issue, state.retry.canRetry, state.retryAfterAt) : '可以重试回复。'}
+						</span>
+					</div>
+					<div className="flex flex-wrap items-center gap-2">
+						{state.retry.canSchedule && !state.scheduledRetry && <Button className="h-8 px-2.5 text-xs" onClick={() => setScheduleOpen(true)}>定时重试</Button>}
+						{(state.retry.canRetry || state.retry.canSchedule) && <Button variant="primary" className="h-8 px-2.5 text-xs" disabled={!state.retry.canRetry} title={retryProblem(state)} onClick={() => void act('retry')}>立即重试</Button>}
+					</div>
 				</div>
 			)}
 			{state?.compactionCooldown && !member.deleted && (
@@ -223,6 +233,7 @@ function Header({ member, state, mode }: { member: IMember; state: IMemberState 
 				</div>
 			)}
 			{error && <div className="border-t border-line px-4 py-1.5 text-xs text-danger">操作失败：{error}</div>}
+			{scheduleOpen && !member.deleted && <ScheduledRetryDialog key={member.memberId} memberId={member.memberId} plan={state?.scheduledRetry ?? null} onClose={() => setScheduleOpen(false)} />}
 		</header>
 	);
 }
@@ -322,7 +333,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	// 只订阅流式输出的样子，内容由显示它的组件订阅：每来一段增量不重画整条时间线。
 	const stream = useStreams(useShallow(store => {
 		const current = store.streams[memberId];
-		return current && { requestId: current.requestId, optimizingSince: current.optimizingSince, hasText: current.text !== '', hasReasoning: current.reasoning !== '' };
+		return current && { requestId: current.requestId, optimizingSince: current.optimizingSince, hasText: current.hasText, hasReasoning: current.hasReasoning };
 	}));
 
 	// 内容没变的行沿用上一次的对象，行组件跳过重画：新增一条、成员状态变时只画变了的几行，往上翻页只画新的一页。
@@ -359,7 +370,6 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	const runningRunId = currentRun?.runId;
 	/** 进行中的回复运行：时间线最后一行写「运行中」和统计，结束时原地换成运行结束的分隔线。 */
 	const liveRun = member.deleted || hasNewer || currentRun?.kind !== 'response' ? undefined : currentRun;
-	const latestFailed = state?.status === 'failed' || state?.status === 'interrupted' ? runs.data?.find(run => run.kind === 'response' && run.status !== 'running')?.runId : undefined;
 	// 压缩请求的思考在压缩记录里，不算在过程里。
 	const visibleStream = stream && !hasNewer && stream.optimizingSince === null && !entries.some(entry => 'requestId' in entry && entry.requestId === stream.requestId) ? stream : undefined;
 	const optimizing = state?.activity?.phase === 'optimizing' && !hasNewer ? state.activity : undefined;
@@ -373,13 +383,16 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 	}), [usage.data?.optimizeProblem, memberId]);
 	const [openedThinking] = useState(() => new Set<number>());
 	const blockContext = useMemo<IBlockContext>(() => ({ memberId, approvals: pending, taskByCall, runningRunId, openedThinking }), [memberId, pending, taskByCall, runningRunId, openedThinking]);
+	// 只更新本轮仍有未完成调用的过程，沙箱就绪不应让所有历史行跟着重画。
+	const calls = state?.activity?.phase === 'tools' ? state.activity.calls : undefined;
+	const sandboxContext = useMemo(() => calls?.some(call => call.sandboxInitializing) ? { ...blockContext, sandboxCalls: calls } : undefined, [blockContext, calls]);
 
-	// 运行中，最后一段过程后面写成员正在做什么；最后一行不是过程时（运行刚开始）另起一段。整理上下文时不写在这里，末尾是进行中的压缩记录；
-	// 压缩完换成下一步之前，写的内容还停在「正在整理上下文」，这时接下来就是请求模型。
+	// 统计行承担短状态。只有实际步骤或有可展开的思考内容时才显示过程，正文单独渲染。
 	const step = useStep(memberId, state);
-	const live = optimizing || hasNewer ? undefined : step?.verb === OPTIMIZING.verb ? THINKING : step ?? (visibleStream ? THINKING : undefined);
+	const live = optimizing || hasNewer || state?.activity?.request?.retry ? undefined : step;
 	const lastRow = rows.at(-1);
-	const liveKey = live ? lastRow?.kind === 'process' ? lastRow.key : LIVE_KEY : undefined;
+	const thinkingId = visibleStream?.hasReasoning ? visibleStream.requestId : undefined;
+	const liveKey = liveProcessKey(lastRow, !!live, thinkingId);
 	// 每段过程默认跟着「展开全部过程」，单独点过的记下来；改「展开全部过程」时都重新跟着它。
 	const expandAll = usePreferences(preferences => preferences.timelineExpandProcess);
 	const [opened, setOpened] = useState<ReadonlyMap<string, boolean>>(() => new Map());
@@ -391,7 +404,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 		isOpenNow.current = isOpen;
 	});
 	const toggle = useCallback((key: string) => setOpened(current => new Map(current).set(key, !isOpenNow.current(key))), []);
-	// 运行刚开始时点开的那段有了输出、变成正式的一段：展开状态记到它名下。
+	// 流式思考写入时间线后，展开状态记到正式过程名下。
 	useEffect(() => {
 		if (!liveKey || liveKey === LIVE_KEY || !opened.has(LIVE_KEY)) return;
 		setOpened(current => {
@@ -655,7 +668,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 					{timeline.data?.hasOlder && (
 						<div className="mb-3 flex justify-center text-fg-3">{loadingOlder ? <LoaderCircle size={16} className="animate-spin" /> : <span className="text-xs">向上滚动加载更早的内容</span>}</div>
 					)}
-					{timeline.data && entries.length === 0 && !visibleStream && <div className="py-8 text-center text-[13px] text-fg-3">暂无内容</div>}
+					{timeline.data && rows.length === 0 && !visibleStream && <div className="py-8 text-center text-[13px] text-fg-3">暂无内容</div>}
 					{rows.map((row, index) => (
 						<TimelineRow
 							key={row.key}
@@ -664,24 +677,24 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							open={row.kind === 'process' ? isOpen(row.key) : row.kind === 'optimization' && openRecords.has(row.key)}
 							onToggle={row.kind === 'optimization' ? toggleRecord : toggle}
 							live={row.key === liveKey ? live : undefined}
-							streamRequestId={row.key === liveKey ? visibleStream?.requestId : undefined}
-							context={blockContext}
+							streamRequestId={row.key === liveKey ? thinkingId : undefined}
+							context={sandboxContext && row.kind === 'process' && row.steps.some(step => step.kind === 'call' && !step.result && step.call?.runId === runningRunId)
+								? sandboxContext : blockContext}
 							member={member}
 							memberById={memberById}
-							canRetry={row.kind === 'run' && row.run.runId === latestFailed}
-							retryProblem={row.kind === 'run' && row.run.runId === latestFailed ? retryProblem(state) : undefined}
 							retry={!member.deleted && row.kind === 'optimization' && row.key === latestRecord && row.entry.optimization.status === 'failed' ? retryRecord : undefined}
 						/>
 					))}
 					{liveKey === LIVE_KEY && (
 						<div key={LIVE_KEY} className={gapAbove('process', lastRow?.kind)}>
-							<ProcessBlock steps={[]} context={blockContext} open={isOpen(LIVE_KEY)} onToggle={() => toggle(LIVE_KEY)} live={live} streamRequestId={visibleStream?.requestId} />
+							<ProcessBlock steps={[]} context={blockContext} open={isOpen(LIVE_KEY)} onToggle={() => toggle(LIVE_KEY)} live={live} streamRequestId={thinkingId} />
 						</div>
 					)}
 					{optimizing && (
 						<div key={LIVE_OPTIMIZATION_KEY} className={lastRow?.kind === 'optimization' ? 'mt-1.5' : gapAbove('optimization', lastRow?.kind)}>
 							<LiveOptimizationRow
 								request={optimizing.optimizationRequest}
+								activity={optimizing}
 								requests={optimizing.optimizationRequests}
 								memberId={memberId}
 								streamRequestId={optimizationStream?.hasReasoning ? optimizationStream.requestId : undefined}
@@ -691,7 +704,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 							/>
 						</div>
 					)}
-					{visibleStream?.hasText && <div className={gapAbove('output', 'process')}><StreamText memberId={memberId} requestId={visibleStream.requestId} /></div>}
+					{visibleStream?.hasText && <div className={gapAbove('output', liveKey === LIVE_KEY ? 'process' : lastRow?.kind)}><StreamText memberId={memberId} requestId={visibleStream.requestId} /></div>}
 					{hasNewer && (
 						<div className="mt-3 flex justify-center text-fg-3">{loadingNewer ? <LoaderCircle size={16} className="animate-spin" /> : <span className="text-xs">向下滚动加载更新的内容</span>}</div>
 					)}
@@ -700,6 +713,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
 						<div key={`live-run:${liveRun.runId}`} className={gapAbove('run', visibleStream?.hasText ? 'output' : optimizing ? 'optimization' : liveKey === LIVE_KEY ? 'process' : lastRow?.kind)}>
 							<LiveRunRow
 								run={liveRun}
+								step={step}
 								waiting={state?.status === 'waiting_approval'}
 								waitStart={pending.length > 0 ? Math.min(...pending.map(approval => approval.createdAt)) : undefined}
 							/>
@@ -741,7 +755,7 @@ function Body({ member, state, memberById }: { member: IMember; state: IMemberSt
  * 时间线的一行。行的对象和其他属性都没变时跳过重画（排行时内容没变的行沿用上一次的对象），
  * 所以属性里只放这一行要的：展开状态是布尔，回调不跟着渲染变，运行中的那段才有 live、streamRequestId。
  */
-const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, canRetry, retryProblem, retry }: {
+const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, live, streamRequestId, context, member, memberById, retry }: {
 	row: Row;
 	className: string | undefined;
 	open: boolean;
@@ -751,14 +765,12 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 	context: IBlockContext;
 	member: IMember;
 	memberById: Map<string, IMember>;
-	canRetry: boolean;
-	retryProblem?: string;
 	retry: IRecordRetry | undefined;
 }) {
 	const content = (() => {
 		switch (row.kind) {
 			case 'run':
-				return <RunRow run={row.run} canRetry={canRetry} retryProblem={retryProblem} />;
+				return <RunRow run={row.run} />;
 			case 'process':
 				return <ProcessBlock steps={row.steps} context={context} open={open} onToggle={() => onToggle(row.key)} live={live} streamRequestId={streamRequestId} />;
 			case 'sent':
@@ -766,7 +778,7 @@ const TimelineRow = memo(function TimelineRow({ row, className, open, onToggle, 
 			case 'output':
 				return <OutputRow entry={row.entry} />;
 			case 'optimization':
-				return <OptimizationRow row={row} open={open} onToggle={() => onToggle(row.key)} openedThinking={context.openedThinking} retry={retry} />;
+				return <OptimizationRow row={row} memberId={context.memberId} open={open} onToggle={() => onToggle(row.key)} openedThinking={context.openedThinking} retry={retry} />;
 			case 'entry':
 				return <EntryRow entry={row.entry} member={member} memberById={memberById} />;
 		}

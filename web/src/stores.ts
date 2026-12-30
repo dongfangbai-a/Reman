@@ -127,7 +127,7 @@ export const usePreferences = create<IPreferences>()(persist(set => ({
 	membersPath: undefined,
 	perspectiveConversations: {},
 	timelineMembers: {},
-	memberFilter: 'all',
+	memberFilter: 'ai',
 	// 用户明确要求成员页默认按最新创建排序。
 	memberSort: 'newest',
 	conversationSort: 'recent',

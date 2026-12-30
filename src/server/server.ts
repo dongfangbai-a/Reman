@@ -1,3 +1,4 @@
+import { optimizationPresentation, readRunDiagnostics, runIssueText } from '../runs/requestDiagnostics.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -161,6 +162,7 @@ export class RuntimeServer {
 		// 通知设置存在运行时自己的数据目录里，网页端设置页和桌面壳的通知生成都用它。
 		this.route('GET', '/v1/notification-settings', () => this.runtime.notifications.settingsSnapshot());
 		this.route('PUT', '/v1/notification-settings', (_, body) => this.runtime.notifications.updateSettings(body));
+		this.route('PUT', '/v1/members/:memberId/stop-reminder', ({ memberId }, body) => this.runtime.notifications.setStopReminder(memberId!, boolean(body, 'enabled')));
 
 		this.route('GET', '/v1/models', () => models.list());
 		// 整个替换 models.json；供应商没给 apiKey 时沿用原来的。
@@ -194,24 +196,31 @@ export class RuntimeServer {
 			for (const [toolName, policy] of policies) tools.checkPolicy(toolName, policy);
 			const hasWorkingDirectory = 'workingDirectory' in body;
 			const workingDirectory = hasWorkingDirectory ? checkWorkingDirectory(nullable(body, 'workingDirectory')) : undefined;
-			const files = memberFiles(body);
-			let member = memberFolders.create(string(body, 'name'), files);
-			// 没给的工具设置和技能按现在的默认记下来，以后改默认设置不影响它。
-			this.runtime.pinToolSettings([member.memberId]);
-			this.runtime.pinSkills([member.memberId]);
-			for (const [toolName, policy] of policies) tools.setPolicy(member.memberId, toolName, policy);
-			if (hasWorkingDirectory && (files.definition?.workingDirectory ?? null) !== (workingDirectory ?? null)) {
-				member = memberFolders.setWorkingDirectory(member.memberId, workingDirectory ?? null);
-			}
-			return { member: members.get(member.memberId)! };
+			const { files, warnings } = memberFiles(body);
+			const member = memberFolders.applyFiles('member_create', [{ name: string(body, 'name'), files: {
+				...files, definition: {
+					...files.definition,
+					tools: files.definition?.tools ?? tools.defaultEnabledNames(),
+					skills: files.definition?.skills ?? this.runtime.skills.defaults(),
+					...(hasWorkingDirectory ? { workingDirectory } : {}),
+				},
+			} }], ([created]) => {
+				tools.pinPolicies([created!.memberId]);
+				for (const [toolName, policy] of policies) tools.setPolicy(created!.memberId, toolName, policy);
+			})[0]!;
+			return { member: members.requireAi(member.memberId), ...(warnings.length > 0 && { warnings }) };
 		});
 		this.route('GET', '/v1/members/:memberId', ({ memberId }) => ({ member: members.get(memberId!) ?? throwNotFound(`成员不存在：${memberId}`) }));
 		this.route('PUT', '/v1/members/:memberId/model', ({ memberId }, body) => {
-			if (!('model' in body) || !('reasoning' in body)) throw invalid('须提供 model 和 reasoning，不指定时填 null');
-			return { member: memberFolders.setModel(memberId!, body['model'], body['reasoning']) };
+			const hasModel = 'model' in body;
+			if (hasModel !== ('reasoning' in body) || (!hasModel && !('fastMode' in body))) throw invalid('须提供 model 和 reasoning，或只提供 fastMode');
+			return { member: memberFolders.setModel(memberId!, body['model'], body['reasoning'], body['fastMode']) };
 		});
-		// 改 AI 成员的文件：definition 整个替换 member.json，prompt 替换 prompt.md；没给的不变。
-		this.route('PUT', '/v1/members/:memberId/files', ({ memberId }, body) => ({ member: memberFolders.update(memberId!, memberFiles(body)) }));
+		// definition 替换已知配置，原文件的未知字段由服务端保留。
+		this.route('PUT', '/v1/members/:memberId/files', ({ memberId }, body) => {
+			const { files, warnings } = memberFiles(body);
+			return { member: memberFolders.update(memberId!, files), ...(warnings.length > 0 && { warnings }) };
+		});
 		this.route('DELETE', '/v1/members/:memberId', ({ memberId }) => (memberFolders.remove(memberId!), {}));
 		this.route('POST', '/v1/members/:memberId/restore', ({ memberId }) => ({ member: this.runtime.restoreMember(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/purge', async ({ memberId }) => (await this.runtime.purgeMember(memberId!), {}));
@@ -385,6 +394,27 @@ export class RuntimeServer {
 			tools.setPolicy(memberId!, toolName!, string(body, 'policy') as ToolPolicy);
 			return { tools: tools.list(memberId!) };
 		});
+		this.route('GET', '/v1/model-request-debug', () => this.runtime.requestDebug.state);
+		this.route('PUT', '/v1/model-request-debug', (_, body, _url, _raw, request) => {
+			const mode = string(body, 'mode');
+			if (mode !== 'off' && (!LOCAL_HOSTS.has(hostName(request.headers.host)) || request.headers['x-forwarded-for'] || request.headers['cf-connecting-ip'])) {
+				throw new RuntimeError('forbidden', '只能在运行时本机开启请求记录', 403);
+			}
+			if (mode === 'full' && body['confirmContent'] !== true) throw invalid('详细记录需确认保存对话正文');
+			return this.runtime.requestDebug.change(mode, string(body, 'version'));
+		});
+		this.route('GET', '/v1/unattended', () => this.runtime.unattended);
+		this.route('PUT', '/v1/unattended', (_, body) => {
+			const enabled = boolean(body, 'enabled');
+			const version = string(body, 'version');
+			const ids = body['approveIds'] === undefined ? [] : body['approveIds'];
+			if (!Array.isArray(ids) || !ids.every(id => Number.isSafeInteger(id) && id > 0) || (!enabled && ids.length > 0)) {
+				throw invalid('approveIds 必须是正整数数组，只能在开启无人值守时一并允许');
+			}
+			if (version !== this.runtime.unattended.version) throw new RuntimeError('stale_mode', '无人值守状态已变化，请重新确认', 409);
+			this.runtime.setUnattended(enabled, ids);
+			return this.runtime.unattended;
+		});
 		this.route('GET', '/v1/approvals', (_, __, url) => ({
 			approvals: approvals.list({ memberId: url.searchParams.get('memberId') ?? undefined, pendingOnly: url.searchParams.get('pending') !== '0' }),
 		}));
@@ -466,25 +496,35 @@ export class RuntimeServer {
 		this.route('PUT', '/v1/terminals/limits', (_, body) => ({ limits: terminals.setMaxAiTerminals(body['maxAiTerminals']) }));
 		this.route('POST', '/v1/members/:memberId/pause', ({ memberId }) => ({ member: runs.pause(memberId!) }));
 		this.route('POST', '/v1/members/:memberId/resume', ({ memberId }) => ({ member: runs.resume(memberId!) }));
-		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }) => (runs.retry(memberId!), {}));
+		this.route('POST', '/v1/members/:memberId/retry', ({ memberId }, body) => (runs.retry(memberId!, body['runId'] === undefined ? undefined : number(body, 'runId')), {}));
+		this.route('PUT', '/v1/members/:memberId/scheduled-retry', ({ memberId }, body) => {
+			const revision = nullable(body, 'expectedRevision');
+			if (revision === undefined) throw invalid('缺少 expectedRevision');
+			return runs.setScheduledRetry(memberId!, number(body, 'minutes'), revision);
+		});
+		this.route('DELETE', '/v1/members/:memberId/scheduled-retry', ({ memberId }, body) => {
+			runs.cancelScheduledRetry(memberId!, string(body, 'expectedRevision'));
+			return {};
+		});
 		// 全部 AI 成员的状态，前端显示状态圆点用。暂停的成员手动压缩时也在运行：先看有没有运行，运行中按运行报，结束后再回到已暂停。
 		// state 是运行时算的工作状态（含「彻底空闲」quiescent：没在运行、没在整理、没后台任务、没有待处理的内容），见 /v1/members/:id/work。
 		this.route('GET', '/v1/member-states', () => ({
 			states: members.list().filter(member => member.type === 'ai' && !member.deleted).map((member): IMemberState => {
 				const state = work.snapshot(member.memberId).state;
-				const compactionCooldown = runs.cooldown(member.memberId);
+				const info = { memberId: member.memberId, state, compactionCooldown: runs.cooldown(member.memberId),
+					scheduledRetry: runs.scheduledRetry(member.memberId), retry: runs.retryEligibility(member.memberId) };
 				if (runs.isRunning(member.memberId)) {
 					return {
-						memberId: member.memberId,
-						state, compactionCooldown,
+						...info,
 						status: approvals.hasPending(member.memberId) ? 'waiting_approval' : 'running',
 						error: null,
 						activity: runs.activity(member.memberId) ?? null,
 					};
 				}
-				if (member.paused) return { memberId: member.memberId, state, compactionCooldown, status: 'paused', error: null, activity: null };
+				if (member.paused) return { ...info, status: 'paused', error: null, activity: null };
 				const stop = runs.stopReason(member.memberId);
-				return { memberId: member.memberId, state, compactionCooldown, status: stop?.status ?? 'idle', error: stop?.error ?? null, activity: null };
+				return { ...info, status: stop?.status ?? 'idle', error: stop ? runIssueText(stop.issue) ?? (stop.status === 'failed' ? '运行失败' : '运行中断') : null,
+					...(stop?.issue && { issue: stop.issue }), retryAfterAt: stop?.retryAfterAt, activity: null };
 			}),
 		}));
 		// 更新重启确认：先暂停开始新的运行，再把会被中断的成员、后台任务和终端列出来。
@@ -555,15 +595,34 @@ export class RuntimeServer {
 			return { usage: runs.usageOverview({ range, timeZone, granularity }) };
 		});
 		this.route('GET', '/v1/members/:memberId/runs', ({ memberId }, _, url) => ({
-			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter'))),
+			runs: (members.requireIncludingDeleted(memberId!), runs.list(memberId!, queryNumber(url, 'limit'), queryNumber(url, 'endedAfter')).map(run => ({
+				...run, error: runIssueText(run.issue) ?? (run.status === 'failed' ? '运行失败' : null),
+			}))),
 		}));
+		this.route('GET', '/v1/members/:memberId/runs/:runId/diagnostics', ({ memberId, runId }, _, url) => {
+			members.requireIncludingDeleted(memberId!);
+			const kind = url.searchParams.get('kind') ?? undefined;
+			if (kind !== undefined && kind !== 'response' && kind !== 'optimization') throw invalid('无效的请求类型');
+			const id = Number(runId);
+			const requestIds = url.searchParams.getAll('requestId').map(Number);
+			if (![id, ...requestIds].every(value => Number.isSafeInteger(value) && value > 0) || requestIds.length > 100) throw invalid('无效的运行或请求编号');
+			return readRunDiagnostics(this.runtime.db, memberId!, id, {
+				kind, after: queryNumber(url, 'after'), limit: queryNumber(url, 'limit'), requestIds,
+				recovered: url.searchParams.get('recovered') === '1', display: url.searchParams.get('display') === '1',
+			});
+		});
 		// 时间线：after 往后取，before 往前翻页。消息条目带上消息内容。已删除的成员的也能看。
 		this.route('GET', '/v1/members/:memberId/timeline', ({ memberId }, _, url) => {
 			members.requireIncludingDeleted(memberId!);
 			const items = timeline.list(memberId!, { afterItemId: queryNumber(url, 'after'), beforeItemId: queryNumber(url, 'before'), limit: queryNumber(url, 'limit') });
 			// 这一页的消息一次取完，不一条一条查。
 			const byId = messages.getMany(items.flatMap(item => item.kind === 'message' ? [item.messageId] : []));
-			return { items: items.map((item): TimelineEntry => item.kind === 'message' ? { ...item, message: byId.get(item.messageId)! } : item) };
+			const optimizations = optimizationPresentation(this.runtime.db, memberId!, items.flatMap(item => item.kind === 'optimization' ? [item.optimization] : [])).values();
+			return { items: items.map((item): TimelineEntry => {
+				if (item.kind === 'message') return { ...item, message: byId.get(item.messageId)! };
+				if (item.kind === 'optimization') return { ...item, optimization: optimizations.next().value! };
+				return item;
+			}) };
 		});
 		// 用户直接对成员说话：进时间线并唤醒它，不属于任何对话。
 		this.route('POST', '/v1/members/:memberId/timeline', ({ memberId }, body) => ({
@@ -900,7 +959,8 @@ function sameSecret(actual: string, expected: string): boolean {
 }
 
 const WEB_CONTENT_TYPES: Record<string, string> = {
-	'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+	'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+	'.css': 'text/css; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
 	'.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
 	'.woff2': 'font/woff2', '.wasm': 'application/wasm',
 };
@@ -962,14 +1022,16 @@ function sendFile(response: ServerResponse, file: FileReply): void {
 }
 
 /** 请求里的成员文件：definition 按 member.json 的规则检查。 */
-function memberFiles(body: Body): IMemberFiles {
+function memberFiles(body: Body): { files: IMemberFiles; warnings: readonly string[] } {
 	let definition: IMemberDefinition | undefined;
+	let warnings: readonly string[] = [];
 	if (body['definition'] !== undefined) {
 		const parsed = parseDefinition(JSON.stringify(body['definition']));
 		if (parsed.issues) throw invalid(`成员配置有误：${parsed.issues.join('；')}`);
 		definition = parsed.definition;
+		warnings = parsed.warnings;
 	}
-	return { definition, prompt: optional(body, 'prompt', 'string') };
+	return { files: { definition, prompt: optional(body, 'prompt', 'string') }, warnings };
 }
 
 /** 客户端中途断开时 Node 抛的错：ECONNRESET，或者请求被 abort 时的 `aborted`。 */

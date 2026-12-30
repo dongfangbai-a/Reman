@@ -108,6 +108,13 @@ export class MemberPage {
 		});
 	}
 
+	/** 新建下属时沿用创建者当前的列表分组；创建者未分组时不写关系。调用方与成员创建在同一事务里。 */
+	placeNewSubordinate(memberId: string, creatorId: string): void {
+		const section = this.db.get<{ section_id: string }>(`SELECT section_id FROM member_section_members
+			WHERE member_id = ? ORDER BY rowid DESC LIMIT 1`, creatorId);
+		if (section && this.placeMember(memberId, section.section_id)) this.events.emit({ type: 'memberSections.changed' });
+	}
+
 	/**
 	 * 把成员移到以它的工作目录命名的分组，分组不存在时新建、排在最后。已经在那里时什么都不改。返回全部分组。
 	 * 成员没有指定工作目录（真人，或用默认目录的 AI 成员）时报错。之后改工作目录和已有的分组没有关系。

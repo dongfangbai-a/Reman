@@ -1,3 +1,4 @@
+import { addCacheTotals, cacheAggregateSql, cacheTotals, type CacheRow } from './cacheUsage.ts';
 import { addDays, localTime, toInstant, weekday, type ILocalTime } from '../common/time.ts';
 import type { IReadOnlyDatabase } from '../database/database.ts';
 import type { IUsageGroup, IUsageTotals, UsageGroupBy } from './runs.ts';
@@ -62,7 +63,7 @@ type CalendarDate = Pick<ILocalTime, 'year' | 'month' | 'day'>;
 type MutableUsageSummary = { -readonly [K in keyof IUsageSummary]: IUsageSummary[K] };
 
 function emptyUsageSummary(): MutableUsageSummary {
-	return { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, failedRequests: 0 };
+	return { requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0, failedRequests: 0 };
 }
 
 function dateOnly(local: ILocalTime): CalendarDate {
@@ -252,7 +253,7 @@ export function usageBuckets(
 const USAGE_KINDS = ['response', 'optimization'] as const;
 type UsageKind = typeof USAGE_KINDS[number];
 
-/** 一类请求在一段时间里的五项合计；kind 为空字符串时不分类。 */
+/** 一类请求在一段时间里的用量和覆盖数；kind 为空字符串时不分类。 */
 function usageAggregateSql(kind: UsageKind | ''): string {
 	const ofKind = kind === '' ? '' : ` AND kind = '${kind}'`;
 	const completed = `status = 'completed'${ofKind}`;
@@ -263,11 +264,13 @@ function usageAggregateSql(kind: UsageKind | ''): string {
 		tokens('input'),
 		tokens('cached'),
 		tokens('output'),
+		cacheAggregateSql(kind, `FILTER (WHERE ${completed})`),
+		...(['input', 'cached', 'output'] as const).map(column => `COUNT(${column}_tokens) FILTER (WHERE ${completed}) AS ${kind}${column}Reports`),
 	].join(', ');
 }
 
 /**
- * 一段时间 [?, ?) 里两类请求各五项合计。趋势的每个桶和上一周期都用这一条：
+ * 一段时间 [?, ?) 里两类请求各项合计。趋势的每个桶和上一周期都用这一条：
  * 每次都是 started_at 索引上的一次范围查找，没有分组，也不用临时 B-tree；
  * 当前范围的合计和按类型的拆分由各桶相加得到，不另外再查一遍。
  */
@@ -280,7 +283,7 @@ export const USAGE_RANGE_SQL = `SELECT ${USAGE_KINDS.map(usageAggregateSql).join
 export const USAGE_EARLIEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at LIMIT 1";
 export const USAGE_LATEST_SQL = "SELECT started_at FROM model_requests WHERE status IN ('completed', 'failed', 'stopped') ORDER BY started_at DESC LIMIT 1";
 
-type UsageRangeRow = Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens`, number>;
+type UsageRangeRow = CacheRow<UsageKind> & Record<`${UsageKind}requests` | `${UsageKind}failedRequests` | `${UsageKind}inputTokens` | `${UsageKind}cachedTokens` | `${UsageKind}outputTokens` | `${UsageKind}${'input' | 'cached' | 'output'}Reports`, number>;
 
 function readRange(reader: IReadOnlyDatabase, since: number, until: number): UsageRangeRow {
 	const row = reader.get<UsageRangeRow>(USAGE_RANGE_SQL, since, until);
@@ -290,11 +293,13 @@ function readRange(reader: IReadOnlyDatabase, since: number, until: number): Usa
 
 function addRow(target: MutableUsageSummary, row: UsageRangeRow, kind: UsageKind): void {
 	target.requests += row[`${kind}requests`];
+	addCacheTotals(target, cacheTotals(row, kind));
 	// 列名和 usageAggregateSql 里拼出来的一致。
 	target.failedRequests += row[`${kind}failedRequests`];
 	target.inputTokens += row[`${kind}inputTokens`];
 	target.cachedTokens += row[`${kind}cachedTokens`];
 	target.outputTokens += row[`${kind}outputTokens`];
+	for (const field of ['inputReports', 'cachedReports', 'outputReports'] as const) target[field] += row[`${kind}${field}`];
 }
 
 function usageConditions(memberId?: string, since?: number, until?: number): { range: string; params: (string | number)[] } {
@@ -315,8 +320,13 @@ function usageConditions(memberId?: string, since?: number, until?: number): { r
 	return { range: conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '', params };
 }
 
-/** 只算成功的请求，按模型或按成员分组，默认按输入 token 从多到少。 */
-export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, memberId?: string, since?: number, until?: number): IUsageGroup[] {
+// 已由分组查询限定 completed。三个聚合必须使用同一批样本，不能把缺少计时的输出计入分子。
+const TIMED_OUTPUT = 'FILTER (WHERE request.output_duration_ms > 0 AND request.output_tokens > 0)';
+const MODEL_SPEED_SQL = `, SUM(request.output_tokens) ${TIMED_OUTPUT} AS timedTokens,
+	SUM(request.output_duration_ms) ${TIMED_OUTPUT} AS timedMs, COUNT(*) ${TIMED_OUTPUT} AS timedRequests`;
+
+/** 只算成功的请求。仅看板的模型排行在原查询中附带输出速度，成员和通用用量查询不读计时列。 */
+export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy | 'modelWithSpeed', memberId?: string, since?: number, until?: number): IUsageGroup[] {
 	const { range, params } = usageConditions(memberId, since, until);
 	const groupColumns = groupBy === 'member'
 		? 'run.member_id AS member_id'
@@ -324,21 +334,27 @@ export function usageGroups(reader: IReadOnlyDatabase, groupBy: UsageGroupBy, me
 	const from = groupBy === 'member' || memberId !== undefined
 		? 'model_requests request JOIN runs run ON run.run_id = request.run_id'
 		: 'model_requests request';
-	const rows = reader.all<{
+	const rows = reader.all<CacheRow & {
 		member_id: string | null; provider: string | null; model: string | null;
+		timedTokens?: number | null; timedMs?: number | null; timedRequests?: number;
 		requests: number; input_tokens: number; cached_tokens: number; output_tokens: number;
+		inputReports: number; cachedReports: number; outputReports: number;
 	}>(`
-		SELECT ${groupColumns}, COUNT(*) AS requests,
+		SELECT ${groupColumns}, COUNT(*) AS requests, ${cacheAggregateSql()},
 			COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(request.cached_tokens), 0) AS cached_tokens,
-			COALESCE(SUM(request.output_tokens), 0) AS output_tokens
+			COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
+			COUNT(request.input_tokens) AS inputReports, COUNT(request.cached_tokens) AS cachedReports, COUNT(request.output_tokens) AS outputReports${groupBy === 'modelWithSpeed' ? MODEL_SPEED_SQL : ''}
 		FROM ${from}
 		WHERE request.status = 'completed'${range}
 		GROUP BY ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
 		ORDER BY input_tokens DESC, ${groupBy === 'member' ? 'run.member_id' : 'request.provider, request.model'}
 	`, ...params);
 	return rows.map(row => ({
+		...cacheTotals(row, ''),
+		...(row.timedRequests && row.timedTokens && row.timedMs && { outputSpeed: { outputTokens: row.timedTokens, durationMs: row.timedMs, requests: row.timedRequests } }),
 		requests: row.requests, inputTokens: row.input_tokens, cachedTokens: row.cached_tokens, outputTokens: row.output_tokens,
+		inputReports: row.inputReports, cachedReports: row.cachedReports, outputReports: row.outputReports,
 		...groupBy === 'member'
 			? { key: row.member_id ?? '', memberId: row.member_id ?? undefined }
 			: { key: `${row.provider ?? ''}/${row.model ?? ''}`, provider: row.provider ?? undefined, model: row.model ?? undefined },
@@ -406,7 +422,7 @@ export function readUsageOverview(
 		since: window.since, until: window.until, previousSince: window.previousSince, previousUntil: window.previousUntil,
 		totals, previous, granularity, series,
 		byKind: USAGE_KINDS.map(kind => byKind[kind]),
-		models: usageGroups(reader, 'model', undefined, since, until),
+		models: usageGroups(reader, 'modelWithSpeed', undefined, since, until),
 		members: usageGroups(reader, 'member', undefined, since, until),
 	};
 }

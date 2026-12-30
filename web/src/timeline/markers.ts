@@ -37,7 +37,7 @@ export function collectMarkers(rows: readonly Row[], owner: IMember, memberById:
 			const attachments = Array.isArray(record['attachments']) ? record['attachments'].map(String) : [];
 			const attachmentKinds: IAttachment['kind'][] = attachments.map(attachmentKindOfPath);
 			const status = sentStatus(row.result?.result);
-			const heading = `${sentHeading(target, { memberName: memberById.get(target)?.name, groupName: groupById.get(target) })}${status ? ` ${status}` : ''} · ${shortTime(row.call.createdAt)}`;
+			const heading = `${sentHeading(target, { memberName: memberById.get(target)?.name, groupName: groupById.get(target), supplied: record['target_name'] })}${status ? ` ${status}` : ''} · ${shortTime(row.call.createdAt)}`;
 			markers.push({ key: row.key, tone: 'out', label: heading, summary: markerSummary(text, attachmentKinds) });
 			continue;
 		}

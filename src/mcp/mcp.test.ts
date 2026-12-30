@@ -157,6 +157,43 @@ test('MCP：服务器通知工具变了时更新；修改配置时空着的环�
 	assert.deepEqual(runtime.memberFolders.snapshot().folders.find(item => item.name === '沈安')!.issues, ['不存在 MCP 服务器「demo」，无法使用其工具']);
 });
 
+test('MCP：两个服务器分别重连时保留前缀，实际移除后才说明变化', async t => {
+	const directory = temporaryDirectory(t);
+	const mcpPath = join(directory, 'mcp.json');
+	writeFileSync(mcpPath, JSON.stringify({ mcpServers: { alpha: COMMAND, beta: COMMAND } }));
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { mcpPath, models: testModels(), modelClient: model });
+	t.after(() => runtime.close());
+	await settled(runtime);
+	const { memberId } = addAi(runtime, '明月', { tools: ['mcp:alpha', 'mcp:beta'] });
+	const send = async () => {
+		runtime.timeline.appendUserInput(memberId, { text: '继续' });
+		await runtime.runs.idle();
+	};
+	runtime.runs.start();
+	await send();
+	const first = model.requests[0]!;
+	assert.match(first.tools.find(tool => tool.name === 'more_tools')!.description, /alpha__echo[\s\S]*beta__echo/);
+	for (const name of ['alpha', 'beta']) {
+		runtime.mcp.update(name, { ...COMMAND, env: { TEST_VALUE: name } });
+		assert.equal(runtime.mcp.snapshot().servers.find(server => server.name === name)?.status, 'connecting');
+		await send();
+		await settled(runtime);
+		await send();
+	}
+	const changes = () => runtime.timeline.all(memberId).flatMap(item => item.kind === 'change_notice' ? [item.notice.text] : []);
+	assert.deepEqual(changes(), []);
+	for (const request of model.requests) {
+		assert.deepEqual(request.tools, first.tools);
+		assert.deepEqual(request.input.slice(0, 2), first.input.slice(0, 2));
+	}
+	runtime.mcp.remove('alpha');
+	await send();
+	assert.equal(changes().length, 1);
+	assert.match(changes()[0]!, /alpha__echo is no longer available/);
+	assert.doesNotMatch(changes()[0]!, /beta__/);
+});
+
 test('MCP：stdio 服务器每次连接只启动一个进程，不为试探协议版本多起一个', async t => {
 	const directory = temporaryDirectory(t);
 	const starts = join(directory, 'starts.log');

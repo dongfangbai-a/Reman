@@ -1,11 +1,50 @@
-# 全部基准测试汇总
+# 基准测试
 
-两个基准，同一个模型 `DeepSeek-V4.1-Flash-1017` + `high` 思考，每题每家跑 1 次（复测另有几场，见备注）：
+[FrontierHarness v1.1](#frontierharness-v11) · [2026 年 11 月三家对照](#2026-11-三家对照) · [评测工具与复核说明](eval/README.md) · [历史证据索引](eval/EVIDENCE.md)
+
+在以下两批历史评测中，Reman 的每次任务均由单个 AI 成员独立执行。两批的任务集、思考强度与计价方式不同，费用和用时不合并统计。
+
+## FrontierHarness v1.1
+
+2026 年 12 月 5 日批次：Reman 在 `frontier-harness-eval@v1.1.0` 的 62 道题上各运行 4 次，共 248 次。使用 `DeepSeek-V4.1-Flash-1017`，思考强度 `max`，英文题面，上下文窗口为 524,288 Token。
+
+| 指标 | Reman 实测 | 与当时同模型榜单的对照 |
+|---|---|---|
+| 通过率 | **66.5%**（165 / 248） | **与 KimiCode 并列第 4**（前三：ZCode 69.0%、Claude Code 68.1%、Codex CLI 67.3%） |
+| 平均每次任务花费 | **$0.131** | **按费用升序第 4**（前三：OpenCode v1 $0.108、Maka $0.117、Pi $0.129） |
+| 平均每次任务用时 | **11.1 分** | **最快**（榜单最快是 OpenCode v2，27 分 08 秒） |
+| 每次通过花费 | **$0.196** | **按费用升序第 3**（前两名：OpenCode v1 $0.177、Maka $0.193） |
+| 每次通过用时 | **16.6 分** | **最快**（榜单最快是 OpenCode v2，40 分 03 秒） |
+
+[逐场结果](eval/terminal-bench/RESULTS-frontier-harness-v1.1-deepseek-v4.1-flash.md) · [批次核验](eval/README.md#按批次核验)
+
+### 如何阅读对比图
+
+[首页](README.md#基准测试)的[花费图](docs/frontier-harness-v1.1-reman.png)和[用时图](docs/frontier-harness-v1.1-reman-speed.png)以 [FrontierHarness](https://frontierharness.org/) 同模型榜单为底图，Reman 的点位和箭头由项目补充。表中名次是将实测结果与当时的榜单对照所得，不代表官方排名。
+
+用时图横轴从 25 分钟起，Reman 的点位标在左缘。图中 `11m 06s` 对应表中保留一位小数的 11.1 分钟；按原始记录计算，164,636.712 秒 ÷ 248 ≈ 663.86 秒，即约 11 分 04 秒。
+
+### 统计与计价
+
+- **通过率**：通过次数除以计分次数。超时但有有效判分的任务仍计分，基础设施失败不计分。
+- **每次任务与每次通过**：分别以计分次数、通过次数为分母。总花费和总用时均包含未通过的计分场次。
+- **用时**：本机容器实测，取 Harbor 的 `agent_execution`，不含排队、沙箱创建和回收时间。
+- **花费**：按评测时 Baseten 每百万 Token 单价折算，缓存命中输入 $0.007、未命中输入 $0.30、输出 $1.20。
+
+236 场使用 Harbor 记录的用量，其余 12 场超时，使用[已记录请求的补录](eval/terminal-bench/usage-2026-12-05.json)。
+按已记录的 1,184,972,416 命中、18,949,730 未命中和 15,353,029 输出 Token 折算，合计 **$32.403360712**。
+另有 8 条在途请求未回报用量，未估算其费用。以上折算不代表上游最终账单。
+
+[核验方法](eval/README.md#用量与计价复核)：`node eval/collect-results.mjs --batch 2026-12-05 --verify`。
+
+## 2026-11 三家对照
+
+Reman（`reman`）、Claude Code（`cc`）和 DeepSeek Harness（`dsh`）使用同一模型 `DeepSeek-V4.1-Flash-1017`，思考强度为 `high`。每种运行时对每道题各执行 1 次，另有 6 场复测，仅列明细，不计入汇总。
 
 - **Terminal-Bench**：七道题；结果是题目级 0/1（`reward`）。
-- **ProgramBench**：三道题；结果是用例通过率（%），“解出”要求全部用例通过，三道题都没解出。
+- **ProgramBench**：三道题；结果是用例通过率（%），仅在全部用例通过时计为解出。三种运行时均未完整解出这三题中的任何一道。
 
-用时都是「agent 自己干活的那一段」，不含装脚手架、建成员、判分准备、等审批。
+历史用时：TB 取 Harbor 的 `agent_execution`，PB 沿用 `run.json` 的 `elapsed_seconds`，可能包括环境准备和作品收集，不含判分。两者不是完全相同的计时区间。新 PB 试次另记[分段用时](eval/programbench/README.md#用时怎么算的)，不回填历史数据。
 
 | 基准 | 题目 | agent | 结果 | 用时 | 命中 / 未命中 / 输出 | 花费 | 缓存命中率 | 备注 |
 |---|---|---|---|---|---|---|---|---|
@@ -46,11 +85,7 @@
 | ProgramBench | `go-critic` | reman | 68.40% | 38 分 33 秒 | 55.53M / 102k / 273k | ¥2.31 | 99.82% | 复测（整理文案 + 直发题面） |
 | ProgramBench | `typst` | reman | 53.64% | 46 分 26 秒 | 81.94M / 486k / 362k | ¥3.57 | 99.41% | 复测（整理文案 + 直发题面） |
 
-备注里的「复测」是紧跟其后重跑的场次，明细见各自的结论文档。
-
-## 按 agent 汇总
-
-TB 七道题；PB 三题；复测不进汇总。
+### 按 agent 汇总
 
 | agent | TB 通过 | PB 通过 | TB 用时 | TB 花费 | PB 用时 | PB 花费 | 合计用时 | 合计用量 | 合计花费 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -58,53 +93,18 @@ TB 七道题；PB 三题；复测不进汇总。
 | cc | **5/7** | 0/3（63.26%） | 3 小时 28 分 | ¥10.73 | 4 小时 11 分 | ¥15.61 | 7 小时 38 分 | 467.78M / 1.94M / 3.76M | ¥26.33 |
 | dsh | **4/7** | 0/3（69.09%） | 4 小时 6 分 | ¥7.78 | 2 小时 37 分 | ¥13.39 | 6 小时 43 分 | 466.01M / 3.91M / 1.99M | ¥21.18 |
 
-PB 那一列是「解出的题数（三道题的用例通过率）」：三道题都没解出，只有用例通过率。
+PB 括号内是三道题通过的用例数之和除以全部用例数之和，不是三个百分比的算术平均；只有全部用例通过才算解出一道题。
 合计用量是「命中 / 未命中 / 输出」的 token 数，口径和明细表一致（TB 七题加 PB 三题首跑，不含复测）。
 
-## 初步结论
+### 初步结论
 
-题目只选了 10 道（Terminal-Bench 7 道、ProgramBench 3 道），每题每家只跑 1 次，测试用的模型本身也不太稳定；
-样本这么少，下面只能算模糊判断，不能当结论：
+本批次仅包含 10 道题，每种运行时对每道题只计一次。Reman 在这组样本中的合计用时与花费最低，Terminal-Bench 通过 7 题，ProgramBench 的用例通过率则低于另外两种运行时。样本量有限，不能据此推断其他任务上的相对表现。
 
-- 三个 agent 的缓存命中率都很高。
-- 任务通过率上看不出 reman 有什么优势，但也不比 cc、dsh 差。
-- 耗时较久的任务上，reman 似乎在用时和花费两方面有些优势。
-
-这三条的细节见 [Terminal-Bench 结果](eval/terminal-bench/RESULTS.md)、[其余四题结果](eval/terminal-bench/EXTRA-RESULTS.md)、
+逐题分析见 [Terminal-Bench 结果](eval/terminal-bench/RESULTS.md)、[其余四题结果](eval/terminal-bench/EXTRA-RESULTS.md)、
 [PB 结果](eval/programbench/RESULTS.md)。
 
-## 说明
+### 说明
 
-- **模型**：三家都走 DeepSeek 官方 API 接口的 `DeepSeek-V4.1-Flash-1017`，思考强度 `high`。
-- **reman 只用一个成员**：每道题都是单个 AI 成员独自做完，没有真人参与，也没有开多成员协作；
-  所以表里的成绩是「一个成员 + 运行时」的成绩，不是多成员协作的效果。
-- 数据来源：`node eval/collect-results.mjs` 从 `eval/evidence/` 的原始数据算出三份 `results.json`（原始证据不放在仓库里，按批次打包在 Release，见 [eval/EVIDENCE.md](eval/EVIDENCE.md)）
-  （根目录一份两家合并、两个基准目录各一份），`node eval/terminal-bench/tools/verify-benchmarks.mjs` 核对这份文档。
-- 汇总里的 TB 是七道题，PB 是三题；六场复测只在上表里，不进汇总。
-- 选题标准见各目录的 `TASKS.md`。
-
-## FrontierHarness v1.1（62 题 × 4 次任务）
-
-数据集 `frontier-harness-eval@v1.1.0`：62 道题。仍然是单个 AI 成员独自做完，
-`DeepSeek-V4.1-Flash-1017` + `max` 思考、英文题面、上下文窗口 524288；每题 4 次任务，共 248 次。
-
-指标按榜单口径：
-通过率（Pass rate）= 通过次数 ÷ 计分次数；
-平均每次任务花费（Average cost per task）= 总花费 ÷ 次数；
-平均每次任务用时（Average time per task）= 总用时 ÷ 次数；
-每次通过花费（Cost per pass）= 总花费 ÷ 通过次数；
-每次通过用时（Time per pass）= 总用时 ÷ 通过次数（超时但判分有结果的算计分，基础设施失败不计分）。
-花费按 Baseten 官方价目（缓存命中 $0.007、输入 $0.3、输出 $1.2 / 百万 token）。
-
-时间口径：本机容器实测，未含远端 sandbox 的开销（榜单的 time 指标同为 agent 运行时间口径，不含沙箱建/收与排队）。
-
-| 指标 | 数值 | 同模型档榜单位置 |
-|---|---|---|
-| 通过率 | **66.5%**（165 / 248） | **与 KimiCode 并列第 4**（前三：ZCode 69.0%、Claude Code 68.1%、Codex CLI 67.3%） |
-| 平均每次任务花费 | **$0.131** | **第 4 便宜**（更便宜：OpenCode v1 $0.108、Maka $0.117、Pi $0.129） |
-| 平均每次任务用时 | **11.1 分** | **最快**（榜单最快是 OpenCode v2，27 分 08 秒） |
-| 每次通过花费 | **$0.196** | **第 3 便宜**（更便宜：OpenCode v1 $0.177、Maka $0.193） |
-| 每次通过用时 | **16.6 分** | **最快**（榜单最快是 OpenCode v2，40 分 03 秒） |
-
-
-逐场明细见 [FrontierHarness 结果](eval/terminal-bench/RESULTS-frontier-harness-v1.1-deepseek-v4.1-flash.md)。
+- 三种运行时均使用 DeepSeek 官方 API，费用按当时的人民币单价折算。
+- 数据来源：首批三份 `results.json`（两套基准各一份，另有一份总表）。`node eval/verify-benchmarks.mjs` 核对上面的明细和汇总；有[原始证据](eval/EVIDENCE.md)时，用 `node eval/collect-results.mjs --batch 2026-11 --verify` 只读复核三份成绩。
+- 选题标准：[Terminal-Bench](eval/terminal-bench/TASKS.md) · [ProgramBench](eval/programbench/TASKS.md)。

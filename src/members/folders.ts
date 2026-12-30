@@ -13,6 +13,7 @@ import {
 	AVATAR_FILES, DEFINITION_FILE, INDEX_FILE, MEMORY_FILE, PROMPT_FILE, ruleNames, parseDefinition, serializeDefinition, type IMemberDefinition,
 } from './definition.ts';
 import { checkWorkingDirectory, type IAiDefinition, type IMember, type Members } from './members.ts';
+import type { IMemberFileChanges, MemberFileOperations } from './fileOperations.ts';
 import { formatLocalTime } from '../common/text.ts';
 
 const DEFINITION_MAX_BYTES = 64 * 1024;
@@ -72,6 +73,8 @@ interface IFolderScan {
 	/** 头像文件的版本，见 avatarVersion；没有头像时为 null。 */
 	readonly avatar: string | null;
 	readonly errors: readonly string[];
+	readonly definitionText: string | null;
+	readonly warnings: readonly string[];
 }
 
 /**
@@ -90,6 +93,7 @@ export class MemberFolders {
 	private readonly checks: IMemberFileChecks;
 	private readonly onDeleted: (memberId: string) => void;
 	private readonly onSynced: () => void;
+	private readonly fileOperations: MemberFileOperations;
 	private states: readonly IMemberFolderState[] = [];
 	private loadedAt = 0;
 	private watcher: FSWatcher | undefined;
@@ -97,7 +101,7 @@ export class MemberFolders {
 
 	constructor(
 		directory: string, db: Database, events: EventHub, members: Members, groups: Groups, checks: IMemberFileChecks, onDeleted: (memberId: string) => void,
-		onSynced: () => void = () => {},
+		onSynced: () => void, fileOperations: MemberFileOperations,
 	) {
 		this.directory = directory;
 		this.db = db;
@@ -107,6 +111,7 @@ export class MemberFolders {
 		this.checks = checks;
 		this.onDeleted = onDeleted;
 		this.onSynced = onSynced;
+		this.fileOperations = fileOperations;
 		mkdirSync(directory, { recursive: true });
 	}
 
@@ -138,54 +143,85 @@ export class MemberFolders {
 
 	/** 读取全部成员文件夹，同步进数据库，再更新 INDEX.md。 */
 	sync(): void {
-		const scans = this.scan().map(scan => this.cleanTools(scan));
+		const scans = this.scan();
 		const deleted: string[] = [];
 		this.db.transaction(() => {
-			const states = this.apply(scans, deleted);
+			const states = [...this.apply(scans, deleted), ...this.states.filter(state => this.fileOperations.isBlockedName(state.name))];
 			if (JSON.stringify(states) !== JSON.stringify(this.states)) this.events.emit({ type: 'memberFolders.changed' });
-			this.states = states;
-			this.loadedAt = Date.now();
+			this.onSynced();
+			this.db.afterCommit(() => {
+				this.states = states;
+				this.loadedAt = Date.now();
+				for (const memberId of deleted) this.onDeleted(memberId);
+				this.writeIndex();
+			});
 		});
-		for (const memberId of deleted) this.onDeleted(memberId);
-		this.writeIndex();
-		this.onSynced();
 	}
 
-	/** 新建 AI 成员：写好文件夹再同步；文件有误时删掉文件夹并报错。 */
+	/** 新建 AI 成员，成员记录与文件操作一起提交。 */
 	create(name: string, files: IMemberFiles): IMember {
-		assertMemberName(name);
-		const existing = this.members.findByName(name);
-		if (existing?.deleted) throw invalid(`成员名「${name}」${DELETED_NAME_ISSUE}`);
-		if (existing) throw invalid(`成员名「${name}」已被使用`);
-		const path = join(this.directory, name);
-		if (existsSync(path)) throw invalid(`成员文件夹「${name}」已存在`);
-		mkdirSync(path);
-		try {
-			writeFiles(path, { definition: files.definition ?? {}, prompt: files.prompt ?? '' });
-			return this.syncAndCheck(name);
-		} catch (error) {
-			rmSync(path, { recursive: true, force: true });
-			this.sync();
-			throw error;
-		}
+		return this.applyFiles('member_create', [{ name, files }])[0]!;
 	}
 
-	/** 修改 AI 成员的文件；改完有误时恢复原来的文件并报错。 */
+	/** 修改 AI 成员的文件；只准备和替换本次提交的文件。 */
 	update(memberId: string, files: IMemberFiles): IMember {
-		const member = this.members.requireAi(memberId);
-		const path = join(this.directory, member.name);
-		if (!existsSync(path)) throw notFound(`成员文件夹「${member.name}」不存在`);
-		const previous = readOptional(join(path, DEFINITION_FILE));
-		const previousPrompt = readOptional(join(path, PROMPT_FILE));
-		try {
-			writeFiles(path, files);
-			return this.syncAndCheck(member.name);
-		} catch (error) {
-			restore(join(path, DEFINITION_FILE), previous);
-			restore(join(path, PROMPT_FILE), previousPrompt);
-			this.sync();
-			throw error;
-		}
+		return this.applyFiles('member_update', [{ memberId, files }])[0]!;
+	}
+
+	applyFiles(
+		kind: string, changes: readonly ( { readonly memberId: string; readonly files: IMemberFiles }
+			| { readonly name: string; readonly creatorId?: string; readonly files: IMemberFiles })[],
+		afterSave?: (members: readonly IMember[]) => void,
+	): IMember[] {
+		const names = new Set(readdirSync(this.directory).map(name => name.toLowerCase()));
+		const toolNames = this.checks.toolNames().configurable;
+		const prepared = changes.map(change => {
+			const existing = 'memberId' in change ? this.members.requireAi(change.memberId) : undefined;
+			const creating = 'name' in change ? change : undefined;
+			const name = existing?.name ?? creating!.name;
+			assertMemberName(name);
+			const path = join(this.directory, name);
+			if (creating) {
+				const reserved = this.members.findByName(name);
+				if (reserved?.deleted) throw invalid(`成员名「${name}」${DELETED_NAME_ISSUE}`);
+				if (reserved) throw invalid(`成员名「${name}」已被使用`);
+				if (names.has(name.toLowerCase())) throw invalid(`成员文件夹「${name}」已存在`);
+				names.add(name.toLowerCase());
+			} else if (!existsSync(path)) throw notFound(`成员文件夹「${name}」不存在`);
+			const memberId = existing?.memberId ?? this.members.newMemberId();
+			this.fileOperations.assertReady(memberId);
+			const { definition, prompt } = change.files;
+			const changes: IMemberFileChanges['files'][number][] = [];
+			const previousDefinition = this.fileOperations.read(name, DEFINITION_FILE);
+			const previous = previousDefinition === null ? undefined : parseDefinition(previousDefinition);
+			let definitionText = previousDefinition;
+			if (definition !== undefined || creating) {
+				const parsed = parseDefinition(`${JSON.stringify(definition ?? {})}\n`);
+				if (parsed.issues) throw invalid(`成员配置有误：${parsed.issues.join('；')}`);
+				const tools = parsed.definition.tools?.filter(tool => toolNames.has(tool)
+					|| tool.startsWith(MCP_PREFIX) || tool.startsWith(CUSTOM_PREFIX));
+				definitionText = serializeDefinition({ ...parsed.definition, ...(tools && { tools }) }, previous?.raw);
+				changes.push({ file: DEFINITION_FILE, before: previousDefinition, after: definitionText });
+			}
+			const previousPrompt = this.fileOperations.read(name, PROMPT_FILE);
+			const promptText = prompt === undefined ? previousPrompt : prompt.trim() ? `${prompt.trimEnd()}\n` : null;
+			if (prompt !== undefined) changes.push({ file: PROMPT_FILE, before: previousPrompt, after: promptText });
+			const scan = scanFolder(name, path, { definitionText, promptText });
+			const errors = [...scan.errors, ...definitionErrors(name, scan.definition)];
+			if (!scan.definition || errors.length > 0) throw invalid(`成员文件有误：${errors.join('；')}`);
+			const target: IMemberFileChanges = { memberId, name, createDirectory: !!creating, files: changes };
+			return { target, scan, existing, creatorId: creating?.creatorId };
+		});
+		return this.fileOperations.apply(kind, prepared.map(entry => entry.target), () => {
+			const createdAt = Date.now();
+			const members = prepared.map(({ target, scan, existing, creatorId }, index) => {
+				const memberId = this.members.saveAi(existing?.memberId, target.name, toAiDefinition(scan), { memberId: target.memberId, creatorId, createdAt: createdAt + index });
+				return this.members.requireAi(memberId);
+			});
+			afterSave?.(members);
+			this.db.afterCommit(() => this.sync());
+			return members;
+		});
 	}
 
 	/** 改写 member.json 里的工作目录；null 表示恢复默认目录。 */
@@ -202,21 +238,25 @@ export class MemberFolders {
 	}
 
 	/**
-	 * 只改 member.json 里的模型和思考强度，其他字段原样保留。model 是 { provider, name }，null 表示用默认模型；
+	 * 只改 member.json 里的模型、思考强度和显式传入的快速模式。其他字段原样保留。model 是 { provider, name }，null 表示用默认模型；
 	 * reasoning 为 null 表示不指定。
 	 */
-	setModel(memberId: string, model: unknown, reasoning: unknown): IMember {
+	setModel(memberId: string, model: unknown, reasoning: unknown, fastMode?: unknown): IMember {
 		const member = this.members.requireAi(memberId);
-		const current = parseDefinition(readOptional(join(this.directory, member.name, DEFINITION_FILE)) ?? '{}');
+		const text = readOptional(join(this.directory, member.name, DEFINITION_FILE));
+		if (text === undefined) throw notFound(`成员文件夹「${member.name}」缺少 ${DEFINITION_FILE}，或文件无法读取`);
+		const current = parseDefinition(text);
 		if (current.issues) throw invalid(`成员配置有误，请先在成员设置中修正：${current.issues.join('；')}`);
 		const next = parseDefinition(JSON.stringify({
-			...current.definition, model: undefined, reasoning: undefined,
-			...model === null ? {} : { model }, ...reasoning === null ? {} : { reasoning },
+			...current.definition,
+			...(model !== undefined && { model: model === null ? undefined : model }),
+			...(reasoning !== undefined && { reasoning: reasoning === null ? undefined : reasoning }),
+			...(fastMode !== undefined && { fastMode }),
 		}));
 		if (next.issues) throw invalid(next.issues.join('；'));
 		// 文件里写了不可用的模型只算警告；这里是用户在选，不可用的直接拒绝。
 		const chosen = next.definition.model;
-		const problem = chosen && this.checks.modelProblem({ provider: chosen.provider, model: chosen.name });
+		const problem = model !== undefined && chosen && this.checks.modelProblem({ provider: chosen.provider, model: chosen.name });
 		if (problem) throw invalid(problem);
 		return this.update(memberId, { definition: next.definition });
 	}
@@ -236,6 +276,7 @@ export class MemberFolders {
 		if (current.issues) throw invalid(`成员配置有误，请先在成员设置中修正：${current.issues.join('；')}`);
 		const next = parseDefinition(JSON.stringify({ ...current.definition, idleCompaction: value }));
 		if (next.issues) throw invalid(next.issues.join('；'));
+		if (next.warnings.length > 0) throw invalid(`idleCompaction 中无法识别的字段：${next.warnings.map(path => path.slice('idleCompaction.'.length)).join('、')}`);
 		return this.update(memberId, { definition: next.definition });
 	}
 
@@ -245,19 +286,22 @@ export class MemberFolders {
 	 */
 	pin(memberId: string, defaults: { readonly tools?: readonly string[]; readonly skills?: readonly string[] }): void {
 		const member = this.members.requireIncludingDeleted(memberId);
-		const text = member.deleted ? this.members.backup(memberId).definitionJson : readOptional(join(this.directory, member.name, DEFINITION_FILE)) ?? '{}';
+		const text = member.deleted ? this.members.backup(memberId).definitionJson : this.fileOperations.read(member.name, DEFINITION_FILE);
+		if (text === null) throw invalid(`成员「${member.name}」缺少 ${DEFINITION_FILE}，无法固定现有设置`);
+		this.fileOperations.assertReady(memberId);
 		const current = parseDefinition(text);
-		if (current.issues) return;
+		if (current.issues) throw invalid(`无法固定成员「${member.name}」的设置：${current.issues.join('；')}`);
 		const tools = current.definition.tools ?? defaults.tools;
 		const skills = current.definition.skills ?? defaults.skills;
 		if (tools === current.definition.tools && skills === current.definition.skills) return;
 		const definition = { ...current.definition, ...tools && { tools }, ...skills && { skills } };
-		if (member.deleted) this.members.saveDefinitionBackup(memberId, serializeDefinition(definition));
+		if (member.deleted) this.members.saveDefinitionBackup(memberId, serializeDefinition(definition, current.raw));
 		else this.update(memberId, { definition });
 	}
 
 	/** 删除 AI 成员：删掉文件夹，同步后成员软删除。 */
 	remove(memberId: string): void {
+		this.fileOperations.assertReady(memberId);
 		const member = this.members.requireAi(memberId);
 		rmSync(join(this.directory, member.name), { recursive: true, force: true });
 		this.sync();
@@ -268,17 +312,22 @@ export class MemberFolders {
 	 * 删除时解散和退出的群聊照记录还原。文件夹有误时和平常一样，成员用上次正确的配置。
 	 */
 	restore(memberId: string): IMember {
+		this.fileOperations.assertReady(memberId);
 		const member = this.members.requireDeletedAi(memberId);
 		const path = join(this.directory, member.name);
-		if (!existsSync(path)) {
+		const restore = () => {
+			this.groups.restoreMember(memberId, this.members.undelete(memberId));
+			this.db.afterCommit(() => this.sync());
+		};
+		if (existsSync(path)) this.db.transaction(restore);
+		else {
 			const backup = this.members.backup(memberId);
-			mkdirSync(path);
-			writeFileSync(join(path, DEFINITION_FILE), backup.definitionJson, 'utf8');
-			if (backup.prompt) writeFileSync(join(path, PROMPT_FILE), `${backup.prompt}\n`, 'utf8');
-			if (backup.memory) writeFileSync(join(path, MEMORY_FILE), `${backup.memory}\n`, 'utf8');
+			this.fileOperations.apply('member_restore', [{ memberId, name: member.name, createDirectory: true, files: [
+				{ file: DEFINITION_FILE, before: null, after: backup.definitionJson },
+				{ file: PROMPT_FILE, before: null, after: backup.prompt ? `${backup.prompt}\n` : null },
+				{ file: MEMORY_FILE, before: null, after: backup.memory ? `${backup.memory}\n` : null },
+			] }], restore);
 		}
-		this.db.transaction(() => this.groups.restoreMember(memberId, this.members.undelete(memberId)));
-		this.sync();
 		return this.members.require(memberId);
 	}
 
@@ -292,6 +341,7 @@ export class MemberFolders {
 
 	/** 换头像：按内容判断图片格式，写成 avatar.<格式>，删掉原来的头像文件。content 为 undefined 时只删除。 */
 	setAvatar(memberId: string, content: Buffer | undefined): IMember {
+		this.fileOperations.assertReady(memberId);
 		const member = this.members.requireAi(memberId);
 		const path = join(this.directory, member.name);
 		if (!existsSync(path)) throw notFound(`成员文件夹「${member.name}」不存在`);
@@ -332,38 +382,37 @@ export class MemberFolders {
 		this.watcher = undefined;
 	}
 
-	private syncAndCheck(name: string): IMember {
-		this.sync();
-		const state = this.states.find(item => item.name === name);
-		if (!state?.memberId || state.status === 'error') throw invalid(`成员文件有误：${state?.issues.join('；') ?? '未能读取'}`);
-		return this.members.require(state.memberId);
-	}
 
 	/**
 	 * 清理已经不可能生效的裸工具名：不在可设置工具里的（包括已经删掉的内置工具），以及始终可用、不用写进
 	 * tools 的内置工具。带 mcp:、custom: 前缀的工具可能只是暂时没连上或没安装，保留配置，由下面的警告提示。
 	 * 只改 tools 数组，其他字段原样保留；没写 tools 或文件本身有错时不动。
 	 */
-	private cleanTools(scan: IFolderScan): IFolderScan {
-		if (!scan.definition?.tools || scan.errors.length > 0) return scan;
+	private cleanTools(scan: IFolderScan, existingId: string | undefined): string | undefined {
+		if (!scan.definition?.tools || scan.errors.length > 0) return undefined;
 		const names = this.checks.toolNames();
 		const tools = scan.definition.tools.filter(tool =>
 			names.configurable.has(tool) || tool.startsWith(MCP_PREFIX) || tool.startsWith(CUSTOM_PREFIX));
-		if (tools.length === scan.definition.tools.length) return scan;
+		if (tools.length === scan.definition.tools.length) return undefined;
 		const definition = { ...scan.definition, tools };
+		const previous = parseDefinition(scan.definitionText ?? '{}');
+		const definitionText = serializeDefinition(definition, previous.raw);
 		try {
-			writeFileSync(join(scan.path, DEFINITION_FILE), serializeDefinition(definition), 'utf8');
+			const memberId = existingId ?? this.members.newMemberId();
+			const next = { ...scan, definition, definitionText };
+			return this.fileOperations.apply('member_tools_cleanup', [{ memberId, name: scan.name, files: [
+				{ file: DEFINITION_FILE, before: scan.definitionText, after: definitionText },
+			] }], () => this.members.saveAi(existingId, scan.name, toAiDefinition(next), { memberId, createdAt: Date.now() }));
 		} catch (error) {
 			console.warn(`清理成员「${scan.name}」的过期工具失败：`, error);
-			return scan;
+			return undefined;
 		}
-		return { ...scan, definition };
 	}
 
 	/** 以点开头的文件夹不算成员。 */
 	private scan(): IFolderScan[] {
 		return readdirSync(this.directory, { withFileTypes: true })
-			.filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+			.filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !this.fileOperations.isBlockedName(entry.name))
 			.map(entry => entry.name)
 			.sort((left, right) => left.localeCompare(right))
 			.map(name => scanFolder(name, join(this.directory, name)));
@@ -392,23 +441,20 @@ export class MemberFolders {
 			else if (member?.deleted) issues.push(DELETED_NAME_ISSUE);
 			else if (member && member.name !== scan.name) issues.push(`名字与成员「${member.name}」仅大小写不同；成员名创建后不能修改，请更换名字`);
 			else if (member) existing.set(scan.name, member);
-			for (const skill of scan.definition?.skills ?? []) {
-				const problem = skillNameProblem(skill);
-				if (problem) issues.push(problem);
-			}
-			if (scan.definition && ruleNames(scan.definition.directMessage).includes(scan.name)) issues.push('私聊名单中不能包含自己');
-			if (scan.definition && ruleNames(scan.definition.groupInvite).includes(scan.name)) issues.push('群聊名单中不能包含自己');
+			issues.push(...definitionErrors(scan.name, scan.definition));
 		}
 
 		// 先建好、更新好全部成员，再检查私聊、群聊名单：名单里可能有这次新建的成员。
 		const saved = new Map<string, string>();
 		for (const scan of scans) {
 			if (errors.get(scan.name)!.length > 0 || !scan.definition) continue;
-			saved.set(scan.name, this.members.saveAi(existing.get(scan.name)?.memberId, scan.name, toAiDefinition(scan)));
+			const existingId = existing.get(scan.name)?.memberId;
+			const clean = this.cleanTools(scan, existingId);
+			saved.set(scan.name, clean ?? this.members.saveAi(existingId, scan.name, toAiDefinition(scan)));
 		}
 		const folderKeys = new Set(scans.map(scan => scan.name.toLowerCase()));
 		for (const member of this.members.list()) {
-			if (member.type !== 'ai' || member.deleted || folderKeys.has(member.name.toLowerCase())) continue;
+			if (member.type !== 'ai' || member.deleted || folderKeys.has(member.name.toLowerCase()) || this.fileOperations.isBlocked(member.memberId)) continue;
 			this.members.markDeleted(member.memberId, this.groups.removeMember(member.memberId));
 			deleted.push(member.memberId);
 		}
@@ -417,7 +463,8 @@ export class MemberFolders {
 		for (const scan of scans) {
 			if (!saved.has(scan.name) || !scan.definition) continue;
 			// 技能可能以后才放进技能目录，没找到只给警告。
-			const notes = (scan.definition.skills ?? []).filter(skill => !skills.has(skill)).map(skill => `技能「${skill}」不存在，无法读取`);
+			const notes = scan.warnings.map(path => `已忽略未知字段 ${path}`);
+			notes.push(...(scan.definition.skills ?? []).filter(skill => !skills.has(skill)).map(skill => `技能「${skill}」不存在，无法读取`));
 			for (const tool of scan.definition.tools ?? []) {
 				if (tool.startsWith(MCP_PREFIX) && !tools.configurable.has(tool)) notes.push(`不存在 MCP 服务器「${tool.slice(MCP_PREFIX.length)}」，无法使用其工具`);
 				if (tool.startsWith(CUSTOM_PREFIX) && !tools.configurable.has(tool)) notes.push(`自定义工具「${tool.slice(CUSTOM_PREFIX.length)}」不存在，无法使用其工具`);
@@ -495,20 +542,32 @@ export class MemberFolders {
 	}
 }
 
-function scanFolder(name: string, path: string): IFolderScan {
+function definitionErrors(name: string, definition: IMemberDefinition | undefined): string[] {
+	const issues = (definition?.skills ?? []).flatMap(skill => skillNameProblem(skill) ?? []);
+	if (ruleNames(definition?.directMessage).includes(name)) issues.push('私聊名单中不能包含自己');
+	if (ruleNames(definition?.groupInvite).includes(name)) issues.push('群聊名单中不能包含自己');
+	return issues;
+}
+
+function scanFolder(name: string, path: string, staged?: { definitionText: string | null; promptText: string | null }): IFolderScan {
 	const errors: string[] = [];
 	let definition: IMemberDefinition | undefined;
+	let warnings: readonly string[] = [];
 	const definitionPath = join(path, DEFINITION_FILE);
-	if (!existsSync(definitionPath)) {
+	const text = staged ? staged.definitionText : readOptional(definitionPath);
+	if (text == null) {
 		errors.push(`缺少 ${DEFINITION_FILE}；新建成员时最简写 {}。已有成员的文件丢失时不要写 {}（会把配置清成默认），在成员设置里保存一次即可恢复`);
-	} else if (statSync(definitionPath).size > DEFINITION_MAX_BYTES) {
+	} else if (Buffer.byteLength(text) > DEFINITION_MAX_BYTES) {
 		errors.push(`${DEFINITION_FILE} 过大，最大 ${DEFINITION_MAX_BYTES / 1024} KB`);
 	} else {
-		const parsed = parseDefinition(readFileSync(definitionPath, 'utf8'));
-		if (parsed.definition) definition = parsed.definition;
-		else errors.push(...parsed.issues);
+		const parsed = parseDefinition(text);
+		if (parsed.definition) {
+			definition = parsed.definition;
+			warnings = parsed.warnings;
+		} else errors.push(...parsed.issues);
 	}
-	const prompt = (readOptional(join(path, PROMPT_FILE)) ?? '').replace(/^﻿/, '').trimEnd();
+	const promptText = staged ? staged.promptText : readOptional(join(path, PROMPT_FILE));
+	const prompt = (promptText ?? '').replace(/^﻿/, '').trimEnd();
 	if (prompt.length > PROMPT_MAX_CHARS) errors.push(`${PROMPT_FILE} 过长，最多 ${PROMPT_MAX_CHARS} 个字符`);
 	let avatar: string | null = null;
 	const avatarFile = AVATAR_FILES.find(file => existsSync(join(path, file)));
@@ -517,7 +576,7 @@ function scanFolder(name: string, path: string): IFolderScan {
 		if (stat.size > AVATAR_MAX_BYTES) errors.push('头像不能超过 10 MB');
 		else avatar = avatarVersion(avatarFile, stat.size, stat.mtimeMs);
 	}
-	return { name, path, definition, prompt, avatar, errors };
+	return { name, path, definition, prompt, avatar, errors, definitionText: text ?? null, warnings };
 }
 
 /** 头像文件的版本：格式、大小和修改时间，变了前端重新加载。不读内容：每次同步每个成员都要算一遍，头像最大 10 MB。 */
@@ -536,22 +595,8 @@ function toAiDefinition(scan: IFolderScan): IAiDefinition {
 		skills: definition.skills ?? null,
 		avatar: scan.avatar,
 		workingDirectory: definition.workingDirectory,
-		definitionJson: serializeDefinition(definition),
+		definitionJson: scan.definitionText ?? serializeDefinition(definition),
 	};
-}
-
-/** 写成员文件。传入的配置先按读文件的规则检查一遍，有误时不写。空提示词删掉 prompt.md。 */
-function writeFiles(path: string, files: IMemberFiles): void {
-	if (files.definition !== undefined) {
-		const text = serializeDefinition(files.definition);
-		const parsed = parseDefinition(text);
-		if (parsed.issues) throw invalid(`成员配置有误：${parsed.issues.join('；')}`);
-		writeFileSync(join(path, DEFINITION_FILE), text, 'utf8');
-	}
-	if (files.prompt !== undefined) {
-		if (files.prompt.trim()) writeFileSync(join(path, PROMPT_FILE), files.prompt.endsWith('\n') ? files.prompt : `${files.prompt}\n`, 'utf8');
-		else rmSync(join(path, PROMPT_FILE), { force: true });
-	}
 }
 
 function imageFormat(content: Buffer): 'png' | 'jpg' | 'webp' | 'gif' | undefined {
@@ -568,11 +613,6 @@ function readOptional(path: string): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-function restore(path: string, content: string | undefined): void {
-	if (content === undefined) rmSync(path, { force: true });
-	else writeFileSync(path, content, 'utf8');
 }
 
 function cell(text: string): string {

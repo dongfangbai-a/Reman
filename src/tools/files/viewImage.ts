@@ -19,7 +19,6 @@ export function createViewImageTool(resources: Resources): ITool<IViewedImage[]>
 	return {
 		name: 'view_image',
 		label: '查看图片',
-		progressive: true,
 		description: 'View local images (png, jpeg, gif, webp). Several images can be viewed in one call.',
 		parameters: {
 			type: 'object',

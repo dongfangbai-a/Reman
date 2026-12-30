@@ -1,9 +1,11 @@
-import { rmSync } from 'node:fs';
+import type { RuntimeLog } from './common/runtimeLog.ts';
 import { dirname, join } from 'node:path';
 import { BrowserBlocklist } from './browsers/blocklist.ts';
 import { CustomTools } from './customTools/customTools.ts';
 import { Browsers } from './browsers/browsers.ts';
 import { EventHub } from './common/events.ts';
+import type { IUnattended } from './common/unattended.ts';
+import { ModelRequestDebug } from './models/requestDebug.ts';
 import { Secrets } from './common/secrets.ts';
 import { ExternalEvents } from './external/external.ts';
 import { Database } from './database/database.ts';
@@ -13,6 +15,7 @@ import { BUILTIN_MEMBERS } from './members/builtinMembers.ts';
 import { MemberFolders } from './members/folders.ts';
 import { MemberPage } from './members/memberPage.ts';
 import { Members, type IMember } from './members/members.ts';
+import { MemberFileOperations } from './members/fileOperations.ts';
 import { Memories } from './members/memory.ts';
 import { Work } from './members/work.ts';
 import { Attachments } from './messages/attachments.ts';
@@ -23,6 +26,7 @@ import { NotificationCenter } from './notifications/center.ts';
 import { ContextBuilder } from './runs/context.ts';
 import { ContextSnapshots } from './runs/snapshots.ts';
 import { Describer } from './runs/describe.ts';
+import { InputEstimates, measurementScope } from './runs/inputEstimate.ts';
 import { Optimizer } from './runs/optimizer.ts';
 import { Plans } from './plans/plans.ts';
 import { Resources } from './resources/resources.ts';
@@ -42,6 +46,7 @@ import { BACKGROUND_AFTER_MS, EARLY_BACKGROUND_AFTER_MS, ToolExecutor } from './
 import { GitReader } from './git/git.ts';
 import { PortableGit } from './shells/portableGit.ts';
 import { Tunnel } from './tunnel/tunnel.ts';
+import { createSubMembersTool } from './tools/chat/subMembers.ts';
 import { createManageGroupTool } from './tools/chat/manageGroup.ts';
 import { createManageMemoryTool } from './tools/work/manageMemory.ts';
 import { createUpdatePlanTool } from './tools/work/updatePlan.ts';
@@ -72,6 +77,9 @@ const BUILTIN_CUSTOM_TOOLS_DIRECTORY = runtimePath('custom-tools');
 const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface IRuntimeOptions {
+	readonly log?: RuntimeLog;
+	/** 独立启动只打开已初始化且带标记的 Reman 数据库，不创建文件或表。 */
+	readonly existingRemanDatabaseOnly?: boolean;
 	/** 数据目录：除了 workspaces 以外，成员改里面的文件、读令牌和密钥都要审批。不给时不保护。 */
 	readonly dataDirectory?: string;
 	/** 成员目录：每个 AI 成员一个文件夹。 */
@@ -96,6 +104,7 @@ export interface IRuntimeOptions {
 	readonly builtinCustomToolsDirectory?: string;
 	/** 加密配置里密钥的钥匙；不给时用只在内存里的，测试用。 */
 	readonly secrets?: Secrets;
+	readonly timelineNow?: () => number;
 	/** 外部事件的路由，一个 .js 文件一条。 */
 	readonly eventRoutesDirectory: string;
 	/** 外部事件的日志，按天一个文件。 */
@@ -110,7 +119,7 @@ export interface IRuntimeOptions {
 	readonly recentRatio?: number;
 	/** 成员默认工作目录的上级目录，每个成员一个子目录。 */
 	readonly workspacesDirectory: string;
-	/** 无人值守：所有工具调用都自动通过审批，不产生待审批的记录。不给时看环境变量 REMAN_AUTO_APPROVE=1；评测镜像用。 */
+	/** 无人值守的启动值。不给时看环境变量 REMAN_AUTO_APPROVE=1；运行期间的切换不写入配置。 */
 	readonly autoApprove?: boolean;
 	/** 成员浏览器的浏览数据，每个成员一个子目录。 */
 	readonly browsersDirectory: string;
@@ -141,10 +150,13 @@ export interface IRuntimeOptions {
 
 /** 把各模块装配在一起。HTTP 服务和测试都从这里拿到同一套模块。 */
 export class Runtime {
+	private unattendedEnabled: boolean;
+	private unattendedRevision = 0;
 	readonly events: EventHub;
 	readonly db: Database;
 	readonly members: Members;
 	readonly memberFolders: MemberFolders;
+	readonly memberFiles: MemberFileOperations;
 	readonly skills: Skills;
 	readonly mcp: McpServers;
 	readonly customTools: CustomTools;
@@ -156,6 +168,7 @@ export class Runtime {
 	readonly models: ModelConfig;
 	/** 调模型的客户端：成员运行和设置页的「测试」共用。 */
 	readonly modelClient: IModelClient;
+	readonly requestDebug: ModelRequestDebug;
 	readonly tools: Tools;
 	readonly approvals: Approvals;
 	readonly resources: Resources;
@@ -193,11 +206,15 @@ export class Runtime {
 	 * 同一个数据目录恒定、不同数据目录不同。没有 secrets 时（测试里）是空串。
 	 */
 	readonly cacheSalt: string;
+	private readonly log: RuntimeLog | undefined;
 
 	constructor(databasePath: string, options: IRuntimeOptions) {
+		this.log = options.log;
 		this.cacheSalt = options.secrets?.cacheSalt ?? '';
 		this.events = new EventHub();
-		this.db = Database.open(databasePath, this.events);
+		this.unattendedEnabled = options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1';
+		const unattended = () => this.unattendedEnabled;
+		this.db = Database.open(databasePath, this.events, this.log, options.existingRemanDatabaseOnly);
 		const { workspacesDirectory, eventRoutesDirectory, eventLogsDirectory } = options;
 		const customToolsDirectory = options.customToolsDirectory ?? (options.dataDirectory === undefined ? undefined : join(options.dataDirectory, 'custom-tools'));
 		const builtinCustomToolsDirectory = options.builtinCustomToolsDirectory ?? BUILTIN_CUSTOM_TOOLS_DIRECTORY;
@@ -208,10 +225,12 @@ export class Runtime {
 		});
 		const resources = this.resources = new Resources(options.resourcesDirectory);
 		this.attachments = new Attachments(this.db, resources);
-		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? Date.now);
+		this.timeline = new Timeline(this.db, this.events, this.attachments, options.now ?? options.timelineNow ?? Date.now);
 		this.groups = new Groups(this.db, this.events, this.members, this.timeline);
 		this.messages = new Messages(this.db, this.events, this.members, this.groups, this.timeline, this.attachments);
-		this.memories = new Memories(options.membersDirectory, this.members, this.events);
+		this.memberFiles = new MemberFileOperations(options.membersDirectory, this.db, this.events, this.log);
+		this.memberFiles.recover();
+		this.memories = new Memories(this.db, this.members, this.events, this.memberFiles);
 		this.plans = new Plans(this.db, this.events, this.timeline);
 		this.memberPage = new MemberPage(this.db, this.events, this.members, this.messages);
 		this.models = options.models ?? new ModelConfig(() => {
@@ -269,7 +288,7 @@ export class Runtime {
 		this.shells = new ShellLocator(() => this.portableGit.bashPath());
 		this.git = new GitReader(() => this.shells.git());
 		this.sandbox = new Sandbox({
-			settingsPath: options.sandboxSettingsPath,
+			settingsPath: options.sandboxSettingsPath, log: this.log,
 			data: options.dataDirectory === undefined ? undefined : { dataDirectory: options.dataDirectory, workspacesDirectory },
 			// 运行时自己装的 Git 在用户目录里，沙箱账户要授权才读得到。内置技能在程序自己的目录里，不在数据目录下，也要授权：技能里的脚本在沙箱里执行。
 			// 内置的自定义工具同样在程序目录里，成员创建自定义工具时要看它们当例子。
@@ -294,11 +313,11 @@ export class Runtime {
 		});
 		const commandParser = new CommandParser();
 		this.terminals = new Terminals(
-			this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath),
+			this.db, this.events, this.shells, this.members, this.timeline, new TerminalSettings(options.terminalSettingsPath), unattended, this.log,
 		);
 		this.browserBlocklist = new BrowserBlocklist(options.browserBlocklistPath, () => this.serverPort, () => this.events.emit({ type: 'browserBlocklist.changed' }));
 		this.browsers = new Browsers(options.browsersDirectory, undefined, this.browserBlocklist);
-		const environment = new Environment(workspaces, this.shells, this.terminals);
+		const environment = new Environment(workspaces, this.shells, this.sandbox);
 		// 可设置的工具按这个顺序显示（有审批方式的在前）：常用的在前，内置默认不启用的放在一起。
 		const backgroundAfterMs = options.backgroundAfterMs ?? BACKGROUND_AFTER_MS;
 		this.tools = new Tools(this.db, this.events, this.members, [
@@ -314,6 +333,8 @@ export class Runtime {
 			createSearchHistoryTool(this.messages, this.timeline, describer),
 			createTerminalTool(this.terminals, this.shells, commandParser, protection, backgroundAfterMs, options.terminalWaitMs ?? TERMINAL_WAIT_MS, (memberId, text, brief) => this.timeline.appendChangeNotice(memberId, systemNotice(text, brief))),
 			createManageGroupTool(this.groups, describer),
+			createSubMembersTool({ db: this.db, members: this.members, memberPage: this.memberPage, folders: () => this.memberFolders,
+				fileOperations: this.memberFiles, workspaces, tools: () => this.tools, skills: this.skills, models: this.models }),
 			createManageRemindersTool(this.reminders),
 			createRunToolScriptTool(() => ({ tools: this.tools, executor })),
 			createMoreTools(() => this.tools),
@@ -325,24 +346,30 @@ export class Runtime {
 		});
 		const executor = new ToolExecutor(this.tools, this.approvals, this.tasks, this.codeCalls, workspaces, this.liveOutputs, {
 			backgroundAfterMs, earlyBackgroundAfterMs: options.earlyBackgroundAfterMs ?? EARLY_BACKGROUND_AFTER_MS,
-		}, options.autoApprove ?? (process.env['REMAN_AUTO_APPROVE'] ?? '').trim() === '1');
+		}, unattended);
+		const estimateKey = options.secrets?.cacheSalt ?? Secrets.temporary().cacheSalt;
 		const currentModel = (member: IMember) => {
 			try {
 				const resolved = this.models.resolve(member.model);
-				return { provider: resolved.provider.id, model: resolved.entry.model };
+				return { provider: resolved.provider.id, model: resolved.entry.model, vision: resolved.entry.vision,
+					scope: measurementScope(estimateKey, member.memberId, resolved, member.reasoningEffort ?? resolved.defaultReasoning ?? null) };
 			} catch {
 				return undefined;
 			}
 		};
 		const snapshots = new ContextSnapshots({
-			members: this.members, groups: this.groups, tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox, currentModel,
+			db: this.db, timeline: this.timeline, terminals: this.terminals, members: this.members, groups: this.groups,
+			tools: this.tools, skills: this.skills, memories: this.memories, environment, sandbox: this.sandbox,
+			connectingTools: () => new Set(this.mcp.snapshot().servers.filter(server => server.status === 'connecting').map(server => `mcp:${server.name}`)),
 		});
-		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, this.memories, snapshots, currentModel);
-		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, currentModel, options.recentRatio);
+		const context = new ContextBuilder(this.db, this.members, this.messages, this.timeline, describer, snapshots, currentModel, resources);
+		const estimates = new InputEstimates(this.db, estimateKey, currentModel);
+		const optimizer = new Optimizer(this.db, this.timeline, context, snapshots, this.memories, this.messages, this.plans, estimates, options.recentRatio);
 		this.modelClient = options.modelClient ?? new OpenAIModelClient();
+		this.requestDebug = new ModelRequestDebug(options.dataDirectory, this.events, this.log, options.accessToken);
 		this.runs = new Runs(
 			this.db, this.events, this.members, this.timeline, context, optimizer, executor, snapshots, this.models, this.modelClient, resources, this.cacheSalt,
-			options.now ?? Date.now,
+			options.now ?? (() => Date.now()), this.memberFiles, this.log, options.secrets, this.requestDebug,
 		);
 		this.work = new Work(this.members, this.runs, this.tasks, this.approvals, this.events, options.now ?? Date.now);
 		this.memberFolders = new MemberFolders(
@@ -353,47 +380,63 @@ export class Runtime {
 				void this.tasks.cancelMember(memberId);
 				this.browsers.suspend(memberId).catch(error => console.error('关闭成员的浏览器失败：', error));
 			},
-			() => this.memories.checkExternalChanges(),
+			() => this.memories.checkExternalChanges(), this.memberFiles,
 		);
+		this.memories.checkExternalChanges();
 		this.memberFolders.sync();
 		this.customTools.cleanTemporaryDirectories();
 		this.notifications = new NotificationCenter({
 			settingsPath: options.notificationSettingsPath,
 			events: this.events, members: this.members, approvals: this.approvals, terminals: this.terminals,
-			messages: this.messages, groups: this.groups, runs: this.runs, tools: this.tools,
+			messages: this.messages, groups: this.groups, runs: this.runs, work: this.work, tools: this.tools,
+		});
+	}
+
+	/** 版本只在本实例切换模式时改变。重启后的 epoch 不同，旧页面的确认不能跨进程生效。 */
+	get unattended(): IUnattended {
+		return { enabled: this.unattendedEnabled, version: `${this.events.epoch}:${this.unattendedRevision}` };
+	}
+
+	/** 开启时仅放行明确勾选的旧审批。切换、通知与等待者的恢复都在写入成功后生效。 */
+	setUnattended(enabled: boolean, approveIds: readonly number[] = []): void {
+		if (enabled === this.unattendedEnabled) return;
+		this.db.transaction(() => {
+			this.db.afterCommit(() => {
+				this.unattendedEnabled = enabled;
+				this.unattendedRevision++;
+			});
+			if (enabled) {
+				this.approvals.approvePendingOnce(approveIds);
+				this.terminals.declinePendingTakeovers();
+			}
+			this.events.emit({ type: 'unattended.changed' });
 		});
 	}
 
 	/**
 	 * 第一次启动时创建三个内置 AI 成员。只看 members 表的总行数：删除和彻底删除的成员也占着一行，
-	 * 所以用户之后删掉它们也不会再补。成员文件夹写到一半失败时，把这次新建的文件夹清理掉，下次启动可以重试。
+	 * 所以用户之后删掉它们也不会再补。提交前失败时清理暂存，提交后未完成的文件操作在下次启动时核对并恢复。
 	 */
 	seedBuiltinMembers(): void {
-		const created: IMember[] = [];
-		try {
-			this.db.transaction(() => {
-				if (this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM members')!.count > 0) return;
-				const defaultSkills = this.skills.defaults();
-				const defaultTools = this.tools.defaultEnabledNames();
-				for (const spec of BUILTIN_MEMBERS) {
-					created.push(this.memberFolders.create(spec.name, {
-						definition: {
-							description: spec.description,
-							directMessage: spec.directMessage,
-							skills: unique([...defaultSkills, ...spec.extraSkills]),
-							tools: unique([...defaultTools, ...spec.extraTools]),
-						},
-						prompt: spec.prompt,
-					}));
-				}
-				// 把创建时的默认审批方式记成它们自己的，以后改新成员默认设置不会影响内置成员。
-				this.pinToolSettings(created.map(member => member.memberId));
+		this.db.transaction(() => {
+			if (this.db.get<{ count: number }>('SELECT COUNT(*) AS count FROM members')!.count > 0) return;
+			const defaultSkills = this.skills.defaults();
+			const defaultTools = this.tools.defaultEnabledNames();
+			this.memberFolders.applyFiles('builtin_members', BUILTIN_MEMBERS.map(spec => ({
+				name: spec.name,
+				files: {
+					definition: {
+						description: spec.description,
+						directMessage: spec.directMessage,
+						skills: unique([...defaultSkills, ...spec.extraSkills]),
+						tools: unique([...defaultTools, ...spec.extraTools]),
+					},
+					prompt: spec.prompt,
+				},
+			})), members => {
+				this.tools.pinPolicies(members.map(member => member.memberId));
 			});
-		} catch (error) {
-			for (const member of created) rmSync(join(this.memberFolders.directory, member.name), { recursive: true, force: true });
-			this.memberFolders.sync();
-			throw error;
-		}
+		});
 	}
 
 	/** 恢复已删除的 AI 成员：生成成员文件夹、还原群聊；定时继续，删除期间错过的补触发一次；有要处理的内容就开始运行。 */
@@ -412,8 +455,13 @@ export class Runtime {
 		this.members.requireDeletedAi(memberId);
 		await this.runs.stop(memberId);
 		await this.tasks.cancelMember(memberId);
+		this.memberFiles.recover();
+		this.memberFiles.assertReady(memberId);
 		this.reminders.removeMember(memberId);
-		this.members.purge(memberId);
+		this.db.transaction(() => {
+			this.members.purge(memberId);
+			this.db.afterCommit(() => this.runs.forget(memberId));
+		});
 		await this.browsers.clear(memberId);
 		this.memberFolders.sync();
 	}
@@ -463,6 +511,7 @@ export class Runtime {
 
 	/** 断开 MCP 服务器、处理完已收到的外部事件，中止所有运行和后台任务，然后关闭数据库。 */
 	async close(): Promise<void> {
+		this.runs.stopDispatch();
 		this.work.close();
 		this.memberFolders.close();
 		this.skills.close();
@@ -471,6 +520,7 @@ export class Runtime {
 		await this.external.close();
 		this.reminders.close();
 		await this.runs.shutdown();
+		await this.requestDebug.flush();
 		// 后台任务先于终端：等终端的任务要按「运行时退出」中止、下次启动时标为中断；终端先关的话，它会当成正常等完，
 		// 结果写着终端还在运行，还把成员唤醒。
 		await this.tasks.shutdown();
@@ -480,6 +530,8 @@ export class Runtime {
 		await this.tunnel.shutdown();
 		await this.portableGit.shutdown();
 		this.db.close();
+		this.log?.write('runtime.closed');
+		await this.log?.close();
 	}
 }
 

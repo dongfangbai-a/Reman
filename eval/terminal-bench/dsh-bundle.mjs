@@ -2,8 +2,8 @@
 //
 //   node eval/terminal-bench/dsh-bundle.mjs [--force]
 //
-// 产物：eval/build/dsh-bundle.tar.gz（解开是 node/ 和一个装着 @deepseek-ai/dsh 的 app/），
-//       以及 eval/build/dsh-bundle.json（大小和哈希）。
+// 产物：eval/.cache/build/dsh-bundle.tar.gz（解开是 node/ 和一个装着 @deepseek-ai/dsh 的 app/），
+//       以及 eval/.cache/build/dsh-bundle.json（大小和哈希）。
 //
 // 为什么打包：dsh 是 npm 包，依赖 650 多个包、node_modules 快 900 MB，每进一个任务容器都装一遍
 // 既慢又要联网；容器跑完就扔，每道题都得重来。node 用仓库里已有的 linux 版，和运行时的包同一个文件。
@@ -15,8 +15,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const ROOT = resolve(import.meta.dirname, '..', '..');
-// 产物放 eval/.cache/build：run.py 和 compare.sh 从这里读，.gitignore 也忽略的是这里（原来多跳了一层，写到了仓库根的 .cache）。
+import { proxyArgs } from './build-options.mjs';
 const BUILD = resolve(import.meta.dirname, '..', '.cache', 'build');
 const BUNDLE = join(BUILD, 'dsh-bundle.tar.gz');
 const META = join(BUILD, 'dsh-bundle.json');
@@ -24,8 +23,7 @@ const NODE_TARBALL = join(BUILD, 'node-v24.17.0-linux-x64.tar.gz');
 const NODE_TARBALL_NAME = 'node-v24.17.0-linux-x64.tar.gz';
 /** 和 eval 里其它地方一致；换版本时改这里，或者用环境变量。 */
 const VERSION = process.env.DSH_VERSION ?? '0.2.2-rc.1';
-// 容器里装依赖走宿主机的转发代理（Clash 只监听 127.0.0.1，容器的 DNS 又是 TUN 的假 IP）。
-const PROXY = process.env.CONTAINER_PROXY ?? 'http://host.docker.internal:7898';
+const proxy = proxyArgs();
 
 if (existsSync(BUNDLE) && !process.argv.includes('--force')) {
 	console.log(`已经有 ${BUNDLE}，要重打加 --force`);
@@ -60,9 +58,7 @@ try {
 	execFileSync('docker', [
 		'run', '--rm',
 		'-v', `${BUILD.replaceAll('\\', '/')}:/out`,
-		'-e', `HTTP_PROXY=${PROXY}`,
-		'-e', `HTTPS_PROXY=${PROXY}`,
-		'-e', 'NO_PROXY=localhost,127.0.0.1',
+		...proxy,
 		'node:24',
 		'bash', '-lc', script,
 	], { stdio: 'inherit' });

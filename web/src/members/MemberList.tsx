@@ -1,7 +1,7 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArchiveRestore, ArrowDownUp, Check, ChevronRight, CircleAlert, Eye, FolderInput, Pause, Pencil, Play, Plus, Settings, Trash2, UserPlus, X } from 'lucide-react';
+import { ArchiveRestore, ArrowDownUp, Bell, Check, ChevronRight, CircleAlert, Eye, FolderInput, Pause, Pencil, Play, Plus, Settings, Trash2, UserPlus, X } from 'lucide-react';
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react';
 import { useMatch, useNavigate } from 'react-router';
 import { isSectionPath, sameSectionName } from '../../../src/members/sectionNames.ts';
@@ -9,15 +9,19 @@ import { api } from '../api/client.ts';
 import { useGroups, useMemberFolders } from '../api/directory.ts';
 import { queryKeys } from '../api/keys.ts';
 import { useMemberStates } from '../api/member.ts';
+import { setMemberStopReminder } from '../api/notificationSettingsClient.ts';
+import { useNotificationSettings } from '../api/notifications.ts';
 import { useMemberOverview, useMemberSections, useMembers } from '../api/queries.ts';
 import { useRuntimePlatform } from '../api/system.ts';
 import type { IMemberFolderState, IMemberSection, IMember } from '../api/types.ts';
 import { useSearchFocus } from '../chat/searchFocus.ts';
+import { isDesktop } from '../desktop/platform.ts';
 import { useInbox } from '../inbox/inbox.ts';
 import { CollapseListButton } from '../layout/CollapseListButton.tsx';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import { openMemberDialog, showNotice } from '../layout/uiState.ts';
 import { errorMessage } from '../lib/errors.ts';
+import { requestNotificationPermission } from '../notifications.ts';
 import { useNotifyHumans } from '../perspective/notifyHumans.ts';
 import { usePreferences, type MemberFilter, type MemberSort } from '../stores.ts';
 import { IconButton } from '../ui/Button.tsx';
@@ -98,7 +102,7 @@ function startDragCard(event: DragEvent<HTMLElement>, extra?: string): void {
 	event.dataTransfer.setDragImage(blank, 0, 0);
 	setTimeout(() => blank.remove(), 0);
 }
-const FILTERS: readonly [MemberFilter, string][] = [['all', '全部'], ['ai', 'AI'], ['human', '真人']];
+const FILTERS: readonly [MemberFilter, string][] = [['ai', 'AI'], ['human', '真人'], ['all', '全部']];
 const SORTS: readonly [MemberSort, string][] = [['name', '按名字'], ['newest', '最新创建'], ['oldest', '最早创建']];
 
 /** 成员菜单针对的成员，以及在哪个分组里点的（多一项「从分组移除」）。 */
@@ -122,6 +126,8 @@ export function MemberList() {
 	const sections = useMemberSections();
 	const folders = useMemberFolders();
 	const states = useMemberStates();
+	const notifications = useNotificationSettings();
+	const stopReminders = new Set(notifications.data?.settings.stopReminderMemberIds);
 	const inbox = useInbox();
 	const groups = useGroups();
 	const notify = useNotifyHumans();
@@ -375,6 +381,13 @@ export function MemberList() {
 		if (action === 'purge' && selectedId === members[0]?.memberId) navigate('/');
 	};
 
+	const changeStopReminder = (memberId: string, enabled: boolean) => void run(async () => {
+		if (enabled && !isDesktop() && !await requestNotificationPermission()) {
+			throw new Error('浏览器未允许系统通知，请先在浏览器的网站设置中允许');
+		}
+		await setMemberStopReminder(queryClient, memberId, enabled);
+	});
+
 	const row = (member: IMember, sectionId?: string) => (
 		<MemberRow
 			key={`${sectionId ?? ''}:${member.memberId}`}
@@ -384,6 +397,7 @@ export function MemberList() {
 			pending={pendingByMember.get(member.memberId) ?? 0}
 			folder={folderByMember.get(member.memberId)}
 			notify={notify.has(member.memberId)}
+			stopReminder={stopReminders.has(member.memberId)}
 			words={words}
 			selected={member.memberId === selectedId}
 			picked={picked.has(member.memberId)}
@@ -584,6 +598,13 @@ export function MemberList() {
 						{aiTargets.length > 0 && (
 							<>
 								<MenuSeparator />
+								{single && menuMember.type === 'ai' && (
+									<DropdownMenu.CheckboxItem className={MENU_ITEM_CLASS} checked={stopReminders.has(menuMember.memberId)}
+										disabled={busy || !notifications.data} onCheckedChange={enabled => changeStopReminder(menuMember.memberId, enabled)}>
+										<Bell size={15} aria-hidden /><span className="flex-1">停止后提醒</span>
+										<DropdownMenu.ItemIndicator><Check size={14} aria-hidden /></DropdownMenu.ItemIndicator>
+									</DropdownMenu.CheckboxItem>
+								)}
 								{runningAi.length > 0 && <MenuItem onSelect={() => memberAction(runningAi, 'pause')}><Pause size={15} />暂停</MenuItem>}
 								{pausedAi.length > 0 && <MenuItem onSelect={() => memberAction(pausedAi, 'resume')}><Play size={15} />恢复运行</MenuItem>}
 								<MenuItem className="text-danger" onSelect={() => setConfirm({ action: 'delete', members: aiTargets })}><Trash2 size={15} />删除</MenuItem>

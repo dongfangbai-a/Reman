@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export type RuntimeStatus = 'stopped' | 'starting' | 'running' | 'failed';
+export type RuntimeStatus = 'stopped' | 'stopping' | 'starting' | 'running' | 'failed';
 
 /** 桌面壳管理的一个运行时实例，对应 Rust 里的 RuntimeView。 */
 export interface IRuntimeInstance {
@@ -29,13 +29,13 @@ export const MAX_RUNNING_RUNTIMES = 5;
 
 /** 运行中 + 正在启动的都算占用一个名额。 */
 export function runningCount(instances: readonly IRuntimeInstance[]): number {
-	return instances.filter(instance => instance.status === 'running' || instance.status === 'starting').length;
+	return instances.filter(instance => instance.status === 'running' || instance.status === 'starting' || instance.status === 'stopping').length;
 }
 
 /** 能不能再启动这个实例：它自己没在运行或启动中，且总运行数没到上限。 */
 export function canStartInstance(instances: readonly IRuntimeInstance[], id: string): boolean {
 	const target = instances.find(instance => instance.id === id);
-	if (!target || target.status === 'running' || target.status === 'starting') return false;
+	if (!target || target.status === 'running' || target.status === 'starting' || target.status === 'stopping') return false;
 	return runningCount(instances) < MAX_RUNNING_RUNTIMES;
 }
 
@@ -43,6 +43,7 @@ export function statusLabel(status: RuntimeStatus): string {
 	switch (status) {
 		case 'running': return '运行中';
 		case 'starting': return '启动中';
+		case 'stopping': return '停止中';
 		case 'failed': return '启动失败';
 		default: return '未启动';
 	}
@@ -72,7 +73,7 @@ export function canEditInstance(instance: IRuntimeInstance): boolean {
 
 /** 默认实例和当前正在使用的实例不能删除；正在启动时也不行。 */
 export function canRemoveInstance(instance: IRuntimeInstance): boolean {
-	return !instance.isDefault && !instance.active && instance.status !== 'starting';
+	return !instance.isDefault && !instance.active && instance.status !== 'starting' && instance.status !== 'stopping';
 }
 
 /** 从运行时页返回的目标：只有从站内其他路径进来时才回到原路径，否则回首页。 */

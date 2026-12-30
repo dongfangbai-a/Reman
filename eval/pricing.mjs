@@ -3,8 +3,7 @@
 //   import { costOf, priceOf } from './pricing.mjs';
 //   costOf('deepseek-flash', { input, cached, output })   // → { hit, miss, output, total } 或 null
 //
-// 价格写在 eval/pricing.json：每个模型一条，单位是元 / 百万 token。换模型只要加一条，再把这个模型名
-// 传给 report.mjs（--model）。每个模型只配一种价格——比较的是不同 agent 之间的花费，峰谷折扣不影响结论。
+// 临时估算用 eval/pricing.json；正式批次的 report 和 collect-results 使用 batches.json 的价格快照。
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -20,7 +19,7 @@ export function pricingConfig() {
 /** 某个模型的价格；没配过返回 null（不要默默按别的模型算）。 */
 export function priceOf(model) {
 	const config = pricingConfig();
-	return config.models[model] ?? null;
+	return Object.hasOwn(config.models, model) ? config.models[model] : null;
 }
 
 /**
@@ -30,11 +29,13 @@ export function priceOf(model) {
 export function costOf(model, usage) {
 	const config = pricingConfig();
 	const price = config.models[model];
-	if (!price || !usage || usage.input === null || usage.input === undefined) return null;
-	const unit = config.unit ?? 1_000_000;
-	const hitTokens = Math.min(usage.cached ?? 0, usage.input);
+	const unit = config.unit;
+	if (!price || ![price.hit, price.miss, price.output].every(n => Number.isFinite(n) && n >= 0)
+		|| !Number.isFinite(unit) || unit <= 0 || !usage || ![usage.input, usage.cached, usage.output].every(n => Number.isSafeInteger(n) && n >= 0)
+		|| usage.cached > usage.input) return null;
+	const hitTokens = usage.cached;
 	const missTokens = usage.input - hitTokens;
-	const outputTokens = usage.output ?? 0;
+	const outputTokens = usage.output;
 	const hit = (hitTokens / unit) * price.hit;
 	const miss = (missTokens / unit) * price.miss;
 	const output = (outputTokens / unit) * price.output;

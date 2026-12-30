@@ -19,8 +19,9 @@
 | `GET /v1/state` | `{ epoch, revision, platform }`：事件流现在的纪元和版本号，以及运行时所在的系统（Node 的 `process.platform`，如 `win32`、`linux`、`darwin`；网页端认路径时用） |
 | `POST /v1/session` | 网页端拿链接里的令牌换 Cookie（`reman_token_<端口>`，HttpOnly；旧的无端口 `reman_token` 仍兼容），之后的请求（包括图片和下载）都靠 Cookie；Cookie 名带端口，同一浏览器开多个运行时互不覆盖 |
 | `GET /v1/events` | SSE 事件流，见最后「事件流」 |
-| `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
+| `GET /v1/notification-settings` | 通知设置 `{ settings, initialized }`；`settings` 是 `{ inboxNotifications, failureNotifications, messageNotifications, notifyHumans, stopReminderMemberIds }`，`messageNotifications` 是 `off`、`mentions` 或 `all`，`notifyHumans` 是真人 ID 数组或 `null`（默认只提醒第一个真人）；`initialized` 为 `false` 表示还没保存过，网页端第一次读时把旧 localStorage 里的偏好迁移过来 |
 | `PUT /v1/notification-settings` | 改通知设置，可以只给要改的字段；校验通过后写进数据目录的 `notifications.json`，返回和 GET 一样 |
+| `PUT /v1/members/:memberId/stop-reminder` | `{ "enabled": boolean }`：给单个 AI 成员开启或关闭常驻停止提醒，返回最新通知设置。前台也提醒，不补发过去的状态；同次出错只发一条 |
 | `GET /v1/notifications/stream` | 桌面壳和浏览器共用的 SSE 通知流，见最后「通知流」 |
 
 ## 模型
@@ -29,10 +30,14 @@
 |---|---|
 | `GET /v1/models` | 读 `models.json`，不含 key（只给末四位作为预览，key 太短时为空；`undecryptable` 为 `true` 时加密保存的 key 解不开，要重新填写） |
 | `PUT /v1/models` | 整个替换 `models.json`；供应商没给 `apiKey` 时沿用原来的，给了的加密后保存 |
-| `GET /v1/providers/:providerId/upstream-models` | 拉取供应商的模型列表，用来挑选要添加的模型 |
+| `GET /v1/providers/:providerId/upstream-models` | 拉取模型列表。可选的 `inputModalities`、`contextWindow`、`maxOutputTokens`、`reasoningLevels` 是上游声明；`vision` 缺省表示未知，`false` 表示输入列表中没有图片 |
 | `POST /v1/models/test` | 测试一个已添加的模型能不能用：`{ provider, model }`（模型名可能带 `/`，所以放在请求体里），用已保存的地址和 key 发一次请求，60 秒超时。能用时返回 `{ ok: true, reply, firstOutputMs, totalMs, usage }`，`reply` 是回复的文字（可能为空），`firstOutputMs`、`usage` 服务没报告时为 `null`；不能用时也正常返回 `{ ok: false, error }`，`error` 是给人看的原因，包括供应商或模型不存在、key 解不开。缺 `provider` 或 `model` 时报错（400）。不算运行，不进时间线 |
 
 `GET /v1/models` 及 `PUT /v1/models` 支持可选 `compactionModel`，形如 `{ "enabled": true, "provider": "p", "model": "small", "reasoning": "low" }`。`reasoning` 可省略。旧客户端 PUT 省略整个字段时保留已有设置。要关闭请提交 `enabled: false` 并保留模型引用，删除关闭状态下的目标模型时同步清除引用。启用时不得删除所选模型或供应商。
+
+`GET /v1/models` 及 `PUT /v1/models` 支持可选 `defaultReasoning`：成员没在 `member.json` 里指定 `reasoning` 时用的思考强度，取值为 `low`、`medium`、`high`、`xhigh`、`max`。旧客户端 PUT 省略该字段时保留已有设置，提交 `null` 清除。成员自己设置的思考强度优先，没设置时用这个默认值；普通对话请求、上下文预览和跟随对话模型的整理都用成员实际生效的强度。
+
+`GET /v1/models` 的模型条目含 `allowMemberAllocation`（旧配置缺省为 `false`）；旧客户端 PUT 省略它时，只对同一供应商 ID 和模型名保留原授权，显式提交 `false` 撤权。可选 `defaultSubMemberModel: { "provider": "p", "model": "small" }` 独立于 `defaultModel`，必须选已授权模型。PUT 省略时保留，提交 `null` 清除；撤权或删除现有下属默认引用的模型或供应商时会一并清除原选择。不会修改已有成员配置。
 
 ## 成员
 
@@ -43,12 +48,12 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | `GET /v1/members` | 全部成员，包括已删除的（`deletedAt` 不为 `null`）和彻底删除的（`purged` 为 `true`，对话里显示发送者用）。已删除的 AI 成员带 `deletion`：删除时解散的群聊、退出的群聊、暂停的定时数 |
 | `GET /v1/members/:memberId` | 一个成员 |
 | `POST /v1/members` | 新建成员，见下 |
-| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 整个替换 `member.json`，`prompt` 替换 `prompt.md`；没给的不变。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
+| `PUT /v1/members/:memberId/files` | 改 AI 成员的文件：`definition` 替换已知成员配置，已有未知字段及值原样保留。`prompt` 替换 `prompt.md`。只给 `prompt` 时不改写 `member.json`。`definition.workingDirectory` 显式写了绝对路径或 `null` 时生效，省略时保持现有工作目录 |
 | `GET /v1/members/:memberId/memory` | AI 成员的记忆：`{ memory, limit }`，`memory` 是 `memory.md` 的内容（没有时是空字符串），`limit` 是上限字数 |
 | `PUT /v1/members/:memberId/memory` | `{ "memory": "..." }` 替换记忆，空字符串删掉 `memory.md`；会刷新成员上下文开头的记忆。返回和 GET 一样 |
 | `GET /v1/members/:memberId/plan` | AI 成员的计划：`{ items, updatedAt }`，`items` 每项 `{ text, status }`，按成员写的顺序，`status` 是 `pending`、`in_progress` 或 `completed`；`updatedAt` 是最近一次更新的时间。没有更新过时 `items` 是空列表、`updatedAt` 是 `null`；清空过、或全部完成后自动清空了时 `items` 是空列表，所以不会出现全部是 `completed` 的计划。计划只由成员用 `update_plan` 更新，用户只能清空（见下一行） |
 | `DELETE /v1/members/:memberId/plan` | 清空 AI 成员的计划，返回清空后的计划（写法同上，`items` 是空列表）。计划不为空时，在成员的时间线末尾追加一条变动说明「用户清空了你的计划。」，不唤醒成员；本来就是空的时不做什么。成员忘了更新计划时用 |
-| `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null }`：只改 `member.json` 里的模型和思考强度，其他字段原样保留；`null` 表示用默认模型、不指定思考强度。从下一次运行开始生效 |
+| `PUT /v1/members/:memberId/model` | `{ "model": { "provider": "...", "name": "..." } \| null, "reasoning": "high" \| null, "fastMode"?: boolean }`：同时提供 `model` 和 `reasoning`，或只提供 `{ "fastMode": true/false }` 更新开关。未提交的字段保持原值。快速模式从下一次发送的对话或整理请求起生效，`null` 表示用默认模型、不指定思考强度 |
 | `PUT /v1/members/:memberId/description` | 真人的备注：`{ "description": "..." }`，空字符串清空。AI 成员的备注在 `member.json` 里 |
 | `PUT /v1/members/:memberId/working-directory` | `{ "workingDirectory": "<绝对路径>" \| null }`，绝对路径在 Windows 上只认本地盘符路径（如 `C:\project`），不支持网络路径和设备前缀；`null` 表示用默认工作目录；同时写回 `member.json`。成员文件夹缺少 `member.json` 时返回 404，`member.json` 本身有错时返回 400 |
 | `PUT /v1/members/:memberId/avatar` | 换头像，请求体是 png、jpg、webp 或 gif 图片 |
@@ -63,6 +68,8 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 
 新建成员 `POST /v1/members`：
 
+AI 成员的 `definition` 与 `member.json` 使用相同的已知字段校验。提交未知字段时，创建和文件更新响应包含 `warnings` 字段路径数组，例如 `["model.displayHint", "autonomy"]`。提交的未知值不写入文件。已有文件的未知值在写回和软删除恢复时保留。`GET /v1/member-folders` 在 `warning` 状态中列出成员文件里的未知路径。
+
 - 真人：`{ "type": "human", "name": "..." }`。
 - AI 成员：`{ "type": "ai", "name": "...", "definition": {...}, "prompt": "...", "toolPolicies": { "<工具名>": "<审批方式>" }, "workingDirectory": "..." }`，除了 `type` 和 `name` 都可以不给。`workingDirectory` 必须是绝对路径（Windows 上只认本地盘符路径，如 `C:\project`，不支持网络路径和设备前缀），也可以写在 `definition` 里；最外层写了时以最外层为准。运行时建成员文件夹，没给的工具设置和技能按现在的默认设置记下来，以后改默认设置不影响它。审批方式和工作目录先检查，有误时什么都不建。
 
@@ -70,8 +77,7 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 
 - `skills`：AI 成员实际在用的技能；`member.json` 没写 `skills` 时是新成员的默认技能。
 - `timeAwareness`：AI 成员的时间感知开没开（收到的内容带不带时间，见运行时设计第 5 部分「时间」）；`member.json` 没写时是 `true`。在 `definition` 里改。
-- `autonomy`：AI 成员的自主协作开没开（提示词里有没有授权它自己创建成员/群聊）；`member.json` 没写时是 `false`。在 `definition` 里改。
-- `idleCompaction`：缓存过期前整理的设置 `{ enabled, tokens, idleMinutes }`；`member.json` 没写时是 `{ enabled: false, tokens: 200000, idleMinutes: 55 }`。在 `definition` 里改，或用 `PUT /v1/members/:memberId/idle-compaction`。
+- `idleCompaction`：缓存过期前整理的设置 `{ enabled, tokens, idleMinutes }`；`member.json` 没写时是 `{ enabled: false, tokens: 200000, idleMinutes: 25 }`。在 `definition` 里改，或用 `PUT /v1/members/:memberId/idle-compaction`。
 - `defaultWorkingDirectory`：默认工作目录（数据目录的 `workspaces/<成员 ID>`，第一次用到时创建）；真人是 `null`。
 - `workingDirectory`：当前实际使用的工作目录；`member.json` 显式写了就用文件的，省略时保持原有设置。
 - `workingDirectoryProblem`：指定的工作目录不存在、不是文件夹或无法访问时写明原因（每次取成员数据时检查），否则是 `null`。
@@ -89,6 +95,8 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 `GET /v1/tools` 的每一项：
 
 - `enabled`、`policy` 是新成员的默认设置，`builtinEnabled`、`builtinPolicy` 是内置默认。
+- `configurable` 为 `false` 的工具始终可用，调用无需审批，不能设置开关或审批方式。`search_history` 属于这类工具，`policies` 为空数组。
+- `progressive` 表示是否通过 `more_tools` 渐进式提供。`search_history` 为 `true`，`view_image` 为 `false`，启用后直接提供工具定义。
 - `label`：给用户看的短说明，如「执行命令」；MCP 服务器是 `null`。
 - `autoPolicy`：能由工具自己判断要不要审批（审批方式 `auto`）的工具，写这种方式的名字和规则说明（`{ "label": "...", "description": "..." }`）；其他工具是 `null`。
 - `run_tool_script` 只能开关、不用审批：它的 `policies` 是空的，`policy` 总是 `allow`，不能给它设审批方式。
@@ -99,6 +107,10 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 
 | 接口 | 说明 |
 |---|---|
+| `GET /v1/model-request-debug` | 当前模型请求记录设置 `{ mode, version, directory, limitBytes, lastSaved?, lastError? }`。`directory` 是本机目录（无数据目录为 `null`），`lastSaved` 是本进程最近写入的 `{ requestId, attempt, kind }`。不返回文件内容。 |
+| `PUT /v1/model-request-debug` | `{ mode: "off" \| "summary" \| "full", version, confirmContent? }`，返回最新状态。仅本机可开启，`full` 必须带 `confirmContent: true`。过期版本返回 409 `stale_mode`。切换只影响后续发出的尝试，不修改正在发送的请求。见[模型请求记录](CONFIG.md#模型请求记录)。 |
+| `GET /v1/unattended` | 当前实例的无人值守状态 `{ "enabled": false, "version": "..." }`。版本随切换或重启改变，不跨实例使用 |
+| `PUT /v1/unattended` | `{ "enabled": true, "version": "...", "approveIds": [1, 2] }`，返回最新状态。必须带上读取的版本，不匹配时返回 409 `stale_mode`。仅从关闭切到开启时，一并允许 `approveIds` 中仍在等待的工具审批（每项仅本次，默认空）；现有未接管的终端请求自动拒绝并唤醒等待者，不影响用户正在操作的终端。开启后，新的工具审批仍记录原因但直接批准；新的终端接管请求不入队，直接告诉成员无人值守。仅当前进程生效，见 [配置参考](CONFIG.md#无人值守) |
 | `GET /v1/approvals?memberId=&pending=0` | 审批请求；默认只列待处理的，`pending=0` 时也列已处理的；`memberId` 只看一个成员 |
 | `POST /v1/approvals/:approvalId/approve` | 批准：`{ "scope": "once" }` 只允许这一次（默认）；`"code"` 这段脚本里这个工具都允许，只用于脚本里的调用；`"run"` 这次运行里这个工具都允许（写入文件和修改文件算一起），同一次运行里这个工具其他待处理的审批一起通过；`"terminal"` 这个成员往这个终端里的输入都允许，到终端关闭为止，只用于 `terminal` 有审批原因（`reasons` 不为空）的调用，新建终端的调用管新建的终端。受保护的调用（审批请求的 `protectedReasons` 不为空：改运行时的数据、读令牌和密钥）只能 `once` |
 | `POST /v1/approvals/:approvalId/deny` | 拒绝：`{ "reason": "..." }`，原因可以不给，会告诉成员 |
@@ -115,30 +127,77 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | `GET /v1/members/:memberId/work?quietMs=` | 这个成员现在在干什么、是不是彻底空闲。`state`：`running`（有回复运行）、`optimizing`（有整理上下文的运行：手动、跑完自动、缓存过期前整理）、`waiting_tasks`（没有运行，但有后台任务在跑）、`pending`（有会唤醒它的内容还没处理：暂停中、重启屏障里）、`quiescent`（彻底空闲）；`phase`：运行到哪一步（`model`、`tools`、`waiting_approval`、`optimizing`），不在运行时是 `null`；`quiescent`：`state` 是 `quiescent`；`stopReason`：停着但不是正常做完（`paused`、`failed`、`interrupted`），没有时 `null`；运行进行中是 `null`（暂停中除外，暂停优先）——「做完了」是 `quiescent` 且没有 `stopReason`；还有 `status`（`idle`/`running`/`paused`/`failed`/`interrupted`）、`busy`、`run`（运行中，含等待审批、整理上下文）、`pendingWake`、`runningTasks`、`version`（`(state, stopReason)` 每变一次加一，只在内存里，重启后从 0 重新起）、`since`（进入当前 `(state, stopReason)` 的时间；运行时第一次算到某个成员时不知道是什么时候进入的，按成员创建时间算）、`quietMs`（距 `since` 的毫秒数）、`settled`（`quiescent` 且进入以来已过 `quietMs`，默认 0，最多 60000）。`quiescent` 是派生出来的、不等静默窗口：运行一结束就成立；定时提醒、缓存过期前整理的定时器不算工作，外部事件从收下到投进时间线之前也不算 |
 | `GET /v1/members/:memberId/work/wait?quietMs=&timeoutMs=&sinceVersion=` | 同上，但一直等到成员停下来才返回（长轮询）：停下来 = `settled`（`quiescent`），或者没在运行且有 `stopReason`（`paused` / `failed` / `interrupted`，不会再自己跑；这种不用等 `quietMs` 或 `timeoutMs`，返回的快照里 `settled` 可能仍是 `false`——比如失败后还有没看过的内容、或还有后台任务——要同时看 `stopReason`）；到 `timeoutMs`（默认 60000，最多 240000 毫秒）返回那一刻的快照。给了 `sinceVersion` 时只等 `version` 比它大的那次停下（负数按 0，不是整数报 400）：先拿一次停下的快照、把它的 `version` 记下来 → 追加输入 → 再等；超时的快照里 `quiescent` 仍为 `true` 但 `version` 没变，说明什么都没发生。`version` 只在内存里、重启后从 0 重新起，`sinceVersion` 不能跨运行时重启用。等成员停下来（脚本、基准测试）用它，不要自己拼状态和全局 `revision`；`state` 变了会发 `work.changed` 事件 |
 | `POST /v1/members/:memberId/pause` | 暂停 |
-| `POST /v1/members/:memberId/resume` | 恢复 |
-| `POST /v1/members/:memberId/retry` | 出错停止、运行中断后接着运行：重新处理没看过的内容，停在工具结果上的接着请求模型。整理冷却阻止运行时返回 400，手动整理仍可用 |
-| `GET /v1/members/:memberId/runs?limit=&endedAfter=` | 最近的运行：状态、原因、开始和结束时间、请求次数和 token 合计；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」。给了 `endedAfter`（毫秒，含）时只返回在这之后结束的，进行中的不返回：网页端按时间线已加载的第一条内容取，进行中的那次运行的统计在 `member.activity` 的 `run` 里 |
+| `POST /v1/members/:memberId/resume` | 解除暂停。只有从已暂停转为未暂停才登记一次主动恢复 |
+| `POST /v1/members/:memberId/retry` | 立即新开一次回复运行，处理最近的失败或中断。网页传 `{ runId }`，当前停止记录已变更时返回 409 `retry_conflict`。旧客户端可省略该字段。暂停、正在运行、文件操作未完成、整理冷却阻止回复或无待处理内容时返回 400 |
+| `PUT /v1/members/:memberId/scheduled-retry` | `{ minutes, expectedRevision }` 创建或改期。`minutes` 为正整数，创建传 `null`，改期传现有版本。返回 `{ scheduledRetry: { createdAt, dueAt, revision }, now }`，时间均为 UTC 毫秒。创建限未暂停且有待处理的失败或中断成员，可在整理冷却期间创建。已有计划可在运行、空闲或暂停时修改 |
+| `DELETE /v1/members/:memberId/scheduled-retry` | `{ expectedRevision }` 取消当前版本，返回 `{}`。计划已无时重复取消成功。改期或取消遇到不同版本时返回 409 `scheduled_retry_conflict` |
+| `GET /v1/members/:memberId/runs?limit=&endedAfter=` | 最近的运行，包含状态、原因、起止时间、请求次数和成功请求的 Token 合计；`waitedMs` 是只在等审批的时间（毫秒），用时是结束减开始再减掉它，见运行时设计「运行用时」。给了 `endedAfter`（毫秒，含）时只返回在这之后结束的，进行中的不返回：网页端按时间线已加载的第一条内容取，进行中的那次运行的统计在 `member.activity` 的 `run` 里 |
+| `GET /v1/members/:memberId/runs/:runId/diagnostics?after=&limit=&kind=&requestId=&recovered=&display=` | 返回 `{ requests, nextAfter }`。只列本次运行的异常请求和发生过自动重试的请求。按请求 ID 升序，使用上一页 `nextAfter` 继续读，末页为 `null`。默认 20 项，最多 100。可按 `response` 或 `optimization` 过滤，可重复传 `requestId` 选择整理卡片对应的请求。沿用鉴权，只读该成员所属运行，软删可读。`recovered=1` 只取异常重启时被中断的整理请求。`display=1` 只分页返回有结构化原因、异常用量或可查看经过等信息的请求，省略该参数时保留原有查询范围 |
 | `GET /v1/members/:memberId/timeline` | 时间线，按先后排：默认从头取；`after=<条目 ID>` 取这条之后的，`before=<条目 ID>` 取这条之前最近的一页；`limit` 每页条数，默认 100，最多 500。消息条目带上消息内容，模型输出和工具结果带上所属运行。摘要（`summary`）的 `summary.counts` 是它代替了哪些内容，压缩时的删除记录（`kind` 是 `pruning`）的 `pruning.counts` 是这次删掉了哪些内容，都按种类数：`summaries`、`messages`、`thinking`、`outputs`、`calls`、`events`（种类见运行时设计第 5 部分「压缩」）。摘要的 `summary.rangeText`、没放进上下文的内容的说明（`kind` 是 `omission`）的 `omission.rangeText` 是上下文里写的时间范围，如 `2026-11-01 10:02 到 2026-11-01 11:40（America/Chicago，UTC-06:00）`，写下时按当时的时区定下，之后不改；`startTime`、`endTime` 是两端的时刻。压缩后放回的计划说明（`kind` 是 `plan`）的 `plan.items` 是当时的计划，写法和 `GET /v1/members/:memberId/plan` 的 `items` 一样。压缩记录（`kind` 是 `optimization`）见下。每个条目有全局唯一的 `itemId`，还有按成员从 1 开始递增的 `contentNumber`；上下文里的内容编号、摘要锚点和压缩方案用 `contentNumber`，分页仍用 `itemId`。每个条目的 `contextState` 是它在不在上下文里：`visible` 在上下文里，`summarized` 被摘要代替，`pruned` 被删掉，`omitted` 没看过的内容太多时拿出了上下文，`unreturned` 是没有实际产出、没带回上下文的一轮（见运行时设计第 5 部分「上下文里的先后」）。收到的内容带着时间时有 `time`：`{ text, at, timeZone, full }`，`text` 是上下文里内容编号后面的那段（如 `时间：2026-11-05 14:23`），`at` 是写下的时刻，`full` 是不是完整的时间（带星期、时区和偏移）；不带时没有这一项，见运行时设计第 5 部分「时间」 |
 | `POST /v1/members/:memberId/timeline` | 直接对 AI 成员说话，见下 |
 | `GET /v1/members/:memberId/timeline/:itemId/attachments/:index` | 取回直接说话带的附件；附件内容已丢失（资源文件读不到）时返回 404 |
 | `GET /v1/members/:memberId/context` | 上下文用量，见下。只读在上下文里的条目的形状，每个单元的估算有缓存：运行时不为每次查询重读全部内容 |
-| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 是和 `tools` 一一对应的每个工具的估算 token，`toolsTokens` 是它们的合计，token 仍按处理前的原始上下文估算；`totalTokens` 是各项估算的合计，`calibratedTokens` 是按上下文用量的口径算出来的合计（和成员页的上下文环同一条路、同一个数），`calibrationBasis` 说明它是怎么算的：`anchor` 按上次请求模型报告的实际输入校准，`record` 没有可用的校准比值（运行时刚启动、换过模型，或上次报告的数字和估算对不上）、按库里最近一次请求报告的实际加上之后新增内容的估算，`scaled` 从最近一次成功整理记录恢复当前对话模型的校准比值，按最新可见内容折算（使用专用模型或图片转占位时沿用整理前的对话比值），`estimate` 没有可参照的实际输入、全部按估算（这时两个合计相等）；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
+| `GET /v1/members/:memberId/context/preview` | 现在如果请求一次，会发给上游的上下文预览：只读，按正常请求前的同一套逻辑拼快照、上下文和工具，不创建 `model_requests`、不写时间线、不调用上游。返回 `{ preview }`，里面有成员、生成时间、逐项输入、工具列表和按模型能力处理后的图片占位；`toolTokens` 与 `tools` 一一对应，`toolsTokens` 是其合计。`totalTokens` 为逐项原始粗估加工具，图片按目标实际形态估算；`calibratedTokens` 为当前对话预计占用，同快照、同范围时等于上下文环的 `usedTokens`，可选 `contextWindow` 为当前窗口。`calibrationBasis` 保留四种枚举：`anchor` 以本进程成功普通请求的实报为基准，`record` 以重新核验的持久化实报为基准，`scaled` 按整理后可验证的保留范围估算（不是倍率），`estimate` 按当前内容重算；模型配错时仍返回上下文，`model` 和 `prompt_cache_key` 照常保留，只缺模型相关的 `max_output_tokens` |
 | `POST /v1/desktop/restart-intent` | 桌面端安装更新前的重启确认：暂停开始新的运行（已经开始的运行和后台任务继续，收到的消息照常入队），返回这次确认的快照 `{ snapshot }`，有效 5 分钟；重复调用会作废上一次的确认 |
 | `DELETE /v1/desktop/restart-intent` | 用户选了「稍后」：取消重启确认，恢复被暂停的运行；没有确认时照常返回 |
 | `POST /v1/desktop/restart-intent/confirm` | `{ "snapshotId": "..." }`：确认立即重启；确认过期、已经不是当前快照时报 400（`restart_intent_expired`） |
-| `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（没成功的请求数，token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key` 和四项数字。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。上下文占用是估算，这里是模型服务报的真实数字，按它算钱 |
-| `GET /v1/usage/overview?range=&timeZone=&granularity=` | 用量看板：`{ usage }`。`range` 为 `today`、`24h`、`7d`、`30d` 或 `all`；`timeZone` 必填且是合法的 IANA 时区；`granularity` 是 `auto`（默认）或 `hour`、`day`、`week`、`month`、`year`，参数非法返回 400。口径：`requests` 只算 `completed`，`failedRequests` 只算 `failed` 和 `stopped`，进行中的不算；`inputTokens`/`cachedTokens`/`outputTokens` 只算 `completed`，`cachedTokens` 是输入里命中缓存的部分；`totals` 是当前范围合计，`previous` 是上一个同样的本地日历长度周期的合计（`all` 时为 `null`）；`byKind` 固定两项 `response`（对话回复）和 `optimization`（上下文整理），是当前范围内只算 `completed` 的请求和 Token（`failedRequests` 另计）；`models`、`members` 是当前范围内只含 `completed` 的分组，结构同旧 `/v1/usage`。窗口：设本地今天零点为 T、当前时刻为 now，`today` 为 `T` 到 now，上一周期为本地昨天 00:00 到昨天同一本地钟点；`24h` 为当前本地整点往前 23 小时到 now（整 24 个小时桶），上一周期是再往前 24 小时；`7d` 为 `T-6 天 00:00` 到 now，上一周期为 `T-13 天 00:00` 到 `T-7 天` 的同一本地钟点；`30d` 为 `T-29 天 00:00` 到 now，上一周期为 `T-59 天 00:00` 到 `T-30 天` 的同一本地钟点；`all` 的 `since`、`until`、`previousSince`、`previousUntil`、`previous` 都是 `null`。`series` 每点带 `{ start, end, requests, failedRequests, inputTokens, cachedTokens, outputTokens }`，`end` 是同一时区下一个本地桶边界（不含）；当前范围有空桶也补零，`all` 从最早一条 completed/failed/stopped 请求所在桶到当前桶（系统时间往回拨过、请求都晚于当前时刻时到最晚一条请求所在桶），没有已结束的请求时 `[]`；`totals`、`byKind` 由各桶相加得到，`all` 时最后一个桶没有上界，所以各桶之和就是全部。`start`/`end` 始终是完整的本地桶边界（`end` 不含）；非 `all` 时首尾桶的数字只统计窗口内的请求，边界不裁剪到窗口。`hour` 是本地小时（每小时一桶，夏令时回拨那天 `today` 有 25 个小时桶）；`day` 是本地自然日（夏令时切换日 23/25 小时），`week` 从周一，`month` 从 1 号，`year` 从 1 月 1 日；`auto` 对 `today` 和 `24h` 用小时，其余按跨度 ≤45 天用日、≤180 天用周、≤240 个月用月、更久用年；显式粒度超过 240 个桶时自动降级（`hour` 按 `auto` 的规则重选，其余 day→week→month→year）并返回实际 `granularity`，`year` 最粗不再降级；响应里的 `granularity` 是实际采用的粒度。当前范围和上一周期由运行时按 `timeZone` 的本地日历计算 |
+| `GET /v1/usage?memberId=&since=&until=&groupBy=` | 模型用量：`{ usage }`，顶层是合计（`requests`、`inputTokens`、`cachedTokens`、`outputTokens`）和 `failedRequests`（失败和停止的逻辑请求数，不含进行中的请求，Token 不计入合计），`groups` 是拆开的明细。`groupBy` 是 `model`（默认，每项带 `provider`、`model`）或 `member`（每项带 `memberId`），每项都有 `key`、成功数、输入、缓存读取、输出及各自报告数，可选缓存写入和普通输入明细见下文。`memberId` 只看一个成员，不传是整个运行时；`since`、`until` 是毫秒时间戳，含头不含尾。合计使用模型服务报告的成功请求用量。上下文占用是另一项估算，实际费用以服务商账单为准 |
+| `GET /v1/usage/overview?range=&timeZone=&granularity=` | 用量看板：`{ usage }`。`range` 为 `today`、`24h`、`7d`、`30d` 或 `all`；`timeZone` 必填且是合法的 IANA 时区；`granularity` 是 `auto`（默认）或 `hour`、`day`、`week`、`month`、`year`，参数非法返回 400。口径：`requests` 只算 `completed`，`failedRequests` 只算 `failed` 和 `stopped`，进行中的不算；`inputTokens`/`cachedTokens`/`outputTokens` 只算 `completed`，`cachedTokens` 是输入里命中缓存的部分；`totals` 是当前范围合计，`previous` 是上一个同样的本地日历长度周期的合计（`all` 时为 `null`）；`byKind` 固定两项 `response`（对话回复）和 `optimization`（上下文整理），是当前范围内只算 `completed` 的请求和 Token（`failedRequests` 另计）；`models`、`members` 是当前范围内只含 `completed` 的分组，沿用 `/v1/usage` 的结构，只有 `models` 的各项可额外带 `outputSpeed`（见下文）。窗口：设本地今天零点为 T、当前时刻为 now，`today` 为 `T` 到 now，上一周期为本地昨天 00:00 到昨天同一本地钟点；`24h` 为当前本地整点往前 23 小时到 now（整 24 个小时桶），上一周期是再往前 24 小时；`7d` 为 `T-6 天 00:00` 到 now，上一周期为 `T-13 天 00:00` 到 `T-7 天` 的同一本地钟点；`30d` 为 `T-29 天 00:00` 到 now，上一周期为 `T-59 天 00:00` 到 `T-30 天` 的同一本地钟点；`all` 的 `since`、`until`、`previousSince`、`previousUntil`、`previous` 都是 `null`。`series` 每点带 `{ start, end, requests, failedRequests, inputTokens, cachedTokens, outputTokens, inputReports, cachedReports, outputReports }`，`end` 是同一时区下一个本地桶边界（不含）；当前范围有空桶也补零，`all` 从最早一条 completed/failed/stopped 请求所在桶到当前桶（系统时间往回拨过、请求都晚于当前时刻时到最晚一条请求所在桶），没有已结束的请求时 `[]`；`totals`、`byKind` 由各桶相加得到，`all` 时最后一个桶没有上界，所以各桶之和就是全部。`start`/`end` 始终是完整的本地桶边界（`end` 不含）；非 `all` 时首尾桶的数字只统计窗口内的请求，边界不裁剪到窗口。`hour` 是本地小时（每小时一桶，夏令时回拨那天 `today` 有 25 个小时桶）；`day` 是本地自然日（夏令时切换日 23/25 小时），`week` 从周一，`month` 从 1 号，`year` 从 1 月 1 日；`auto` 对 `today` 和 `24h` 用小时，其余按跨度 ≤45 天用日、≤180 天用周、≤240 个月用月、更久用年；显式粒度超过 240 个桶时自动降级（`hour` 按 `auto` 的规则重选，其余 day→week→month→year）并返回实际 `granularity`，`year` 最粗不再降级；响应里的 `granularity` 是实际采用的粒度。当前范围和上一周期由运行时按 `timeZone` 的本地日历计算 |
 | `POST /v1/members/:memberId/optimize` | 手动压缩一次：运行中、历史不满 48k（上下文长度的 60% 更小时按它算）、或者没有能处理的内容（全是最近的内容）时拒绝 |
 | `GET /v1/members/:memberId/idle-compaction` | 缓存过期前整理的状态 `{ idleCompaction }`：`enabled`、`tokens`、`idleMinutes`（成员现在的设置）；`chance`（这次运行之后还有没有机会）；`idleSince`（从什么时候开始计时，即最后一次运行结束的时间，毫秒时间戳，运行中或没有机会时是 `null`；后台任务在跑不影响计时）；`outcome`（机会用掉时的结果，没有时是 `null`）：`{ kind: "compacted", status, error }` 整理了一次（`status` 是 `completed`、`failed` 或 `stopped`；整理进行中还没有结果，是 `null`），或 `{ kind: "skipped", reason }` 到时间时没有整理（`reason`：`off` 开关没开、`below` 没到阈值、`nothing` 没有能处理的内容、`cooling` 压缩失败后的冷却时间里、`paused` 已暂停、`model` 模型配置不可用、`barrier` 等更新重启的确认、`missed` 漏了检查、`late` 计时已超过 K 分钟才改设置）。规则见运行时设计第 5 部分「缓存过期前整理」 |
-| `PUT /v1/members/:memberId/idle-compaction` | 改缓存过期前整理的设置，写回 `member.json`：`{ "enabled": true, "tokens": 200000, "idleMinutes": 55 }`；`tokens`、`idleMinutes` 可以不写（用默认值）；写了必须是整数，`tokens` 8 万到 100 万，`idleMinutes` 3 到 1440。返回 `{ member }`。写错时返回 400，什么都不改 |
+| `PUT /v1/members/:memberId/idle-compaction` | 改缓存过期前整理的设置，写回 `member.json`：`{ "enabled": true, "tokens": 200000, "idleMinutes": 25 }`；`tokens`、`idleMinutes` 可以不写（用默认值）；写了必须是整数，`tokens` 8 万到 100 万，`idleMinutes` 3 到 1440。返回 `{ member }`。写错时返回 400，什么都不改 |
 | `GET /v1/resources?id=<资源 ID>` | 取资源文件，比如工具结果里的图片 |
+
+运行列表与 `activity.run` 使用相同的步数和用量口径。
+
+- `requestCount` 是本次运行的逻辑请求总数，包含进行中的请求。`endedRequests` 是其中已结束的数量，`successfulRequests` 只统计 `completed`。整理重问另计一步；旧版格式降级产生的请求也计入步数。
+- `automaticRetries` 统计实际开始的自动重试，`responseRetries` 只统计回复请求的自动重试。等待重试时不增加次数，历史记录缺少次数时不补猜。自动重试不增加步数，重试成功只累计最终成功那一次的用量。
+- `inputTokens`、`cachedTokens`、`outputTokens` 分别累计成功请求报告的输入、命中缓存的输入和输出。`inputReports`、`cachedReports`、`outputReports` 分别统计报告该项的成功请求数。明确报告的零也算一次。失败、停止和进行中的请求都不影响合计及完整性判断。
+- 运行列表与 `activity.run` 可带 `outputSpeed: { outputTokens, durationMs, requests }`，分别为可计时的成功请求的实报输出总量（已含思考）、输出总毫秒数、样本次数。运行中每完成一次请求更新，含中途整理；平均速度是 `1000 × outputSpeed.outputTokens / outputSpeed.durationMs`（t/s），不是整次运行的输出除以墙钟时间，也不是各步速度的算术平均。无有效样本时省略该对象。`outputSpeed.requests / successfulRequests` 表示覆盖情况，不要用全部请求的输出合计去除部分计时。
+- 计时只看最终成功尝试。以运行时单调时钟在 SDK 收到首个 `response.output_item.added`（`reasoning`、`message`、`function_call`）时开始；缺少该事件时，首次非空的思考、思考摘要、文本、拒绝或函数参数增量也可开始。收到 `response.completed` 时结束。反映客户端观测到的输出阶段，不是服务端内部解码时间。没有有效起止、窗口短于 50 ms、思考不可观测但有思考项或报告正思考量、没有正输出实报时均不计入速度。旧记录不回算。
+- 用量看板的 `models[].outputSpeed` 与运行记录的 `outputSpeed` 结构和算法相同，按供应商和模型分别合计当前窗口内的对话回复和上下文整理。计时覆盖率为 `outputSpeed.requests / requests`。没有有效计时样本时省略，不代表速度为零。通用 `/v1/usage`、成员排行、趋势点和各级合计不返回此字段。
+- `/v1/usage` 和用量看板的合计、分组与趋势点沿用上述规则，成功数为 `requests`，失败和停止按逻辑请求计入 `failedRequests`。判断某一项是否完整时，将该项的报告数与成功数比较。报告数为零表示没有该项数据。输入及缓存都完整且输入合计大于零时，缓存命中率等于缓存合计除以输入合计。成功请求中仅部分返回某项时，已报告的数字仍可相加，显示时应注明是已知合计。
+
+缓存读写明细适用于运行列表、`activity.run`、`/v1/usage` 和用量看板各级合计。`cachedTokens` 表示上游报告的缓存读取。新增字段均可选，某项没有有效报告时同时省略该项用量和报告数。明确报告的 0 仍参与统计。
+
+| 用量 | 报告数 | 含义 |
+|---|---|---|
+| `cacheWriteTokens` | `cacheWriteReports` | `input_tokens_details.cache_write_tokens`，包含写入各档时长的输入 |
+| `cacheWrite30mTokens` | `cacheWrite30mReports` | `cache_write_tokens_details.ttl_30m_tokens` |
+| `cacheWrite12hTokens` | `cacheWrite12hReports` | `cache_write_tokens_details.ttl_12h_tokens` |
+| `plainInputTokens` | `plainInputReports` | 每条成功请求的输入减去读取和写入，三者都有效且差值非负时才计入 |
+
+输入已含缓存读写，分时写入是写入总量的细分。不能把这些数重复加到输入里。未命中输入包含缓存写入，不能直接按普通输入计价。各字段独立计算覆盖数，缺报时不要通过不同样本的合计做减法。旧记录不回填推测值。异常请求明细可以带相同的单次用量字段，失败和停止仍不计入成功用量。
+
+整理记录的 `requests[]` 在成功时可带上述单次用量以及 `cacheDiagnostic`。`type` 可为 `cache_hit`、`cache_miss`、`comparison_response_not_found` 或 `unavailable`。上游拒绝可选对比参数后回退成功记为 `unsupported`，请求了对比但没有可识别的结果记为 `not_reported`。未请求且没有诊断时省略。只有 `cache_miss` 可带 `reason`（上游标准原因枚举）、`missedTokens`（预计受影响的输入量）、`reusableTokens`（对照前缀长度）。对比失败不代表实际命中为零，实际读取量以 `cachedTokens` 为准。不会返回用于发起对比的上一次响应 ID。
+
+例如，前 10 步成功，第 11 步自动重试 2 次仍失败。结束后 `requestCount` 和 `endedRequests` 均为 11，`successfulRequests` 为 10，`automaticRetries` 为 2。即使最后一次失败返回用量，合计和命中率也只采用前 10 步的数据。
+
+运行列表中的诊断摘要供客户端决定是否展示详情。列表依据请求状态、分类、重试次数等摘要，必要时按请求主键检查尝试记录是否存在。展开后才批量读取当前页的尝试，解析证据和重试决定，过滤不安全或无效的字段。
+
+- `hasResponseDiagnostics` 表示存在异常或发生过自动重试的回复请求。`hasResponseDetails` 表示可以展开查看回复请求信息。已知失败类别即可展开，无需存在 HTTP 状态或错误码。只有重试次数、没有经过或其他可展示信息时，该标记为 `false`。`recoveredOptimization` 表示重启时发现此前中断且没有整理卡片的请求，`recoveredOptimizationRetries` 只数这些请求的重试，`hasRecoveredOptimizationDetails` 标识是否有可展示的整理明细。
+- 运行、成员状态及整理记录可带 `issue`。`category` 表示模型调用的失败类别，`code` 表示本地原因，例如缺少默认模型、请求准备失败或中断后结果不明。可选的 `retryReason` 说明重试决定，`issue.automaticRetries` 仅表示相关请求已执行的自动重试次数。按结构化原因展示提示，避免从错误文案推断。等待超过上限且终止运行时，`retryAfterAt` 给出服务商建议的最早重试时间，`null` 表示超出可显示范围。
+
+诊断详情中的 `step` 是该请求在本次运行中的实际步骤序号，从 1 开始，筛选和分页不会重新编号。每项还给出请求的供应商、模型、起止时间、`attemptCount`、配置窗口 `contextWindow`、原始粗估 `estimatedInputTokens` 和已实际发送的 `bodyBytes`、`imageCount`、`imageBase64Bytes`。JSON 字节用 UTF-8 计算，不含 HTTP 头。Base64 按实际输入中的图片重复次数累计。同一次发送尝试的图片内容、计量和字节统计来自同一份读取结果。资源在读取后变更，不影响这次尝试；重新构造请求时重新读取。逻辑请求的 `inputTokens`、`cachedTokens`、`outputTokens` 分别记录最终响应实际报告的字段，失败终态也保留，缺失为 `null`。`attemptCount: null` 表示旧记录未知，`0` 表示准备阶段已结束而未调用客户端。尝试行包含起止时间、状态、结构化分类及来源、脱敏摘要和保存的重试决定。`interrupted` 表示运行时重启时发现尝试尚无终态，结束时间保持未知。恢复收尾的逻辑请求以 `retryReason: "runtime_interrupted"` 标记。尝试各自返回实际调用的 `provider` 和 `model`，旧记录未知时为 `null`。请求主表的归属取最后一次实际调用，成功用量只计入成功尝试的模型。
+
+新请求还可返回最后一次实际尝试的 `predictedInputTokens`（发出前预计输入）、`inputBudgetTokens`（装载校验值）、`estimateVersion`、`estimatePartial`（1 表示分段，0 表示未分段）、`estimateBasis`（同预览四种来源）和 `estimateReason`（`exact` 完整、`append` 追加、`retained` 保留、`segment` 分段、`first_question` 纠错沿用本轮首问、`environment` 目标不同、`unverified` 证明不符、`no_report` 无有效依据）。未发出或旧数据缺少的字段为 `null` 或省略。`reasoningTokens` 是上游生成输出中的思考明细，未报告为 `null`，明确的 0 保留。仅同次 `0 ≤ reasoningTokens ≤ outputTokens` 可相减求非思考输出；明细不另加到用量。内部环境和回放证明不返回。
+
+尝试的 `evidence.transport` 可带 `connectionEstablished`、`connectionReused`、`requestBodySent`、`responseHeadersReceived`、`firstEventReceived`、`outputStarted`、`completedReceived`（是否观测到对应阶段），以及 `firstResponseMs`（从发起 fetch 到收到响应头）、`transportErrorCode`（白名单内的底层错误标识）。字段缺失表示未知，不从耗时猜测。`requestBodySent` 只说明客户端发完正文，不代表上游确认；`completedReceived` 只表示收到完成事件，不代表内容校验通过。重试成功时若有完成事件，可在已有尝试行中看到对应证据；`recoveredAfterCompleted: true` 表示在完整终态后断开，校验通过并保留了结果。网络错误码与服务商提供的 `evidence.code` 分开，不参与重试分类。
 
 `GET /v1/member-states` 返回 `states`，每个 AI 成员一项：
 
-- `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（停在了工具结果上，如运行时退出时中断）；后两种 `error` 写原因，冷却允许时可以重试。
+- `status`：`idle` 空闲、`running` 运行中、`waiting_approval` 等待审批、`paused` 已暂停、`failed` 出错停止、`interrupted` 运行中断（包括尝试尚未确认上游结果）；后两种 `error` 提供安全的原因概述，有结构化依据时同时返回 `issue`。重试资格以 `retry` 为准。
+- `scheduledRetry` 在所有状态下都返回。无计划时为 `null`。计划跟随成员，保留到改期、取消、软删除或一次到期检查。检查使用当时的立即重试资格。离线或更新确认期间，恢复调度后检查。计划本身不生成时间线条目。
+- `retry` 提供 `runId`（当前可处理的停止记录，没有时为 `null`）、`canRetry`、`canSchedule` 以及阻止立即重试的 `problem`。上游建议时间仅供显示。
 - `compactionCooldown` 仅冷却期间返回。`until` 是到期的毫秒时间戳，`blocksReplies` 为真时暂停自动运行及运行重试。为假时仍允许七成以下的回复。两种情况下均暂停自动整理，手动整理仍按原有条件判断。
 - `state`：运行时算的工作状态：`running`、`optimizing`（整理上下文）、`waiting_tasks`（有后台任务在跑）、`pending`（有会唤醒它的内容还没处理）、`quiescent`（彻底空闲：没在运行、没在整理、没后台任务、没有待处理的内容；定时提醒不算）。变了由 `work.changed` 事件推来，带完整快照（和 `GET /v1/members/:memberId/work` 的一样）。
-- `activity`：正在运行时，这次运行开始的时间、在做哪一步（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和这一步开始的时间；请求模型时还有模型正在输出的那一项（`output`：`reasoning` 思考、`text` 文字，或者 `call` 工具调用和工具名；还没开始输出、模型服务不说时是 `null`）；执行工具时还有正在执行的调用（工具名和参数，参数里的长文字截短）；整理上下文时还有这是第几次请求（`optimizationRequest`：`1`，第一次的方案不合规或压得太少、重新请求时是 `2`）和这一轮里已经完成的请求（`optimizationRequests`：按先后，每项是请求 ID、思考、输出原文、不合规的地方、自动重试过的错误和用量；正在进行的那一次不在里面，不在整理上下文时是空数组）；还有这次运行到现在为止的统计（`run`：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token；每次请求完成时更新，回复运行中途的压缩请求也算进这次运行）。不在运行时是 `null`。
+- `activity.calls[].sandboxInitializing`：工具通过审批后实际等待工作目录的沙箱就绪超过 300 ms 时出现，直接调用命令为 `true`，工具脚本为等待中的子调用 `callIndex` 数组（从 0 开始）。就绪、失败或取消时移除。只更新当前活动，不改变 `since`、审批状态和用时统计，不写入历史记录。
+- `activity`：不在运行时是 `null`。运行时包含本次运行的开始时间、当前步骤 `phase`（`model` 请求模型、`tools` 执行工具、`optimizing` 整理上下文）和步骤开始时间 `since`。
+  - `request` 可选，带 `requestId` 和已开始的 `attempt`。等待重试时还带 `retry.at`（毫秒时间戳）、`retry.maxRetries` 和 `retry.category`；失败时 `discard` 提示丢弃该尝试的增量。
+  - `output` 是当前输出项：`reasoning` 思考、`text` 文字或 `call` 工具调用（可带工具名 `name`）。回复与整理共用上文计时的有效信号：`added` 或该项首个非空增量，只有函数参数增量时可能没有工具名。尚未观测到输出时为 `null`；仅收到响应头、创建或进行中事件不算输出，不推测隐藏思考。
+  - `request.streaming` 表示本次尝试已经开始输出。每次新尝试重置 `output` 和 `streaming`；类型或工具名改变时更新活动，不改变 `since`，不逐字推送活动。整理中的 `run.delta` 只发思考，不发方案正文。
+  - `calls` 是正在执行的调用（工具名和参数，参数里的长文字截短）。`optimizationRequest` 是整理上下文时的第几次请求（`1`，第一次的方案不合规或减少量过小时重新请求为 `2`）。`optimizationRequests` 按先后列出这一轮已经完成的请求，包含请求 ID、思考、输出原文、不合规的地方、已执行的重试次数和成功请求的用量；不含进行中的请求，不在整理时是空数组。
+  - `run` 是这次运行到现在为止的统计：运行 ID、种类、开始时间、请求次数、输入 token、其中命中缓存的、输出 token 等。每次请求完成时更新，回复运行中途的压缩请求也算进这次运行，Token 合计只统计成功请求。
 
 桌面端的重启确认快照只列会被中断的工作，不带工具输出、终端画面和消息正文：
 
@@ -152,16 +211,21 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 - `trigger`：什么时候压缩的，`before_request` 运行中请求前、`after_run` 运行结束时、`manual` 手动、`idle` 缓存过期前整理。
 - `status`：`completed` 完成、`failed` 出错、`stopped` 停止；`error` 是出错、停止的原因，完成时是 `null`。
 - `startedAt`、`endedAt`：开始和结束的时间。
-- `estimate`：整理前后的估算，`before` 和 `after`（token），前后都按全部内容估算；出错、停止时 `after` 是 `null`。
-- `compactionModel` 可选，记录实际解析的 `provider`、`model`、`reasoning`（不指定时为 `null`）和 `source`（`conversation`、`global`、`custom`）。引用无法解析时，错误写入 `error`，不向其他模型发起整理请求。
-- `compactionRatio` 是采用的压缩请求报告输入与对应估算的比值。使用专用模型或按图片占位重新估算时，`conversationCalibration` 保存对话侧的 `provider`、`model`、整理后位置 `throughItemId`、校准后输入 `tokens` 和有效时的 `ratio`，整理后原始估算为 `estimate.after`。重启后只用当前对话模型匹配的对话侧比值和最新可见内容估算，缺少可靠依据时使用原始估算。
-- `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一供应商、模型和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
-- `partialTokens`：分段压缩（上下文大到一次带不下，压缩请求只带了最早一段）时，这次实际带上来的输入的估算；只在分段时写。这时 `estimate.before` 是整份上下文的估算，而 `requests` 里报告的实际输入只对应带上来的那一段，折算用这一项当分母。不分段时没有这一项。
-- `requests`：每次请求一项，按先后，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；请求中途出错、停止的是已经推送出来的部分）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`retries` 自动重试过的错误，按先后（服务不支持 `json_schema`、改用 `json_object` 重新请求的也在里面）；`inputTokens`、`cachedTokens`、`outputTokens`，没报告时是 `null`。
+- `estimate.before/after` 是对话全部内容的原始粗估，不是触发值或整理请求用量。`estimateVersion` 可选。`contextUsage` 可选，`before` 和 `after` 分别记录当时对话的 `estimatedTokens`、`basis`、`provider`、`model`、`window` 和可选 `budgetTokens`。失败或停止时后值为 `null`。只有同模型同窗口的有效前后值可直接比较；旧记录不倒填。自动整理线是对话窗口的 70%，手动、空闲及独立预算拦截不表示已达七成。
+- `compactionModel` 可选，记录所采用方案的 `provider`、`model`、`reasoning`（不指定时为 `null`）和 `source`（`conversation`、`global`、`custom`）。失败记录使用最后一次准备的整理模型。自动重试可以按当前配置换模型，各次尝试的供应商和模型可从请求诊断查询。引用无法解析时，错误写入 `error`。
+- `compactionRatio` 是采用的整理请求实报输入与其原始粗估之比，仅用于相同计量目标的整理装载保护。旧字段 `conversationCalibration` 仅为兼容，`ratio` 不再写入，也不用旧比值恢复对话。
+- `compactionOverflow` 仅在上游明确拒绝过长输入且该轮失败时出现。`window` 为本轮压缩模型窗口，`firstEstimate` 为本轮首请求的原始估算，含工具、任务说明和实际带上的历史。下次同一成员使用同一计量目标、估算版本和窗口时，首请求估算最多取该值的八成。中止及其他错误不覆盖这条记录，后续成功整理取得有效 `compactionRatio` 后改用实测依据。
+- `partialTokens` 仅分段时出现，是该段首问含工具、固定区和任务说明的原始粗估。不是 `estimate.before`，也不是纠错请求的分母。
+- 单问可含 `outputDurationMs`（成功尝试的输出耗时，毫秒；与运行速度按相同规则配对实报输出）、`predictedInputTokens`、`inputBudgetTokens`、实际 `target`（`provider`、`model`、`window`）和 `reasoningTokens`。没有预测时不从实报推算。按 `requestId` 对照各问，输入、输出独立计算报告覆盖和合计；合计不是某一次的占用。`appliedRequestId` 指最终采用的方案，可能是回退的首问。
+- `hasDiagnostics` 标识本次整理是否有可展示的请求明细。`requests` 各项的 `status` 描述模型请求的结果。整理记录中的用量按请求成功与否汇总，与方案是否采用分开判断。旧版格式降级前失败的请求计入步数，其用量不计入合计。
+- `requests` 按首次整理和重新整理的顺序记录，最多两项。最早一组和固定内容超出整理预算时会记录失败，数组为空。`requestId`；`reasoning` 思考的文字（摘要，没有摘要时是原文，都没有时是空字符串；失败或停止的尝试不写入正式思考）；`output` 输出的原文，没收到时是 `null`；`problems` 不合规的地方，有第二次请求时按采用的方案判断。首份存在结构或压缩问题时整份未执行，第二份的合规压缩操作可以执行。回退第一份时第二份整份未执行；`automaticRetries` 是已实际开始的自动重试数，`formatFallbackRequestIds` 保留旧版格式降级前失败的请求 ID，`retries` 是兼容字段，接口返回空数组，展示时使用结构化信息。尝试明细从关联 `runId` 查询。`inputTokens`、`cachedTokens`、`outputTokens` 仅显示成功请求报告的用量，失败、停止或没报告该项时为 `null`。
 
-- 新的整理方案要求 `ops` 和 `memory` 两个数组。`ops` 至少有一项 `summarize` 或 `prune`，每项指定非空 `ids`。`memory` 默认填 `[]`，最多 4 项 `memory_add` 或 `memory_replace`。任一记忆操作无效或整组超限时，跳过整组记忆修改，用可选的 `memorySkipped` 标明。记忆问题不单独触发重问，也不影响压缩方案的采用和回退。没有可用压缩操作时两组都不执行。`output` 始终保留收到的原文，包括不合规输出。历史记录可能只有一个混合的 `ops`，只用于查看。
-- 第一次请求记录的可选 `retryMode` 表示重问时追加的内容。`full` 带回输出和纠正提示，`feedback_only` 只追加提示，`context_only` 用于纯记忆错误，只追加压缩指令并禁止第二份方案修改记忆。普通纠错仍允许提出最多 4 项记忆修改，最终只采用同一份方案。`problems` 按类型汇总，编号问题每类按首次出现顺序去重，最多列出 30 个，并标明总数和未列出的数量。可选的 `problemCount` 给出实际问题数，整体诊断不另计。
-- 每次请求可另带 `retryReason`（合规但预计减少量小的重问提示）和 `error`（该次请求失败原因）。有备选时，`appliedRequestId` 指明实际采用的请求，`fallbackReason` 说明为何回退。回退时第二份方案整份未执行。旧记录沿用最后一次有效用量。
+- 整理首问和纠错与普通对话一样，不发送 `text.format`，不因上游拒绝输出格式而另发请求。末尾的 `developer` 任务说明以文本给出输出类型定义和结构示例。示例中的字母表示内容编号，实际方案必须是合法 JSON，操作数量和分组由本次内容决定。运行时校验返回的方案，不执行其中的工具调用。输出不是合法 JSON 或试图调用工具时，若预算允许会附上校验反馈重问一次。
+- 新的整理方案要求 `ops` 和 `memory` 两个数组。`ops` 至少有一项 `summarize` 或 `prune`，每项的 `ids` 是非空的正整数数组。校验时仅兼容去掉首尾空白后不带前导零的纯十进制正整数字符串，不从其他文字中提取编号。编号格式不合法、触及保护区或分段范围外的内容时，整项操作无效。`memory` 默认填 `[]`，最多 4 项 `memory_add` 或 `memory_replace`。任一记忆操作无效或整组超限时，跳过整组记忆修改，用可选的 `memorySkipped` 标明。记忆问题不单独触发重问，也不影响压缩方案的采用和回退。没有可用压缩操作时两组都不执行。`output` 始终保留收到的原文，包括不合规输出。历史记录可能只有一个混合的 `ops`，只用于查看。
+- 每份方案独立计数：同项重复、重复摘除、同项已选组完整覆盖的内部编号可以直接去除。无法确认归属的编号在首问要求纠错，第二份最多过滤 1 处；去掉后为空的操作无效。以上错误按实际出现次数合计最多 3 处，超过任一上限整份拒绝。组内编号不能代替未选中的组，也不跨操作认领。多个摘要或摘要与摘除指向同一组时（包括一项只引用其内部编号），所有直接冲突的操作都无效，与顺序无关。按最终操作集合校验摘要长度和旧摘要处理要求，未达标不执行整份方案。
+- 可选的 `numberCorrections` 单独记录校验时自动修正的每次编号错误：`number` 为原编号，`kind` 为 `duplicate`（重复）、`covered`（同项已覆盖，`group` 为所属组编号）或 `missing`（纠错仍有缺号）。是否采用仍看本轮结果和 `appliedRequestId`，不改写原始输出。
+- 第一次请求记录的可选 `retryMode` 表示重问时追加的内容。`full` 带回输出和纠正提示，`feedback_only` 只追加提示，`context_only` 用于纯记忆错误，只追加压缩指令并禁止第二份方案修改记忆。普通纠错仍允许提出最多 4 项记忆修改，最终只采用同一份方案。`problems` 按类型汇总，编号问题每类按首次出现顺序去重，最多列出 30 个，并标明总数和未列出的数量。可选的 `problemCount` 给出未修正问题的实际发生次数，整体诊断不另计。
+- 每次请求可另带 `retryReason`（合规但预计减少量小的重问提示）和 `error`（该次请求失败时的通用提示）。有备选时，`appliedRequestId` 指明实际采用的请求，`fallbackReason` 说明为何回退。回退时第二份方案整份未执行。历史记录尽量按归属的模型请求核对状态。
 - `lowReduction` 仅在采用低压缩方案时写，`freedPercent` 和 `afterPercent` 是预计减少比例和整理后窗口占比的整数百分数。`completed` 表示已应用操作，`stopReason` 可另记仍需整理的原因。`schedule` 保存失败数 `failures`、连续不足数 `shortfalls`、冷却期限 `until` 和 `blocksReplies`、被拦的输入位置 `blockedThrough` 和该批是否已自动恢复 `recovered`。以上字段均可省略。整理达标或实际应用后估算变短会清除失败次数。仍需整理且未缩短时，保留已有失败次数，本轮不另计失败。上一批读完后，新积压的待办可独立获得一次到期恢复机会。
 
 放回计划的时间线项 `plan` 继续提供 `items`，可选 `text` 是放回时写好的完整说明，含上次修改和本次整理时间、经过时长及原计划 JSON。
@@ -175,7 +239,9 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 上下文用量 `GET /v1/members/:memberId/context` 返回 `{ context }`：
 
 - `contextWindow`：上下文长度。
-- `usedTokens`：下一次请求的输入。以最近一次请求模型报告的实际输入为准，之后的增减按估算的变化乘上校准比值（实际 ÷ 估算），压缩之后也一样，不回到整体估算。校准比值小于 1 时不低于其余内容（去掉思考）的估算：实测模型对这部分内容的计数和估算差在 1% 到 3%，压缩把思考压掉以后单一比值会低估。模型报告的数字和估算对不上（比值超出 0.1 到 3）、刚启动时没有可用的校准比值，改按库里的记录算：库里有当前模型做的、压缩之后完成的回复请求（报告 0 的不算），就用它报告的实际输入加上之后新增内容的估算——这一路只算新增的单元，之后前缀的变化（记忆、成员设定、工具定义、通讯录）不计入：前缀增长（加工具、记忆变长）时偏低，缩小（删工具、缩短记忆）后偏高；偏低不是无害的：请求前的压缩判断用同一个数，实际超过窗口时会以「上下文过长」失败，而它又不会自动压缩，要等到有一次装得下的请求给出新的锚点，或用户手动压缩、减工具；否则在最近一条成功的整理记录中优先读取 `conversationCalibration`。没有该字段的同模型记录，使用压缩请求报告的实际输入 ÷ 这次请求输入的估算折算（记录里有 `partialTokens` 就用它，否则用 `estimate.before`；压缩是别的模型做的、或者压缩记录不完整时不折算）；这些都不成立时才全部按估算。旧的分段记录没有 `partialTokens`，只能拿 `estimate.before` 当分母：分子分母不是同一份输入，会低估一次（`shouldOptimizeAfterRun` 判否、`optimizeRounds` 的守卫偏松），下一次压缩写出 `partialTokens` 或任意一次成功的回复请求给出锚点后恢复。
+- `usedTokens`：当前对话预计占用。相同计量环境下核验最近一次有效普通请求的实际输入前缀，使用整包实报加未覆盖尾部；最新完整回放输出可由该次输出实报替代一次，编号、结果、图片和未读消息另计。整理后，按可验证的原样保留范围估算，完整历史输出可逐组替代；原输入低估差额只补一次，只有保留部分以原实报为限。新摘要及新增项另计。证明缺失、固定区改写或换模型时按当前内容重算，不从旧倍率恢复。预算校验独立，不能把预计值视为实际计费或硬上界。
+- 基础估算自 `estimateVersion: 4` 起，对完整同源密文回放，优先用成功请求的 `reasoningTokens`（含 0）。缺少明细但有可信的正整数 `outputTokens` 时，按 `max(0, outputTokens - 正文估算 - 工具调用估算)` 反推；编号、工具结果及占位不参与扣减。整组思考量只列在最后一条密文上，其余列 0。推算值不回填请求用量，不改变计费。
+- 无可信实报、明细与总量矛盾、回放不完整或明密混合时，每条密文按 `ceil(max(0, floor(UTF-8 字节数 × 3 / 4) - 650) / 48)` 估算；明文和跨模型转换按实际回放内容计。整包输入、完整输出已经覆盖的部分不再叠加思考量。旧版整包校准不复用，历史请求的思考明细和总输出仍可用于重算。
 - `categories`：各部分的用量，按估算的比例分摊，加起来等于 `usedTokens`。`system` 规则、成员设定、运行环境和通讯录；`tools` 工具定义；`memory` 记忆；`incoming` 收到的内容；`toolCalls` 工具调用和结果；`outputs` 输出的文字和思考；`summaries` 摘要。
 - `historyTokens`：后四项的合计，也就是能压缩的部分。
 - `optimizeProblem`：现在不能手动压缩的原因，能压缩时是 `null`。
@@ -436,8 +502,12 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | `timeline.appended`、`timeline.updated` | 时间线新增或更新了条目（`memberId`、`itemIds`） |
 | `run.changed` | 运行开始或结束（`memberId`、`runId`） |
 | `work.changed` | 成员的工作状态变了：`state` 在 `running`、`optimizing`、`waiting_tasks`、`pending`、`quiescent` 之间切换，或者 `stopReason` 变了（`version` 加一）；带 `memberId` 和完整快照 `work`（同 `GET /v1/members/:memberId/work` 的返回）。`phase`、后台任务个数这些变化不发 |
+| `scheduledRetry.changed` | 成员的定时重试创建、改期、取消或到期消费（`memberId`），重新查询 `GET /v1/member-states` |
 | `compactionCooldown.changed` | 成员整理冷却开始、延长、解除或到期（`memberId`），重新查询 `GET /v1/member-states` |
 | `idleCompaction.changed` | 缓存过期前整理的机会用掉了，或空闲整理结束了（`memberId`）；状态用 `GET /v1/members/:memberId/idle-compaction` 查 |
+| `modelRequestDebug.changed` | 当前实例切换记录模式、保存或跳过一次记录，重新查询 `GET /v1/model-request-debug`。事件不含正文或路径。 |
+| `notificationSettings.changed` | 当前实例通知设置已保存，重新查询 `GET /v1/notification-settings` |
+| `unattended.changed` | 当前实例的无人值守模式已切换，重新查询 `GET /v1/unattended` |
 | `approval.changed` | 审批请求新增或处理了（`memberId`、`approvalId`） |
 | `task.changed` | 后台任务变了（`memberId`、`taskId`） |
 | `codeCall.changed` | `run_tool_script` 的脚本里的一次调用变了（`memberId`、`runId`、`callId`、`callIndex`） |
@@ -451,14 +521,16 @@ AI 成员和 `definition` 中可选 `compactionModel`。省略时跟随对话，
 | 类型 | 说明 |
 |---|---|
 | `run.delta` | 模型流式输出的增量（`memberId`、`runId`、`requestId`、`attempt`、`kind` 是 `text` 或 `reasoning`、`delta`）。`attempt` 是这次请求的第几次尝试，从 1 开始：自动重试时模型从头输出，`attempt` 变了就从头接。这次请求的输出进入时间线后，时间线条目的 `requestId` 和它相同。压缩请求只推 `reasoning`，压缩结束后它在压缩记录的 `requests` 里，`requestId` 相同 |
-| `member.activity` | 正在运行的成员换了一步，或者请求模型时开始输出另一项、一次请求完成时更新这次运行的统计（`memberId`、`activity`，运行结束时是 `null`） |
+| `member.activity` | 正在运行的成员换了一步、工具等待沙箱的状态变化，或者请求模型时开始输出另一项、一次请求完成时更新这次运行的统计（`memberId`、`activity`，运行结束时是 `null`） |
 | `terminal.output` | 终端的原始输出（`terminalId`、`seq`、`data`）。前端拿屏幕快照后，丢掉序号不大于快照的增量 |
 | `call.output` | 执行中的 `shell` 调用有新输出（`memberId`、`runId`、`callId`），每个调用每秒最多一次。只说有新输出，不带内容，要看时用 `GET /v1/runs/:runId/calls/:callId/output` 取。做成增量不占编号：长命令一直在输出，占编号会很快挤掉补发用的缓冲 |
 | `portableGit.progress` | PortableGit 的下载进度（`receivedBytes`、`totalBytes`） |
 
 ## 通知流
 
-`GET /v1/notifications/stream` 是桌面壳和浏览器共用的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（运行时内自增）、`kind`（`approval`、`takeover`、`message`、`failure`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。
+`GET /v1/notifications/stream` 是桌面壳和浏览器共用的 SSE 流，只推运行时生成的成品通知，和 `/v1/events` 的补发/重连互不影响。每条通知带 `id`（运行时内自增）、`kind`（`approval`、`takeover`、`message`、`failure`、`member_stop`）、`title`、`body`、`tag`；点击后要打开的站内路径放在 `path`（可没有），另带 `openOverview: true`（审批通知，打开概况栏）或 `openTerminalId`（接管终端通知，打开工作台里的终端）。通知按 `notifications.json` 里的设置生成，规则和网页端通知一致（第一次看到的待处理状态和出错状态不补发，关闭开关时仍记基线）。最多缓存最近 64 条用于重连补发。
+
+可选字段 `showInForeground: true` 表示即使浏览器页面或桌面端当前实例在前台也提醒。只有用户为成员开启的「停止后提醒」使用该策略：运行和后台任务结束后，确认已空闲、因出错停止或运行中断时发送；主动暂停不提醒。开启「成员出错」时，同一次失败合并成一条带该字段的 `failure`；关闭时仍通过 `member_stop` 提醒。普通通知不带该字段，沿用前台静默规则。该字段不改变权限、去重或点击行为。
 
 SSE 事件的 `id` 是 `<epoch>:<notification.id>`，`epoch` 和 `/v1/state` 里的 `events.epoch` 一致。重连时 `Last-Event-ID` 优先于 URL 的 `after`：
 
@@ -470,4 +542,4 @@ SSE 事件的 `id` 是 `<epoch>:<notification.id>`，`epoch` 和 `/v1/state` 里
 
 桌面壳收到后用 Windows toast 显示，点击由 `reman://notification` 协议交回已运行的单实例，切到该实例并打开 `path`/`openOverview`/`openTerminalId`；已运行的桌面壳收到点击而目标实例已停止时弹提示，不切换（应用未运行时只冷启动默认实例）。桌面壳按实例记住 `(pid, last_id)` 游标：首次连接或运行时 PID 变化从 `after=0` 开始（补发本进程最近通知），同一 PID 断线重连用 `after=<last_id>`；PID 变化或实例停止时清掉旧游标。
 
-浏览器端同一来源同一时间只有一个 leader 标签消费通知流并弹系统通知（`BroadcastChannel` + Web Locks 协调，leader 是最近聚焦的标签）；新打开或刷新且没有其他标签时用 `after=latest`，不补弹旧通知；leader 交接时用广播的 `<epoch>:<id>` 游标续接。浏览器只在页面不在前台且通知权限已允许时弹；本机回环地址且 `presence.desktop > 0` 时不弹（由桌面壳负责），经隧道打开的远程页面不受此限制。
+浏览器端同一来源同一时间只有一个 leader 标签消费通知流并弹系统通知（`BroadcastChannel` + Web Locks 协调，leader 是最近聚焦的标签）；新打开或刷新且没有其他标签时用 `after=latest`，不补弹旧通知；leader 交接时用广播的 `<epoch>:<id>` 游标续接。浏览器必须获准通知，普通通知仅在页面不在前台时弹；本机回环地址且 `presence.desktop > 0` 时不弹（由桌面壳负责），经隧道打开的远程页面不受此限制。

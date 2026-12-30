@@ -9,6 +9,7 @@ import { queryKeys } from '../api/keys.ts';
 import { useMemberStates, usePlan } from '../api/member.ts';
 import { useMembers } from '../api/queries.ts';
 import type { IMember, IPlan, IReminder } from '../api/types.ts';
+import { useUnattended } from '../api/unattended.ts';
 import { useInbox } from '../inbox/inbox.ts';
 import { HEADER_RIGHT } from '../layout/PanelToggles.tsx';
 import type { Page } from '../layout/panes.ts';
@@ -23,17 +24,19 @@ import { Avatar } from '../ui/Avatar.tsx';
 import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog, Dialog } from '../ui/Dialog.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
+import { UnattendedSwitch } from './Unattended.tsx';
 import { PlanItems, planProgress } from './PlanItems.tsx';
 
 /**
  * 概况栏：顶部一行写「概况」，下面依次是待处理、当前成员的计划和定时，各有一行小标题。
  * 当前成员是成员页中间正在看的那个、视角页时间线一栏正在显示的那个；没有当前成员、或者它是真人时只有待处理。
  * 待处理是要你处理的事，等你审批的调用和成员请你接管终端，按时间排，当前成员的排在前面；它不能收起，计划和定时可以。
- * 各部分各自滚动：待处理优先，计划和定时合起来最多占这一栏的一半；待处理没有内容时只占小标题和一行文字，
+ * 各部分各自滚动：待处理优先，计划和定时合起来最多占这一栏的一半；待处理没有内容时只占小标题和空状态说明，
  * 计划和定时可以用到剩下的全部高度。
  */
 export function OverviewColumn({ page }: { page: Page }) {
 	const inbox = useInbox();
+	const { data: mode } = useUnattended();
 	const members = useMembers();
 	const center = useFocus(state => state.center);
 	const timelineMember = useTimelineColumnMember();
@@ -62,20 +65,30 @@ export function OverviewColumn({ page }: { page: Page }) {
 	const planMember = focused?.type === 'ai' && !focused.purged ? focused : undefined;
 	// 当前成员的提到前面，其余按时间。
 	const list = [...inbox.items].sort((left, right) => Number(right.memberId === focus) - Number(left.memberId === focus));
-	// 加载中、出错、没有时，小标题下面都只有一行。
-	const oneLine = list.length === 0;
+	// 没有待处理卡片时，给下面的计划和定时留出空间。
+	const empty = list.length === 0;
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<header className={clsx('flex h-12 shrink-0 items-center border-b border-line pl-4 font-semibold', HEADER_RIGHT)}>概况</header>
-			<section className={clsx('flex flex-col', oneLine ? 'shrink-0' : planMember ? 'min-h-0 flex-[0_1_auto]' : 'min-h-0 flex-1')}>
-				<SectionTitle title="待处理">{list.length > 0 && <span className="text-xs text-fg-3">{list.length}</span>}</SectionTitle>
+			<section className={clsx('flex flex-col', empty ? 'shrink-0' : planMember ? 'min-h-0 flex-[0_1_auto]' : 'min-h-0 flex-1')}>
+				<SectionTitle title="待处理">
+					{list.length > 0 && <span className="text-xs text-fg-3">{list.length}</span>}
+					<UnattendedSwitch key={mode?.version} items={list} />
+				</SectionTitle>
 				<div className="min-h-0 space-y-3 overflow-y-auto px-3 pb-3">
 					{inbox.isPending && <div className="px-1 text-[13px] text-fg-3">正在加载…</div>}
 					{inbox.error && <div className="px-1 text-[13px] text-danger">加载失败：{inbox.error.message}</div>}
 					{declineError && <div className="px-1 text-[13px] text-danger">操作失败：{declineError}</div>}
 					{!inbox.isPending && !inbox.error && list.length === 0 && (
-						// 下面有计划时只占一行，和小标题、计划的文字对齐；只有待处理时居中。
-						<div className={clsx('text-[13px] text-fg-3', planMember ? 'px-1' : 'py-8 text-center')}>暂无待处理的事项</div>
+						// 下面有计划时和小标题、计划的文字对齐；只有待处理时居中。
+						<div className={clsx('text-[13px] text-fg-3', planMember ? 'px-1' : 'py-8 text-center')}>
+							{mode?.enabled ? (
+								<>
+									<div className="mb-1 text-fg-2">无人值守已开启</div>
+									<div className="text-balance text-xs leading-5">终端接管请求将自动拒绝，工具审批将自动通过。</div>
+								</>
+							) : '暂无待处理的事项'}
+						</div>
 					)}
 					{list.map(item => {
 						const member = memberById.get(item.memberId);
@@ -112,7 +125,7 @@ export function OverviewColumn({ page }: { page: Page }) {
 			</section>
 			{planMember && (
 				// 计划和定时合起来最多占这一栏的一半，各自滚动；待处理没有内容时可以用到剩下的全部高度。
-				<div className={clsx('flex flex-col', oneLine ? 'min-h-0 flex-[0_1_auto]' : 'max-h-[50%] shrink-0')}>
+				<div className={clsx('flex flex-col', empty ? 'min-h-0 flex-[0_1_auto]' : 'max-h-[50%] shrink-0')}>
 					<PlanSection member={planMember} />
 					<RemindersSection member={planMember} />
 				</div>
@@ -121,7 +134,7 @@ export function OverviewColumn({ page }: { page: Page }) {
 	);
 }
 
-/** 待处理的小标题；children 写在标题后面（数字）。 */
+/** 待处理的小标题；右边是全局无人值守开关。 */
 function SectionTitle({ title, children }: { title: string; children?: ReactNode }) {
 	return (
 		<div className="flex h-9 shrink-0 items-center gap-2 pl-5 pr-3 text-[13px]">

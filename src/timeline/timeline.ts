@@ -3,9 +3,14 @@ import type { EventHub } from '../common/events.ts';
 import type { Database } from '../database/database.ts';
 import { MAX_ATTACHMENTS, type Attachments, type IAttachment } from '../messages/attachments.ts';
 import { MAX_TEXT_LENGTH } from '../messages/messages.ts';
+import type { ICacheDiagnostic, ICacheUsage } from '../models/promptCache.ts';
+import type { IModelUsage } from '../models/client.ts';
+import { messageText } from '../models/messageContent.ts';
 import type { IPlanItem } from '../plans/plans.ts';
 import type { IReminderFired } from '../reminders/reminders.ts';
 import type { MemoryOperation } from '../members/memory.ts';
+import type { IRunIssue } from '../runs/requestDiagnostics.ts';
+import type { RunStatus } from '../runs/runs.ts';
 import { clockAt, nextTimeNote, timeRangeText, type IClock, type ITimeNote } from './clock.ts';
 import type { IContentCounts } from './counts.ts';
 
@@ -32,9 +37,11 @@ export interface IModelOutputItem {
 	readonly [key: string]: unknown;
 }
 
-/** 文字输出（type 是 message）的 content 里各段文字连起来。 */
-export function messageText(content: unknown): string {
-	return Array.isArray(content) ? content.map((part: { text?: unknown } | null) => typeof part?.text === 'string' ? part.text : '').join('') : '';
+export { messageText };
+
+export interface ITerminalObservation {
+	readonly terminalId: string;
+	readonly state: 'running' | 'exited' | 'closed';
 }
 
 export interface IToolResult {
@@ -46,10 +53,12 @@ export interface IToolResult {
 	readonly images?: readonly string[];
 	/** 运行停止时这次调用没做完：before 是还没开始执行，during 是执行到一半。 */
 	readonly stopped?: 'before' | 'during';
+	readonly terminals?: readonly ITerminalObservation[];
 }
 
 /** 后台任务结束：完成、出错、被取消（用户、成员自己，或者成员被删除时），或者运行时退出时中断。 */
 export interface ITaskResult {
+	readonly terminals?: readonly ITerminalObservation[];
 	readonly taskId: string;
 	readonly toolName: string;
 	readonly status: 'completed' | 'failed' | 'cancelled' | 'interrupted';
@@ -71,6 +80,7 @@ export interface ITaskResult {
 	readonly wokeFromIdle?: true;
 	/** 成员被删除时取消的，不是用户取消的。 */
 	readonly cancelledOnDelete?: true;
+	readonly recoveredOnStartup?: true;
 }
 
 /**
@@ -80,6 +90,8 @@ export interface ITaskResult {
 export interface ITerminalEvent {
 	readonly terminalId: string;
 	readonly event: 'released' | 'declined' | 'closed' | 'exited';
+	/** 开启无人值守时自动拒绝了挂起的请求，并非用户手动拒绝。 */
+	readonly unattended?: true;
 	/** closed 时：谁关的，user 是用户，否则是成员 ID。 */
 	readonly closedBy?: string;
 	/** exited 时：退出码。 */
@@ -125,6 +137,7 @@ export interface ISummary {
  */
 export interface IOmission {
 	readonly anchorContentNumber: number;
+	readonly throughItemId?: number;
 	readonly startTime: number;
 	readonly endTime: number;
 	readonly rangeText: string;
@@ -142,18 +155,30 @@ interface IPruning {
 	readonly counts: IContentCounts;
 }
 
+/** 仅记录本次校验做的编号修正，原始模型输出不变。 */
+export type NumberCorrection =
+	| { readonly kind: 'duplicate' | 'missing'; readonly number: number }
+	| { readonly kind: 'covered'; readonly number: number; readonly group: number };
+
 /** 压缩记录里的一次请求：思考的文字（摘要，没有时用原文）、输出的原文（没收到时是 null）、不合规的地方、自动重试过的错误、用量。 */
-export interface IOptimizationRequestRecord {
+export interface IOptimizationRequestRecord extends ICacheUsage {
+	readonly cacheDiagnostic?: ICacheDiagnostic;
 	/** 合规但减少得太少，单列重问原因。error 记录请求本身失败的原因，回退成功时也保留。 */
 	readonly retryReason?: string;
 	/** 首次方案的重问方式：完整回放、仅反馈问题、仅纠正压缩且禁写记忆。 */
 	readonly retryMode?: 'full' | 'feedback_only' | 'context_only';
 	/** 记忆校验失败，整组记忆修改不执行。压缩部分仍可采用。 */
 	readonly memorySkipped?: boolean;
-	/** 校验问题总数（编号按分类去重），不含整体诊断。 */
+	/** 通过编号检查时自动消除的冗余或缺号，每次出现各记一条。 */
+	readonly numberCorrections?: readonly NumberCorrection[];
+	/** 未修正的问题总次数，不含整体诊断。 */
 	readonly problemCount?: number;
 	readonly error?: string;
 	readonly requestId: number;
+	readonly automaticRetries?: number;
+	readonly status?: RunStatus;
+	readonly formatFallbackRequestIds?: readonly number[];
+	readonly formatFallbackUsage?: readonly IModelUsage[];
 	readonly reasoning: string;
 	readonly output: string | null;
 	readonly problems: readonly string[];
@@ -161,6 +186,11 @@ export interface IOptimizationRequestRecord {
 	readonly inputTokens: number | null;
 	readonly cachedTokens: number | null;
 	readonly outputTokens: number | null;
+	readonly reasoningTokens?: number | null;
+	readonly outputDurationMs?: number;
+	readonly predictedInputTokens?: number | null;
+	readonly inputBudgetTokens?: number | null;
+	readonly target?: { readonly provider: string; readonly model: string; readonly window: number };
 }
 
 export interface ILowReduction {
@@ -175,7 +205,18 @@ export interface ICompactionState {
 	readonly until?: number;
 	readonly blocksReplies?: boolean;
 	readonly blockedThrough?: number;
+	readonly blockedRunId?: number;
 	readonly recovered?: boolean;
+	readonly ready?: boolean;
+}
+
+export interface IContextMeasure {
+	readonly estimatedTokens: number;
+	readonly budgetTokens?: number;
+	readonly basis: 'anchor' | 'record' | 'scaled' | 'estimate';
+	readonly window: number;
+	readonly provider: string;
+	readonly model: string;
 }
 
 /**
@@ -183,14 +224,19 @@ export interface ICompactionState {
  * estimate 是整理前后按全部内容的估算，出错、停止时没有 after。
  */
 export interface IOptimization {
-	/** 整轮固定使用的模型和强度，旧记录省略。 */
+	readonly estimateVersion?: number;
+	readonly contextUsage?: { readonly before: IContextMeasure; readonly after: IContextMeasure | null };
+	readonly runId?: number;
+	readonly issue?: IRunIssue;
+	readonly hasDiagnostics?: boolean;
+	/** 采用方案的模型和强度，失败时取最后一次准备的模型，旧记录省略。 */
 	readonly compactionModel?: {
 		readonly source: 'conversation' | 'global' | 'custom';
 		readonly provider: string;
 		readonly model: string;
 		readonly reasoning: string | null;
 	};
-	/** 单独估算压缩请求时保留的对话侧用量依据。没有可靠校准时省略 ratio。 */
+	/** 兼容旧客户端，仅旧版记录含对话倍率；新版不再使用该比值。 */
 	readonly conversationCalibration?: {
 		readonly provider: string;
 		readonly model: string;
@@ -200,6 +246,10 @@ export interface IOptimization {
 	};
 	/** 实际采用的压缩请求的报告值与对应估算之比，只用于该压缩模型的预算。 */
 	readonly compactionRatio?: number;
+	/** 成功整理后仍能复用的连续对话单元，与产生依据的普通请求关联。 */
+	readonly reuse?: { readonly responseRequestId: number | null; readonly requestId: number; readonly units: number };
+	/** 上游要求等待超过上限。null 表示时间超出可显示范围。 */
+	readonly retryAfterAt?: number | null;
 	/** 上游明确拒绝过长输入时，记下压缩窗口和本轮首请求估算，供下轮缩段。 */
 	readonly compactionOverflow?: { readonly window: number; readonly firstEstimate: number };
 	readonly schedule?: ICompactionState;
@@ -219,7 +269,7 @@ export interface IOptimization {
 	/**
 	 * 分段压缩：上下文大到一次带不下，压缩请求只带了最早的一段，这时记下这次实际带上来的输入的估算。
 	 * 压缩请求报告的实际输入只对应这一份，和 estimate.before（整份上下文的估算）不能相除。
-	 * 不分段时没有这一项。旧的分段记录也没有，这时折算会拿 estimate.before 当分母（低估一次），下次压缩或回复请求后恢复。
+	 * 不分段时不写，旧记录缺少此项时也不推导实报。
 	 */
 	readonly partialTokens?: number;
 }
@@ -228,9 +278,21 @@ export interface IOptimization {
  * 变动说明：成员能用的工具、技能、运行环境和通讯录变了，或者用户清空了它的计划、取消了它的定时。text 进上下文，brief 是给用户看的一句概括。
  * 运行时给成员的系统提示（如有后台任务在等终端、不必反复读取）也是这一种，brief 见 systemNotice。
  */
+export interface INoticePart {
+	readonly key: string;
+	readonly title: string;
+	readonly text: string;
+	readonly brief: string;
+	readonly value: string;
+	/** 通讯录实体在已授权或此前可见的快照中的标签，用于恢复移除通知。 */
+	readonly label?: string;
+	readonly correction?: boolean;
+}
+
 export interface IChangeNotice {
 	readonly text: string;
 	readonly brief: string;
+	readonly parts?: readonly INoticePart[];
 }
 
 /**
@@ -502,6 +564,16 @@ export class Timeline {
 		this.append(memberId, [{ kind: 'task_result', payload: task, wakes }]);
 	}
 
+	/** 原回复成功结束后，补记的后台任务结果可以唤醒下一轮。 */
+	wakeRecoveredTasks(memberId: string): void {
+		const rows = this.db.all<{ item_id: number }>(`UPDATE timeline_items SET wakes = 1
+			WHERE member_id = ? AND kind = 'task_result' AND context_state = 'visible' AND wakes = 0
+			AND item_id > (SELECT seen_through_item_id FROM member_states WHERE member_id = ?)
+			AND json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.recoveredOnStartup') = 1
+			RETURNING item_id`, memberId, memberId);
+		if (rows.length) this.events.emit({ type: 'timeline.updated', memberId, itemIds: rows.map(row => row.item_id) });
+	}
+
 	/** 定时到了：唤醒成员。 */
 	appendReminder(memberId: string, fired: IReminderFired): void {
 		this.append(memberId, [{ kind: 'reminder', payload: fired, wakes: true }]);
@@ -554,7 +626,7 @@ export class Timeline {
 			: first.kind === 'omission' ? first.omission.anchorContentNumber : first.contentNumber;
 		const startTime = first.createdAt;
 		const endTime = items.at(-1)!.createdAt;
-		const omission: IOmission = { anchorContentNumber, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
+		const omission: IOmission = { anchorContentNumber, throughItemId: items.at(-1)!.itemId, startTime, endTime, rangeText: timeRangeText(startTime, endTime), count: items.length };
 		const itemId = this.append(memberId, [{ kind: 'omission', payload: omission }])[0]!;
 		this.setContextState(memberId, items.map(item => item.itemId), 'omitted', null);
 		return itemId;
@@ -578,8 +650,8 @@ export class Timeline {
 	}
 
 	/** 变动说明：请求前比较出来的，或者用户清空了计划、取消了定时时写的，不唤醒。运行时给成员的系统提示也用它。 */
-	appendChangeNotice(memberId: string, notice: IChangeNotice): void {
-		this.append(memberId, [{ kind: 'change_notice', payload: notice }]);
+	appendChangeNotice(memberId: string, notice: IChangeNotice): number {
+		return this.append(memberId, [{ kind: 'change_notice', payload: notice }])[0]!;
 	}
 
 	/** 计划说明：压缩后放回的计划，不唤醒。返回 itemId。 */
@@ -692,14 +764,43 @@ export class Timeline {
 	 * 在上下文里的条目，按写进来的先后，带着在上下文里的位置：只读编号、种类和位置，摘要、说明另带 payload 取锚点，不读其余内容。
 	 * 耗时和时间线多长无关。算上下文用量时用：每个单元的估算另有缓存（见 ContextBuilder.unitInfos），不必每次读全部内容。
 	 */
-	inContextShape(memberId: string): IContextShapeRow[] {
-		return this.db.all<IContextShapeRow>(`
+	inContextShape(memberId: string, through?: number): IContextShapeRow[] {
+		return this.contextRows<IContextShapeRow>(`
 			SELECT item.item_id, item.content_number, item.kind, item.request_id, item.seen_request_id,
 				CASE WHEN item.kind IN ('summary', 'omission') THEN item.payload_json END AS payload_json
-			FROM timeline_items item
+			FROM timeline_items item`, memberId, through);
+	}
+
+	/** 只取当前可见的结构化记忆说明；历史原文不随模型回放的投影改变。 */
+	visibleMemoryNotices(memberId: string): Extract<TimelineItem, { kind: 'change_notice' }>[] {
+		const rows = this.db.all<ITimelineRow>(`${SELECT_ITEM}
+			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind = 'change_notice'
+			AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(item.payload_json) THEN
+				CASE WHEN json_type(item.payload_json, '$.parts') = 'array' THEN json_extract(item.payload_json, '$.parts') END END) AS part
+				WHERE CASE WHEN part.type = 'object' THEN json_extract(part.value, '$.key') END = 'memory')
+			ORDER BY item.item_id`, memberId);
+		return rows.map(row => this.toItem(row)).filter(item => item.kind === 'change_notice');
+	}
+
+	/** 完整组装一次取到位置和正文。原始行只用来排位置，解析后的条目直接用于分组和回放。 */
+	inContext(memberId: string, through?: number): { rows: readonly IContextShapeRow[]; items: ReadonlyMap<number, TimelineItem> } {
+		const rows = this.contextRows<ITimelineRow>(SELECT_ITEM, memberId, through);
+		const items = new Map<number, TimelineItem>();
+		for (const row of rows) items.set(row.item_id, this.toItem(row));
+		return { rows, items };
+	}
+
+	/** 轻量查询和完整读取共用可见范围；领取边界之后只带替代旧内容的摘要、说明和需要注入的变动通知。 */
+	private contextRows<T extends IContextShapeRow>(select: string, memberId: string, through?: number): T[] {
+		return this.db.all<T>(`${select}
 			WHERE item.member_id = ? AND item.context_state = 'visible' AND item.kind NOT IN (${NOT_IN_CONTEXT_SQL})
+			${through === undefined ? '' : `AND (item.item_id <= ?
+				OR (item.kind IN ('summary', 'omission') AND json_valid(item.payload_json) AND EXISTS (
+					SELECT 1 FROM timeline_items anchor WHERE anchor.member_id = item.member_id
+					AND anchor.content_number = json_extract(item.payload_json, '$.anchorContentNumber') AND anchor.item_id <= ?))
+				OR (item.kind = 'change_notice' AND json_valid(item.payload_json) AND json_type(item.payload_json, '$.parts') = 'array'))`}
 			ORDER BY item.item_id
-		`, memberId);
+		`, memberId, ...(through === undefined ? [] : [through, through]));
 	}
 
 	/**
@@ -738,11 +839,13 @@ export class Timeline {
 	 * 一次回复请求发出时，它看到的收到的内容里还没有位置的，记上这次请求：在上下文里排在这次请求前面。
 	 * 条件里有 timeline_items_unplaced_idx 的条件，只扫还没有位置的。
 	 */
-	markRequested(memberId: string, requestId: number, throughItemId: number): void {
+	markRequested(memberId: string, requestId: number, throughItemId: number, includedItems: readonly number[] = []): void {
 		this.db.run(
 			`UPDATE timeline_items SET seen_request_id = ? WHERE member_id = ? AND item_id <= ? AND seen_request_id IS NULL AND request_id IS NULL AND kind IN (${INCOMING_SQL})`,
 			requestId, memberId, throughItemId,
 		);
+		if (includedItems.length) this.db.run(`UPDATE timeline_items SET seen_request_id = ? WHERE member_id = ? AND seen_request_id IS NULL
+			AND request_id IS NULL AND item_id IN (SELECT value FROM json_each(?))`, requestId, memberId, JSON.stringify(includedItems));
 	}
 
 	/** 按先后取 afterItemId 之后的最多 limit 条：查历史分批扫整条时间线，每批读的行数有上限。 */
@@ -760,13 +863,33 @@ export class Timeline {
 		return this.db.all<ITimelineRow>(`${SELECT_ITEM} WHERE item.member_id = ? AND item.request_id = ? ORDER BY item.item_id`, memberId, requestId).map(row => this.toItem(row));
 	}
 
+	nextContentNumber(memberId: string): number {
+		return (this.db.get<{ number: number }>('SELECT MAX(content_number) AS number FROM timeline_items WHERE member_id = ?', memberId)?.number ?? 0) + 1;
+	}
+
+	/** 只检查模型仍能看到的终端结果与生命周期事件。 */
+	terminalObservation(memberId: string, terminalId: string, state?: ITerminalObservation['state']): { itemId: number; state: ITerminalObservation['state'] } | undefined {
+		return this.db.get(`SELECT item_id AS itemId, state FROM (
+			SELECT item.item_id, CASE
+				WHEN item.kind = 'terminal_event' AND json_extract(item.payload_json, '$.event') IN ('exited', 'closed')
+					THEN json_extract(item.payload_json, '$.event')
+				WHEN item.kind IN ('tool_result', 'task_result') THEN json_extract(terminal.value, '$.state') END AS state
+			FROM timeline_items AS item
+			LEFT JOIN json_each(CASE WHEN json_valid(item.payload_json) THEN item.payload_json ELSE '{}' END, '$.terminals') AS terminal
+			WHERE item.member_id = ? AND item.context_state = 'visible' AND json_valid(item.payload_json)
+				AND ((item.kind = 'terminal_event' AND json_extract(item.payload_json, '$.terminalId') = ?)
+					OR (item.kind IN ('tool_result', 'task_result') AND json_extract(terminal.value, '$.terminalId') = ?))
+		) WHERE state IN ('running', 'exited', 'closed') AND (? IS NULL OR state = ?) ORDER BY itemId DESC LIMIT 1`, memberId, terminalId, terminalId, state ?? null, state ?? null);
+	}
+
 	latestItemId(memberId: string): number {
 		return this.db.get<{ id: number | null }>('SELECT MAX(item_id) AS id FROM timeline_items WHERE member_id = ?', memberId)?.id ?? 0;
 	}
 
 	/** 模型已经看到哪一条为止。只会往后移。 */
 	markSeen(memberId: string, throughItemId: number): void {
-		this.db.run('UPDATE member_states SET seen_through_item_id = ? WHERE member_id = ? AND seen_through_item_id < ?', throughItemId, memberId, throughItemId);
+		this.db.run(`UPDATE member_states SET seen_through_item_id = ?, wake_consumed_through_item_id = MAX(wake_consumed_through_item_id, ?)
+			WHERE member_id = ? AND seen_through_item_id < ?`, throughItemId, throughItemId, memberId, throughItemId);
 	}
 
 	/** 模型还没看过的内容里，有没有会唤醒成员的。 */
@@ -779,45 +902,25 @@ export class Timeline {
 		`, memberId, after) !== undefined;
 	}
 
+	/** 只调度尚未领取的唤醒。工具结果按原请求阶段续读。 */
+	hasUnconsumedWake(memberId: string): boolean {
+		return !!this.db.get(`SELECT 1 FROM timeline_items item JOIN member_states state ON state.member_id = item.member_id
+			WHERE item.member_id = ? AND item.wakes = 1 AND item.kind <> 'tool_result'
+			AND item.item_id > MAX(state.wake_consumed_through_item_id, state.seen_through_item_id) LIMIT 1`, memberId);
+	}
+
 	/** 冷却期间积压的唤醒。排除过期后才新到的内容和整理本身的记录。 */
-	hasWakeBefore(memberId: string, until: number): boolean {
+	hasWakeBefore(memberId: string, until: number, after: number): boolean {
 		return this.db.get(`
 			SELECT 1 FROM timeline_items item JOIN member_states state ON state.member_id = item.member_id
-			WHERE item.member_id = ? AND item.item_id > state.seen_through_item_id AND item.created_at <= ? AND item.wakes = 1
-			LIMIT 1`, memberId, until) !== undefined;
+			WHERE item.member_id = ? AND item.item_id > MAX(state.seen_through_item_id, ?) AND item.created_at <= ?
+				AND item.wakes = 1 AND item.kind <> 'tool_result'
+			LIMIT 1`, memberId, after, until) !== undefined;
 	}
 
 	/** 数据库里的一行转成时间线条目；直接输入的附件按 ID 取出附件信息。坏 payload 用占位，不让整个时间线打不开。 */
 	private toItem(row: ITimelineRow): TimelineItem {
-		const item = toItem(row);
-		if (item.kind !== 'user_input') return item;
-		let text = UNREADABLE;
-		let attachmentIds: (string | undefined)[] = [];
-		try {
-			const payload = JSON.parse(row.payload_json ?? '') as { text?: unknown; attachments?: unknown };
-			if (typeof payload?.text === 'string') text = payload.text;
-			if (Array.isArray(payload?.attachments)) attachmentIds = payload.attachments.map(id => typeof id === 'string' ? id : undefined);
-		} catch {
-			// 坏 payload 保留原值；这里只显示占位。
-		}
-		const missingAttachment = (attachmentId: string): IAttachment => ({
-			attachmentId, resourceId: '', name: UNREADABLE, kind: 'file',
-			mimeType: 'application/octet-stream', size: 0, path: '',
-		});
-		const attachments: IAttachment[] = [];
-		for (const attachmentId of attachmentIds) {
-			if (attachmentId === undefined) {
-				attachments.push(missingAttachment(''));
-				continue;
-			}
-			try {
-				attachments.push(this.attachments.require(attachmentId));
-			} catch {
-				// 保持数组长度和 payload 里的附件序号一致；缺失项用占位，避免旧链接按下标取到别的附件。
-				attachments.push(missingAttachment(attachmentId));
-			}
-		}
-		return { ...item, input: { text, attachments } };
+		return toItem(row, this.attachments);
 	}
 
 	private isAi(memberId: string): boolean {
@@ -879,6 +982,7 @@ function summaryOf(payload: unknown, row: ITimelineRow): ISummary {
 function omissionOf(payload: unknown, row: ITimelineRow): IOmission {
 	const value = payload && typeof payload === 'object' ? payload as Partial<IOmission> : undefined;
 	return {
+		...(Number.isSafeInteger(value?.throughItemId) && { throughItemId: value!.throughItemId }),
 		anchorContentNumber: typeof value?.anchorContentNumber === 'number' ? value.anchorContentNumber : row.content_number,
 		startTime: typeof value?.startTime === 'number' ? value.startTime : row.created_at,
 		endTime: typeof value?.endTime === 'number' ? value.endTime : row.created_at,
@@ -887,7 +991,23 @@ function omissionOf(payload: unknown, row: ITimelineRow): IOmission {
 	};
 }
 
-function toItem(row: ITimelineRow): TimelineItem {
+/** 直接使用已解析的 payload。缺失或无效的附件占住原序号，避免旧链接指向别的附件。 */
+function userInputOf(value: Record<string, unknown> | undefined, attachments: Attachments): IUserInput {
+	const text = typeof value?.text === 'string' ? value.text : UNREADABLE;
+	if (!Array.isArray(value?.attachments)) return { text, attachments: [] };
+	return {
+		text, attachments: value.attachments.map(id => {
+			const attachmentId = typeof id === 'string' ? id : '';
+			if (attachmentId) {
+				try { return attachments.require(attachmentId); }
+				catch { /* 读不到附件时保留占位。 */ }
+			}
+			return { attachmentId, resourceId: '', name: UNREADABLE, kind: 'file', mimeType: 'application/octet-stream', size: 0, path: '' };
+		}),
+	};
+}
+
+function toItem(row: ITimelineRow, attachments: Attachments): TimelineItem {
 	const base = {
 		itemId: row.item_id, contentNumber: row.content_number, wakes: row.wakes === 1, contextState: row.context_state, summaryItemId: row.summary_item_id, createdAt: row.created_at,
 		...row.time_text === null ? {} : { time: { text: row.time_text, at: row.time_at!, timeZone: row.time_zone!, full: row.time_full === 1 } },
@@ -923,7 +1043,7 @@ function toItem(row: ITimelineRow): TimelineItem {
 		case 'external_event':
 			if (!hasString('source') || !hasString('text') || !value || !value['meta'] || typeof value['meta'] !== 'object') return unreadableNotice();
 			return { ...base, kind: 'external_event', external: payload as IExternalEventItem };
-		case 'user_input': return { ...base, kind: 'user_input', input: payload as IUserInput };
+		case 'user_input': return { ...base, kind: 'user_input', input: userInputOf(value, attachments) };
 		case 'reminder':
 			if (!hasString('note') || !hasString('time') || !hasString('timeZone')) return unreadableNotice();
 			return { ...base, kind: 'reminder', reminder: payload as IReminderFired };

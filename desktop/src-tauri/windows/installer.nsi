@@ -130,6 +130,8 @@ Var VersionCompareResult
 !include "process.nsh"
 !include "shell.nsh"
 
+!include "${TAURIDIR}\windows\runtime-in-use.nsh"
+
 ; Functions built on top of the macros above
 !include "shortcuts.nsh"
 
@@ -248,6 +250,10 @@ Page custom PageReinstall PageLeaveReinstall
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
+; Optional current-user PATH entry for the runtime command.
+!include "${TAURIDIR}\windows\cli-path.nsh"
+Page custom PageCliPath PageLeaveCliPath
+
 ; 6. Start menu shortcut page
 !if "${STARTMENUFOLDER}" != ""
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -332,6 +338,7 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+  Call InitCliPathChoice
 
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
     ; Remember the install dir passed with `/D=`,
@@ -402,13 +409,13 @@ Var InstalledFileCount
 Var InstalledDirCount
 
 Section Install
-  SetOutPath $INSTDIR
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckBundledRuntimeUnlocked
 
+  SetOutPath $INSTDIR
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
-
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -448,6 +455,8 @@ Section Install
   WriteRegStr SHCTX "Software\Classes\reman" "" "URL: Reman notification protocol"
   WriteRegStr SHCTX "Software\Classes\reman\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "Software\Classes\reman\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+
+  Call ApplyCliPathChoice
 
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -567,12 +576,12 @@ Var DeepLinkCommand
 {{/if}}
 
 Section Uninstall
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckBundledRuntimeUnlocked
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
-
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -615,8 +624,9 @@ Section Uninstall
   {{/each}}
   RMDir "$INSTDIR"
 
-  ; Remove shortcuts if not updating
+  ; Remove shortcuts and the owned CLI PATH entry if not updating.
   ${If} $UpdateMode <> 1
+    Call un.RemoveOwnedCliPath
     !insertmacro DeleteAppUserModelId
 
     ; Remove start menu shortcut
@@ -665,9 +675,13 @@ Section Uninstall
   ; and if not updating
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    ; Clear the install location $INSTDIR from registry
-    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
-    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    ; A different installation may now own the CLI path, or its PATH entry may
+    ; still need cleanup. Do not erase the remaining ownership record.
+    ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
+    ${If} $0 == ""
+      DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+      DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    ${EndIf}
 
     ; Clear the install language from registry
     DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"

@@ -62,7 +62,7 @@ export class CompactionSchedule {
 
 	/** 达标或应用后变短才清除失败次数。无进展轮次不增加也不中断此前的失败计数。 */
 	next(memberId: string, record: IOptimization, options: {
-		high: boolean; blockedThrough?: number; limit?: boolean; shortfall?: boolean; needsMore?: boolean; freed?: number;
+		high: boolean; blockedThrough?: number; blockedRunId?: number; limit?: boolean; shortfall?: boolean; needsMore?: boolean; freed?: number;
 	}): ICompactionState {
 		const last = this.get(memberId);
 		const cooling = (last.until ?? 0) > record.endedAt;
@@ -77,7 +77,8 @@ export class CompactionSchedule {
 		const previous = last.blockedThrough && this.db.get(`
 			SELECT 1 FROM member_states WHERE member_id = ? AND seen_through_item_id < ?`, memberId, last.blockedThrough)
 			? last.blockedThrough : undefined;
-		const blockedThrough = options.blockedThrough ?? (failed || options.needsMore ? previous : undefined);
+		const released = previous && !failed && !options.needsMore && !last.recovered ? previous : undefined;
+		const blockedThrough = options.blockedThrough ?? (failed || options.needsMore ? previous : released);
 		// 旧批未读时，只有新增的真正唤醒能刷新机会，整理卡片和静默消息都不能。
 		const recovered = last.recovered === true && previous !== undefined && blockedThrough !== undefined && !this.db.get(`
 			SELECT 1 FROM timeline_items WHERE member_id = ? AND item_id > ? AND item_id <= ? AND wakes = 1 LIMIT 1`,
@@ -85,7 +86,7 @@ export class CompactionSchedule {
 		return {
 			...(failures ? { failures } : {}), ...(shortfalls ? { shortfalls } : {}),
 			...(start ? { until: record.endedAt + COOLDOWN_MS, blocksReplies: options.high } : {}),
-			...(blockedThrough ? { blockedThrough, recovered } : {}),
+			...(blockedThrough ? { blockedThrough, blockedRunId: options.blockedRunId ?? last.blockedRunId, recovered, ...(released && { ready: true }) } : {}),
 		};
 	}
 
@@ -93,7 +94,9 @@ export class CompactionSchedule {
 	defer(memberId: string): void {
 		const entry = this.entries.get(memberId);
 		if (!entry || entry.state.blocksReplies) return;
-		entry.state = { ...entry.state, blocksReplies: true };
+		const state = { ...entry.state, blocksReplies: true };
+		this.db.run(`UPDATE timeline_items SET payload_json = json_set(payload_json, '$.schedule', json(?)) WHERE member_id = ? AND item_id = ?`, JSON.stringify(state), memberId, entry.itemId);
+		this.db.afterCommit(() => { entry.state = state; });
 		this.events.emit({ type: 'compactionCooldown.changed', memberId });
 	}
 
@@ -101,10 +104,10 @@ export class CompactionSchedule {
 	claim(memberId: string, through: number): void {
 		const entry = this.entries.get(memberId);
 		if (!entry) return;
-		const state = { ...entry.state, blockedThrough: through, recovered: true };
+		const state = { ...entry.state, blockedThrough: through, recovered: true, ready: undefined };
 		this.db.run(`UPDATE timeline_items SET payload_json = json_set(payload_json, '$.schedule', json(?))
 			WHERE member_id = ? AND item_id = ? AND kind = 'optimization'`, JSON.stringify(state), memberId, entry.itemId);
-		entry.state = state;
+		this.db.afterCommit(() => { entry.state = state; });
 	}
 
 	restore(memberId: string): void {
@@ -189,6 +192,6 @@ function readState(raw: string, endedAt: number): ICompactionState {
 		failures: count(value.failures), shortfalls: count(value.shortfalls),
 		...(value.until === endedAt + COOLDOWN_MS ? { until: value.until, blocksReplies: value.blocksReplies === true } : {}),
 		...(value.blockedThrough && Number.isSafeInteger(value.blockedThrough) && value.blockedThrough > 0
-			? { blockedThrough: value.blockedThrough, recovered: value.recovered === true } : {}),
+			? { blockedThrough: value.blockedThrough, blockedRunId: Number.isSafeInteger(value.blockedRunId) ? value.blockedRunId : undefined, recovered: value.recovered === true, ...(value.ready === true && { ready: true }) } : {}),
 	};
 }

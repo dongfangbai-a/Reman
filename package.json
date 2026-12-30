@@ -60,6 +60,7 @@
 		"pdfjs-dist": "6.5.438",
 		"playwright-core": "1.65.2",
 		"quickjs-emscripten-core": "0.32.0",
+		"winston": "3.19.0",
 		"yaml": "2.9.1"
 	},
 	"overrides": {

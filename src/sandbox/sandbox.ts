@@ -1,3 +1,4 @@
+import type { RuntimeLog } from '../common/runtimeLog.ts';
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -49,6 +50,7 @@ export interface ISandboxData {
 }
 
 export interface ISandboxOptions {
+	readonly log?: RuntimeLog;
 	/** 开关和网络设置存在这里；不给时只在内存里。默认关，网络全部允许。 */
 	readonly settingsPath?: string;
 	readonly data?: ISandboxData;
@@ -88,6 +90,7 @@ export class Sandbox {
 	/** 写回文件的 network：写错了时保持文件里原来的样子。 */
 	private networkSource: unknown;
 	private current: SandboxState = { kind: 'checking' };
+	private stable: SandboxState = { kind: 'off' };
 	/** Windows 上装好了；还没检查过时是 undefined。 */
 	private installed: boolean | undefined;
 	private checking: Promise<SandboxState> | undefined;
@@ -189,22 +192,35 @@ export class Sandbox {
 	 * start 为 true 时顺手启动沙箱进程，让它在等待审批期间初始化；本来就到沙箱外执行时传 false，不必等也不需要启动。
 	 */
 	async plannedPlacement(workingDirectory: string, shell: IShell, start = true): Promise<SandboxPlacement> {
-		const state = this.current.kind === 'checking' ? await this.check() : this.current;
-		if (state.kind !== 'ready') return { sandboxed: false, reason: stateReason(state) };
-		// 命令前面要用 export 设环境变量。
-		if (shell.kind === 'pwsh' || shell.kind === 'powershell') return { sandboxed: false, reason: '沙箱中只能使用 bash' };
-		const key = directoryKey(workingDirectory);
-		const failure = this.failures.get(key) ?? dataOverlap(workingDirectory, this.options.data);
-		if (failure) return { sandboxed: false, reason: failure };
-		if (start) this.host(workingDirectory);
-		return { sandboxed: true };
+		if (this.current.kind === 'checking') await this.check();
+		const placement = this.effectivePlacement(workingDirectory, shell.kind, this.current);
+		if (placement.sandboxed && start) this.host(workingDirectory);
+		return placement;
+	}
+
+	/** 只读判断，不启动宿主进程。过渡状态使用最近一次稳定的沙箱状态。 */
+	effectivePlacement(workingDirectory: string, shell: IShell['kind'], state?: SandboxState): SandboxPlacement {
+		const current = state ?? this.current;
+		const selected = state === undefined && (current.kind === 'checking' || current.kind === 'installing' || current.kind === 'uninstalling') ? this.stable : current;
+		if (selected.kind !== 'ready') return { sandboxed: false, reason: stateReason(selected) };
+		if (shell === 'pwsh' || shell === 'powershell') return { sandboxed: false, reason: '沙箱中只能使用 bash' };
+		const failure = this.failures.get(directoryKey(workingDirectory)) ?? dataOverlap(workingDirectory, this.options.data);
+		return failure ? { sandboxed: false, reason: failure } : { sandboxed: true };
 	}
 
 	/** 这个工作目录的命令在不在沙箱里执行。第一次用到一个工作目录时启动它的沙箱进程，等它准备好。 */
-	async placement(workingDirectory: string, shell: IShell): Promise<SandboxPlacement> {
+	async placement(workingDirectory: string, shell: IShell, waiting?: () => () => void): Promise<SandboxPlacement> {
 		const planned = await this.plannedPlacement(workingDirectory, shell, false);
 		if (!planned.sandboxed) return planned;
-		const error = await this.host(workingDirectory).ready;
+		const host = this.host(workingDirectory);
+		// 已在审批期间就绪、或复用同一工作目录时，不触发等待提示。
+		const done = !host.isReady ? waiting?.() : undefined;
+		let error;
+		try {
+			error = await host.ready;
+		} finally {
+			done?.();
+		}
 		if (error === undefined) return { sandboxed: true };
 		this.failures.set(directoryKey(workingDirectory), `启动沙箱失败：${error}`);
 		this.options.onChange?.();
@@ -259,7 +275,9 @@ export class Sandbox {
 	}
 
 	private setState(state: SandboxState): void {
+		if (state.kind === 'failed' && this.current.kind !== 'failed') this.options.log?.write('sandbox.failed');
 		this.current = state;
+		if (state.kind !== 'checking' && state.kind !== 'installing' && state.kind !== 'uninstalling') this.stable = state;
 		this.options.onChange?.();
 	}
 

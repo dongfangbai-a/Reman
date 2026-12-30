@@ -16,11 +16,31 @@ test('流式内容：攒着一起写；同一个请求重试了从头接，整�
 	queueDelta(delta(7, 2, 'reasoning', '重来'), undefined);
 	assert.equal(useStreams.getState().streams['M_A'], undefined);
 	flushDeltas();
-	assert.deepEqual(useStreams.getState().streams['M_A'], { runId: 1, requestId: 7, attempt: 2, reasoning: '重来', text: '', optimizingSince: 100 });
+	assert.deepEqual(useStreams.getState().streams['M_A'], { runId: 1, requestId: 7, attempt: 2, reasoning: '重来', text: '', hasText: false, hasReasoning: true, optimizingSince: 100 });
 
 	queueDelta(delta(8, 1, 'text', '好'), undefined);
 	flushDeltas();
-	assert.deepEqual(useStreams.getState().streams['M_A'], { runId: 1, requestId: 8, attempt: 1, reasoning: '', text: '好', optimizingSince: null });
+	assert.deepEqual(useStreams.getState().streams['M_A'], { runId: 1, requestId: 8, attempt: 1, reasoning: '', text: '好', hasText: true, hasReasoning: false, optimizingSince: null });
+});
+
+test('纯空白不会撑开过程行和正文；显示时保留缩进，换一次尝试时重置', () => {
+	const current = () => useStreams.getState().streams['M_A']!;
+	queueDelta(delta(9, 1, 'reasoning', '  '), undefined);
+	queueDelta(delta(9, 1, 'text', '\n'), undefined);
+	flushDeltas();
+	assert.equal(current().hasReasoning, false);
+	assert.equal(current().hasText, false);
+	queueDelta(delta(9, 1, 'reasoning', '摘要'), undefined);
+	queueDelta(delta(9, 1, 'text', '回答'), undefined);
+	flushDeltas();
+	assert.equal(current().hasReasoning, true);
+	assert.equal(current().hasText, true);
+	assert.equal(current().reasoning, '  摘要');
+	assert.equal(current().text, '\n回答');
+	queueDelta(delta(9, 2, 'reasoning', '  '), undefined);
+	flushDeltas();
+	assert.equal(current().hasReasoning, false);
+	assert.equal(current().hasText, false);
 });
 
 test('时间线补取：新增的只取最后一条之后的；改动的换掉那一段，已加载以前的不管；没人看时只标记失效', async t => {

@@ -1,3 +1,4 @@
+import { messageText as contentText } from '../../../src/models/messageContent.ts';
 import type { ContextState, IModelOutputItem, IOptimizationRequestRecord, IRun, TimelineEntry } from '../api/types.ts';
 
 type Entry<K extends TimelineEntry['kind']> = Extract<TimelineEntry, { kind: K }>;
@@ -80,6 +81,16 @@ export type Row =
 	| { readonly kind: 'output'; readonly key: string; readonly entry: ModelOutputEntry }
 	| { readonly kind: 'run'; readonly key: string; readonly run: IRun };
 
+/** 只有流式思考、还没写进正式过程时的标识。 */
+export const LIVE_KEY = 'live';
+
+/** 只有真实步骤或可展开的思考才显示过程。等待、无摘要思考和纯正文不独占一行。 */
+export function liveProcessKey(last: Row | undefined, active: boolean, thinkingId: number | undefined): string | undefined {
+	if (!active && thinkingId === undefined) return;
+	if (last?.kind === 'process') return last.key;
+	return thinkingId !== undefined ? LIVE_KEY : undefined;
+}
+
 /**
  * 把时间线条目排成显示的行：工具结果并到它的调用上，连续的思考和工具调用合成一段；结束的回复运行在结束时间的位置插一条分隔线。
  * 只压缩的运行不画分隔线：经过和出错都在它的压缩记录里。hasNewer 是后面还有没取的：在已加载的最后一条之后结束的运行不画，免得看起来紧接着上面。
@@ -99,7 +110,7 @@ export function buildRows(entries: readonly TimelineEntry[], runs: readonly IRun
 	const emptyShown = new Set<number>();
 	const firstTime = entries[0]?.createdAt ?? 0;
 	const ended = runs
-		.filter(run => run.endedAt !== null && run.kind === 'response' && (complete || run.endedAt >= firstTime))
+		.filter(run => run.endedAt !== null && (run.kind === 'response' || run.recoveredOptimization) && (complete || run.endedAt >= firstTime))
 		.sort((left, right) => left.endedAt! - right.endedAt! || left.runId - right.runId);
 
 	const rows: Row[] = [];
@@ -191,8 +202,7 @@ function same(left: unknown, right: unknown, depth: number): boolean {
 
 /** 直接输出的文字。 */
 export function messageText(output: IModelOutputItem): string {
-	const content = Array.isArray(output['content']) ? output['content'] as { text?: unknown }[] : [];
-	return content.map(part => typeof part.text === 'string' ? part.text : '').join('');
+	return contentText(output['content']);
 }
 
 /**

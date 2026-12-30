@@ -62,8 +62,10 @@ test('文件大小：B、KB、MB', () => {
 });
 
 test('运行用时：秒、分秒、小时分，整的不带零头', () => {
-	assert.equal(elapsedText(500), '不到 1 秒');
-	assert.equal(elapsedText(42_000), '42 秒');
+	assert.equal(elapsedText(0), '1秒');
+	assert.equal(elapsedText(500), '1秒');
+	assert.equal(elapsedText(1000), '1秒');
+	assert.equal(elapsedText(42_000), '42秒');
 	assert.equal(elapsedText(192_000), '3 分 12 秒');
 	assert.equal(elapsedText(180_000), '3 分');
 	assert.equal(elapsedText(3_900_000), '1 小时 5 分');

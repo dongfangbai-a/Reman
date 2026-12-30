@@ -26,15 +26,6 @@ const shellDescription = (backgroundSec: number, earlySec: number) => [
 	'A command that became a background task is still terminated when it reaches timeout_ms: for a program that needs to run for a while, set timeout_ms to the time you expect; for anything longer, use a terminal.',
 ].join(' ');
 
-/*
-只能写入工作目录，部分文件无法读取；命令结束时，其启动的进程都会随之结束，因此需要持续运行的程序（如开发服务器）不要用 &、nohup 放到后台，应直接执行并将 background 设为 true，使其转为后台任务。命令因沙箱限制而失败（权限被拒绝）时，可将 outside_sandbox 设为 true 重试，此时需经用户批准。
-**/
-export const SANDBOX_RULES = [
-	'Only the working directory can be written and some files cannot be read; when the command ends, every process it started ends with it,',
-	'so a program that must keep running (a dev server, say) should not be put in the background with & or nohup: run it directly with background set to true so it becomes a background task.',
-	'When a command fails because of a sandbox limit (permission denied), retry with outside_sandbox set to true; that needs approval from the user.',
-].join(' ');
-
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 /** 输出太长时保留开头和结尾，中间省略。结尾通常是结果和报错，留得多一些。 */
@@ -94,6 +85,7 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 	// 到沙箱外执行的（outside_sandbox）不必为它启动沙箱进程，也无需等就绪。
 	const placements = new WeakMap<Record<string, unknown>, Promise<Placement>>();
 	const placement = (context: IToolContext, args: Record<string, unknown>): Promise<Placement> => {
+		if ('outside_sandbox' in args && typeof args['outside_sandbox'] !== 'boolean') throw invalid('outside_sandbox must be a boolean');
 		let decided = placements.get(args);
 		if (!decided) {
 			decided = sandbox.plannedPlacement(context.workingDirectory, shells.current(), args['outside_sandbox'] !== true)
@@ -106,16 +98,11 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 		name: 'shell',
 		label: '执行命令',
 		description: BASE_DESCRIPTION,
-		describe: () => sandboxReady() ? `${BASE_DESCRIPTION} Commands run in the sandbox: ${SANDBOX_RULES}` : BASE_DESCRIPTION,
-		get parameters() {
-			return {
-				type: 'object',
-				properties: sandboxReady()
-					? { ...parameters(), outside_sandbox: { type: 'boolean', description: 'When true, run outside the sandbox; this needs approval from the user. Use it only when a command failed because of a sandbox limit' } }
-					: parameters(),
-				required: ['command'],
-				additionalProperties: false,
-			};
+		parameters: {
+			type: 'object',
+			properties: { ...parameters(), outside_sandbox: { type: 'boolean', description: 'When the sandbox is active, request execution outside it. Use only when a command fails because of a sandbox restriction.' } },
+			required: ['command'],
+			additionalProperties: false,
 		},
 		returns: '{ output: string; exitCode: number | null; signal: string | null; timedOut: boolean; hint?: string }',
 		defaultPolicy: 'auto',
@@ -168,7 +155,8 @@ export function createShellTool(shells: ShellLocator, parser: CommandParser, pro
 			const resumeClock = context.clock?.pause();
 			let where;
 			try {
-				where = await sandbox.placement(workingDirectory, shell);
+				const { waitingSandbox, signal } = context;
+				where = await sandbox.placement(workingDirectory, shell, waitingSandbox && (() => waitingSandbox(signal)));
 			} finally {
 				resumeClock?.();
 			}

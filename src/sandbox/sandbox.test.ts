@@ -18,8 +18,8 @@ test('沙箱的配置：只能写工作目录，读不到令牌、浏览器的�
 	const config = sandboxConfig(workingDirectory, directories, []);
 	assert.deepEqual(config.filesystem.allowWrite, [workingDirectory]);
 	// 浏览器的数据是目录，末尾带分隔符。
-	assert.deepEqual(config.filesystem.denyRead, ['access-token', 'runtime.json', 'secret-key', 'browsers', 'runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak']
-		.map(name => join(data, name) + (name === 'browsers' ? sep : '')));
+	assert.deepEqual(config.filesystem.denyRead, ['access-token', 'runtime.json', 'secret-key', 'browsers', 'debug', 'runtime.sqlite', 'runtime.sqlite-wal', 'runtime.sqlite-shm', 'runtime.sqlite.bak']
+		.map(name => join(data, name) + (name === 'browsers' || name === 'debug' ? sep : '')));
 	assert.equal(dataOverlap(workingDirectory, directories), undefined);
 	assert.equal(dataOverlap(join(data, 'members', '林舟'), directories), '工作目录位于运行时的数据目录中');
 	assert.equal(dataOverlap(data, directories), '工作目录包含运行时的数据目录');
@@ -89,6 +89,25 @@ test('审批判定不等第一次启动的沙箱进程，批准后才等；沙�
 	const failedTool = createShellTool(new ShellLocator(() => undefined), new CommandParser(), protection, failed);
 	await assert.rejects(async () => { await failedTool.execute(context, { command: 'echo hi > marker' }); }, /启动沙箱失败：boom/);
 	assert.equal(existsSync(join(directory, 'marker')), false);
+});
+
+test('有效沙箱状态按最近稳定状态、shell、数据目录和启动失败判定', t => {
+	const dataDirectory = temporaryDirectory(t);
+	const workspacesDirectory = join(dataDirectory, 'workspaces');
+	const working = join(workspacesDirectory, 'M_A');
+	const sandbox = new Sandbox({ data: { dataDirectory, workspacesDirectory }, workingDirectories: () => [working] });
+	const internals = sandbox as unknown as { setState(state: ReturnType<Sandbox['state']>): void; failures: Map<string, string> };
+	internals.setState({ kind: 'ready' });
+	assert.equal(sandbox.effectivePlacement(working, 'bash').sandboxed, true);
+	assert.equal(sandbox.effectivePlacement(working, 'powershell').sandboxed, false);
+	assert.equal(sandbox.effectivePlacement(dataDirectory, 'bash').sandboxed, false);
+	for (const state of [{ kind: 'checking' }, { kind: 'installing', granting: false }, { kind: 'uninstalling' }] as const) {
+		internals.setState(state);
+		assert.equal(sandbox.effectivePlacement(working, 'bash').sandboxed, true);
+	}
+	internals.setState({ kind: 'ready' });
+	internals.failures.set(process.platform === 'win32' ? working.toLowerCase() : working, 'test startup failure');
+	assert.deepEqual(sandbox.effectivePlacement(working, 'bash'), { sandboxed: false, reason: 'test startup failure' });
 });
 
 test('沙箱没打开时命令照旧按文字判断', async () => {

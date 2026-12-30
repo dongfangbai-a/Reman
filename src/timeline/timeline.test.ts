@@ -98,3 +98,37 @@ test('压缩块跨过 100 条时分批补齐', t => {
 	assert.equal(newer.every(item => item.kind === 'summary'), true);
 	assert.equal(newer.at(-1)!.itemId, 136);
 });
+
+test('完整上下文与形状查询共用领取边界，直接输入只解析一次，损坏附件保留原序号', t => {
+	const db = Database.open(':memory:', new EventHub());
+	t.after(() => db.close());
+	const attachments = new Attachments(db, new Resources(temporaryDirectory(t)));
+	const timeline = new Timeline(db, new EventHub(), attachments);
+	db.run("INSERT INTO members (member_id, name, type, created_at) VALUES ('M_A', 'A', 'ai', 0)");
+	const file = attachments.save('example.txt', Buffer.from('test'));
+	const first = timeline.appendUserInput('M_A', { text: '待替代' });
+	const last = timeline.appendUserInput('M_A', { text: '已领取' });
+	const payload = JSON.stringify({ text: '正文🙂', attachments: [false, 'missing', file.attachmentId] });
+	db.run('UPDATE timeline_items SET payload_json = ? WHERE item_id = ?', payload, last.itemId);
+	timeline.appendUserInput('M_A', { text: '尚未领取' });
+	const replacement = timeline.omit('M_A', [first]);
+	const notice = timeline.appendChangeNotice('M_A', { text: '新说明', brief: '说明', parts: [] });
+	const parse = t.mock.method(JSON, 'parse');
+	const { rows, items } = timeline.inContext('M_A', last.itemId);
+	parse.mock.restore();
+	assert.equal(parse.mock.calls.filter(call => call.arguments[0] === payload).length, 1);
+	const ids = rows.map(row => row.item_id);
+	assert.deepEqual(ids, [last.itemId, replacement, notice]);
+	assert.deepEqual(ids, timeline.inContextShape('M_A', last.itemId).map(row => row.item_id));
+	const item = items.get(last.itemId);
+	assert.ok(item?.kind === 'user_input');
+	assert.equal(item.input.text, '正文🙂');
+	assert.deepEqual(item.input.attachments.map(a => a.attachmentId), ['', 'missing', file.attachmentId]);
+	assert.equal(item.input.attachments[2]!.path, file.path);
+	for (const invalid of ['{', 'null', '{"text":7,"attachments":false}']) {
+		db.run('UPDATE timeline_items SET payload_json = ? WHERE item_id = ?', invalid, last.itemId);
+		const damaged = timeline.get('M_A', last.itemId);
+		assert.ok(damaged?.kind === 'user_input');
+		assert.deepEqual(damaged.input, { text: '[unreadable history]', attachments: [] });
+	}
+});

@@ -12,20 +12,24 @@ import { firstLine } from '../lib/format.ts';
 import { PlanItems, planItemsOf, planProgress } from '../overview/PlanItems.tsx';
 import { delayText, reminderWhen } from '../lib/reminder.ts';
 import { CodeScroll, CopyButton, CopyCorner } from '../ui/CopyButton.tsx';
+import { isRecord, unwrapCall } from '../lib/toolCall.ts';
 import { FollowOutput } from '../ui/FollowOutput.tsx';
 import { ToolFileLink } from '../workbench/FileLink.tsx';
 import { openTerminal } from '../workbench/tabs.ts';
 import { taskStatusMeta } from '../tasks/status.tsx';
 import { FADED } from './faded.ts';
-import { conversationLabel } from './labels.ts';
+import { conversationLabel, mentionLabel } from './labels.ts';
 import { StickyLevel, useStickyHeader } from './sticky.tsx';
 
+export { isRecord, unwrapCall } from '../lib/toolCall.ts';
+
 /** 工具调用的状态。skipped：运行在执行前停止了；stopped：执行到一半运行停止了；unknown：运行停止了，没有记下结果。 */
-export type CallStatus = 'waiting' | 'running' | 'success' | 'error' | 'background' | 'skipped' | 'stopped' | 'unknown';
+export type CallStatus = 'waiting' | 'initializing' | 'running' | 'success' | 'error' | 'background' | 'skipped' | 'stopped' | 'unknown';
 
 /** 完成（工具没报错）的不标状态。执行中不转圈：运行中的过程行已经在转。 */
 export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; icon: ReactNode; className: string }> = {
 	waiting: { label: '等待审批', icon: <Hourglass size={12} />, className: 'text-attention' },
+	initializing: { label: '初始化沙箱', icon: null, className: 'text-accent' },
 	running: { label: '执行中', icon: null, className: 'text-accent' },
 	error: { label: '出错', icon: <CircleAlert size={12} />, className: 'text-danger' },
 	background: { label: '转为后台', icon: <Clock size={12} />, className: 'text-fg-2' },
@@ -36,15 +40,6 @@ export const STATUS: Record<Exclude<CallStatus, 'success'>, { label: string; ico
 
 /** 卡片里显示的结果；脚本里的调用没有图片。 */
 type CallResult = Pick<IToolResult, 'output' | 'isError' | 'images'>;
-
-/** 工具名和参数；more_tools 的调用换成它实际调用的工具。 */
-export function unwrapCall(name: string, args: unknown): { name: string; args: unknown; describe: boolean } {
-	if (name === 'more_tools' && isRecord(args) && typeof args['tool_name'] === 'string') {
-		if (args['action'] === 'call') return { name: args['tool_name'], args: args['arguments'] ?? {}, describe: false };
-		return { name: args['tool_name'], args, describe: true };
-	}
-	return { name, args, describe: false };
-}
 
 /** 过程里的一次工具调用：一行灰字说清做了什么，需要时标状态；点击展开看第一行没有的内容。 */
 export function CallStep({ memberId, name: rawName, args: rawArgs, result, status, task, place, contextState }: {
@@ -192,7 +187,7 @@ export function CallSummary({ memberId, name, args }: { memberId: string; name: 
 	const record = isRecord(args) ? args : {};
 	switch (name) {
 		case 'send_message':
-			return <><SendTarget target={String(record['target'] ?? '')} />：{String(record['text'] ?? '')}</>;
+			return <><SendTarget target={String(record['target'] ?? '')} supplied={record['target_name']} />：{String(record['text'] ?? '')}</>;
 		case 'shell':
 			return <Mono>$ {String(record['command'] ?? '')}</Mono>;
 		case 'terminal':
@@ -204,7 +199,7 @@ export function CallSummary({ memberId, name, args }: { memberId: string; name: 
 		case 'edit_file':
 			return <>修改文件 <PathMono memberId={memberId} path={String(record['path'] ?? '')} /> <LineCounts {...editCounts(editsOf(args))} /></>;
 		case 'run_tool_script':
-			return <>用脚本调用工具 <Mono className="text-fg-3">{firstLine(String(record['script'] ?? ''))}</Mono></>;
+			return <>执行脚本 <Mono className="text-fg-3">{firstLine(String(record['script'] ?? ''))}</Mono></>;
 		case 'view_image':
 			return <>查看图片 {(Array.isArray(record['paths']) ? record['paths'] : []).map((path, index) => <Fragment key={index}>{index > 0 && '、'}<PathMono memberId={memberId} path={String(path)} /></Fragment>)}</>;
 		case 'read_pdf':
@@ -251,7 +246,7 @@ function BrowserCall({ args }: { args: Record<string, unknown> }) {
 	const string = (key: string) => typeof args[key] === 'string' ? args[key] : '';
 	const element = string('element') || string('ref');
 	switch (args['action']) {
-		case 'open': return <>打开 <Mono>{string('url')}</Mono>{args['new_tab'] === true && <span className="text-fg-3"> · 新标签页</span>}</>;
+		case 'open': return <>打开网页 <Mono>{string('url')}</Mono>{args['new_tab'] === true && <span className="text-fg-3"> · 新标签页</span>}</>;
 		case 'snapshot': return <>读取页面</>;
 		case 'click': return <>点击 {element}</>;
 		case 'type': return <>在 {element} 输入：{firstLine(string('text'))}{args['submit'] === true && <span className="text-fg-3"> · 回车</span>}</>;
@@ -292,7 +287,7 @@ function SearchCall({ args }: { args: Record<string, unknown> }) {
 	const range = bounds && timeZone ? `${bounds}，${timeZone}` : bounds;
 	return (
 		<>
-			查找历史记录{keywords.length > 0 && `：${keywords.join('、')}`}
+			查找历史{keywords.length > 0 && `：${keywords.join('、')}`}
 			{conversation && <span className="text-fg-3">（{conversation.startsWith('G_') ? '' : '私聊 '}<ConversationName id={conversation} />）</span>}
 			{sender && <span className="text-fg-3">（<ConversationName id={sender} /> 发送的）</span>}
 			{range && <span className="text-fg-3">（{range}）</span>}
@@ -343,16 +338,16 @@ function ReminderCall({ args }: { args: Record<string, unknown> }) {
 	}
 }
 
-function SendTarget({ target }: { target: string }) {
+function SendTarget({ target, supplied }: { target: string; supplied: unknown }) {
 	// 和时间线里收到的消息标法一样：私聊写「私聊 张三」，群聊写「群聊「X」」。
-	return <>{!target.startsWith('G_') && '私聊 '}<ConversationName id={target} /></>;
+	return <>{!target.startsWith('G_') && '私聊 '}<ConversationName id={target} supplied={supplied} /></>;
 }
 
 /** 成员 ID 写名字，群聊 ID 写「群聊「X」」；找不到时写 ID。 */
-export function ConversationName({ id }: { id: string }) {
+export function ConversationName({ id, supplied }: { id: string; supplied?: unknown }) {
 	const members = useMembers();
 	const group = useGroup(id.startsWith('G_') ? id : undefined);
-	return <>{conversationLabel(id, members.data?.find(member => member.memberId === id)?.name, group.data?.name)}</>;
+	return <>{conversationLabel(id, members.data?.find(member => member.memberId === id)?.name, group.data?.name, supplied)}</>;
 }
 
 /** 展开后的内容：只放第一行没有的信息，每个工具单独定；出错时总是显示错误。 */
@@ -384,7 +379,7 @@ function CallBody({ memberId, name, args, describe, result, place, running, task
 			return (
 				<>
 					<Pre>{String(record['script'] ?? '')}</Pre>
-					{code && <CodeCalls memberId={memberId} runId={code.runId} callId={code.callId} />}
+					{code && <CodeCalls memberId={memberId} {...code} />}
 					{result && <ResultView result={result} title="输出" />}
 				</>
 			);
@@ -444,7 +439,7 @@ export function MessageExtras({ args }: { args: Record<string, unknown> }) {
 	const attachments = Array.isArray(args['attachments']) ? args['attachments'] : [];
 	return (
 		<>
-			{mentions.length > 0 && <div className="text-xs text-fg-2">点名：<MentionNames ids={mentions.map(String)} /></div>}
+			{mentions.length > 0 && <div className="text-xs text-fg-2">点名：<MentionNames mentions={mentions} /></div>}
 			{attachments.length > 0 && (
 				<div className="text-xs text-fg-2" title={attachments.join('\n')}>
 					附件：{attachmentLabel(attachments.map(path => attachmentKindOfPath(String(path))))}
@@ -458,6 +453,7 @@ export function MessageExtras({ args }: { args: Record<string, unknown> }) {
 export interface ICallPlace {
 	readonly runId: number;
 	readonly callId: string;
+	readonly initializingIndexes?: readonly number[];
 }
 
 /**
@@ -515,9 +511,10 @@ function extensionOf(id: string): string {
 	return dot <= id.lastIndexOf('/') ? '' : id.slice(dot);
 }
 
-function MentionNames({ ids }: { ids: readonly string[] }) {
+function MentionNames({ mentions }: { mentions: readonly unknown[] }) {
 	const members = useMembers();
-	return <>{ids.map(id => id === 'all' ? '所有人' : members.data?.find(member => member.memberId === id)?.name ?? id).join('、')}</>;
+	const nameOf = (id: string) => members.data?.find(member => member.memberId === id)?.name;
+	return <>{mentions.map(item => mentionLabel(item, nameOf)).join('、')}</>;
 }
 
 /** 结果的文字和图片。title 是 null 时不写标题；出错时总写「出错」。 */
@@ -569,7 +566,7 @@ function resourceUrl(id: string): string {
 	return `/v1/resources?id=${encodeURIComponent(id)}`;
 }
 
-function CodeCalls({ memberId, runId, callId }: { memberId: string; runId: number; callId: string }) {
+function CodeCalls({ memberId, runId, callId, initializingIndexes }: { memberId: string } & ICallPlace) {
 	const calls = useCodeCalls(memberId, runId, callId, true);
 	if (calls.isPending) return <div className="text-xs text-fg-3">正在加载工具调用…</div>;
 	if (calls.isError) return <div className="text-xs text-danger">加载失败：{calls.error.message}</div>;
@@ -577,21 +574,21 @@ function CodeCalls({ memberId, runId, callId }: { memberId: string; runId: numbe
 	return (
 		<Section title="工具调用">
 			<div className="space-y-0.5">
-				{calls.data.map(call => <CodeCallStep key={call.callIndex} memberId={memberId} call={call} />)}
+				{calls.data.map(call => <CodeCallStep key={call.callIndex} memberId={memberId} call={call} initializing={initializingIndexes?.includes(call.callIndex)} />)}
 			</div>
 		</Section>
 	);
 }
 
 /** 脚本里的一次调用：和过程里的步骤显示一样。 */
-function CodeCallStep({ memberId, call }: { memberId: string; call: ICodeCall }) {
+function CodeCallStep({ memberId, call, initializing }: { memberId: string; call: ICodeCall; initializing?: boolean }) {
 	return (
 		<CallStep
 			memberId={memberId}
 			name={call.toolName}
 			args={call.arguments}
 			result={call.output === null ? undefined : { output: call.output, isError: call.status === 'failed' }}
-			status={call.status === 'running' ? 'running' : call.status === 'failed' ? 'error' : 'success'}
+			status={call.status === 'running' ? initializing ? 'initializing' : 'running' : call.status === 'failed' ? 'error' : 'success'}
 			task={undefined}
 			place={undefined}
 		/>
@@ -732,8 +729,4 @@ function argsSnippet(args: unknown): string {
 	if (!isRecord(args)) return typeof args === 'string' ? args : '';
 	return Object.entries(args).filter(([, value]) => value !== undefined && value !== null && value !== '')
 		.map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' · ');
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

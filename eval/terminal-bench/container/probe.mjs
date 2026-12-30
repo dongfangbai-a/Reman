@@ -37,19 +37,27 @@ try {
 		out({ ok: true, revision: state.revision });
 	} else if (action === 'init') {
 		const [provider, model, toolsJson, workingDirectory, reasoning] = args;
+		// 旧离线包无法识别下属授权；建成员、发题前确认运行时实际加载的配置，错误里不带配置内容。
+		const config = await call('GET', '/v1/models');
+		const matches = ref => ref?.provider === provider && ref?.model === model;
+		const granted = config.providers.flatMap(p => p.models.filter(m => m.allowMemberAllocation === true)
+			.map(m => ({ provider: p.id, model: m.model, unusable: p.apiKey.undecryptable })));
+		if (config.error || !matches(config.defaultModel) || !matches(config.defaultSubMemberModel)
+			|| granted.length !== 1 || !matches(granted[0]) || granted[0].unusable) {
+			throw new Error('试次模型配置不符：主模型须是唯一可分配的可用模型且为下属默认模型。请检查 models.json 和 Reman 离线包版本。');
+		}
 		const definition = {
 			model: { provider, name: model },
 			// 思考强度显式给定，不依赖运行时的默认值。
 			...(reasoning ? { reasoning } : {}),
-			tools: JSON.parse(toolsJson),
-			// 和 Claude Code / dsh 的子智能体对齐：给成员 manage-members 技能和自主协作授权，它才能自己建子成员。
+			tools: [...new Set([...JSON.parse(toolsJson), 'sub_members'])],
+			// 评测允许主成员自主创建协作者。
 			skills: ['manage-members'],
-			autonomy: true,
 			directMessage: 'all',
 			timeAwareness: false,
 		};
 		// 无人值守：能设审批方式的工具都设成 allow（不问就执行）。有些工具本身就无需审批，写了会报错。
-		const wanted = JSON.parse(toolsJson);
+		const wanted = definition.tools;
 		const info = (await call('GET', '/v1/tools')).tools;
 		const toolPolicies = Object.fromEntries(
 			info.filter(tool => wanted.includes(tool.name) && tool.policies.length > 0).map(tool => [tool.name, 'allow']),
@@ -60,7 +68,9 @@ try {
 		// 反查一遍实际装上的工具：评测环境里不该出现计划外的工具（浏览器、发消息、群聊这些）。
 		// 以后改新成员的默认工具也不会悄悄漏进来。
 		const actual = [...(await call('GET', `/v1/members/${ai.memberId}`)).member.tools].sort();
-		const expected = [...new Set(wanted)].sort();
+		// 始终启用的工具可能仍在旧评测清单里，运行时不会再把它们写进成员文件。
+		const fixed = new Set(info.filter(tool => tool.configurable === false && tool.enabled).map(tool => tool.name));
+		const expected = wanted.filter(name => !fixed.has(name)).sort();
 		const extra = actual.filter(name => !expected.includes(name));
 		const missing = expected.filter(name => !actual.includes(name));
 		if (extra.length > 0 || missing.length > 0) {

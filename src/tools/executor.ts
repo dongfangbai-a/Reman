@@ -40,6 +40,7 @@ export interface IToolCall extends IBackgroundCall {
 	readonly signal: AbortSignal;
 	/** 等用户审批时调用，返回等完时调用的函数。 */
 	readonly waitingApproval?: () => () => void;
+	readonly waitingSandbox?: IToolContext['waitingSandbox'];
 	/** 这次运行里用户选了「本次运行中允许此工具」的工具，一次运行一份。 */
 	readonly runAllowed?: Set<string>;
 }
@@ -65,10 +66,9 @@ export class ToolExecutor {
 	private readonly workspaces: Workspaces;
 	private readonly liveOutputs: LiveOutputs;
 	private readonly timing: IBackgroundTiming;
-	/** 无人值守：所有调用都自动通过审批，不产生待审批的记录。 */
-	private readonly autoApprove: boolean;
+	private readonly unattended: () => boolean;
 
-	constructor(tools: Tools, approvals: Approvals, tasks: Tasks, codeCalls: CodeCalls, workspaces: Workspaces, liveOutputs: LiveOutputs, timing: IBackgroundTiming, autoApprove = false) {
+	constructor(tools: Tools, approvals: Approvals, tasks: Tasks, codeCalls: CodeCalls, workspaces: Workspaces, liveOutputs: LiveOutputs, timing: IBackgroundTiming, unattended: () => boolean) {
 		this.tools = tools;
 		this.approvals = approvals;
 		this.tasks = tasks;
@@ -76,7 +76,7 @@ export class ToolExecutor {
 		this.workspaces = workspaces;
 		this.liveOutputs = liveOutputs;
 		this.timing = timing;
-		this.autoApprove = autoApprove;
+		this.unattended = unattended;
 	}
 
 	/** 运行时启动时处理上次留下的审批、后台任务和脚本里的调用。 */
@@ -96,6 +96,7 @@ export class ToolExecutor {
 		const context: IToolContext = {
 			memberId: call.memberId, workingDirectory: this.workspaces.directory(call.memberId), signal: call.signal,
 			call: { runId: call.runId, callId: call.callId, itemId: call.itemId }, waitingApproval: call.waitingApproval, runAllowed: call.runAllowed,
+			waitingSandbox: call.waitingSandbox,
 			liveOutput: read => this.liveOutputs.open(call.memberId, call.runId, call.callId, read),
 		};
 		// 运行停止时记下这次调用停在哪一步：过了审批才算开始执行。
@@ -107,6 +108,8 @@ export class ToolExecutor {
 			throw error;
 		}
 		if ('output' in authorized) return authorized;
+		const revoked = this.revoked(tool, context.memberId);
+		if (revoked) return revoked;
 		let result: IToolCallResult;
 		try {
 			result = await this.execute(call, tool, authorized, args);
@@ -138,15 +141,18 @@ export class ToolExecutor {
 		args = target.args;
 		const { runId, callId } = context.call!;
 		// 脚本里的调用和脚本共用调用编号，执行中的输出不单独给：整段脚本按脚本的结果看。
-		context = { ...context, liveOutput: undefined };
 		const index = scope.nextIndex++;
+		const { waitingSandbox } = context;
+		context = { ...context, liveOutput: undefined, waitingSandbox: waitingSandbox && (signal => waitingSandbox(signal, index)) };
 		// 经 more_tools 的调用记下实际调用的工具，和参数对得上。
 		this.codeCalls.start(context.memberId, runId, callId, index, tool.name, args);
 		let result: IToolCallResult;
 		let value: unknown;
 		try {
 			const authorized = await this.authorize(tool, context, args, { scope, index });
+			const revoked = this.revoked(tool, context.memberId);
 			if ('output' in authorized) result = authorized;
+			else if (revoked) result = revoked;
 			else if (tool.background && !tool.staysForeground?.(authorized, args)) {
 				// 脚本里也能转后台：这里拿到的是说明，脚本接着往下跑，任务结果由运行时推送。任务可能在脚本还没跑完时就结束、
 				// 结果先送达（它排在那次调用的结果之后只对直接调用成立）：结果里有后台任务 ID，脚本的返回里也有，对得上。
@@ -167,6 +173,11 @@ export class ToolExecutor {
 		}
 		this.codeCalls.finish(context.memberId, runId, callId, index, result.isError ? 'failed' : 'completed', result.output);
 		return { ...result, value };
+	}
+
+	private revoked(tool: ITool, memberId: string): IToolCallResult | undefined {
+		return this.tools.get(tool.name) === tool && this.tools.enabled(memberId, tool)
+			? undefined : { output: `Tool not enabled for you: ${tool.name}`, isError: true };
 	}
 
 	/** more_tools 的 call 换成对目标工具的调用。 */
@@ -213,9 +224,9 @@ export class ToolExecutor {
 			reasons = [...alwaysReasons, ...checked === undefined ? [] : typeof checked === 'string' ? [checked] : checked];
 			if (reasons.length === 0 && !isProtected) return context;
 		}
-		// 无人值守（REMAN_AUTO_APPROVE=1）：已经确定要审批了，但没人能批——照样留一条已允许的记录，然后直接放行。
+		// 无人值守：已经确定要审批了，但没人能批——照样留一条已允许的记录，然后直接放行。
 		// 放在「判定完、还没等人」之间：原因和受保护的原因照常记下，界面也不会弹待审批的卡片。
-		if (this.autoApprove) {
+		if (this.unattended()) {
 			this.approvals.approveUnattended({
 				memberId: context.memberId, runId: context.call!.runId, callId: context.call!.callId, nestedIndex: nested?.index ?? null,
 				toolName: tool.name, args, reasons, protectedReasons, runKey,
@@ -302,17 +313,18 @@ export class ToolExecutor {
 			...tool.taskDelivery && { delivery: () => tool.taskDelivery!(args) },
 		});
 		try {
-			return { output: await this.backgroundNotice(call, tool, background, args, taskId), isError: false };
+			return await this.backgroundNotice(call, tool, background, args, taskId);
 		} finally {
 			setImmediate(recorded);
 		}
 	}
 
 	/** 转为后台任务时交给模型的内容：工具自己写的，或者通用的写法。 */
-	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string): Promise<string> {
+	private async backgroundNotice(call: IBackgroundCall, tool: ITool, context: IToolContext, args: Record<string, unknown>, taskId: string): Promise<IToolCallResult> {
 		try {
 			const notice = await tool.backgroundNotice?.(context, args, taskId);
-			if (notice !== undefined) return notice;
+			if (typeof notice === 'string') return { output: notice, isError: false };
+			if (notice) return { output: notice.text, isError: false, terminals: notice.terminals };
 		} catch (error) {
 			// 工具写不出来时用通用的写法：任务已经转了，不能让这次调用因此出错。
 			console.error(error);
@@ -327,7 +339,7 @@ export class ToolExecutor {
 		if (timeoutMs !== undefined) lines.push(`Maximum runtime: ${compactDuration(Math.round(timeoutMs / 1000))}. The task stops at this limit.`);
 		const recent = recentOutput(this.liveOutputs.read(call.runId, call.callId)?.output);
 		if (recent !== null) lines.push(recent ? `Output so far (last ${RECENT_LINES} lines at most):\n${recent}` : 'No output yet.');
-		return lines.join('\n');
+		return { output: lines.join('\n'), isError: false };
 	}
 }
 

@@ -1,4 +1,5 @@
 import { formatLocal, formatDuration, localTime } from '../common/time.ts';
+import { UNATTENDED_TAKEOVER } from '../common/unattended.ts';
 import type { Groups } from '../groups/groups.ts';
 import type { Members } from '../members/members.ts';
 import { formatSize, type IAttachment } from '../messages/attachments.ts';
@@ -117,7 +118,7 @@ export class Describer {
 				else lines.push('The user has finished using this terminal and handed it back to you.');
 				break;
 			case 'declined':
-				lines.push('The user declined your takeover request. You can continue.');
+				lines.push(event.unattended ? UNATTENDED_TAKEOVER : 'The user declined your takeover request. You can continue.');
 				break;
 			case 'exited':
 				lines.push(`Exit code: ${event.exitCode}`, 'The program exited while you were waiting for the user.');

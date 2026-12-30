@@ -6,7 +6,7 @@ import { newId, wrongKind } from '../common/ids.ts';
 import { assertMemberName, memberDescriptionProblem } from '../common/names.ts';
 import type { Database } from '../database/database.ts';
 import type { IModelRef } from '../models/config.ts';
-import { isAbsoluteWorkingDirectory, ruleNames, workingDirectoryProblem, type IMemberDefinition } from './definition.ts';
+import { isAbsoluteWorkingDirectory, parseDefinition, ruleNames, serializeDefinition, workingDirectoryProblem, type IMemberDefinition } from './definition.ts';
 import { DEFAULT_IDLE_COMPACTION, type IIdleCompaction } from './idleCompaction.ts';
 import { DEFAULT_MAX_TERMINALS } from '../terminals/limits.ts';
 
@@ -38,6 +38,8 @@ export interface IMember {
 	readonly model: IModelRef | null;
 	/** 省略时整理沿用对话模型及思考强度。 */
 	readonly compactionModel?: IMemberDefinition['compactionModel'];
+	/** 省略时不主动请求快速模式。 */
+	readonly fastMode?: true;
 	/** 思考强度；null 表示不指定，由模型服务决定。 */
 	readonly reasoningEffort: string | null;
 	/** 有哪些可设置的工具；null 表示用新成员的默认设置。 */
@@ -46,11 +48,9 @@ export interface IMember {
 	readonly skills: readonly string[];
 	/** 时间感知：收到的内容带不带收到时的时间（运行时设计第 5 部分「时间」）。成员文件没写时开着；真人不运行模型，是 true。 */
 	readonly timeAwareness: boolean;
-	/** 自主协作：提示词里告没告诉成员用户已授权它自己创建成员/群聊。成员文件没写时关着；真人没有，是 false。 */
-	readonly autonomy: boolean;
 	/** 最多同时保留几个自己建的终端；成员文件没写时是 DEFAULT_MAX_TERMINALS，真人不建终端。 */
 	readonly maxTerminals: number;
-	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 55 分钟）。真人不运行模型，是默认设置。 */
+	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 25 分钟）。真人不运行模型，是默认设置。 */
 	readonly idleCompaction: IIdleCompaction;
 	/** 头像内容的哈希；null 表示没有头像。 */
 	readonly avatar: string | null;
@@ -193,7 +193,7 @@ export class Members {
 	}
 
 	/** 新成员的 ID：彻底删除的成员也留着记录，查重时一起算，它在以前的消息里出现过，不能给别人用。 */
-	private newMemberId(): string {
+	newMemberId(): string {
 		return newId('M', id => this.db.get('SELECT 1 FROM members WHERE member_id = ?', id) !== undefined);
 	}
 
@@ -229,18 +229,19 @@ export class Members {
 	 * 按成员文件夹新建或更新没被删除的 AI 成员，同时存下成员文件的内容。内容没变时不写、不发事件。
 	 * 名字由调用方检查。返回成员 ID。
 	 */
-	saveAi(memberId: string | undefined, name: string, definition: IAiDefinition): string {
+	saveAi(memberId: string | undefined, name: string, definition: IAiDefinition, creation?: { readonly memberId: string; readonly creatorId?: string; readonly createdAt: number }): string {
 		return this.db.transaction(() => {
 			const row = memberId === undefined ? undefined : this.db.get<IMemberRow>(`${SELECT_MEMBER} WHERE member.member_id = ?`, memberId);
 			const existing = row && this.toMember(row);
 			const skillsJson = definition.skills === null ? null : JSON.stringify(definition.skills);
 			const workingDirectory = definition.workingDirectory === undefined ? existing?.workingDirectory ?? null : definition.workingDirectory;
 			// 技能比较成员文件里写的，不比较用上默认技能以后的。
-			if (existing && row.skills_json === skillsJson && row.definition_json === definition.definitionJson && sameDefinition(existing, definition)
-				&& existing.workingDirectory === workingDirectory) {
+			if (existing && row.skills_json === skillsJson && sameDefinition(existing, definition) && existing.workingDirectory === workingDirectory
+				&& serializeDefinition(parseDefinition(row.definition_json).definition ?? {}) === serializeDefinition(parseDefinition(definition.definitionJson).definition ?? {})) {
+				if (row.definition_json !== definition.definitionJson) this.saveDefinitionBackup(existing.memberId, definition.definitionJson);
 				return existing.memberId;
 			}
-			const id = existing?.memberId ?? this.newMemberId();
+			const id = existing?.memberId ?? creation?.memberId ?? this.newMemberId();
 			const values = [
 				definition.description, definition.prompt, definition.model?.provider ?? null, definition.model?.model ?? null, definition.reasoningEffort,
 				definition.tools === null ? null : JSON.stringify(definition.tools), skillsJson, definition.definitionJson, definition.avatar, workingDirectory,
@@ -254,9 +255,9 @@ export class Members {
 			} else {
 				this.db.run(`
 					INSERT INTO members (description, prompt, model_provider, model, reasoning_effort, tools_json, skills_json,
-						definition_json, avatar_hash, working_directory, member_id, name, type, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?)
-				`, ...values, id, name, Date.now());
+						definition_json, avatar_hash, working_directory, member_id, name, type, created_at, created_by_member_id)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai', ?, ?)
+				`, ...values, id, name, creation?.createdAt ?? Date.now(), creation?.creatorId ?? null);
 				this.db.run('INSERT INTO member_states (member_id) VALUES (?)', id);
 			}
 			this.events.emit({ type: 'member.changed', memberId: id });
@@ -306,6 +307,11 @@ export class Members {
 				'UPDATE members SET deleted_at = ?, deletion_json = ?, avatar_hash = NULL WHERE member_id = ? AND deleted_at IS NULL',
 				Date.now(), JSON.stringify(record), memberId,
 			);
+			if (this.db.run('DELETE FROM scheduled_retries WHERE member_id = ?', memberId).changes) {
+				this.events.emit({ type: 'scheduledRetry.changed', memberId });
+			}
+			this.db.run("UPDATE runs SET stop_reason = 'deleted', error = '成员被删除' WHERE member_id = ? AND status = 'running' AND stop_reason IS NULL", memberId);
+			this.db.run('UPDATE member_states SET pending_resume = 0, idle_compaction_json = NULL WHERE member_id = ?', memberId);
 			this.events.emit({ type: 'member.changed', memberId });
 		});
 	}
@@ -337,9 +343,9 @@ export class Members {
 			// 它发出的消息留着，指向它时间线的调用条目要先清掉。
 			this.db.run('UPDATE messages SET sender_item_id = NULL WHERE sender_member_id = ? AND sender_item_id IS NOT NULL', memberId);
 			// 计划指着时间线里的条目，先删。
-			for (const table of ['approvals', 'code_calls', 'tasks', 'plans', 'timeline_items']) this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);
+			for (const table of ['run_continuations', 'scheduled_retries', 'approvals', 'code_calls', 'tasks', 'plans', 'timeline_items']) this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);
 			this.db.run('DELETE FROM model_requests WHERE run_id IN (SELECT run_id FROM runs WHERE member_id = ?)', memberId);
-			for (const table of ['runs', 'member_states', 'tool_policies', 'reminders', 'conversation_reads', 'timeline_views']) {
+			for (const table of ['runs', 'member_states', 'tool_policies', 'reminders', 'conversation_reads', 'timeline_views', 'context_snapshots', 'memory_snapshots', 'terminal_states']) {
 				this.db.run(`DELETE FROM ${table} WHERE member_id = ?`, memberId);
 			}
 			if (this.db.run('DELETE FROM member_section_members WHERE member_id = ?', memberId).changes > 0) this.events.emit({ type: 'memberSections.changed' });
@@ -401,7 +407,7 @@ export class Members {
 	}
 
 	private toMember(row: IMemberRow): IMember {
-		const definition = JSON.parse(row.definition_json) as IMemberDefinition;
+		const definition = parseDefinition(row.definition_json).definition ?? {};
 		return {
 			memberId: row.member_id,
 			name: row.name,
@@ -412,11 +418,11 @@ export class Members {
 			prompt: row.prompt,
 			model: row.model_provider !== null && row.model !== null ? { provider: row.model_provider, model: row.model } : null,
 			reasoningEffort: row.reasoning_effort,
+			...(row.type === 'ai' && definition.fastMode && { fastMode: true as const }),
 			...(definition.compactionModel ? { compactionModel: definition.compactionModel } : {}),
 			tools: row.tools_json === null ? null : JSON.parse(row.tools_json) as string[],
 			skills: row.skills_json === null ? this.defaultSkills() : JSON.parse(row.skills_json) as string[],
 			timeAwareness: row.type !== 'ai' || definition.timeAwareness !== false,
-			autonomy: row.type === 'ai' && definition.autonomy === true,
 			maxTerminals: definition.maxTerminals ?? DEFAULT_MAX_TERMINALS,
 			idleCompaction: definition.idleCompaction ?? DEFAULT_IDLE_COMPACTION,
 			avatar: row.avatar_hash,

@@ -10,8 +10,8 @@ export interface IIdleCompaction {
 	readonly idleMinutes: number;
 }
 
-/** 默认设置：不开，20 万 token，停止运行 55 分钟。 */
-export const DEFAULT_IDLE_COMPACTION: IIdleCompaction = { enabled: false, tokens: 200_000, idleMinutes: 55 };
+/** 默认设置：不开，20 万 token，停止运行 25 分钟。 */
+export const DEFAULT_IDLE_COMPACTION: IIdleCompaction = { enabled: false, tokens: 200_000, idleMinutes: 25 };
 /**
  * 阈值和空闲时间能设的范围，都只能是整数：阈值 8 万到 100 万 token，空闲时间 3 分钟到 24 小时。
  * 阈值太小就没有可整理的内容（最近的内容不能动），太大则永远达不到；空闲时间太短没有意义，太长缓存早过期了。

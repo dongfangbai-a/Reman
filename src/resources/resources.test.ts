@@ -1,9 +1,10 @@
+import { estimateTokens, fingerprint } from '../runs/tokens.ts';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { imageResourceId, resourceImage, Resources } from './resources.ts';
+import { imageResourceId, resourceImage, Resources, type IImageStats } from './resources.ts';
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
 const png = (tail: string) => Buffer.concat([PNG, Buffer.from(tail)]);
@@ -94,4 +95,64 @@ test('不合法的 ID 不给路径', t => {
 		assert.equal(resources.path(id), undefined, id);
 	}
 	assert.equal(imageResourceId(resourceImage('attachments/K7M2QX9P/报告.pdf')), undefined);
+});
+
+test('本地图片按真实尺寸分块；重复出现分别计数，估算副本不改变请求和预览', t => {
+	const resources = new Resources(directory(t));
+	const bytes = png('样图');
+	bytes.writeUInt32BE(65, 16);
+	bytes.writeUInt32BE(33, 20);
+	const id = resources.saveFile(bytes, 'not-an-image.txt');
+	const picture = resourceImage(id);
+	const input = [{ type: 'function_call_output', output: [picture, picture], call_id: 'c' }];
+	const before = structuredClone(input);
+	const estimate = () => resources.describe(input, true, true);
+	const proof = fingerprint(estimate());
+	assert.equal(estimateTokens(estimate()), 4 + 2 * 6);
+	assert.equal(estimateTokens(resources.materialize(input, true)), estimateTokens(estimate()));
+	assert.equal(estimateTokens(resources.materialize(input, false)), estimateTokens(resources.describe(input, false, true)));
+	assert.doesNotMatch(JSON.stringify(resources.describe(input, true)), /resource:|base64|not-an-image/);
+	assert.deepEqual(input, before);
+	const path = resources.path(id)!;
+	writeFileSync(path, png('替换后的图'));
+	assert.notEqual(fingerprint(estimate()), proof);
+	assert.equal(estimateTokens(estimate()), 6);
+	rmSync(path);
+	assert.equal(estimateTokens(estimate()), estimateTokens(resources.materialize(input, true)));
+	assert.throws(() => resources.materialize(input, true, undefined, true), /图片资源/);
+	writeFileSync(path, bytes);
+	assert.equal(estimateTokens(estimate()), 16);
+});
+
+test('未知尺寸保留兜底，WebP、GIF 和带长元数据的 JPEG 与内联图一致', t => {
+	const resources = new Resources(directory(t));
+	const jpeg = Buffer.concat([Buffer.from('ffd8ffe10022', 'hex'), Buffer.alloc(32), Buffer.from('ffc00008080021004100', 'hex')]);
+	const webp = Buffer.from('524946461600000057454250565038580a00000000000000400000200000', 'hex');
+	const bad = png('损坏');
+	bad.writeUInt32BE(0, 16);
+	for (const [data, tokens] of [[jpeg, 6], [webp, 6], [Buffer.from('47494638396141002100', 'hex'), 6], [bad, 1944], [PNG.subarray(0, 16), 1944]] as const) {
+		const input = [resourceImage(resources.saveImage(data))];
+		assert.equal(estimateTokens(resources.describe(input, true, true)), tokens);
+		assert.equal(estimateTokens(resources.materialize(input, true)), tokens);
+	}
+});
+
+test('一次物化同图只取一次，出现几次就记录几次；下一次不沿用图片数据', t => {
+	const resources = new Resources(directory(t));
+	const id = resources.saveImage(PNG);
+	const path = resources.path(id)!;
+	const image = resourceImage(id);
+	const input = [image, image];
+	const metadata = new Map();
+	resources.describe(input, true, true, metadata);
+	const lookups = t.mock.method(resources, 'path');
+	const stats: IImageStats = { count: 0, base64Bytes: 0 };
+	const result = resources.materialize(input, true, stats, false, metadata);
+	assert.equal(lookups.mock.callCount(), 1);
+	assert.deepEqual(stats, { count: 2, base64Bytes: 2 * PNG.toString('base64').length });
+	rmSync(path);
+	assert.equal(JSON.stringify(result).split(PNG.toString('base64')).length, 3);
+	assert.match(JSON.stringify(resources.materialize(input, true, stats, false, metadata)), /Image unavailable/);
+	assert.deepEqual(stats.changed, new Set([id]));
+	assert.throws(() => resources.materialize(input, true, undefined, true), /图片资源/);
 });

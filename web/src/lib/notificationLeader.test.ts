@@ -204,6 +204,42 @@ test('通知回环判断和是否弹出规则', () => {
 	assert.equal(shouldShowBrowserNotification({ ...base, foreground: true }), false);
 	assert.equal(shouldShowBrowserNotification({ ...base, desktop: 1 }), false);
 	assert.equal(shouldShowBrowserNotification({ ...base, loopback: false, desktop: 1 }), true);
+	const explicit = { ...base, foreground: true, showInForeground: true };
+	assert.equal(shouldShowBrowserNotification(explicit), true);
+	assert.equal(shouldShowBrowserNotification({ ...explicit, showInForeground: false }), false);
+	assert.equal(shouldShowBrowserNotification({ ...explicit, supported: false }), false);
+	assert.equal(shouldShowBrowserNotification({ ...explicit, permission: 'denied' }), false);
+	assert.equal(shouldShowBrowserNotification({ ...explicit, desktop: 1 }), false);
+	assert.equal(shouldShowBrowserNotification({ ...explicit, desktop: 1, loopback: false }), true);
+});
+
+test('前台只放行明确订阅的停止或合并出错通知；本机桌面壳和权限仍优先', () => {
+	const tab = makeTab('focused', undefined, undefined, { focused: true, foreground: true });
+	tab.leader.start();
+	const stream = tab.streams[0]!;
+	let id = 0;
+	const emit = (kind: IServerNotification['kind'], showInForeground?: unknown) => {
+		stream.emit('notification', JSON.stringify({ id: ++id, kind, title: '成员', body: '内容', tag: kind, showInForeground }), `epoch:${id}`);
+	};
+	for (const kind of ['approval', 'takeover', 'message', 'failure'] as const) emit(kind);
+	emit('failure', 'true');
+	assert.equal(tab.shown.length, 0);
+	emit('member_stop', true);
+	emit('failure', true);
+	assert.deepEqual(tab.shown.map(n => n.kind), ['member_stop', 'failure']);
+	stream.emit('presence', JSON.stringify({ desktop: 1 }));
+	emit('member_stop', true);
+	stream.emit('presence', JSON.stringify({ desktop: 0 }));
+	tab.setPermission('denied');
+	emit('failure', true);
+	assert.equal(tab.shown.length, 2);
+	assert.equal(tab.leader.state.cursor, `epoch:${id}`);
+	tab.setPermission('granted');
+	tab.setForeground(false);
+	emit('member_stop', true);
+	emit('failure');
+	assert.equal(tab.shown.length, 4);
+	tab.leader.stop();
 });
 
 test('多标签：只有一个 leader 持流，聚焦转移、cursor 交接、关闭后接管', async () => {

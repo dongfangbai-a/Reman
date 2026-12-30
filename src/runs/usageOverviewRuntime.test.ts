@@ -16,6 +16,7 @@ interface IRequestInput {
 	readonly input?: number;
 	readonly cached?: number;
 	readonly output?: number;
+	readonly duration?: number;
 	readonly startedAt: number;
 }
 
@@ -26,13 +27,13 @@ function insertRequest(runtime: Runtime, input: IRequestInput): void {
 		input.memberId, kind, input.startedAt, input.startedAt + 1,
 	).lastId;
 	runtime.db.run(
-		`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, cached_tokens, output_tokens, started_at, ended_at)
-		 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, input_tokens, cached_tokens, output_tokens, output_duration_ms, started_at, ended_at)
+		 VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
 		runId, kind, input.provider, input.model, input.status,
 		input.status === 'completed' ? input.input ?? 0 : null,
 		input.status === 'completed' ? input.cached ?? 0 : null,
 		input.status === 'completed' ? input.output ?? 0 : null,
-		input.startedAt, input.startedAt + 1,
+		input.duration ?? null, input.startedAt, input.startedAt + 1,
 	);
 }
 
@@ -43,7 +44,8 @@ function sumSeries(series: readonly IUsageSeriesPoint[]) {
 		inputTokens: sum.inputTokens + point.inputTokens,
 		cachedTokens: sum.cachedTokens + point.cachedTokens,
 		outputTokens: sum.outputTokens + point.outputTokens,
-	}), { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+		inputReports: sum.inputReports + point.inputReports, cachedReports: sum.cachedReports + point.cachedReports, outputReports: sum.outputReports + point.outputReports,
+	}), { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 });
 }
 
 test('用量看板：状态口径、当前/上一周期、按类型/模型/成员和分桶求和一致', async t => {
@@ -77,24 +79,25 @@ test('用量看板：状态口径、当前/上一周期、按类型/模型/成�
 	assert.equal(overview.range, '7d');
 	assert.equal(overview.timeZone, CHICAGO);
 	assert.deepEqual([overview.since, overview.until, overview.previousSince, overview.previousUntil], [since, now, previousStart, previousEnd]);
-	assert.deepEqual(overview.totals, { requests: 2, failedRequests: 2, inputTokens: 1500, cachedTokens: 300, outputTokens: 120 });
-	assert.deepEqual(overview.previous, { requests: 1, failedRequests: 1, inputTokens: 300, cachedTokens: 0, outputTokens: 30 });
+	assert.deepEqual(overview.totals, { requests: 2, failedRequests: 2, inputTokens: 1500, cachedTokens: 300, outputTokens: 120, inputReports: 2, cachedReports: 2, outputReports: 2 });
+	assert.deepEqual(overview.previous, { requests: 1, failedRequests: 1, inputTokens: 300, cachedTokens: 0, outputTokens: 30, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.deepEqual(overview.byKind, [
-		{ key: 'response', requests: 1, failedRequests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100 },
-		{ key: 'optimization', requests: 1, failedRequests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20 },
+		{ key: 'response', requests: 1, failedRequests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100, inputReports: 1, cachedReports: 1, outputReports: 1 },
+		{ key: 'optimization', requests: 1, failedRequests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1 },
 	]);
 	assert.equal(overview.granularity, 'day');
 	assert.equal(overview.series.length, 7);
 	assert.deepEqual(sumSeries(overview.series), {
 		requests: overview.totals.requests, failedRequests: overview.totals.failedRequests,
 		inputTokens: overview.totals.inputTokens, cachedTokens: overview.totals.cachedTokens, outputTokens: overview.totals.outputTokens,
+		inputReports: overview.totals.inputReports, cachedReports: overview.totals.cachedReports, outputReports: overview.totals.outputReports,
 	});
 	assert.equal(overview.series.at(-1)!.end, Date.UTC(2026, 11, 24, 6, 0, 0, 0));
 	assert.ok(overview.series.at(-1)!.end > now);
 
 	const modelMap = new Map(overview.models.map(group => [group.key, group]));
-	assert.deepEqual(modelMap.get('p1/m1'), { key: 'p1/m1', provider: 'p1', model: 'm1', requests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100 });
-	assert.deepEqual(modelMap.get('p1/m2'), { key: 'p1/m2', provider: 'p1', model: 'm2', requests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20 });
+	assert.deepEqual(modelMap.get('p1/m1'), { key: 'p1/m1', provider: 'p1', model: 'm1', requests: 1, inputTokens: 1000, cachedTokens: 200, outputTokens: 100, inputReports: 1, cachedReports: 1, outputReports: 1 });
+	assert.deepEqual(modelMap.get('p1/m2'), { key: 'p1/m2', provider: 'p1', model: 'm2', requests: 1, inputTokens: 500, cachedTokens: 100, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.equal(modelMap.has('p9/gap'), false);
 	assert.equal(modelMap.has('p9/old'), false);
 	assert.equal(modelMap.has('p2/m3'), false);
@@ -113,16 +116,18 @@ test('用量看板：状态口径、当前/上一周期、按类型/模型/成�
 	assert.deepEqual(sumSeries(weekly.series), {
 		requests: overview.totals.requests, failedRequests: overview.totals.failedRequests,
 		inputTokens: overview.totals.inputTokens, cachedTokens: overview.totals.cachedTokens, outputTokens: overview.totals.outputTokens,
+		inputReports: overview.totals.inputReports, cachedReports: overview.totals.cachedReports, outputReports: overview.totals.outputReports,
 	});
 
 	// 全部：没有 previous 和四个边界；从最早一条请求所在桶到当前桶，求和与全部合计一致。
 	const all = runtime.runs.usageOverview({ range: 'all', timeZone: CHICAGO });
 	assert.deepEqual([all.since, all.until, all.previousSince, all.previousUntil, all.previous], [null, null, null, null, null]);
-	assert.deepEqual(all.totals, { requests: 5, failedRequests: 3, inputTokens: 3687, cachedTokens: 300, outputTokens: 337 });
+	assert.deepEqual(all.totals, { requests: 5, failedRequests: 3, inputTokens: 3687, cachedTokens: 300, outputTokens: 337, inputReports: 5, cachedReports: 5, outputReports: 5 });
 	assert.equal(all.granularity, 'month');
 	assert.deepEqual(sumSeries(all.series), {
 		requests: all.totals.requests, failedRequests: all.totals.failedRequests,
 		inputTokens: all.totals.inputTokens, cachedTokens: all.totals.cachedTokens, outputTokens: all.totals.outputTokens,
+		inputReports: all.totals.inputReports, cachedReports: all.totals.cachedReports, outputReports: all.totals.outputReports,
 	});
 	assert.equal(all.models.some(group => group.key === 'p9/old'), true);
 });
@@ -149,12 +154,12 @@ test('用量看板：24 小时和今天按小时分桶，上一周期是前一�
 	assert.deepEqual([day.since, day.until, day.previousSince, day.previousUntil], [
 		Date.UTC(2026, 11, 22, 13, 0, 0, 0), now, Date.UTC(2026, 11, 21, 13, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
 	]);
-	assert.deepEqual(day.totals, { requests: 2, failedRequests: 1, inputTokens: 300, cachedTokens: 70, outputTokens: 30 });
-	assert.deepEqual(day.previous, { requests: 2, failedRequests: 0, inputTokens: 90, cachedTokens: 10, outputTokens: 9 });
+	assert.deepEqual(day.totals, { requests: 2, failedRequests: 1, inputTokens: 300, cachedTokens: 70, outputTokens: 30, inputReports: 2, cachedReports: 2, outputReports: 2 });
+	assert.deepEqual(day.previous, { requests: 2, failedRequests: 0, inputTokens: 90, cachedTokens: 10, outputTokens: 9, inputReports: 2, cachedReports: 2, outputReports: 2 });
 	assert.equal(day.series[0]!.start, Date.UTC(2026, 11, 22, 13, 0, 0, 0));
 	assert.deepEqual(day.series[0], {
 		start: Date.UTC(2026, 11, 22, 13, 0, 0, 0), end: Date.UTC(2026, 11, 22, 14, 0, 0, 0),
-		requests: 1, failedRequests: 1, inputTokens: 200, cachedTokens: 50, outputTokens: 20,
+		requests: 1, failedRequests: 1, inputTokens: 200, cachedTokens: 50, outputTokens: 20, inputReports: 1, cachedReports: 1, outputReports: 1,
 	});
 	assert.equal(day.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
 	assert.equal(day.series.at(-1)!.end, Date.UTC(2026, 11, 23, 13, 0, 0, 0));
@@ -167,8 +172,8 @@ test('用量看板：24 小时和今天按小时分桶，上一周期是前一�
 	assert.deepEqual([today.since, today.previousSince, today.previousUntil], [
 		Date.UTC(2026, 11, 23, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 6, 0, 0, 0), Date.UTC(2026, 11, 22, 12, 30, 0, 0),
 	]);
-	assert.deepEqual(today.totals, { requests: 1, failedRequests: 0, inputTokens: 100, cachedTokens: 20, outputTokens: 10 });
-	assert.deepEqual(today.previous, { requests: 1, failedRequests: 0, inputTokens: 40, cachedTokens: 10, outputTokens: 4 });
+	assert.deepEqual(today.totals, { requests: 1, failedRequests: 0, inputTokens: 100, cachedTokens: 20, outputTokens: 10, inputReports: 1, cachedReports: 1, outputReports: 1 });
+	assert.deepEqual(today.previous, { requests: 1, failedRequests: 0, inputTokens: 40, cachedTokens: 10, outputTokens: 4, inputReports: 1, cachedReports: 1, outputReports: 1 });
 	assert.equal(today.series[0]!.start, Date.UTC(2026, 11, 23, 6, 0, 0, 0));
 	assert.equal(today.series.at(-1)!.start, Date.UTC(2026, 11, 23, 12, 0, 0, 0));
 	assert.deepEqual(sumSeries(today.series), today.totals);
@@ -220,7 +225,7 @@ test('用量看板：系统时间往回拨过、请求都晚于当前时刻时�
 	assert.equal(all.granularity, 'day');
 	assert.equal(all.series.length, 2);
 	assert.deepEqual(sumSeries(all.series), all.totals);
-	assert.deepEqual(all.totals, { requests: 2, failedRequests: 0, inputTokens: 400, cachedTokens: 40, outputTokens: 40 });
+	assert.deepEqual(all.totals, { requests: 2, failedRequests: 0, inputTokens: 400, cachedTokens: 40, outputTokens: 40, inputReports: 2, cachedReports: 2, outputReports: 2 });
 	assert.equal(all.members.length, 1);
 });
 
@@ -231,8 +236,86 @@ test('用量看板：空库 all 返回空趋势、day 和两项全零的 byKind'
 	const overview = runtime.runs.usageOverview({ range: 'all', timeZone: CHICAGO });
 	assert.equal(overview.granularity, 'day');
 	assert.deepEqual(overview.series, []);
-	assert.deepEqual(overview.totals, { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+	assert.deepEqual(overview.totals, { requests: 0, failedRequests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, inputReports: 0, cachedReports: 0, outputReports: 0 });
 	assert.deepEqual(overview.byKind.map(item => item.key), ['response', 'optimization']);
 	assert.deepEqual(overview.models, []);
 	assert.deepEqual(overview.members, []);
+});
+
+test('模型速度复用原排行查询，不增加分桶或分组查询，不改变时间索引和排序计划', t => {
+	const runtime = testRuntime(t);
+	t.after(() => runtime.close());
+	const groups = t.mock.method(runtime.db, 'all');
+	const ranges = t.mock.method(runtime.db, 'get');
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	const queries = groups.mock.calls.map(call => call.arguments[0]);
+	assert.equal(queries.length, 2);
+	assert.equal(ranges.mock.callCount(), overview.series.length + 1); // 另一次为上一周期
+	assert.ok(ranges.mock.calls.every(call => call.arguments[0] === USAGE_RANGE_SQL));
+	const model = queries.find(sql => sql.includes('output_duration_ms'))!;
+	assert.match(model, /GROUP BY request.provider, request.model/);
+	assert.equal(queries.filter(sql => sql.includes('output_duration_ms')).length, 1);
+	runtime.runs.usage({ since: overview.since!, until: overview.until! });
+	const ordinary = groups.mock.calls[2]!.arguments[0];
+	assert.doesNotMatch(ordinary, /output_duration_ms/);
+	const plan = (sql: string) => runtime.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, overview.since, overview.until).map(row => row.detail);
+	assert.deepEqual(plan(model), plan(ordinary));
+});
+
+test('输出速度只随看板的模型排行返回，按供应商和模型汇总同一批有效成功请求', t => {
+	const now = Date.UTC(2026, 11, 23, 12);
+	const runtime = testRuntime(t, { now: () => now });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const base = { memberId, provider: 'a', model: 'm', startedAt: now - 1000, status: 'completed', output: 100, duration: 500 } as const;
+	insertRequest(runtime, base);
+	insertRequest(runtime, { ...base, memberId: addAi(runtime, '陈屿').memberId, kind: 'optimization', output: 10000, duration: 100000 });
+	insertRequest(runtime, { ...base, output: 0 });
+	insertRequest(runtime, { ...base, duration: 0 });
+	insertRequest(runtime, { ...base, duration: undefined });
+	insertRequest(runtime, { ...base, provider: 'b', duration: 2000 });
+	insertRequest(runtime, { ...base, model: 'old', duration: undefined });
+	insertRequest(runtime, { ...base, startedAt: now - 86400000 });
+	insertRequest(runtime, { ...base, startedAt: now });
+	for (const status of ['failed', 'running', 'stopped'] as const) insertRequest(runtime, { ...base, status });
+	// 即使异常记录带了输出和耗时，也不应纳入样本。
+	runtime.db.run("UPDATE model_requests SET output_tokens = 999 WHERE status <> 'completed'");
+
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	const groups = new Map(overview.models.map(group => [group.key, group]));
+	const model = groups.get('a/m')!;
+	assert.equal(model.requests, 5);
+	assert.equal(model.outputTokens, 10300);
+	assert.deepEqual(model.outputSpeed, { outputTokens: 10100, durationMs: 100500, requests: 2 });
+	assert.deepEqual(groups.get('b/m')?.outputSpeed, { outputTokens: 100, durationMs: 2000, requests: 1 });
+	assert.equal(runtime.runs.usageOverview({ range: 'all', timeZone: 'UTC' }).models.find(m => m.key === 'a/m')?.outputSpeed?.requests, 4);
+	for (const row of [groups.get('a/old')!, overview.totals, overview.previous!, ...overview.members, ...overview.byKind, ...overview.series,
+		...runtime.runs.usage().groups, ...runtime.runs.usage({ memberId }).groups]) {
+		assert.ok(!('outputSpeed' in row));
+	}
+});
+
+test('缓存写入按成功请求和字段独立统计，旧数据不参与普通输入差值，分组与趋势结果一致', async t => {
+	const now = Date.UTC(2026, 11, 23, 12, 0, 0, 0);
+	const runtime = testRuntime(t, { now: () => now });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	for (const [i, status] of (['completed', 'completed', 'completed', 'failed', 'stopped', 'running'] as const).entries()) {
+		insertRequest(runtime, { memberId, provider: 'p1', model: 'm1', status, input: 100, cached: 40, output: 10, startedAt: now - 5000 + i });
+		if (!i) continue;
+		runtime.db.run(`UPDATE model_requests SET cache_write_tokens = ?, cache_write_30m_tokens = ?, cache_write_12h_tokens = ? WHERE started_at = ?`,
+			i === 1 ? 50 : i === 2 ? 0 : 90, i === 1 ? 40 : null, i === 1 ? 10 : 0, now - 5000 + i);
+	}
+	const usage = runtime.runs.usage({ memberId });
+	const overview = runtime.runs.usageOverview({ range: '24h', timeZone: 'UTC' });
+	for (const row of [usage, usage.groups[0]!, overview.totals, overview.byKind[0]!, overview.models[0]!, overview.members[0]!, overview.series.find(point => point.requests)!]) {
+		assert.deepEqual([row.requests, row.inputTokens, row.cachedTokens, row.outputTokens], [3, 300, 120, 30]);
+		assert.deepEqual([row.cacheWriteTokens, row.cacheWriteReports, row.plainInputTokens, row.plainInputReports], [50, 2, 70, 2]);
+		assert.deepEqual([row.cacheWrite30mTokens, row.cacheWrite30mReports, row.cacheWrite12hTokens, row.cacheWrite12hReports], [40, 1, 10, 2]);
+	}
+	assert.equal(overview.previous?.cacheWriteReports, undefined);
+	assert.equal(overview.byKind[1]?.cacheWriteReports, undefined);
+	const runs = runtime.runs.list(memberId).reverse();
+	assert.deepEqual(runs.map(r => r.plainInputTokens), [undefined, 10, 60, undefined, undefined, undefined]);
+	assert.deepEqual(runs.map(r => r.cacheWriteTokens), [undefined, 50, 0, undefined, undefined, undefined]);
 });

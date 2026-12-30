@@ -1,5 +1,5 @@
-import type { IUsageSummary, IUsageTotals, UsageGranularity, UsageRange } from '../../api/types.ts';
-import { formatPercent, formatTokens } from '../../lib/format.ts';
+import type { IUsageGroup, IUsageSummary, IUsageTotals, UsageGranularity, UsageRange } from '../../api/types.ts';
+import { formatPercent, formatTokens, outputSpeedInfo } from '../../lib/format.ts';
 
 export const USAGE_RANGES: readonly { readonly key: UsageRange; readonly label: string }[] = [
 	{ key: 'today', label: '今天' },
@@ -17,8 +17,29 @@ export function uncachedInput(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedT
 	return Math.max(usage.inputTokens - usage.cachedTokens, 0);
 }
 
-export function hitRate(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedTokens'>): number | null {
-	return usage.inputTokens > 0 ? usage.cachedTokens / usage.inputTokens : null;
+export function completeCacheCoverage(usage: Pick<IUsageTotals, 'requests' | 'inputReports' | 'cachedReports'>): boolean {
+	return usage.inputReports === usage.requests && usage.cachedReports === usage.requests;
+}
+
+export function hitRate(usage: Pick<IUsageTotals, 'inputTokens' | 'cachedTokens'> & Partial<Pick<IUsageTotals, 'requests' | 'inputReports' | 'cachedReports'>>): number | null {
+	const complete = usage.requests === undefined || usage.inputReports === usage.requests && usage.cachedReports === usage.requests;
+	return complete && usage.inputTokens > 0 ? usage.cachedTokens / usage.inputTokens : null;
+}
+
+export function usageValue(value: number, reports: number, requests: number, exact = false): string {
+	if (!reports) return '';
+	const count = exact ? `${value.toLocaleString()} token` : formatUsageTokens(value);
+	return reports < requests ? `已知 ${count}` : count;
+}
+
+export function completeTokenCoverage(usage: IUsageTotals): boolean {
+	return usage.inputReports === usage.requests && usage.outputReports === usage.requests;
+}
+
+export function totalUsageValue(usage: IUsageTotals): string {
+	if (!usage.inputReports && !usage.outputReports) return '';
+	const count = formatUsageTokens(totalTokens(usage));
+	return completeTokenCoverage(usage) ? count : `已知 ${count}`;
 }
 
 export function successRate(usage: Pick<IUsageSummary, 'requests' | 'failedRequests'>): number | null {
@@ -38,6 +59,22 @@ export function outputShare(usage: Pick<IUsageTotals, 'inputTokens' | 'outputTok
 export function tokenShare(group: Pick<IUsageTotals, 'inputTokens' | 'outputTokens'>, totals: Pick<IUsageTotals, 'inputTokens' | 'outputTokens'>): number {
 	const total = totalTokens(totals);
 	return total > 0 ? totalTokens(group) / total : 0;
+}
+
+/** 模型速度图与用量表共用同一份数据，不改变原顺序；没有有效样本的模型排在最后。 */
+export function modelSpeedRows(groups: readonly IUsageGroup[]) {
+	const rows = groups.map(group => ({ group, speed: outputSpeedInfo(group.outputSpeed, group.requests) }));
+	rows.sort((a, b) => (b.speed?.rate ?? 0) - (a.speed?.rate ?? 0) || a.group.key.localeCompare(b.group.key));
+	const max = rows[0]?.speed?.rate;
+	return rows.map(({ group, speed }) => ({ group, speed, fraction: speed && max ? speed.rate / max : 0 }));
+}
+
+/** 很多请求只有极少数计时（或缺报）时，保留不为零和未完全覆盖的区别。 */
+export function timingCoverage(timed: number, requests: number): string {
+	const ratio = timed / requests;
+	if (timed > 0 && ratio < 0.0001) return '<0.01%';
+	if (timed < requests && ratio > 0.9999) return '>99.99%';
+	return formatPercent(ratio);
 }
 
 export function percentDelta(current: number, previous: number): number | null {
@@ -128,6 +165,29 @@ export function bucketLabel(start: number, granularity: UsageGranularity, timeZo
 	if (granularity === 'year') return String(date.year);
 	if (granularity === 'month') return `${date.year}/${date.month}`;
 	return `${date.month}/${date.day}`;
+}
+
+/** 首末刻度靠边，其余对准柱心。柱子数量不能整除时，按实际间距减少刻度，不省略末尾时间。 */
+export function trendAxisLabels(points: readonly { start: number }[], granularity: UsageGranularity, timeZone: string, width: number) {
+	const clockOnly = granularity === 'hour' && width < 420;
+	const limit = width < 420 && !clockOnly ? 4 : 7;
+	for (let size = Math.min(points.length, limit); size > 0; size--) {
+		const labels: { index: number; text: string }[] = [];
+		let nextLeft = 0;
+		for (let i = 0; i < size; i++) {
+			const index = size === 1 ? 0 : Math.round(i * (points.length - 1) / (size - 1));
+			const { start } = points[index]!;
+			const text = clockOnly ? bucketClock(start, timeZone) : bucketLabel(start, granularity, timeZone);
+			// 11px 等宽数字按每字符 7px 预留，包含回拨时的时区后缀，无需测量 DOM。
+			const length = text.length * 7;
+			const left = i === 0 ? 0 : i === size - 1 ? width - length : (index + 0.5) / points.length * width - length / 2;
+			if (size > 2 && left < nextLeft) break;
+			labels.push({ index, text });
+			nextLeft = left + length + 8;
+		}
+		if (labels.length === size) return labels;
+	}
+	return [];
 }
 
 /** tooltip 的完整时间范围；end 是不含的下一桶边界。 */

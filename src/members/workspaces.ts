@@ -10,11 +10,11 @@ export class Workspaces {
 	}
 
 	/** 返回工作目录。默认目录第一次用到时创建；用户指定的目录不自动创建，不存在时由用到它的工具报错。 */
-	directory(memberId: string): string {
+	directory(memberId: string, create = true): string {
 		const member = this.members.require(memberId);
 		if (member.workingDirectory) return member.workingDirectory;
 		const directory = member.defaultWorkingDirectory!;
-		mkdirSync(directory, { recursive: true });
+		if (create) mkdirSync(directory, { recursive: true });
 		return directory;
 	}
 }

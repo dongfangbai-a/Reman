@@ -21,6 +21,7 @@ export type RuntimeEvent =
 	| { readonly type: 'timeline.viewed'; readonly memberId: string }
 	| { readonly type: 'plan.changed'; readonly memberId: string }
 	| { readonly type: 'run.changed'; readonly memberId: string; readonly runId: number }
+	| { readonly type: 'scheduledRetry.changed'; readonly memberId: string }
 	/** 缓存过期前整理的机会用掉了：整理了一次，或者到时间时没有整理。 */
 	| { readonly type: 'idleCompaction.changed'; readonly memberId: string }
 	| { readonly type: 'compactionCooldown.changed'; readonly memberId: string }
@@ -31,6 +32,9 @@ export type RuntimeEvent =
 	| { readonly type: 'task.changed'; readonly memberId: string; readonly taskId: string }
 	| { readonly type: 'reminder.changed'; readonly memberId: string }
 	| { readonly type: 'portableGit.changed' }
+	| { readonly type: 'unattended.changed' }
+	| { readonly type: 'modelRequestDebug.changed' }
+	| { readonly type: 'notificationSettings.changed' }
 	| { readonly type: 'sandbox.changed' }
 	| { readonly type: 'remote.changed' }
 	| { readonly type: 'models.changed' }
@@ -114,7 +118,7 @@ export class EventHub {
 	private revision = 0;
 	private readonly buffer: IPublishedEvent[] = [];
 	private readonly listeners = new Set<(item: Broadcast) => void>();
-	private pending: RuntimeEvent[] | undefined;
+	private readonly batches: RuntimeEvent[][] = [];
 	/** 流式输出和成员在做的事只推增量，这里记着每个成员现在的，事件流连上时先发一遍（见 current），断线期间的补得回来。运行结束时清掉。 */
 	private readonly activities = new Map<string, IMemberActivityEvent>();
 	private readonly streams = new Map<string, IStreamSoFar>();
@@ -124,8 +128,9 @@ export class EventHub {
 	}
 
 	emit(event: RuntimeEvent): void {
-		if (this.pending) {
-			this.pending.push(event);
+		const pending = this.batches.at(-1);
+		if (pending) {
+			pending.push(event);
 		} else {
 			this.publish(event);
 		}
@@ -133,14 +138,13 @@ export class EventHub {
 
 	/** 由数据库事务调用：开始暂存。 */
 	beginBatch(): void {
-		this.pending = [];
+		this.batches.push([]);
 	}
 
 	endBatch(commit: boolean): void {
-		const pending = this.pending ?? [];
-		this.pending = undefined;
+		const pending = this.batches.pop() ?? [];
 		if (commit) {
-			for (const event of pending) this.publish(event);
+			for (const event of pending) this.emit(event);
 		}
 	}
 
@@ -178,6 +182,9 @@ export class EventHub {
 		if (event.type === 'member.activity') {
 			if (event.activity) {
 				this.activities.set(event.memberId, event);
+				const stream = this.streams.get(event.memberId);
+				const request = event.activity.request;
+				if (stream && request && (request.discard || request.retry || request.requestId !== stream.requestId || request.attempt !== stream.attempt)) this.streams.delete(event.memberId);
 			} else {
 				this.activities.delete(event.memberId);
 				this.streams.delete(event.memberId);

@@ -7,7 +7,7 @@
 - `src-tauri/`：Tauri/Rust 外壳，负责启动内置运行时、单实例、托盘和窗口。
 - `ui/`：壳自己的启动页，只在运行时页面加载完成前隐藏使用，正常启动不会显示。
 - `scripts/bundle-runtime.mjs`：把运行时源码打成一个入口，减少启动模块数量。
-- `scripts/stage-runtime.mjs`：把运行时源码、打包入口、`web/dist`、生产依赖和 `node.exe` 组装到 `src-tauri/runtime/`。
+- `scripts/stage-runtime.mjs`：把运行时源码、打包入口、`web/dist`、生产依赖、`node.exe` 和命令行启动器 `cli/reman.exe` 组装到 `src-tauri/runtime/`。
 - `src-tauri/runtime/`：组装结果，构建时作为资源打进安装包，不提交。
 
 ## 开发构建
@@ -75,8 +75,32 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 安装目录：`%LOCALAPPDATA%\Programs\Reman`
 - 数据目录：`%LOCALAPPDATA%\Reman`，与直接运行运行时一致。
 - 关闭窗口不退出，程序留在托盘；托盘菜单可打开窗口、在浏览器中打开当前实例、切换到其他正在运行的实例和退出：在浏览器中打开会把同一个地址 `http://127.0.0.1:{端口}/#token=…` 交给系统默认浏览器，令牌可复用，浏览器里的页面和桌面壳里的页面可以同时连同一个运行时。日志目录和数据目录在帮助菜单里，打开的是当前实例的目录。非当前实例可以在实例管理页停止后再启动；当前实例不能停止，要重启就退出后重新打开。
-- 运行时由桌面壳启动。第一次启动传 `--port 0` 让系统分配空闲端口，实际端口记在数据目录的 `desktop-port`；之后启动优先沿用这个端口（被别的程序占了才换新的并重记）。网页端的本地存储（主题、通知开关、草稿等）按源（含端口）分开存，端口稳定重开桌面端才不会回到默认。实际端口和 token 从数据目录的 `runtime.json` 读取。
+- 桌面壳用实例的固定端口或传 `--port 0` 自动选端口。无论固定还是自动，成功监听后都会把实际端口记到该实例的 `desktop-port`；自动模式下次优先尝试它，被占用才换新端口。网页端的本地存储（主题、草稿等）按源（含端口）分开存。桌面壳从该实例的 `runtime.json` 读取当前端口和 token，正常退出时该文件会删除。
 - 日志在各自数据目录的 `logs/desktop.log`。
+
+## 不打开桌面端启动运行时
+
+Windows 安装包提供独立的 `reman` 命令。首次安装时默认勾选「将 reman 命令加入当前用户的 PATH」，重装和升级时沿用上次的选择。安装后在新终端中运行 `reman` 或 `reman --help` 查看用法。
+
+在 PowerShell 中初始化并启动一个新实例：
+
+```powershell
+reman init --data-dir "F:\RemanData\example"   # 仅初始化，目录须不存在或为空
+reman start --data-dir "F:\RemanData\example"  # 打印访问链接，按 Ctrl+C 停止
+```
+
+也可以直接在已有实例的数据目录中启动：
+
+```powershell
+Set-Location "F:\RemanData\example"
+reman start --port 6200
+```
+
+未勾选 PATH 时，可通过完整路径调用，例如 `& "$env:LOCALAPPDATA\Programs\Reman\runtime\cli\reman.exe" --help`。部分安装布局位于 `resources\runtime\cli`。仅 `cli` 目录加入 PATH，内置的 `node.exe` 不会影响终端中的 Node.js 版本。
+
+- 未指定 `--data-dir` 时使用当前目录。`reman start` 只打开带 Reman 数据库标记的实例，不会自动建库或补标记。无标记的旧实例请按原方式启动。
+- `--port <非零端口>` 严格使用指定值，端口占用时退出，不改上次记录。省略端口或传 `--port 0` 时优先使用此实例的 `desktop-port`；没有有效记录或端口已被占用时，交给系统分配。成功启动后更新记录，不修改桌面端的固定端口配置。
+- 同一个目录不能同时启动两个运行时。`reman start` 启动的是独立进程，不由桌面壳启动或停止；更新或卸载该安装前，先在启动它的终端按 Ctrl+C 停止这些实例。
 
 ## 多运行时实例
 
@@ -86,8 +110,8 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 - 同时最多运行 5 个实例（含默认运行时）。托盘右键只列出其他正在运行的实例，点击切换；桌面端是单窗口，切换时窗口导航到目标运行时，其他实例继续在后台运行。
 - 会话 Cookie 名带端口（`reman_token_<端口>`，旧的无端口 `reman_token` 仍兼容），同一浏览器可以同时打开多个不同端口的运行时，互不覆盖。
 - 当前正在使用的实例不能停止或删除，默认实例不能编辑或删除；运行中的实例进程意外退出时会被标成启动失败。
-- 桌面壳为每个正在运行的实例保持一条通知流订阅（`/v1/notifications/stream?client=desktop`），用 Windows 原生 toast 弹出：当前正在看的实例且窗口有焦点时不弹，窗口失焦/最小化/缩到托盘时弹，其他后台实例始终弹；标题带实例名前缀。订阅按实例保存 `(pid, last_id)` 游标：首次启动/PID 变化从 `after=0` 开始补发本进程最近通知，同 PID 重连用 `after=<last_id>`。toast 通过 `activationType="protocol"` 指向 `reman://notification`，安装器注册 `reman` 协议；点通知（包括收进操作中心后再点）会经单实例插件把目标交给已运行的桌面壳，把窗口带到前面、切到对应实例并打开目标页面（审批展开概况栏，接管终端打开工作台终端）。运行时已停止时弹提示，不切换。
-- 通知开关（待处理、成员出错、真人消息和要提醒的真人）存在各自数据目录的 `notifications.json`，网页端设置页和桌面壳共用；旧版本存在浏览器 localStorage 里的偏好会在网页端第一次读设置时迁移过去。桌面壳里网页端不连通知流、不弹浏览器通知；浏览器里也消费同一条通知流，同一来源只有一个 leader 标签（最近聚焦的标签，BroadcastChannel + Web Locks 协调）连流和弹通知，多标签不会重复。本机浏览器在 `presence.desktop > 0` 时让桌面壳弹原生通知，经隧道打开的远程页面仍由浏览器自己弹。
+- 桌面壳为每个正在运行的实例保持一条通知流订阅（`/v1/notifications/stream?client=desktop`），用 Windows 原生 toast 弹出：当前实例窗口有焦点时只弹单独订阅的「停止后提醒」，窗口失焦/最小化/缩到托盘时弹，其他后台实例始终弹；标题带实例名前缀。订阅按实例保存 `(pid, last_id)` 游标：首次启动/PID 变化从 `after=0` 开始补发本进程最近通知，同 PID 重连用 `after=<last_id>`。toast 通过 `activationType="protocol"` 指向 `reman://notification`，安装器注册 `reman` 协议；点通知（包括收进操作中心后再点）会经单实例插件把目标交给已运行的桌面壳，把窗口带到前面、切到对应实例并打开目标页面（审批展开概况栏，接管终端打开工作台终端）。运行时已停止时弹提示，不切换。
+- 通知设置（待处理、成员出错、真人消息、要提醒的真人和停止后提醒）存在各自数据目录的 `notifications.json`，网页端设置页和桌面壳共用；旧版本存在浏览器 localStorage 里的偏好会在网页端第一次读设置时迁移过去。桌面壳里网页端不连通知流、不弹浏览器通知；浏览器里也消费同一条通知流，同一来源只有一个 leader 标签（最近聚焦的标签，BroadcastChannel + Web Locks 协调）连流和弹通知，多标签不会重复。本机浏览器在 `presence.desktop > 0` 时让桌面壳弹原生通知，经隧道打开的远程页面仍由浏览器自己弹。
 
 开发时可以用环境变量隔离：
 
@@ -102,7 +126,7 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 - 界面语言简体中文（`languages: ["SimpChinese"]`，不弹语言选择）；左下角显示 `bundle.copyright` 的「© 2026 东方白」。
 - 欢迎页和完成页的侧栏图 `windows/sidebar.bmp`（492×942，逻辑尺寸 164×314 的 3 倍）、内页页眉图 `windows/header.bmp`（450×171，150×57 的 3 倍），白底 + logo + Reman，底部蓝色细条；安装器按 DPI 把图缩到控件大小，给高分辨率图才不会糊，换 logo 时要重新出图。
 - 安装器和卸载器图标用 `icons/icon.ico`。
-- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
+- 保留选择安装目录页，默认 `%LOCALAPPDATA%\Programs\Reman`（升级时沿用上次的安装位置）；页面流程是 欢迎 → 安装目录 → 命令行工具（可选将 `reman` 加入 PATH）→ 安装 → 完成，有旧版本时多一页重装/卸载选择。自动更新的 passive 模式不走这些页面，不受影响。
 
 ## 文件拖放
 
@@ -124,7 +148,9 @@ NSIS 安装器用 `windows/installer.nsi`（Tauri 默认模板的副本）和 `b
 
 桌面壳通知由 Rust 侧直接生成 Windows toast XML 并用 `ToastNotificationManager` 显示，AppUserModelID 用应用标识 `work.mingyue.reman`，不再依赖 `tauri-plugin-notification`。toast 的 `activationType="protocol"` 指向 `reman://notification?runtime=<实例>&path=<站内路径>&overview=1&terminal=<终端>`：安装器在 `Software\Classes\reman` 注册协议（卸载时删除），点击 toast 或操作中心里的通知都会启动带 URI 的进程，单实例插件把 URI 交给已运行的桌面壳，再执行切换实例、打开目标页面。冷启动时只会起默认运行时，若目标是默认实例就直接打开目标页，其他实例未运行时记录日志并打开默认页。已运行的桌面壳收到单实例转发、但目标运行时已停止时弹提示框说明无法打开。
 
-当前正在看的实例且主窗口有焦点时不弹（页面里已有实时状态），其他后台实例、窗口失焦/最小化/缩到托盘时都弹；`CloseRequested` 隐藏到托盘时也会把焦点标记清掉。网页端在桌面壳里不创建通知流、不弹通知，设置页桌面分支跳过浏览器权限检查；`on_permission_request` 仍只对通知返回 Allow，供 WebView2 页面使用。浏览器里也消费 `/v1/notifications/stream?client=browser`：同一来源只有一个 leader 标签连流和弹通知（BroadcastChannel + Web Locks 选最近聚焦的标签，游标 `<epoch>:<id>` 交接），页面不在前台且权限允许才弹，回环地址在 `presence.desktop > 0` 时让桌面壳弹；没有 BroadcastChannel / Web Locks 的旧浏览器退回每标签独立。
+为成员单独开启的「停止后提醒」携带 `showInForeground: true`，桌面端和浏览器在前台也会弹出。同一次失败和「成员出错」合并时保留这一标记，只发一条。未携带标记时使用普通通知规则。
+
+普通通知在当前实例主窗口有焦点时不弹，其他后台实例、窗口失焦/最小化/缩到托盘时都弹；`CloseRequested` 隐藏到托盘时也会把焦点标记清掉。网页端在桌面壳里不创建通知流、不弹通知，设置页桌面分支跳过浏览器权限检查；`on_permission_request` 仍只对通知返回 Allow，供 WebView2 页面使用。浏览器里也消费 `/v1/notifications/stream?client=browser`：同一来源只有一个 leader 标签连流和弹通知（BroadcastChannel + Web Locks 选最近聚焦的标签，游标 `<epoch>:<id>` 交接），必须获准通知，普通通知仅在页面不在前台时弹，回环地址在 `presence.desktop > 0` 时让桌面壳弹；没有 BroadcastChannel / Web Locks 的旧浏览器退回每标签独立。
 
 WebView2 里 `document.visibilityState` 一直是 `visible`（切到别的应用、最小化都不变），浏览器里的「页面不在前台」用 `document.visibilityState + document.hasFocus()`；桌面壳的焦点跟踪在 `web/src/desktop/foreground.ts`。
 

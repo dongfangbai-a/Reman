@@ -17,7 +17,7 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	const snapshot = runtime.skills.snapshot();
 	assert.deepEqual(snapshot.skills.map(skill => `${skill.name}/${skill.source}/${skill.description}`), [
 		'create-custom-tool/builtin/新建、修改或删除自定义工具。',
-		'manage-members/builtin/新建、修改或删除 AI 成员，查看现有成员和群聊。需要创建一批成员（例如组织一场游戏、组建一个团队）时使用。',
+		'manage-members/builtin/按用户委托维护 AI 成员配置，查看现有成员和群聊。',
 		'office-documents/builtin/创建、读取和编辑 Word / Excel 文档，检查版式，并读取、编辑或处理 PDF。用户要求处理本地文档、生成交付物或检查文档时使用。',
 		'write-event-routes/builtin/配置 MCP 服务器和事件来源，新建、修改或删除外部事件的路由，决定飞书消息、GitHub 通知等外部事件投递给哪个 AI 成员或哪个群聊。用户要求安装或配置 MCP、安排外部事件的处理人，或询问某个事件为何未送达时使用。',
 		'write-skill/data/自己改过的写技能规则',
@@ -29,7 +29,7 @@ test('技能：内置和技能目录两处，同名用技能目录里的，内�
 	const host = addAi(runtime, '沈安', { skills: ['notes', 'manage-members', 'missing'] });
 	assert.equal(runtime.memberFolders.snapshot().folders[0]!.issues.join(), '技能「missing」不存在，无法读取');
 	const description = runtime.tools.definitions(host.memberId).find(tool => tool.name === 'read_skill')!.description;
-	assert.match(description, /- notes: 记笔记的方法， 分两行写\n- manage-members: 新建/);
+	assert.match(description, /- notes: 记笔记的方法， 分两行写\n- manage-members: 按用户委托维护 AI 成员配置/);
 	const plain = addAi(runtime, '林舟');
 	assert.match(runtime.tools.definitions(plain.memberId).find(tool => tool.name === 'read_skill')!.description, /\nSkills configured for you: none yet$/);
 

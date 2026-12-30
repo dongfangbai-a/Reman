@@ -1,24 +1,46 @@
-// 核对 BENCHMARKS.md 的每个数字是否和 eval/results.json 一致。
-// results.json 由 collect-results.mjs 从原始证据（eval/evidence/）生成，分三份：根目录两家合一份、两个基准目录各一份。
-//   node eval/collect-results.mjs && node eval/terminal-bench/tools/verify-benchmarks.mjs
+// 核对 BENCHMARKS.md 的首批对照表与正式 results.json，不要求本机有原始证据。
+//   node eval/verify-benchmarks.mjs [--evidence <首批证据根目录>]
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { batchDefinition, check, evalDir, readJson } from './lib/evidence.mjs';
+import { collect, summarize, verify } from './lib/results.mjs';
 
-const { rows } = JSON.parse(readFileSync('eval/results.json', 'utf8'));
-const lines = readFileSync('BENCHMARKS.md', 'utf8').split('\n');
+// 没有原件时也能从总表明细按清单重新核对首跑、价格、三份 JSON 与展示文档。
+function fromTable() {
+	const { batch, runs } = batchDefinition('2026-11');
+	const { rows } = readJson(join(evalDir, 'results.json'));
+	const byRun = new Map(rows.map(r => {
+		const evidence = r.evidence.replaceAll('\\', '/');
+		const run = evidence.split('/')[3];
+		return [run, { ...r, evidence, run, usageSource: r.bench === 'Terminal-Bench' ? 'agent_result' : 'run.usage' }];
+	}));
+	check(byRun.size === rows.length && rows.length === runs.length && runs.every(run => byRun.has(run)), '总表与首批清单不符');
+	return summarize('2026-11', { batch, rows: runs.map(run => byRun.get(run)) });
+}
+
+const { values } = parseArgs({ options: { evidence: { type: 'string' } } });
+check(values.evidence !== '', '证据根目录不能为空');
+const result = values.evidence ? collect('2026-11', values) : fromTable();
+console.log(`${values.evidence ? '从证据重算' : '从首批总表重算'}：${verify(result)}`);
+const { rows } = result;
+const lines = readFileSync(join(evalDir, '..', 'BENCHMARKS.md'), 'utf8').split('\n');
 
 const parseTime = text => {
+	if (!/^(?:\d+ 小时 )?(?:\d+ 分 )?\d+ (?:分|秒)$/.test(text)) return NaN;
 	const h = text.match(/(\d+(?:\.\d+)?)\s*小时/);
 	const m = text.match(/(\d+(?:\.\d+)?)\s*分/);
 	const s = text.match(/(\d+(?:\.\d+)?)\s*秒/);
 	return Number(h?.[1] ?? 0) * 60 + Number(m?.[1] ?? 0) + Number(s?.[1] ?? 0) / 60;
 };
 const parseTok = t => {
-	const v = Number(t.replace(/[^\d.]/g, ''));
+	if (!/^\d+(?:\.\d+)?[kM]?$/.test(t)) return NaN;
+	const v = parseFloat(t);
 	if (t.includes('M')) return v * 1e6;
 	if (t.includes('k')) return v * 1e3;
 	return v;
 };
-const num = t => Number(t.replace(/[^\d.]/g, ''));
+const num = t => /^¥?\d+(?:\.\d+)?%?$/.test(t.replaceAll('*', '')) ? Number(t.replace(/[¥%*]/g, '')) : NaN;
 const near = (a, b, tol) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol;
 
 const detailRows = lines.filter(l => l.startsWith('| Terminal-Bench |') || l.startsWith('| ProgramBench |'));
@@ -29,7 +51,7 @@ for (const line of detailRows) {
 	const c = line.split('|').slice(1, -1).map(s => s.trim());
 	const [bench, rawTask, agent, result, time, tokens, cost, rate] = c;
 	const task = rawTask.replace(/`/g, '');
-	const pool = rows.filter(r => r.bench === bench && r.task === task && r.agent === agent);
+	const pool = rows.filter(r => r.bench === bench && r.task === task && r.agent === agent && r.retest === c[8]?.includes('复测'));
 	const docMinutes = parseTime(time);
 	// 同一题同一家可能有多行（复测），按用时挑最接近的一条
 	let found = null;
@@ -87,8 +109,9 @@ for (const line of agentRows) {
 	}
 	const resolved = new Set(p.filter(r => r.reward === 1).map(r => r.task)).size;
 	const pTask = new Set(p.map(r => r.task)).size;
-	const pm = pbPass.match(/(\d+)\/(\d+)/);
-	if (!pm || Number(pm[1]) !== resolved || Number(pm[2]) !== pTask) {
+	const pm = pbPass.match(/^(\d+)\/(\d+)（(\d+\.\d+)%）$/);
+	const pct = p.reduce((n, r) => n + r.tests_passed, 0) / p.reduce((n, r) => n + r.tests_total, 0) * 100;
+	if (!pm || Number(pm[1]) !== resolved || Number(pm[2]) !== pTask || pm[3] !== pct.toFixed(2)) {
 		console.log(`✗ 汇总 PB 通过 ${agent}: 文档 ${pbPass} / 数据 ${resolved}/${pTask}`); problems += 1;
 	}
 	const tbSeconds = t.reduce((n, r) => n + r.seconds, 0);
@@ -112,7 +135,18 @@ for (const line of agentRows) {
 	}
 }
 
+if (!rows.length || used.size !== rows.length) {
+	console.log(`✗ 文档明细仅匹配 ${used.size}/${rows.length} 条`);
+	problems += 1;
+}
+for (const agent of new Set(rows.map(r => r.agent))) {
+	if (agentRows.filter(line => line.startsWith(`| ${agent} |`)).length !== 1) {
+		console.log(`✗ 汇总缺少或重复：${agent}`);
+		problems += 1;
+	}
+}
 const tbRows = detailRows.filter(l => l.startsWith('| Terminal-Bench |')).length;
 const pbRows = detailRows.filter(l => l.startsWith('| ProgramBench |')).length;
 console.log(`\n明细 ${detailRows.length} 行（TB ${tbRows} / PB ${pbRows}）+ 汇总 ${agentRows.length} 行；`);
 console.log(`数据 ${rows.length} 行（TB ${rows.filter(r => r.bench === 'Terminal-Bench').length}、PB ${rows.filter(r => r.bench === 'ProgramBench').length}，其中复测 ${rows.filter(r => r.retest).length}）；问题 ${problems} 处`);
+if (problems) process.exitCode = 1;

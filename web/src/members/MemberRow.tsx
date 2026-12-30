@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { CircleAlert } from 'lucide-react';
+import { Bell, CircleAlert, Clock3 } from 'lucide-react';
 import type { DragEvent, MouseEvent, ReactNode } from 'react';
 import { Link } from 'react-router';
 import type { IGroup, IMemberFolderState, IMemberState, IMember, MemberOverview, MemberResult } from '../api/types.ts';
@@ -16,7 +16,7 @@ import { StatusDot } from '../ui/StatusDot.tsx';
  * 成员列表的一行，样子和对话列表一样：头像带状态圆点；第一行是 AI 标签、名字、备注、时间；第二行是预览，右边是角标。
  * 右键打开菜单，手机上长按；给了 drag 时整行可以拖到别的分组。
  */
-export function MemberRow({ member, overview, state, pending, folder, notify, words, selected, picked, memberById, groupById, onMenu, onClick, drag }: {
+export function MemberRow({ member, overview, state, pending, folder, notify, stopReminder, words, selected, picked, memberById, groupById, onMenu, onClick, drag }: {
 	member: IMember;
 	overview: MemberOverview | undefined;
 	state: IMemberState | undefined;
@@ -25,6 +25,7 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 	folder: IMemberFolderState | undefined;
 	/** 是要提醒的真人：第二行写它的未读。 */
 	notify: boolean;
+	stopReminder: boolean;
 	words: readonly string[];
 	/** 是当前打开的成员：深色底。 */
 	selected: boolean;
@@ -50,11 +51,12 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 	if (overview?.type === 'ai') {
 		time = overview.lastActivityAt;
 		if (step) preview = <span className={clsx(step.waiting && 'text-attention')}><StepText step={step} /></span>;
-		else if (state?.status === 'failed') preview = <span className="text-danger">{firstLine(state.error ?? '因出错停止')}</span>;
+		else if (state?.status === 'failed' || state?.status === 'interrupted') preview = <span className="text-danger">{firstLine(state.error ?? '因出错停止')}</span>;
 		else if (overview.lastResult) preview = resultText(overview.lastResult, memberById, groupById);
 		badges = (
 			<>
 				{pending > 0 && <span className="shrink-0 rounded-full bg-attention px-1.5 text-[11px] font-medium leading-[18px] text-white dark:text-black" title="待处理">{pending > 99 ? '99+' : pending}</span>}
+				{state?.scheduledRetry && <Clock3 size={13} className="shrink-0 text-accent" role="img" aria-label="已定时重试" />}
 				{overview.hasNewResult && <span className="size-2 shrink-0 rounded-full bg-accent" title="有新的结果" />}
 			</>
 		);
@@ -104,6 +106,7 @@ export function MemberRow({ member, overview, state, pending, folder, notify, wo
 					</div>
 					<div className="flex min-h-[18px] items-center gap-2">
 						<span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{preview}</span>
+						{member.type === 'ai' && stopReminder && <span className="shrink-0 text-fg-3" title="已开启停止后提醒"><Bell size={13} role="img" aria-label="已开启停止后提醒" /></span>}
 						{badges}
 					</div>
 				</div>

@@ -117,7 +117,7 @@ function CollapsedBar({ memberName, approval, count, onExpand }: { memberName: s
 			className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-left text-[13px] shadow-lg hover:bg-hover-layer"
 		>
 			<Hourglass size={13} className="shrink-0 text-attention" />
-			<span className="shrink-0 text-attention">{memberName} 等待你审批</span>
+			<span className="shrink-0 text-attention">{memberName} 等待审批</span>
 			<span className="min-w-0 truncate text-fg-2">· {label}{subject && ` ${subject}`}</span>
 			{count > 1 && <span className="shrink-0 text-fg-3">共 {count} 个</span>}
 			<Remaining expiresAt={approval.expiresAt} compact />

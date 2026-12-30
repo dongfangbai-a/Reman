@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IModelOutputItem, IOptimizationRequestRecord, TimelineEntry } from '../api/types.ts';
-import { buildRows, liveOptimizationBlocks, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
+import { buildRows, LIVE_KEY, liveProcessKey, liveOptimizationBlocks, messageText, opsText, proposalOps, reasoningText, reuseRows, type Row } from './rows.ts';
 
 let nextId = 1;
 
@@ -35,6 +35,24 @@ test('没有实际产出的一轮（运行时记成 unreturned）：思考、其
 	]);
 });
 
+test('等待、无摘要的思考和纯正文不建空过程；流式思考可展开，已有过程复用原行', () => {
+	const [answer, process] = buildRows([output(1, say('答复')), output(2, call('c1'))], [], true);
+	assert.equal(liveProcessKey(undefined, true, undefined), undefined);
+	assert.equal(liveProcessKey(answer, true, undefined), undefined);
+	assert.equal(liveProcessKey(answer, true, 2), LIVE_KEY);
+	assert.equal(liveProcessKey(process, true, undefined), process!.key);
+	assert.equal(liveProcessKey(process, true, 3), process!.key);
+	assert.equal(liveProcessKey(process, false, undefined), undefined);
+});
+
+test('拒绝原因按正文显示，混合的文字和拒绝段按原顺序展示', () => {
+	const refusal = { type: 'refusal', refusal: '无法执行' };
+	const answer = { type: 'message', role: 'assistant', content: [refusal] };
+	assert.deepEqual(shape(buildRows([output(1, answer)], [], true)), ['output']);
+	assert.equal(messageText(answer), '无法执行');
+	assert.equal(messageText({ ...answer, content: [{ type: 'output_text', text: '说明。' }, refusal] }), '说明。无法执行');
+});
+
 function entry(fields: Record<string, unknown>): TimelineEntry {
 	const itemId = nextId++;
 	return { itemId, contentNumber: itemId, wakes: false, contextState: 'visible', summaryItemId: null, createdAt: itemId, ...fields } as unknown as TimelineEntry;
@@ -60,6 +78,17 @@ test('压缩记录带着紧跟在后面的卡片；前面没有记录的卡片�
 		'optimization: ', 'optimization: ',
 		'run',
 	]);
+});
+
+test('异常重启时给未完成的整理显示只读入口，正常整理仍只有卡片', () => {
+	const entries = [record()];
+	const runs = [
+		{ runId: 1, kind: 'optimization', status: 'completed', endedAt: 1000 },
+		{ runId: 2, kind: 'optimization', status: 'stopped', recoveredOptimization: true, endedAt: 1001 },
+		{ runId: 3, kind: 'response', status: 'stopped', recoveredOptimization: true, endedAt: 1002 },
+	] as never;
+	const rows = buildRows(entries, runs, true);
+	assert.deepEqual(rows.map(row => row.kind === 'run' ? row.run.runId : row.kind), ['optimization', 2, 3]);
 });
 
 test('重新排行时内容没变的行沿用上一次的对象；调用有了结果的那段过程和新增的行是新的', () => {
