@@ -174,7 +174,7 @@ export function parseDefinition(text: string): DefinitionParseResult {
 	if ('idleCompaction' in value) {
 		const idle = value['idleCompaction'];
 		if (!isRecord(idle)) {
-			issues.push('idleCompaction 必须是对象，例如 { "enabled": true, "tokens": 200000, "idleMinutes": 55 }');
+			issues.push('idleCompaction 必须是对象，例如 { "enabled": true, "tokens": 200000, "idleMinutes": 25 }');
 		} else {
 			const enabled = idle['enabled'];
 			if (typeof enabled !== 'boolean') issues.push('idleCompaction.enabled 必须是 true 或 false');

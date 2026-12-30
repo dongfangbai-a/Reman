@@ -282,20 +282,24 @@ test('缓存过期前整理：member.json 没写时是默认设置；只改这�
 	const runtime = testRuntime(t);
 	const member = addAi(runtime, '沈安', { description: '主持人', maxTerminals: 5 });
 	const file = () => JSON.parse(readFileSync(join(runtime.memberFolders.directory, '沈安', 'member.json'), 'utf8'));
-	assert.deepEqual(member.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
-	assert.deepEqual(runtime.members.createHuman('张三').idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(member.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 25 });
+	assert.deepEqual(runtime.members.createHuman('张三').idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 25 });
 
 	// tokens、idleMinutes 可以不写，不写时用默认值。
 	const minimal = runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true });
-	assert.deepEqual(minimal.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
-	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5, idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+	assert.deepEqual(minimal.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 25 });
+	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5, idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 25 } });
 
 	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
 	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: true, tokens: 350_000, idleMinutes: 30 });
+	// 已明确写入的旧值保留，不随默认值改动。
+	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: true, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5, idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
 	// 关掉、阈值和空闲时间都改回默认值：不写进文件。
-	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+	runtime.memberFolders.setIdleCompaction(member.memberId, { enabled: false, tokens: 200_000, idleMinutes: 25 });
 	assert.deepEqual(file(), { description: '主持人', maxTerminals: 5 });
-	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55 });
+	assert.deepEqual(runtime.members.get(member.memberId)!.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 25 });
 
 	// 写错：什么都不改。
 	for (const [value, problem] of [

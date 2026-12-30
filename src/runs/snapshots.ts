@@ -521,7 +521,7 @@ function effectiveFact(key: string, state: IState, priorLabel?: string): IFact |
 		case 'tool':
 		case 'skill': {
 			const summary = kind === 'tool' ? state.tools.find(([name]) => name === id)?.[1].summary : state.listing.skills.find(([name]) => name === id)?.[1];
-			const text = summary === undefined ? `- ${id} is not available.` : kind === 'tool'
+			const text = summary === undefined ? `- ${id} is no longer available.` : kind === 'tool'
 				? `Available tool:\n- ${id}: ${summary}\nUse more_tools describe to read its definition and more_tools call to run it.`
 				: `Available skill:\n- ${id}: ${summary}\nUse read_skill with its name to read the complete skill.`;
 			return fact(key, TOOLS, 'Tools and skills', text, `${summary === undefined ? '已停用' : '可用'} ${kind} ${id}`, summary ?? null);

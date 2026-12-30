@@ -76,7 +76,7 @@ test('工具列表、运行环境和通讯录是快照：变动不改快照，�
 	assert.deepEqual(second!.tools, first!.tools);
 	assert.equal(openingOf(second!.input), openingOf(first!.input));
 	const text = lastText(second!)!;
-	assert.match(text, /browser is not available/);
+	assert.match(text, /browser is no longer available/);
 	assert.match(text, /drafts: 写草稿的方法/);
 	assert.ok(text.includes(`Group chat "项目组" (${group.groupId})`));
 	assert.ok(text.includes(`- You can message 李四 (${other.memberId}, human) directly.`));
@@ -346,7 +346,7 @@ test('靠前整理可采用工具变动，单独换模型保留前缀并通知�
 	assert.deepEqual(switched.tools, beforeSwitch.tools);
 	assert.deepEqual(switched.input.slice(0, 2), beforeSwitch.input.slice(0, 2));
 	assert.equal(switched.promptCacheKey, beforeSwitch.promptCacheKey);
-	assert.match(lastText(switched)!, /browser is not available/);
+	assert.match(lastText(switched)!, /browser is no longer available/);
 	await runtime.close();
 });
 

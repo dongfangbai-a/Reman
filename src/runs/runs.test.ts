@@ -2940,6 +2940,19 @@ test('缓存过期前整理：停止运行满 K 分钟、输入到了阈值就�
 	await runtime.close();
 });
 
+test('缓存过期前整理：不写空闲时间时默认 25 分钟', async t => {
+	const { runtime, host, advance, check, optimizations, status, now } = await idleSetup(t, { idleCompaction: { enabled: false, tokens: 80_000, idleMinutes: 55 } });
+	runtime.memberFolders.setIdleCompaction(host.memberId, { enabled: true, tokens: 80_000 });
+	assert.deepEqual(status(), { enabled: true, tokens: 80_000, idleMinutes: 25, chance: true, idleSince: now(), outcome: null });
+	advance(24 * 60_000);
+	await check();
+	assert.equal(optimizations(), 0);
+	advance(60_000);
+	await check();
+	assert.equal(optimizations(), 1);
+	await runtime.close();
+});
+
 test('缓存过期前整理：整理出错后不再试；手动压缩之后才有新的机会，空闲时间重新算', async t => {
 	const { runtime, host, model, advance, check, optimizations, status, runs } = await idleSetup(t);
 	model.script = (_, _index, request) => isCompaction(request) ? [say('不知道')] : [];

@@ -50,7 +50,7 @@ export interface IMember {
 	readonly timeAwareness: boolean;
 	/** 最多同时保留几个自己建的终端；成员文件没写时是 DEFAULT_MAX_TERMINALS，真人不建终端。 */
 	readonly maxTerminals: number;
-	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 55 分钟）。真人不运行模型，是默认设置。 */
+	/** 缓存过期前整理的设置；成员文件没写时是默认设置（不开，20 万 token，空闲 25 分钟）。真人不运行模型，是默认设置。 */
 	readonly idleCompaction: IIdleCompaction;
 	/** 头像内容的哈希；null 表示没有头像。 */
 	readonly avatar: string | null;

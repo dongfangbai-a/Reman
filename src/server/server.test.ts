@@ -330,7 +330,7 @@ test('缓存过期前整理的接口：查状态、改设置写回 member.json�
 	// 运行时启动后还没运行过：没有机会。
 	const initial = await call('GET', ai.memberId);
 	assert.equal(initial.status, 200);
-	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+	assert.deepEqual(initial.body.idleCompaction, { enabled: false, tokens: 200_000, idleMinutes: 25, chance: false, idleSince: null, outcome: null });
 
 	const saved = await call('PUT', ai.memberId, { enabled: true, tokens: 350_000, idleMinutes: 30 });
 	assert.equal(saved.status, 200);
@@ -338,13 +338,13 @@ test('缓存过期前整理的接口：查状态、改设置写回 member.json�
 	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 350_000, idleMinutes: 30 } });
 	// 阈值和空闲时间可以不写。
 	const minimal = await call('PUT', ai.memberId, { enabled: true });
-	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55 });
-	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 55, chance: false, idleSince: null, outcome: null });
+	assert.deepEqual(minimal.body.member.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 25 });
+	assert.deepEqual((await call('GET', ai.memberId)).body.idleCompaction, { enabled: true, tokens: 200_000, idleMinutes: 25, chance: false, idleSince: null, outcome: null });
 
 	const bad = await call('PUT', ai.memberId, { enabled: true, tokens: -1 });
 	assert.equal(bad.status, 400);
 	assert.match(bad.body.error.message, /idleCompaction.tokens 必须是 80000 到 1000000 的整数/);
-	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 55 } });
+	assert.deepEqual(file(), { idleCompaction: { enabled: true, tokens: 200_000, idleMinutes: 25 } });
 	assert.equal((await call('PUT', human.memberId, { enabled: true })).status, 400);
 	assert.equal((await call('GET', 'M_NOPE0')).status, 404);
 });
