@@ -84,6 +84,7 @@ export function contentHeaders(mime: string): Record<string, string> {
 /** 发回本机文件的内容，支持单个 Range（拖进度、只取开头）。 */
 export function sendLocalFile(request: IncomingMessage, response: ServerResponse, info: ILocalFileInfo, download: boolean): void {
 	if (info.kind !== 'file') throw invalid('该路径是文件夹');
+	if (response.destroyed) return;
 	const size = info.size!;
 	const headers: Record<string, string> = {
 		...contentHeaders(info.mime!),
@@ -104,6 +105,8 @@ export function sendLocalFile(request: IncomingMessage, response: ServerResponse
 		return;
 	}
 	const stream = createReadStream(info.path, { start, end });
+	// 切走预览、取消下载时 pipe 只解除连接，不会关闭暂停的文件流。
+	response.once('close', () => stream.destroy());
 	stream.on('error', () => response.destroy());
 	stream.pipe(response);
 }

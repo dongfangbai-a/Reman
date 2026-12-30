@@ -15,7 +15,16 @@ export default defineConfig(({ mode }) => {
 	const dataDirectory = env['HUMAN_DATA_DIR'] || defaultDataDirectory();
 	const token = () => (JSON.parse(readFileSync(join(dataDirectory, 'runtime.json'), 'utf8')) as { token: string }).token;
 	return {
-		plugins: [react(), tailwindcss()],
+		plugins: [react(), tailwindcss(), {
+			// 网页端只分发构建产物，不带 node_modules。把解析器的许可和依赖声明一起交付给桌面端。
+			name: 'office-notices',
+			apply: 'build',
+			generateBundle() {
+				const directory = join(import.meta.dirname, 'node_modules', '@silurus', 'ooxml');
+				const source = ['LICENSE', 'THIRD_PARTY_NOTICES.md'].map(name => readFileSync(join(directory, name), 'utf8')).join('\n');
+				this.emitFile({ type: 'asset', fileName: 'licenses/ooxml.txt', source });
+			},
+		}],
 		// 代码高亮的 Worker 里按需加载语言，要能分块。
 		worker: { format: 'es' },
 		// 代码高亮的语言和引擎按需加载，单个比较大，不影响首屏。

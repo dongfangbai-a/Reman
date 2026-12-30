@@ -19,6 +19,9 @@ npm 依赖不随仓库分发，装依赖时由各包自己带来，许可在各�
 | pdf-lib | 1.17.1 | npm 依赖 | MIT |
 | @pdf-lib/fontkit | 1.1.1 | npm 依赖 | MIT |
 | Winston | 3.19.0 | 生产 npm 依赖，随 Windows 桌面运行时组装 | MIT |
+| [@silurus/ooxml](https://github.com/yukiyokotani/office-open-xml-viewer) | 0.92.0 | 网页端 Office 预览，随 Windows 桌面运行时组装 | MIT |
+
+网页端构建时将 `@silurus/ooxml` 的 `LICENSE` 和 `THIRD_PARTY_NOTICES.md` 合并到 `web/dist/licenses/ooxml.txt`，随预览组件和 WebAssembly 解析器分发。
 
 Winston 使用内置的 File Transport。其新增的间接依赖为 MIT 或 ISC（`inherits`）。精确版本与许可记录见 `package-lock.json`，对应许可文件随桌面运行时的 `node_modules` 分发。
 

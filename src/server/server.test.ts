@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { request, type IncomingMessage } from 'node:http';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, type ReadStream } from 'node:fs';
+import { createServer, request, type IncomingMessage } from 'node:http';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -14,6 +14,7 @@ import type { IModelClient, IModelRequest, IModelResponse } from '../models/clie
 import { ModelConfig, type IModelList } from '../models/config.ts';
 import type { ContextSnapshots } from '../runs/snapshots.ts';
 import { addAi, isCompaction, isolateHome, temporaryDirectory, testModels, testRuntime, testSubMemberModels } from '../testing.ts';
+import { sendLocalFile } from './files.ts';
 import { RuntimeServer } from './server.ts';
 
 test('客户端中途断开（手机退到后台、隧道重置）不算运行时的错，之后照旧能服务', async t => {
@@ -128,6 +129,9 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 	mkdirSync(join(web, 'assets'), { recursive: true });
 	writeFileSync(join(web, 'index.html'), '<html>首页</html>');
 	writeFileSync(join(web, 'assets', 'app.js'), 'console.log(1)');
+	writeFileSync(join(web, 'assets', 'office-worker.mjs'), 'export {}');
+	writeFileSync(join(web, 'assets', 'parser.wasm'), Buffer.from([0, 97, 115, 109]));
+	writeFileSync(join(web, 'notices.txt'), 'MIT License');
 	const runtime = testRuntime(t);
 	const server = new RuntimeServer(runtime, 'secret', web);
 	const base = `http://127.0.0.1:${await server.listen()}`;
@@ -138,6 +142,9 @@ test('网页端：静态文件不要认证，令牌换 Cookie 后靠 Cookie 访�
 
 	assert.equal(await (await fetch(`${base}/chat/group/G_1`)).text(), '<html>首页</html>');
 	assert.equal((await fetch(`${base}/assets/app.js`)).headers.get('content-type'), 'text/javascript; charset=utf-8');
+	assert.equal((await fetch(`${base}/assets/office-worker.mjs`)).headers.get('content-type'), 'text/javascript; charset=utf-8');
+	assert.equal((await fetch(`${base}/assets/parser.wasm`)).headers.get('content-type'), 'application/wasm');
+	assert.equal((await fetch(`${base}/notices.txt`)).headers.get('content-type'), 'text/plain; charset=utf-8');
 	assert.equal((await fetch(`${base}/v1/members`)).status, 401);
 
 	const session = await fetch(`${base}/v1/session`, { method: 'POST', headers: { Authorization: 'Bearer secret' } });
@@ -1474,6 +1481,30 @@ test('成员页概览：AI 成员最近的结果和使用者看过没有，真�
 	assert.equal((await overview()).has(ai.memberId), false);
 });
 
+test('本机文件：切走预览中断传输时关闭尚未读完的文件流', { timeout: 5000 }, async t => {
+	const name = '表格.xlsx';
+	const path = join(temporaryDirectory(t), name);
+	const size = 512 * 1024;
+	writeFileSync(path, Buffer.alloc(size));
+	const stopped = Promise.withResolvers<ReadStream>();
+	const server = createServer((req, res) => {
+		res.once('pipe', (stream: ReadStream) => {
+			stream.once('close', () => stopped.resolve(stream));
+			stream.once('data', () => res.destroy());
+		});
+		sendLocalFile(req, res, { kind: 'file', path, name, size, modifiedAt: 0, mime: 'application/octet-stream' }, false);
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => server.close());
+	const address = server.address();
+	assert.ok(address && typeof address !== 'string');
+	const req = request({ host: '127.0.0.1', port: address.port, headers: { Range: `bytes=0-${size - 1}` } }, response => response.resume());
+	req.on('error', () => {}); // 刻意中断的请求可能在响应头发出前就被重置。
+	req.end();
+	const stream = await stopped.promise;
+	assert.ok(stream.closed && stream.bytesRead < size);
+});
+
 test('本机文件：要完整路径，按范围取内容，HTML 按纯文本发，运行时的敏感文件不返回', async t => {
 	const data = temporaryDirectory(t);
 	const runtime = testRuntime(t, { dataDirectory: data });
@@ -1494,6 +1525,20 @@ test('本机文件：要完整路径，按范围取内容，HTML 按纯文本发
 	const part = await get(`/v1/files/content${query(notes)}`, { Range: 'bytes=0-1' });
 	assert.equal(part.status, 206);
 	assert.equal(await part.text(), '# ');
+
+	// Office 按取到的大小限定读取范围；两次请求之间变大，要能从响应头发现而不是解析截断的包。
+	const book = join(directory, '报告.XLSX');
+	writeFileSync(book, Buffer.alloc(3));
+	const before = await (await get(`/v1/files${query(book)}`)).json() as { size: number; mime: string };
+	assert.equal(before.mime, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+	writeFileSync(book, Buffer.alloc(8));
+	const preview = await get(`/v1/files/content${query(book)}`, { Range: `bytes=0-${before.size - 1}` });
+	assert.equal(preview.status, 206);
+	assert.equal(preview.headers.get('content-range'), 'bytes 0-2/8');
+	assert.equal((await preview.arrayBuffer()).byteLength, 3);
+	const download = await get(`/v1/files/content${query(book)}&download=1`);
+	assert.match(download.headers.get('content-disposition')!, /^attachment;/);
+	assert.equal((await download.arrayBuffer()).byteLength, 8);
 
 	const page = join(directory, 'page.html');
 	writeFileSync(page, '<script>alert(1)</script>');
