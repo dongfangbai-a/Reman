@@ -82,10 +82,10 @@ test('同证据反例：250K 预计输入不能作为放行依据；预算拦住
 		units: [output, dropped].map(u => [replayKey(u), u.tokens.digest] as const) };
 	const terms = projectInput(39995, [output, extra], anchor);
 	assert.equal(terms.measured.tokens, 250000);
-	assert.equal(terms.budgets.at(-1), 510000);
+	assert.equal(terms.measured.budget, 510000);
 	const full = projectInput(39995, [output, dropped], anchor);
 	assert.equal(full.measured.tokens, 330000);
-	assert.equal(full.budgets.at(-1), 330000);
+	assert.equal(full.measured.budget, 330000);
 });
 
 
@@ -112,14 +112,14 @@ test('无图长思考、低估补差及历史向上替代，未实报的新增�
 		const anchor = { ...proof, actual, raw, retained: true, units: [[replayKey(output), output.tokens.digest] as const], replacements: new Map([[1,o]]) };
 		const result = projectInput(k - size - 5, [output, extra], anchor);
 		assert.equal(result.measured.tokens, expected);
-		assert.ok(result.budgets.at(-1)! >= expected);
+		assert.ok(result.measured.budget >= expected);
 	}
 	const long = group(10, 800000);
 	const anchor = { ...proof, actual: 334746, raw: 1117024, units: [[replayKey(long), long.tokens.digest] as const] };
 	const request = projectInput(317019, [long, unit(11, [userMessage('a'.repeat(9144))])], anchor);
 	assert.equal(request.raw, 1119314);
 	assert.equal(request.measured.tokens, 337036);
-	assert.equal(request.budgets.at(-1), 337036);
+	assert.equal(request.measured.budget, 337036);
 	assert.equal(request.measured.tokens - 336998, 38);
 });
 
@@ -131,10 +131,10 @@ test('最新输出生成与回放不对称，未覆盖组单独留出空间；�
 		const anchor = { ...proof, actual: 39995, raw: 39995, units: [], output: { tokens: reported, digest: fingerprint(generated) } };
 		const result = projectInput(39995, [last, tail], anchor);
 		assert.equal(result.measured.tokens, 240000 + reported);
-		assert.equal(result.budgets.at(-1), 510000);
+		assert.equal(result.measured.budget, 510000);
 		for (const replay of [10000, 140000, 270000]) {
 			const real = 240000 + replay;
-			for (const w of [499999, 500000, 509999, 510000, 510001]) if (result.budgets.at(-1)! <= w) assert.ok(real <= w);
+			for (const w of [499999, 500000, 509999, 510000, 510001]) if (result.measured.budget <= w) assert.ok(real <= w);
 		}
 	}
 });
@@ -147,5 +147,22 @@ test('不同历史输出的替代方向相反时，装载预算不相互抵消�
 		replacements: new Map([[1,100000], [2,10000]]) };
 	const terms = projectInput(39990, groups, anchor);
 	assert.equal(terms.measured.tokens, 170000);
-	assert.equal(terms.budgets.at(-1), 260000);
+	assert.equal(terms.measured.budget, 260000);
+});
+
+
+test('普通投影不保留分段数组；分段前缀的每一项与单独投影一致，失效时覆盖旧值', () => {
+	const units = [...original, unit(20, [userMessage('追加')])];
+	for (const anchor of [undefined, proof, { ...proof, retained: true }, { ...proof, units: [...proof.units].reverse() }]) {
+		const totals = { budgets: [0], cumulative: [0], adjusted: [0] };
+		const normal = projectInput(634_208, units, anchor);
+		assert.ok(!('budgets' in normal));
+		assert.deepEqual(projectInput(634_208, units, anchor, false, 'no_report', totals), normal);
+		for (let i = 0; i <= units.length; i++) {
+			const step = projectInput(634_208, units.slice(0, i), normal.measured.reason === 'unverified' ? undefined : anchor);
+			assert.equal(totals.budgets[i], step.measured.budget);
+			assert.equal(totals.cumulative[i], step.measured.tokens);
+			assert.equal(totals.adjusted[i], step.raw);
+		}
+	}
 });

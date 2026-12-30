@@ -19,7 +19,7 @@ import { externalBody, searchText } from './describe.ts';
 import type { IFunctionTool, IModelUsage } from '../models/client.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { ESTIMATE_VERSION, estimateReplayTokens, estimateTokens, fingerprint, replayUsage } from './tokens.ts';
-import type { InputEstimates, IMeasuredUsage, UsageBasis } from './inputEstimate.ts';
+import type { InputEstimates, IMeasuredUsage, IPrefixTotals, UsageBasis } from './inputEstimate.ts';
 export type { IMeasuredUsage, UsageBasis } from './inputEstimate.ts';
 
 interface ICompactionTarget {
@@ -34,6 +34,7 @@ interface ICompactionTarget {
 
 export interface IOptimizationRequest {
 	readonly input: object[];
+	readonly images: boolean;
 	/** 实际发出的时间线在对话输入中原样连续保留了几个单元。 */
 	readonly sharedUnits: number;
 	/** 生成整理任务时读取的记忆正文，用于落地前识别并发修改。 */
@@ -49,8 +50,6 @@ export interface IOptimizationRequest {
 	readonly separateCalibration: boolean;
 	readonly predicted: number;
 	readonly inputProof?: string;
-	/** 当前准备过程使用，绝不随检查点保存。 */
-	readonly imageProof?: readonly { input: readonly object[]; digest: string }[];
 	readonly basis: UsageBasis;
 	readonly reason: string;
 	/** 最早一组不能拆开，连这组也放不下时不发请求。 */
@@ -180,17 +179,17 @@ export class Optimizer {
 
 	/** 预览和整理共用对话侧的用量与校准依据，和成员页的上下文环一致。 */
 	measured(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], tools?: readonly IFunctionTool[]): IMeasuredUsage {
-		const terms = this.estimates.project(member, prefix, tools ?? this.snapshots.current(member).tools, units);
-		return { ...terms.measured, budget: terms.budgets.at(-1)! };
+		return this.estimates.project(member, prefix, tools ?? this.snapshots.current(member).tools, units).measured;
 	}
 
 	/** 上下文用量和各部分的分布。各部分是估算，按比例分摊到 inputTokens 算出的输入上。 */
-	usageParts(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], snapshot: IContextSnapshot) {
+	usageParts(member: IMember, prefix: readonly object[], units: readonly IUnitShape[], snapshot: IContextSnapshot, fixed: number) {
 		const memorySection = this.context.memorySection(member, snapshot);
 		const memory = memorySection ? estimateTokens([userMessage(memorySection)]) : 0;
+		const opening = estimateTokens(prefix);
 		const estimates: Record<ContextCategory, number> = {
-			system: Math.max(0, estimateTokens(prefix) - memory),
-			tools: estimateTokens(snapshot.tools),
+			system: Math.max(0, opening - memory),
+			tools: fixed - opening,
 			memory,
 			incoming: 0, toolCalls: 0, outputs: 0, summaries: 0,
 		};
@@ -283,7 +282,7 @@ export class Optimizer {
 	 */
 	request(
 		member: IMember, prefix: readonly object[], contextWindow: number, units: readonly ContextUnit[] = this.context.units(member.memberId),
-		inputTokens = this.inputTokens(member, prefix, units), target?: ICompactionTarget, snapshot: IContextSnapshot = this.snapshots.current(member),
+		measurement: IMeasuredUsage | undefined = undefined, target?: ICompactionTarget, snapshot: IContextSnapshot = this.snapshots.current(member),
 		original?: { readonly groups: ReadonlySet<number>; readonly carried: ReadonlySet<number>; readonly partial: boolean },
 	): IOptimizationRequest | undefined {
 		const groups = this.groups(member.memberId, units, contextWindow);
@@ -299,19 +298,19 @@ export class Optimizer {
 		const memoryBefore = snapshot.knownMemory;
 		const memory = memoryTask(memoryBefore, snapshot.memory);
 		const noticeId = snapshot.memoryNoticeId;
-		const fixed = this.fixedTokens(member, prefix, snapshot.tools);
-		const before = fixed + totalTokens(units);
+		const projection = measurement ?? this.measured(member, prefix, units, snapshot.tools);
+		const { fixed, raw: before, tokens: inputTokens } = projection;
 		// 分组和校验始终引用原始单元。按目标模型重放时只替换要发的输入和预算，不改变内容编号或对话侧估算。
 		const converted = new Map<ContextUnit, { input: readonly object[]; tokens: number; digest: string }>();
-		if (target) {
+		if (target?.crossModel) {
+			const reports = this.context.compactionUsage(units, target.ref);
 			for (const unit of units) {
-				const replay = target.crossModel ? compactionInput(unit, target.ref) : unit.input;
-				const image = target.crossModel && unit.tokens.images;
+				const replay = compactionInput(unit, target.ref);
+				const image = unit.tokens.images;
 				if (image || replay !== unit.input) {
 					const measured = image ? target.imageInput(replay) : replay;
 					// 整理模型可能正是这次历史回复的来源。只有原生回放才能用原请求的生成量。
-					const usage = unit.kind === 'request' && unit.origin?.provider === target.ref.provider && unit.origin.model === target.ref.model
-						? unit.replayUsage : undefined;
+					const usage = unit.kind === 'request' ? reports.get(unit.requestId) : undefined;
 					const tokens = estimateReplayTokens(measured, usage, unit.number !== null);
 					converted.set(unit, { input: replay, tokens, digest: fingerprint(measured) });
 				}
@@ -320,7 +319,6 @@ export class Optimizer {
 		const cost = (unit: ContextUnit) => converted.get(unit)?.tokens ?? unit.tokens.other + unit.tokens.thinking;
 		const groupCost = (group: IGroup<ContextUnit>) => group.units.reduce((sum, unit) => sum + cost(unit), 0);
 		const separate = !!target?.differentScope;
-		const projection = this.estimates.project(member, prefix, snapshot.tools, units, true);
 		const history = target && this.compactionHistory(member.memberId, target);
 		// 预算保护只取更严格的一项，不乘已经校准过的实报。跨模型冷启动和明确拒绝只限制装载。
 		const prior = target?.crossModel ? history?.ratio ?? INITIAL_CROSS_MODEL_SCALE : Math.max(history?.ratio ?? 1,
@@ -330,7 +328,15 @@ export class Optimizer {
 		// 重试锁定的是已领取组，不保证仍是当前前缀。只对实际带上的范围重新累计一次。
 		const candidates = original ? groups.filter(group => original.carried.has(group.number)) : groups;
 		const continuous = candidates.every((group, index) => group === groups[index]);
-		const terms = continuous ? projection : this.estimates.project(member, prefix, snapshot.tools, candidates.flatMap(group => group.units), true);
+		// 能整包带上就直接沿用对话计量。确定要分段才收集前缀；跨环境只使用转换后的实际范围。
+		let terms: IPrefixTotals | undefined;
+		let range = projection;
+		const prefixes = () => {
+			if (separate) return;
+			terms = { budgets: [], cumulative: [], adjusted: [] };
+			range = this.estimates.project(member, prefix, snapshot.tools, continuous ? units : candidates.flatMap(group => group.units), terms).measured;
+		};
+		if (candidates.length !== groups.length) prefixes();
 		const totals = [{ end: 0, carried: fixed, eligible: 0, summaries: 0, boundary: undefined as number | undefined }];
 		for (const group of candidates) {
 			const prev = totals.at(-1)!;
@@ -344,8 +350,8 @@ export class Optimizer {
 		}
 		const budget = (count: number, instruction: number) => {
 			const { carried, end } = totals[count]!;
-			const required = separate ? carried : terms.budgets[end]!;
-			const adjusted = separate ? carried : terms.adjusted[end]!;
+			const required = separate ? carried : terms ? terms.budgets[end]! : range.budget;
+			const adjusted = separate ? carried : terms ? terms.adjusted[end]! : range.adjusted;
 			return Math.max(required + instruction, prior > 1 ? Math.ceil(prior * (adjusted + instruction)) : 0,
 				Math.ceil(cap * (carried + instruction)));
 		};
@@ -357,12 +363,13 @@ export class Optimizer {
 			const share = summaries / contextWindow > SUMMARY_SHARE_LIMIT ? summaries / contextWindow : undefined;
 			const task = developerMessage(this.taskText(memoryIndex >= 0 && memoryIndex < count ? memoryInNotice : memory, feedback, { boundary, partial, share, included: count, eligible }));
 			const instruction = estimateTokens([task]);
-			const predicted = (separate ? carried : terms.cumulative[end]!) + instruction;
+			const predicted = (separate ? carried : terms ? terms.cumulative[end]! : range.tokens) + instruction;
 			return { partial, share, task, firstEstimate: carried + instruction, measured: budget(count, instruction), predicted };
 		};
 		let count = candidates.length;
 		let plan = measure(count);
 		if (!original && plan.measured > limit && count > 1) {
+			prefixes();
 			// 越过实报边界可能跳变。从后往前找，先用最短指令排除，再核实际指令；不假定单调。
 			const minInstruction = (text: string) => estimateTokens([developerMessage(this.taskText(text, feedback, { partial: true }))]);
 			const minTask = Math.min(minInstruction(memory), minInstruction(memoryInNotice));
@@ -381,7 +388,6 @@ export class Optimizer {
 		const carried = carriedUnits.flatMap(unit => converted.get(unit)?.input ?? unit.input);
 		const digests = carriedUnits.map(unit => converted.get(unit)?.digest ?? unit.tokens.digest);
 		const inputProof = target && fingerprint([target.scope, snapshot.tools, prefix, digests, task]);
-		const imageProof = carriedUnits.flatMap((unit, index) => unit.tokens.images ? [{ input: converted.get(unit)?.input ?? unit.input, digest: digests[index]! }] : []);
 		let sharedUnits = 0;
 		if (!target?.crossModel) {
 			for (const unit of carriedUnits) {
@@ -390,10 +396,10 @@ export class Optimizer {
 			}
 		}
 		return {
-			input: [...prefix, ...carried, task], sharedUnits, memoryBefore, inputProof, imageProof,
+			input: [...prefix, ...carried, task], images: carriedUnits.some(unit => unit.tokens.images), sharedUnits, memoryBefore, inputProof,
 			inputTokens, contextWindow, before, compactionWindow, compactionScale: scale, separateCalibration: separate || !!target?.dedicated,
-			predicted: plan.predicted, basis: separate ? 'estimate' : partial && terms.measured.basis !== 'estimate' ? 'scaled' : terms.measured.basis,
-			reason: partial ? 'segment' : separate ? 'environment' : terms.measured.reason,
+			predicted: plan.predicted, basis: separate ? 'estimate' : partial && range.basis !== 'estimate' ? 'scaled' : range.basis,
+			reason: partial ? 'segment' : separate ? 'environment' : range.reason,
 			overBudget: !processable.length || !Number.isSafeInteger(measured) || measured > limit, firstEstimate, retryBudget: compactionWindow - measured,
 			groups: new Map(processable.map(group => [group.number, group.units])),
 			carriedNumbers: included.map(group => group.number),

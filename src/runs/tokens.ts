@@ -31,23 +31,24 @@ export function replayUsage(reasoning: unknown, output: unknown): ReplayUsage | 
 
 /** 只传一次响应的完整回放。缺思考明细时，从总输出中只扣正文和工具调用，不扣编号、结果或占位。
  * 预览将整组思考量记在最后一条密文上；明密混合时无法分离，仍按实际回放逐项估算。 */
-function itemEstimates(input: readonly object[], usage: ReplayUsage | undefined, numbered: boolean): number[] {
+export function itemEstimates(input: readonly object[], usage: ReplayUsage | undefined, numbered: boolean): number[] {
 	if (!usage) return input.map(estimateItemTokens);
 	let last = -1, generated = 0;
-	const costs: number[] = [];
-	for (const item of input) {
+	const costs = new Array<number>(input.length);
+	for (let index = 0; index < input.length; index++) {
+		const item = input[index]!;
 		const type = 'type' in item ? item.type : undefined;
 		if (type === 'reasoning') {
 			if (!('encrypted_content' in item) || typeof item.encrypted_content !== 'string' || !item.encrypted_content) return input.map(estimateItemTokens);
-			last = costs.length;
-			costs.push(0);
+			last = index;
+			costs[index] = 0;
 		} else {
 			const cost = estimateItemTokens(item);
-			if (usage.kind === 'output' && !(numbered && !costs.length) && type !== 'function_call_output') {
+			if (usage.kind === 'output' && !(numbered && !index) && type !== 'function_call_output') {
 				if (type !== 'message' && type !== 'function_call') return input.map(estimateItemTokens);
 				generated += cost;
 			}
-			costs.push(cost);
+			costs[index] = cost;
 		}
 	}
 	if (last >= 0) costs[last] = Math.max(0, usage.tokens - generated);
@@ -77,8 +78,6 @@ export function estimateSplit(items: readonly object[]): { readonly other: numbe
  * （用量的总数由各部分按比例分摊，编号消息算在 other 里）。
  */
 export interface IUnitTokens {
-	/** 按回放顺序，预览直接复用各项计量（含图片尺寸与整组思考量）。 */
-	readonly items: readonly number[];
 	readonly usage?: ReplayUsage;
 	readonly digest: string;
 	readonly output?: { readonly digest: string; readonly raw: number };
@@ -104,12 +103,12 @@ export function unitTokens(
 		&& !previous.tokens.images && previous.tokens.digest === digest
 		&& previous.tokens.usage?.kind === usage?.kind && previous.tokens.usage?.tokens === usage?.tokens) return previous.tokens;
 
-	const items = itemEstimates(input, kind === 'request' ? usage : undefined, numbered);
+	const items = kind === 'request' && usage ? itemEstimates(input, usage, numbered) : undefined;
 	const tokens = { other: 0, thinking: 0, incoming: 0, summaries: 0, toolCalls: 0, outputs: 0 };
 	const replay: object[] = [];
 	let raw = 0;
 	input.forEach((item, index) => {
-		const value = items[index]!;
+		const value = items ? items[index]! : estimateItemTokens(item);
 		const type = (item as Record<string, unknown>)['type'];
 		if (type === 'reasoning') tokens.thinking += value;
 		else tokens.other += value;
@@ -123,7 +122,7 @@ export function unitTokens(
 	});
 	// replay 只会从 input 按序剔除编号和工具结果。没有剔除项时，整组指纹就是输出指纹。
 	const output = replay.length ? { digest: replay.length === input.length ? digest : fingerprint(replay), raw } : undefined;
-	return { ...tokens, items, usage, digest, images, output };
+	return { ...tokens, usage, digest, images, output };
 }
 
 const bytes = (value: unknown) => typeof value === 'string' ? Buffer.byteLength(value) : 0;

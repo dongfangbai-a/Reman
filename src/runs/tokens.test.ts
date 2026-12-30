@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { estimateSize } from '../resources/imageSize.ts';
-import { estimateItemTokens, estimateReplayTokens, estimateTokens, fingerprint, replayUsage, unitTokens } from './tokens.ts';
+import { estimateItemTokens, estimateReplayTokens, estimateTokens, fingerprint, itemEstimates, replayUsage, unitTokens } from './tokens.ts';
 
 /** 3000 个字节的假二进制，编码成 base64（4000 个字符）。 */
 const BINARY = Buffer.alloc(3000, 7).toString('base64');
@@ -47,7 +47,7 @@ test('原生密文以每次响应为单位，只在最后一条计量，编号�
 	for (const amount of [0, 73, 4_000]) {
 		const usage = replayUsage(amount, 5000);
 		const tokens = unitTokens('request', true, items, false, { kind: 'request', number: 1, tokens: raw }, usage);
-		assert.deepEqual(tokens.items, [5, 0, 5, amount, 5, 5]);
+		assert.deepEqual(itemEstimates(items, tokens.usage, true), [5, 0, 5, amount, 5, 5]);
 		assert.equal(tokens.thinking, amount);
 		assert.equal(tokens.other, 20);
 		assert.equal(tokens.outputs, 5 + amount);
@@ -75,7 +75,7 @@ test('总输出只扣正文和调用，编号、结果和图片另计；反推�
 	const items = [number, thought, message, call, thought, result];
 	const usage = replayUsage(null, 73);
 	const tokens = unitTokens('request', true, items, false, undefined, usage);
-	assert.deepEqual(tokens.items, [5, 0, 5, 5, 63, 5]);
+	assert.deepEqual(itemEstimates(items, tokens.usage, true), [5, 0, 5, 5, 63, 5]);
 	assert.equal(tokens.thinking, 63);
 	assert.equal(tokens.output?.raw, 73);
 	assert.equal(tokens.outputs, 68);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runtimeDirectories } from '../dataDirectory.ts';
@@ -7,6 +7,7 @@ import { Secrets } from '../common/secrets.ts';
 import type { IMemberDefinition } from '../members/definition.ts';
 import { PendingFileOperationError } from '../members/fileOperations.ts';
 import { ModelError, requestBody, type IModelRequest, type IModelResponse } from '../models/client.ts';
+import type { Optimizer } from './optimizer.ts';
 import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
 import { addAi, isCompaction, temporaryDirectory } from '../testing.ts';
@@ -1120,4 +1121,133 @@ test('连续缺报仍复用最后的完整锚；被篡改的输出证据仅停�
 	const after = await usage();
 	assert.equal(after.calibrationBasis, 'estimate');
 	assert.equal(after.calibratedTokens, after.totalTokens);
+});
+
+for (const when of ['读取前删除', '读取前替换', '读取后删除', '读取后替换']) test(`普通图片快照：${when}，按本次实际内容计量，下一次重新读取`, async t => {
+	const run = setup(t, {});
+	const { runtime, memberId } = run;
+	const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+	const replacement = Buffer.concat([png, Buffer.from('changed')]);
+	replacement.writeUInt32BE(640, 16);
+	replacement.writeUInt32BE(320, 20);
+	const attachment = runtime.attachments.save('pic.png', png);
+	const materialize = runtime.resources.materialize.bind(runtime.resources);
+	const before = when.includes('前');
+	const remove = when.includes('删除');
+	const change = () => remove ? rmSync(attachment.path) : writeFileSync(attachment.path, replacement);
+	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
+	const project = t.mock.method(optimizer.estimates, 'project');
+	let projections = 0;
+	runtime.resources.materialize = (...args) => {
+		if (before) change();
+		const input = materialize(...args);
+		if (!before) change();
+		runtime.resources.materialize = materialize;
+		return input;
+	};
+	run.client.reply = () => { projections ||= project.mock.callCount(); return { output: [say('OK')], usage: undefined }; };
+	runtime.timeline.appendUserInput(memberId, { text: '看图', attachmentIds: [attachment.attachmentId] });
+	await runtime.runs.idle();
+	assert.equal(projections, before ? 2 : 1);
+	await run.send(1);
+	assert.equal(run.requests.length, 2);
+	const rows = runtime.db.all<{ raw: number; predicted: number; budget: number; bytes: number }>(
+		'SELECT estimated_input_tokens raw, predicted_input_tokens predicted, input_budget_tokens budget, image_base64_bytes bytes FROM model_requests ORDER BY request_id');
+	for (const [i, req] of run.requests.entries()) {
+		const current = !before && !i ? png : remove ? undefined : replacement;
+		assert.ok(JSON.stringify(req.input).includes(current?.toString('base64') ?? 'Image unavailable'));
+		const n = estimate(req);
+		const { raw, predicted, budget, bytes } = rows[i]!;
+		assert.deepEqual([raw, predicted, budget, bytes], [n, n, n, current?.toString('base64').length ?? 0]);
+	}
+});
+
+test('图片在整理首问物化时替换：按实际图计量，full 只构造一次，原输入后接思考、正文、调用、占位和纠错', async t => {
+	const run = setup(t, {});
+	const { runtime, memberId } = run;
+	const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+	const replacement = Buffer.concat([png, Buffer.from('changed')]);
+	replacement.writeUInt32BE(640, 16);
+	const image = runtime.attachments.save('pic.png', png);
+	runtime.timeline.appendUserInput(memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+	await runtime.runs.idle();
+	await run.send(40);
+	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
+	const retries = t.mock.method(optimizer, 'retryInput');
+	const materialize = runtime.resources.materialize.bind(runtime.resources);
+	runtime.resources.materialize = (...args) => {
+		writeFileSync(image.path, replacement);
+		runtime.resources.materialize = materialize;
+		return materialize(...args);
+	};
+	const output = [{ type: 'reasoning', encrypted_content: 'A'.repeat(3000) }, say('bad'),
+		{ type: 'function_call', name: 'shell', arguments: '{}', call_id: 'abc' }];
+	let attempt = 0;
+	run.client.reply = req => ++attempt === 1 ? { output, usage: { inputTokens: 55_000, reasoningTokens: 99, outputTokens: 120 } }
+		: { output: prune(ids(req).slice(0, 8)), usage: undefined };
+	await run.optimize();
+	const [record] = run.records();
+	assert.equal(record?.status, 'completed', record?.error ?? '');
+	assert.equal(record.requests[0]?.retryMode, 'full');
+	assert.equal(retries.mock.callCount(), 1);
+	const [first, second] = run.requests.filter(isCompaction) as [IModelRequest, IModelRequest];
+	assert.ok(JSON.stringify(first.input).includes(replacement.toString('base64')));
+	assert.equal(record.requests[0]!.predictedInputTokens, estimate(first));
+	assert.deepEqual(second.tools, first.tools);
+	assert.deepEqual(second.input.slice(0, first.input.length), first.input);
+	const extra = second.input.slice(first.input.length);
+	assert.equal(extra.length, 5);
+	assert.deepEqual(extra.slice(0, 3), output);
+	assert.equal((extra[3] as { type: string }).type, 'function_call_output');
+	assert.equal((extra[3] as { call_id: string }).call_id, 'abc');
+	assert.equal((extra[4] as { role: string }).role, 'developer');
+	assert.equal(record.requests[1]!.predictedInputTokens, 55_000 + 99 + estimateTokens(extra.slice(1)));
+});
+
+test('纠错时首问图片已删除：重问仍按 full 回放，不能继续套用旧图片的输入实报', async t => {
+	const run = setup(t, {});
+	const { runtime, memberId } = run;
+	const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+	const image = runtime.attachments.save('pic.png', png);
+	runtime.timeline.appendUserInput(memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+	await runtime.runs.idle();
+	await run.send(40);
+	let attempt = 0;
+	run.client.reply = req => {
+		if (++attempt === 1) {
+			rmSync(image.path);
+			return { output: [say('bad')], usage: { inputTokens: 39_000, outputTokens: 20 } };
+		}
+		return { output: prune(ids(req).slice(0, 8)), usage: undefined };
+	};
+	await run.optimize();
+	const record = run.records()[0]!;
+	assert.equal(record.status, 'completed', record.error ?? '');
+	assert.equal(record.requests[0]!.retryMode, 'full');
+	const [first, second] = run.requests.filter(isCompaction) as [IModelRequest, IModelRequest];
+	assert.match(JSON.stringify(first.input), /data:image/);
+	assert.match(JSON.stringify(second.input), /Image unavailable/);
+	assert.deepEqual(second.input.at(-2), say('bad'));
+	assert.equal((second.input.at(-1) as { role: string }).role, 'developer');
+	assert.equal(record.requests[1]!.predictedInputTokens, estimate(second));
+});
+
+test('图片在读取前变大，更新后的装载预算必须阻止超窗发送', async t => {
+	const run = setup(t, {}, 60_000);
+	const { runtime, memberId } = run;
+	const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+	const image = runtime.attachments.save('pic.png', png);
+	const materialize = runtime.resources.materialize.bind(runtime.resources);
+	runtime.resources.materialize = (...args) => {
+		const next = Buffer.concat([png, Buffer.from('changed')]);
+		next.writeUInt32BE(9_600, 16);
+		next.writeUInt32BE(9_600, 20);
+		writeFileSync(image.path, next);
+		runtime.resources.materialize = materialize;
+		return materialize(...args);
+	};
+	runtime.timeline.appendUserInput(memberId, { text: '看图', attachmentIds: [image.attachmentId] });
+	await runtime.runs.idle();
+	assert.equal(run.requests.length, 0);
+	assert.match(runtime.runs.stopReason(memberId)?.error ?? '', /超过对话模型上限 60000/);
 });

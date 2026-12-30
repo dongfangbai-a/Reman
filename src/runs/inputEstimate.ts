@@ -11,8 +11,20 @@ export type EstimateReason = 'exact' | 'append' | 'retained' | 'environment' | '
 export interface IMeasuredUsage {
 	readonly tokens: number;
 	readonly basis: UsageBasis;
-	readonly budget?: number;
+	readonly budget: number;
+	readonly raw: number;
+	/** 整理装载还需要固定开销、未折算的安全量及低估保护倍率。 */
+	readonly fixed: number;
+	readonly adjusted: number;
+	readonly safety: number;
 	readonly reason: EstimateReason;
+}
+
+/** 仅整理范围选择需要保留每个前缀的累计值；普通请求和用量查询只取末值。 */
+export interface IPrefixTotals {
+	readonly adjusted: number[];
+	readonly cumulative: number[];
+	readonly budgets: number[];
 }
 
 interface IReport {
@@ -79,20 +91,23 @@ export function retainedTokens(actual: number, raw: number, kept: number): numbe
 }
 
 /** 一次顺序累计。完整前缀永远用实报；裁剪后的 K 只做一次局部保护，新增 N 不折算。 */
-export function projectInput(fixed: number, units: readonly IUnitShape[], anchor?: IProjection, live = false, fallback: EstimateReason = 'no_report') {
-	const positions = new Map(anchor?.units.map(([id, digest], index) => [id, { digest, index }]));
+export function projectInput(fixed: number, units: readonly IUnitShape[], anchor?: IProjection, live = false, fallback: EstimateReason = 'no_report', totals?: IPrefixTotals) {
+	const positions = anchor && new Map(anchor.units.map(([id, digest], index) => [id, { digest, index }]));
 	let raw = fixed, kept = fixed, keptRaw = fixed, keptBudget = fixed, extra = 0, last = -1;
 	let prefix = !anchor?.retained, usedOutput = false, tailReserve = 0;
-	let valid = !!anchor && positions.size === anchor.units.length;
-	const adjusted = [fixed];
-	const cumulative = [anchor ? prefix && !anchor.units.length ? anchor.actual : retainedTokens(anchor.actual, anchor.raw, fixed) : fixed];
-	const budgets = [...cumulative];
-	for (const [i, unit] of units.entries()) {
-		if (!anchor || !valid) break;
+	let valid = !!anchor && positions!.size === anchor.units.length;
+	let predicted = anchor ? prefix && !anchor.units.length ? anchor.actual : retainedTokens(anchor.actual, anchor.raw, fixed) : fixed;
+	let budget = predicted;
+	if (totals) {
+		totals.adjusted[0] = fixed;
+		totals.cumulative[0] = totals.budgets[0] = predicted;
+	}
+	for (let i = 0; anchor && valid && i < units.length; i++) {
+		const unit = units[i]!;
 		const { tokens } = unit;
 		const size = tokens.other + tokens.thinking;
 		raw += size;
-		const match = positions.get(replayKey(unit));
+		const match = positions!.get(replayKey(unit));
 		if (match) {
 			if (match.index <= last || match.digest !== tokens.digest) { valid = false; break; }
 			last = match.index;
@@ -117,26 +132,35 @@ export function projectInput(fixed: number, units: readonly IUnitShape[], anchor
 		}
 		const complete = prefix && last + 1 === anchor.units.length;
 		const estimate = complete ? anchor.actual : retainedTokens(anchor.actual, anchor.raw, kept);
-		cumulative.push(estimate + extra);
+		predicted = estimate + extra;
 		// 只对发生重组的旧范围，独立检查不采用生成量折扣时所需的空间。绝不改变七成触发值。
 		const reserve = complete ? estimate : retainedTokens(anchor.actual, anchor.raw, keptBudget);
-		budgets.push(reserve + extra + tailReserve);
-		adjusted.push((complete ? keptRaw : keptBudget) + extra + tailReserve);
-		if (![raw, kept, keptBudget, extra, estimate + extra, reserve + extra + tailReserve].every(Number.isSafeInteger)) valid = false;
+		budget = reserve + extra + tailReserve;
+		if (totals) {
+			totals.cumulative[i + 1] = predicted;
+			totals.budgets[i + 1] = budget;
+			totals.adjusted[i + 1] = (complete ? keptRaw : keptBudget) + extra + tailReserve;
+		}
+		if (!Number.isSafeInteger(raw) || !Number.isSafeInteger(kept) || !Number.isSafeInteger(keptBudget)
+			|| !Number.isSafeInteger(extra) || !Number.isSafeInteger(predicted) || !Number.isSafeInteger(budget)) valid = false;
 	}
 	if (!valid || !anchor) {
-		let sum = fixed;
-		const amounts = [fixed];
-		for (const { tokens } of units) amounts.push(sum += tokens.other + tokens.thinking);
-		return { raw: sum, cumulative: amounts, adjusted: amounts, budgets: amounts, safety: 1,
-			measured: { tokens: sum, basis: 'estimate', reason: anchor ? 'unverified' : fallback } as IMeasuredUsage };
+		raw = fixed;
+		if (totals) totals.adjusted[0] = totals.cumulative[0] = totals.budgets[0] = fixed;
+		for (let i = 0; i < units.length; i++) {
+			const { tokens } = units[i]!;
+			raw += tokens.other + tokens.thinking;
+			if (totals) totals.adjusted[i + 1] = totals.cumulative[i + 1] = totals.budgets[i + 1] = raw;
+		}
+		return { raw, measured: { raw, fixed, adjusted: raw, safety: 1, tokens: raw, budget: raw, basis: 'estimate', reason: anchor ? 'unverified' : fallback } as IMeasuredUsage };
 	}
 	const intact = prefix && last + 1 === anchor.units.length;
 	const measured: IMeasuredUsage = {
-		tokens: cumulative.at(-1)!, basis: intact ? live ? 'anchor' : 'record' : 'scaled',
+		raw, fixed, budget, tokens: predicted, adjusted: (intact ? keptRaw : keptBudget) + extra + tailReserve,
+		safety: Math.max(1, anchor.actual / Math.max(1, anchor.raw)), basis: intact ? live ? 'anchor' : 'record' : 'scaled',
 		reason: intact ? units.length === anchor.units.length ? 'exact' : 'append' : 'retained',
 	};
-	return { raw, cumulative, adjusted, budgets, measured, safety: Math.max(1, anchor.actual / Math.max(1, anchor.raw)) };
+	return { raw, measured };
 }
 
 /** 一份当前锚。数据库保存签名后的紧凑边界，内存不缓存正文或历次请求。 */
@@ -194,8 +218,9 @@ export class InputEstimates {
 		}
 	}
 
-	start(member: IMember, scope: string, prefix: readonly object[], tools: readonly object[], units: readonly IUnitShape[], raw: number): void {
-		this.changed(member);
+	start(member: IMember, scope: string, prefix: readonly object[], tools: readonly object[], units: readonly IUnitShape[], raw: number, reason?: EstimateReason): void {
+		// 正常路径已在 project 中核过整包依据。只有环境不符才需要在新尝试前作废旧锚。
+		if (reason === 'environment') this.changed(member);
 		this.pending.set(member.memberId, { scope, fixed: fixedKey(prefix, tools), raw, ...boundary(units) });
 	}
 
@@ -265,9 +290,9 @@ export class InputEstimates {
 		return result;
 	}
 
-	project(member: IMember, prefix: readonly object[], tools: readonly object[], units: readonly IUnitShape[], segment = false) {
+	project(member: IMember, prefix: readonly object[], tools: readonly object[], units: readonly IUnitShape[], totals?: IPrefixTotals) {
 		const fixed = estimateTokens(prefix) + estimateTokens(tools);
-		const fallback = (reason: EstimateReason) => projectInput(fixed, units, undefined, false, reason);
+		const fallback = (reason: EstimateReason) => projectInput(fixed, units, undefined, false, reason, totals);
 		const anchor = this.read(member.memberId);
 		if (!anchor) return fallback('no_report');
 		const current = this.current(member);
@@ -285,7 +310,7 @@ export class InputEstimates {
 		])) ? anchor.output : undefined;
 		const prior = covered(anchor, units);
 		if (!prior) return fallback('unverified');
-		const replacements = anchor.retained || segment ? this.replacements(member.memberId, anchor, prior) : undefined;
-		return projectInput(fixed, units, { ...anchor, output, replacements, units: prior.map(u => [replayKey(u), u.tokens.digest]) }, this.live.get(member.memberId) === anchor.requestId);
+		const replacements = anchor.retained || totals ? this.replacements(member.memberId, anchor, prior) : undefined;
+		return projectInput(fixed, units, { ...anchor, output, replacements, units: prior.map(u => [replayKey(u), u.tokens.digest]) }, this.live.get(member.memberId) === anchor.requestId, 'no_report', totals);
 	}
 }

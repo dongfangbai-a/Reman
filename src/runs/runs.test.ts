@@ -467,6 +467,30 @@ test('上下文预览：图片按模型能不能看图处理，模型配置坏�
 	await runtime.close();
 });
 
+test('普通首发只做一次输入投影，记录和发送复用同一份计量', async t => {
+	const model = new FakeModel();
+	const runtime = testRuntime(t, { models: testModels(), modelClient: model });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
+	const project = t.mock.method(optimizer.estimates, 'project');
+	const estimate = t.mock.method(optimizer, 'estimate');
+	model.script = () => {
+		assert.equal(project.mock.callCount(), 1);
+		assert.equal(estimate.mock.callCount(), 0);
+		const { measured } = project.mock.calls[0]!.result!;
+		const row = runtime.db.get<{ raw: number; predicted: number; budget: number }>(
+			'SELECT estimated_input_tokens raw, predicted_input_tokens predicted, input_budget_tokens budget FROM model_requests')!;
+		assert.deepEqual([row.raw, row.predicted, row.budget], [measured.raw, measured.tokens, measured.budget]);
+		return [];
+	};
+	runtime.runs.start();
+	runtime.timeline.appendUserInput(memberId, { text: '一次计量' });
+	await runtime.runs.idle();
+	assert.equal(model.requests.length, 1);
+	assert.equal(runtime.runs.stopReason(memberId), undefined);
+});
+
 test('上下文预览：视觉模型的图片只写成占位，不读图片内容', async t => {
 	const model = new FakeModel();
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake', vision: true }]), modelClient: model });
@@ -2640,6 +2664,44 @@ test('完整组装只读一次可见时间线，复用已验证的计量；同 I
 	assert.deepEqual(measure(changed), measure(rebuilt));
 });
 
+test('整组核对只查原生密文，轻量缓存能识别用量修订，不保存逐项数组', t => {
+	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
+	t.after(() => runtime.close());
+	const { memberId } = addAi(runtime, '沈安');
+	const { context } = runtime.runs as unknown as { context: ContextBuilder };
+	const { db, timeline } = runtime;
+	const run = db.run("INSERT INTO runs (member_id, kind, status, started_at) VALUES (?, 'response', 'running', 0)", memberId).lastId;
+	const append = (output: IModelOutputItem[], model = 'fake') => {
+		const request = db.run(`INSERT INTO model_requests (run_id, kind, provider, model, seen_through_item_id, status, started_at, output_tokens)
+			VALUES (?, 'response', 'test', ?, 0, 'completed', 0, 100)`, run, model).lastId;
+		timeline.appendModelOutputs(memberId, request, output);
+		return request;
+	};
+	const call = sendCall('call', { memberId, name: '沈安' }, '测试');
+	const plain = { type: 'reasoning', summary: [{ type: 'summary_text', text: 'abcd' }] };
+	append([say('好')]);
+	append([call]);
+	append([plain, say('好')]);
+	append([think('mixed'), plain, say('好')]);
+	const reports = t.mock.method(context as unknown as { reports(ids: number[]): unknown[] }, 'reports');
+	context.build(memberId);
+	context.unitInfos(memberId);
+	assert.equal(reports.mock.callCount(), 0);
+	const local = append([think('native'), say('好')]);
+	const foreign = append([think('other'), say('好')], 'other');
+	const built = context.build(memberId);
+	assert.deepEqual(reports.mock.calls[0]!.arguments[0], [local, foreign]);
+	assert.ok(built.units.every(unit => !('items' in unit.tokens)));
+	const amount = () => context.unitInfos(memberId).find(unit => unit.requestId === local)!.tokens.thinking;
+	assert.equal(amount(), 95);
+	assert.deepEqual(reports.mock.calls[1]!.arguments[0], [local]);
+	db.run('UPDATE model_requests SET reasoning_tokens = 0 WHERE request_id = ?', local);
+	assert.equal(amount(), 0);
+	db.run('UPDATE model_requests SET reasoning_tokens = 64 WHERE request_id = ?', local);
+	assert.equal(amount(), 64);
+	assert.equal(context.build(memberId).units.find(unit => unit.requestId === local)!.tokens.thinking, 64);
+});
+
 test('工具结果到达、组内替换、坏输出或回滚不得套用旧单元', t => {
 	const runtime = testRuntime(t, { models: testModels(), modelClient: new FakeModel() });
 	t.after(() => runtime.close());
@@ -3531,7 +3593,8 @@ test('回退的第一份请求仅校验整理预算，下一轮任务收到提�
 test('整理失败后换大窗口收到新内容，普通模型失败只试一次，不能沿用旧的被拦位置', async t => {
 	const { runtime, memberId, model, send } = await beforeRequestSetup(t, (_, _i, req) => isCompaction(req) ? [say('无效')] : []);
 	const { optimizer } = runtime.runs as unknown as { optimizer: Optimizer };
-	optimizer.measured = () => ({ tokens: 50_000, basis: 'estimate', reason: 'no_report' });
+	const measure = optimizer.measured.bind(optimizer);
+	optimizer.measured = (...args) => ({ ...measure(...args), tokens: 50_000, budget: 50_000, basis: 'estimate', reason: 'no_report' });
 	let attempts = 0;
 	model.script = () => {
 		if (++attempts <= 2) throw new ModelError('server', '普通请求失败', false);
@@ -3550,7 +3613,8 @@ test('到七成只有最近内容允许读取，超过窗口拒绝；变动说�
 	const { memberId } = addAi(runtime, '沈安');
 	const { optimizer, snapshots } = runtime.runs as unknown as { optimizer: Optimizer; snapshots: ContextSnapshots };
 	let tokens = 70_000;
-	optimizer.measured = () => ({ tokens, basis: 'estimate', reason: 'no_report' });
+	const measure = optimizer.measured.bind(optimizer);
+	optimizer.measured = (...args) => ({ ...measure(...args), tokens, budget: tokens, basis: 'estimate', reason: 'no_report' });
 	runtime.runs.start();
 	runtime.timeline.appendUserInput(memberId, { text: '必须先读的内容' });
 	await runtime.runs.idle();
@@ -3575,7 +3639,8 @@ test('达到非分段三轮上限仍需整理时冷却，已生效的各轮照�
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();
 	assert.equal(records().at(-1)?.schedule?.failures, 2);
-	optimizer.measured = () => ({ tokens: 70_000, basis: 'estimate', reason: 'no_report' });
+	const measure = optimizer.measured.bind(optimizer);
+	optimizer.measured = (...args) => ({ ...measure(...args), tokens: 70_000, budget: 70_000, basis: 'estimate', reason: 'no_report' });
 	model.script = (_, _i, req) => isCompaction(req) ? proposal([{ op: 'prune', ids: processable(req).slice(0, 5) }]) : [];
 	runtime.runs.retry(memberId);
 	await runtime.runs.idle();

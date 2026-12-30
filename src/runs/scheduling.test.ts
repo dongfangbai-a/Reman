@@ -13,6 +13,7 @@ import { addAi, isCompaction } from '../testing.ts';
 import type { IModelOutputItem } from '../timeline/timeline.ts';
 import type { ITool } from '../tools/tools.ts';
 import { compactionPrompt } from './compactionPrompt.ts';
+import type { Optimizer } from './optimizer.ts';
 import { readRunDiagnostics } from './requestDiagnostics.ts';
 
 const quota = () => new ModelError('http_429', 'fixture', { source: 'sdk.http', httpStatus: 429, code: 'insufficient_quota' });
@@ -1042,8 +1043,9 @@ for (const reboot of [false, true]) test(`连压预算覆盖已提交的前一�
 	await f.runtime.runs.idle();
 	t.mock.timers.enable({ apis: ['setTimeout'], now: f.now() });
 	const forceThreshold = () => {
-		const { optimizer } = f.runtime.runs as unknown as { optimizer: { measured(): { tokens: number } } };
-		t.mock.method(optimizer, 'measured', () => ({ tokens: 70_000 }));
+		const { optimizer } = f.runtime.runs as unknown as { optimizer: Optimizer };
+		const measure = optimizer.measured.bind(optimizer);
+		t.mock.method(optimizer, 'measured', (...args: Parameters<typeof measure>) => ({ ...measure(...args), tokens: 70_000 }));
 	};
 	forceThreshold();
 	let packets = 0;

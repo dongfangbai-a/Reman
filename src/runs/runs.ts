@@ -21,15 +21,15 @@ import type { IModelRef, IResolvedModel, ModelConfig } from '../models/config.ts
 import { decideRetry, diagnosticEvidence, failureSummary, MAX_AUTOMATIC_RETRIES, safeTransport, type FailureCategory, type RetryReason } from '../models/failures.ts';
 import { DETAIL_CANDIDATE, EXCEPTIONAL_REQUEST, LAST_REQUEST_ISSUE, RECOVERED_OPTIMIZATION, presentOptimizationRequest, readLocalRunFailure, recoverRequestAttempts, requestIssue, runIssueText, runRetryAfter, type IRequestActivity, type IRequestIssueRow, type IRunIssue, type LocalRunFailure } from './requestDiagnostics.ts';
 import { systemNotice, type IModelOutputItem, type IOptimization, type IOptimizationRequestRecord, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
-import type { Resources } from '../resources/resources.ts';
+import type { IImageStats, ImageMetadata, Resources } from '../resources/resources.ts';
 import type { ToolExecutor } from '../tools/executor.ts';
 import { CompactionSchedule, OPTIMIZE_RATIO, compactionProgress, type IRounds } from './compaction.ts';
 import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, ContextUnit, IBuiltContext } from './context.ts';
 import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
 import { calibrationRatio, distribute, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
-import { ESTIMATE_VERSION, estimateItemTokens, fingerprint } from './tokens.ts';
-import type { UsageBasis } from './inputEstimate.ts';
+import { ESTIMATE_VERSION, estimateItemTokens, fingerprint, itemEstimates } from './tokens.ts';
+import type { IMeasuredUsage, UsageBasis } from './inputEstimate.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { readUsageOverview, usageFailedCount, usageGroups, type IUsageOverview, type UsageGranularityInput, type UsageRange } from './usageOverview.ts';
 
@@ -223,10 +223,22 @@ class RequestPreparationError extends Error {
 	constructor(cause: unknown) { super(errorText(cause), { cause }); }
 }
 
+interface IResponseInput {
+	readonly input: object[];
+	readonly images: IImageStats;
+	readonly member: IMember;
+	readonly model: IResolvedModel;
+	readonly built: IBuiltContext;
+	readonly prefix: readonly object[];
+	readonly tools: IModelRequest['tools'];
+	readonly measured: IMeasuredUsage;
+}
+
 interface IOptimizationContext {
+	readonly metadata: ImageMetadata;
 	readonly prefix: readonly object[];
 	readonly units: readonly ContextUnit[];
-	readonly inputTokens: number;
+	readonly measured: IMeasuredUsage;
 	readonly snapshot: IContextSnapshot;
 }
 
@@ -924,9 +936,13 @@ export class Runs {
 		const kinds = this.context.inputKinds(built);
 		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
 		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
-		const previewInput = this.resources.describe(input, model?.entry.vision);
-		// 逐项复用组装时的计量，避免把同一次响应的思考实报重复分配，也不必为估算再遍历一遍图片。
-		const tokens = [...prefix.map(estimateItemTokens), ...built.units.flatMap(unit => unit.tokens.items)];
+		const previewInput = this.resources.describe(input, model?.entry.vision, false, built.metadata);
+		// 逐项分配只服务本次预览；图片尺寸和整组用量沿用同一份快照，不从展示占位估算。
+		const tokens = prefix.map(estimateItemTokens);
+		for (const unit of built.units) {
+			const measured = unit.tokens.images ? this.resources.describe(unit.input, model?.entry.vision, true, built.metadata) : unit.input;
+			for (const value of itemEstimates(measured, unit.tokens.usage, unit.number !== null)) tokens.push(value);
+		}
 		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', tokens: tokens[index]! }));
 		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
 		const requestBase = model ? this.requestBase(member, model) : {
@@ -958,7 +974,7 @@ export class Runs {
 			state = { key, through, usedTokens: measured.tokens,
 				tool: pending?.number && pending.requestId && pending.tokens.output ? {
 					requestId: pending.requestId, output: pending.tokens.output.digest, tokens: pending.tokens.toolCalls,
-				} : undefined, parts: this.optimizer.usageParts(member, prefix, units, snapshot),
+				} : undefined, parts: this.optimizer.usageParts(member, prefix, units, snapshot, measured.fixed),
 				canOptimize: this.optimizer.canOptimize(memberId, contextWindow, units), appendable: !snapshot.notices.length,
 				imagesUntil: units.some(u => u.tokens.images) ? Date.now() + 1000 : Infinity };
 			if (reusable) this.hotUsage.set(memberId, state);
@@ -1345,7 +1361,7 @@ export class Runs {
 			if (!existing || existing.memberId !== memberId || !this.validCheckpoint('response', existing, this.lastCheckpoint(runId))) throw new RecoveryProofError();
 			let seenThroughItemId = existing.through;
 			let requestId = existing.requestId;
-			let first: Awaited<ReturnType<Runs['optimizeRounds']>> | undefined;
+			let first: IResponseInput | undefined;
 			if (existing.phase === 'prepare' || existing.phase === 'optimization_prepare' || existing.phase === 'tools' || this.isOptimizationPhase(existing)) {
 				if (existing.phase === 'tools') {
 					seenThroughItemId = this.timeline.latestItemId(memberId);
@@ -1356,9 +1372,9 @@ export class Runs {
 					});
 				}
 				first = await this.optimizeRounds(runId, memberId, signal, 'before_request', seenThroughItemId);
+				if (!first) throw new RecoveryProofError();
 				signal.throwIfAborted();
-				const estimated = this.optimizer.estimate(first.member, first.prefix, first.built.units, first.tools);
-				requestId = this.insertRequest(runId, 'response', first.model, seenThroughItemId, estimated);
+				requestId = this.insertRequest(runId, 'response', first.model, seenThroughItemId, first.measured.raw);
 			}
 			if (requestId === null) throw new Error('缺少回复请求记录');
 			const id = requestId;
@@ -1366,22 +1382,16 @@ export class Runs {
 			this.changeActivity(memberId, { phase: 'model', calls: [] });
 			let includedItems: number[] = [];
 			const response = await this.request(memberId, runId, id, 'response', signal, async () => {
-				const { member, model, built, prefix, tools } = first ?? await this.responseInput(memberId, seenThroughItemId, signal);
+				const { member, model, built, prefix, tools, measured, input, images: stats } = first
+					?? await this.responseInput(memberId, seenThroughItemId, signal, this.continuation(runId)?.phase === 'waiting');
 				first = undefined;
-				const estimated = this.optimizer.estimate(member, prefix, built.units, tools);
+				const { raw: estimated, budget } = measured;
 				includedItems = built.units.flatMap(unit => unit.itemIds).filter(itemId => itemId > seenThroughItemId);
-				images.count = images.base64Bytes = 0;
-				const input = this.resources.materialize(this.context.input(prefix, built), model.entry.vision, images, this.continuation(runId)?.phase === 'waiting');
-				for (const unit of built.units) if (unit.tokens.images) this.verifyImages(unit.input, model.entry.vision, unit.tokens.digest);
+				images.count = stats.count;
+				images.base64Bytes = stats.base64Bytes;
 				const base = this.requestBase(member, model);
-				const terms = this.optimizer.estimates.project(member, prefix, tools, built.units);
-				const measured = terms.measured;
-				const budget = terms.budgets.at(-1)!;
-				if (!Number.isSafeInteger(budget) || budget > windowOf(model)) {
-					throw new ModelError('local_input_limit', `当前输入预计 ${measured.tokens} token，安全检查需要 ${budget}，超过对话模型上限 ${windowOf(model)}`, false);
-				}
 				const proof = this.optimizer.estimates;
-				proof.start(member, proof.scope(memberId, model, base.reasoningEffort), prefix, tools, built.units, estimated);
+				proof.start(member, proof.scope(memberId, model, base.reasoningEffort), prefix, tools, built.units, estimated, measured.reason);
 				return { model, estimated, predicted: measured.tokens, budget, basis: measured.basis, reason: measured.reason, request: { ...base, input, tools } };
 			}, images)
 				.catch(error => {
@@ -1481,10 +1491,25 @@ export class Runs {
 		this.wakeBacklogs.delete(memberId);
 	}
 
+	/** 只在决定要发出时才读全图。此后发送、预算和校准证明都使用这一份快照。 */
+	private responseSnapshot(member: IMember, model: IResolvedModel, built: IBuiltContext, prefix: readonly object[], tools: IModelRequest['tools'],
+		measured: IMeasuredUsage, requireImages = false): IResponseInput {
+		const images: IImageStats = { count: 0, base64Bytes: 0 };
+		const logical = this.context.input(prefix, built);
+		const input = built.units.some(unit => unit.tokens.images)
+			? this.resources.materialize(logical, model.entry.vision, images, requireImages, built.metadata) : logical;
+		if (images.changed) {
+			const units = this.context.withImages(built.units, model.entry.vision, built.metadata, images.changed);
+			built = { ...built, units };
+			measured = this.optimizer.measured(member, prefix, units, tools);
+		}
+		return { member, model, built, prefix, tools, measured, input, images };
+	}
+
 	/** 每轮重建后再用相同的上下文和前缀判断、发请求。重建不重置连压上限。 */
 	private async optimizeRounds(
 		runId: number, memberId: string, signal: AbortSignal, trigger: 'before_request' | 'after_run', through = this.continuation(runId)?.through,
-	): Promise<{ member: IMember; model: IResolvedModel; built: IBuiltContext; prefix: object[]; tools: IModelRequest['tools'] }> {
+	): Promise<IResponseInput | undefined> {
 		const saved = this.continuation(runId);
 		const rounds = (saved && this.readOptimization(saved)?.rounds) ?? { full: 0, stalled: 0 };
 		let previousWindow: number | undefined;
@@ -1498,18 +1523,23 @@ export class Runs {
 			if (trigger === 'before_request' && previousWindow !== max && !this.isOptimizationPhase(this.continuation(runId))) this.omitOverflow(member, max, through);
 			previousWindow = max;
 			const snapshot = this.snapshots.prepare(member);
-			const built = this.context.build(memberId, through, snapshot.memoryReplay);
+			let built = this.context.build(memberId, through, snapshot.memoryReplay);
 			const prefix = this.context.prefix(member, snapshot);
-			const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
-			const inputTokens = measured.tokens;
-			const safety = trigger === 'before_request' && (measured.budget ?? inputTokens) > max;
-			const room = { member, model, built, prefix, tools: snapshot.tools };
+			let measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
 			const resuming = this.isOptimizationPhase(this.continuation(runId));
-			if (!resuming && !safety && inputTokens < max * OPTIMIZE_RATIO) return room;
-			if (!resuming && !this.optimizer.canOptimize(memberId, max, built.units)) {
-				if (safety && inputTokens <= max) throw new ModelError('local_input_limit', `上下文预计 ${inputTokens} token，安全检查需要 ${measured.budget}，没有可整理的旧内容，超过对话模型上限 ${max}`, false);
-				if (inputTokens > max) throw new ModelError('local_input_limit', `上下文过长（估算约 ${inputTokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
-				return room;
+			const needsCompaction = () => (measured.tokens >= max * OPTIMIZE_RATIO || trigger === 'before_request' && measured.budget > max)
+				&& this.optimizer.canOptimize(memberId, max, built.units);
+			if (!resuming && !needsCompaction()) {
+				const room = trigger === 'before_request' ? this.responseSnapshot(member, model, built, prefix, snapshot.tools, measured) : undefined;
+				if (room?.images.changed) ({ built, measured } = room);
+				// 只有实际图片变动才有必要重新决定是否整理。已确定的输入直接交给发送流程。
+				if (!room?.images.changed || !needsCompaction()) {
+					if (measured.tokens > max) throw new ModelError('local_input_limit', `上下文过长（估算约 ${measured.tokens} token），没有可整理的旧内容，超过对话模型上限 ${max}`, false);
+					if (room && (!Number.isSafeInteger(measured.budget) || measured.budget > max)) {
+						throw new ModelError('local_input_limit', `上下文预计 ${measured.tokens} token，安全检查需要 ${measured.budget}，没有可整理的旧内容，超过对话模型上限 ${max}`, false);
+					}
+					return room;
+				}
 			}
 			if (!resuming && this.compaction.until(memberId)) {
 				if (trigger === 'before_request') {
@@ -1518,7 +1548,7 @@ export class Runs {
 				}
 				throw new ModelError('compaction_cooldown', '上下文整理冷却中，请等待冷却结束或手动整理上下文', false);
 			}
-			const result = await this.optimizeOnce(runId, member, model, { prefix, units: built.units, inputTokens, snapshot }, signal, trigger, rounds,
+			const result = await this.optimizeOnce(runId, member, model, { prefix, units: built.units, metadata: built.metadata, measured, snapshot }, signal, trigger, rounds,
 				trigger === 'before_request' ? built.seenThroughItemId : undefined);
 			if (result.stopReason) {
 				throw new ModelError('compaction_stalled', result.stopReason, false);
@@ -1535,9 +1565,9 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay).units;
+		const { units, metadata } = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay);
 		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) return;
-		await this.optimizeOnce(runId, member, model, { prefix, units, inputTokens: this.optimizer.inputTokens(member, prefix, units, snapshot.tools), snapshot }, signal, 'manual');
+		await this.optimizeOnce(runId, member, model, { prefix, units, metadata, measured: this.optimizer.measured(member, prefix, units, snapshot.tools), snapshot }, signal, 'manual');
 	}
 
 	/** 缓存过期前整理：和手动压缩一样压一轮，时机记成 idle。 */
@@ -1550,7 +1580,7 @@ export class Runs {
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member);
 		const prefix = this.context.prefix(member, snapshot);
-		const units = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay).units;
+		const { units, metadata } = this.context.build(memberId, this.continuation(runId)?.through, snapshot.memoryReplay);
 		// 判断之后到开始之前成员又收到了内容，能处理的没有了：这次机会作废。
 		if (!this.isOptimizationPhase(this.continuation(runId)) && !this.optimizer.canOptimize(memberId, windowOf(model), units)) {
 			const state = this.idleStates.get(memberId);
@@ -1560,7 +1590,7 @@ export class Runs {
 			}
 			return;
 		}
-		await this.optimizeOnce(runId, member, model, { prefix, units, inputTokens: this.optimizer.inputTokens(member, prefix, units, snapshot.tools), snapshot }, signal, 'idle');
+		await this.optimizeOnce(runId, member, model, { prefix, units, metadata, measured: this.optimizer.measured(member, prefix, units, snapshot.tools), snapshot }, signal, 'idle');
 	}
 
 	private readOptimization(state: IRunContinuation): IOptimizationProgress | undefined {
@@ -1601,6 +1631,8 @@ export class Runs {
 		let progress = initial;
 		let target = initialTarget;
 		let packet = built;
+		let currentConversation = conversation;
+		let retryInput: ReturnType<Optimizer['retryInput']>;
 		let packetMemory = context.snapshot.knownMemory;
 		let owner = member;
 		let tools = context.snapshot.tools;
@@ -1608,13 +1640,15 @@ export class Runs {
 		let refresh = rebuild && !initial.returned;
 		const refreshPacket = (refreshModel: boolean) => {
 			owner = this.members.requireAi(memberId);
-			const currentConversation = refreshModel ? this.models.resolve(owner.model) : conversation;
+			if (refreshModel) currentConversation = this.models.resolve(owner.model);
 			if (refreshModel || !target) target = this.models.resolveCompaction(owner.compactionModel, currentConversation, this.effectiveReasoning(owner, currentConversation.defaultReasoning));
 			const snapshot = this.snapshots.prepare(owner, undefined, refreshModel);
 			packetMemory = snapshot.knownMemory;
-			const { units } = this.context.build(memberId, this.continuation(runId)!.through, snapshot.memoryReplay);
+			const { units, metadata } = this.context.build(memberId, this.continuation(runId)!.through, snapshot.memoryReplay);
 			const prefix = this.context.prefix(owner, snapshot);
-			packet = this.optimizationInput(owner, currentConversation, { prefix, units, inputTokens: this.optimizer.inputTokens(owner, prefix, units, snapshot.tools), snapshot }, target, progress);
+			context = { prefix, units, metadata, measured: this.optimizer.measured(owner, prefix, units, snapshot.tools), snapshot };
+			packet = this.optimizationInput(owner, currentConversation, context, target, progress);
+			retryInput = undefined;
 			sent = optimizationAttempt(target, currentConversation, packet);
 			tools = snapshot.tools;
 			refresh = false;
@@ -1657,8 +1691,9 @@ export class Runs {
 				const existing = requests[index];
 				// 旧版本可能在格式降级后、续发同一份方案前停下。关联的失败请求仍计入诊断。
 				const fallbackIds = existing?.formatFallbackRequestIds ?? [];
-				const prepareInput = () => attempt === 1 ? { input: packet.input, extra: 0 } : buildRetry(packet);
-				const images = { count: 0, base64Bytes: 0 };
+				// 同一份首问和反馈只拼一次。重建后按检查点重新回放，不能省略 full 的首份输出。
+				const prepareInput = () => attempt === 1 ? { input: packet.input, extra: 0 } : retryInput ??= buildRetry(packet);
+				const images: IImageStats = { count: 0, base64Bytes: 0 };
 				const state = this.continuation(runId)!;
 				if (id === null) {
 					if (refresh || !target || this.optimizer.memoryChanged(memberId, packetMemory)) refreshPacket(refresh || !target);
@@ -1688,8 +1723,26 @@ export class Runs {
 						if (packet.overBudget) throw new ModelError('compaction_budget', '当前配置无法装入已安排的整理范围', false);
 						const prepared = prepareInput();
 						if (!prepared) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
-						const { input, extra } = prepared;
 						images.count = images.base64Bytes = 0;
+						images.changed = undefined;
+						const vision = actual.model.entry.vision;
+						const input = packet.images ? this.resources.materialize(prepared.input, vision, images, rebuilding || rebuild, context.metadata) : prepared.input;
+						let { extra } = prepared;
+						if (images.changed) {
+							// 已领取的范围不变。按已读元数据修正预算、首问证明和末尾指令，禁止再取图片。
+							const { prefix, metadata } = context;
+							const units = this.context.withImages(context.units, currentConversation.entry.vision, metadata, images.changed);
+							context = { ...context, units, measured: this.optimizer.measured(owner, prefix, units, tools) };
+							packet = this.optimizationInput(owner, currentConversation, context, actual, progress);
+							sent = optimizationAttempt(actual, currentConversation, packet);
+							retryInput = undefined;
+							const revised = prepareInput();
+							if (packet.overBudget || !revised) throw new ModelError('compaction_budget', '图片变化后无法装入已安排的整理范围', false);
+							extra = revised.extra;
+							const task = packet.input.length - 1;
+							input.length = task;
+							for (let i = task; i < revised.input.length; i++) input.push(revised.input[i]!);
+						}
 						onAttempt(sent!);
 						const report = progress.first?.sent.inputProof && progress.first.sent.inputProof === sent?.inputProof ? progress.first.response.usage?.inputTokens : undefined;
 						const real = report && Number.isSafeInteger(report) && report > 0 ? report : 0;
@@ -1698,10 +1751,8 @@ export class Runs {
 						if (!Number.isSafeInteger(budget) || budget > packet.compactionWindow || !Number.isSafeInteger(predicted)) {
 							throw new ModelError('compaction_budget', '整理请求超过当前模型的装载预算', false);
 						}
-						const materialized = this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild);
-						for (const group of packet.imageProof ?? []) this.verifyImages(group.input, actual.model.entry.vision, group.digest);
 						return { model: actual.model, estimated: packet.firstEstimate + extra, predicted, budget, partial: packet.partialTokens !== undefined, basis: real ? 'anchor' : packet.basis, reason: real ? 'first_question' : packet.reason, request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
-							input: materialized, tools,
+							input, tools,
 						} };
 					}, images);
 				} catch (error) {
@@ -1756,6 +1807,7 @@ export class Runs {
 					if (low) return { proposal, requestId: id, inputEstimate: estimate, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案', sent: previous };
 					throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
 				}
+				retryInput = retry;
 				requests[index] = { ...requests[index]!, retryMode: retry.mode };
 				progress = { ...progress, proposalNumber: 2, first: { requestId: id, response: { output: response.output, usage: response.usage }, estimated: estimate, sent: previous },
 					returned: undefined, sent: undefined };
@@ -1784,11 +1836,11 @@ export class Runs {
 
 	private optimizationInput(member: IMember, conversation: IResolvedModel, context: IOptimizationContext,
 		target: ICompactionTarget | undefined, progress?: IOptimizationProgress): IOptimizationRequest {
-		const built = this.optimizer.request(member, context.prefix, windowOf(conversation), context.units, context.inputTokens, target && {
+		const built = this.optimizer.request(member, context.prefix, windowOf(conversation), context.units, context.measured, target && {
 			scope: this.optimizer.estimates.scope(member.memberId, target.model, target.reasoningEffort),
 			ref: modelRef(target.model), window: windowOf(target.model), crossModel: !sameModel(modelRef(target.model), modelRef(conversation)), dedicated: target.source !== 'conversation',
 			differentScope: !sameModel(modelRef(target.model), modelRef(conversation)) || target.reasoningEffort !== this.effectiveReasoning(member, conversation.defaultReasoning),
-			imageInput: input => this.resources.describe(input, target.model.entry.vision, true),
+			imageInput: input => this.resources.describe(input, target.model.entry.vision, true, context.metadata),
 		}, context.snapshot, progress && { groups: new Set(progress.groups.map(([number]) => number)), carried: new Set(progress.carriedNumbers), partial: progress.partial });
 		if (!built) throw new ModelError('context', '没有可整理的旧内容', false);
 		if (progress && !progress.groups.every(([number, ids]) => {
@@ -1871,9 +1923,9 @@ export class Runs {
 		const startedAt = prior?.startedAt ?? this.now();
 		const rounds = roundBudget ?? prior?.rounds ?? { full: 0, stalled: 0 };
 		const max = windowOf(conversation);
-		let before = this.optimizer.estimate(member, context.prefix, context.units, context.snapshot.tools);
-		const initial = this.optimizer.measured(member, context.prefix, context.units, context.snapshot.tools);
-		const beforeUsage = prior ? prior.beforeUsage : { ...modelRef(conversation), window: max, estimatedTokens: context.inputTokens, basis: initial.basis, budgetTokens: initial.budget };
+		const initial = context.measured;
+		let before = initial.raw;
+		const beforeUsage = prior ? prior.beforeUsage : { ...modelRef(conversation), window: max, estimatedTokens: initial.tokens, basis: initial.basis, budgetTokens: initial.budget };
 		let version: number | undefined = ESTIMATE_VERSION;
 		let compactionModel: IOptimization['compactionModel'];
 		let partialTokens: number | undefined;
@@ -1959,10 +2011,9 @@ export class Runs {
 				const prefix = this.context.prefix(next, snapshot);
 				// prepare 可能恢复说明或追加计划。后值必须包含同一范围内最终会发送的条目。
 				const afterUnits = this.context.build(memberId, state.through, snapshot.memoryReplay).units;
-				const after = this.optimizer.estimate(next, prefix, afterUnits, snapshot.tools);
 				this.optimizer.estimates.retain(next, prefix, snapshot.tools, context.units, afterUnits);
 				const measured = this.optimizer.measured(next, prefix, afterUnits, snapshot.tools);
-				const budgetTokens = measured.budget ?? measured.tokens;
+				const { raw: after, budget: budgetTokens } = measured;
 				const input = measured.tokens;
 				const contextUsage = beforeUsage && { before: beforeUsage, after: { ...currentRef, window: currentWindow, estimatedTokens: input, basis: measured.basis, budgetTokens } };
 				const conversationCalibration = separate ? { ...currentRef, throughItemId: state.through, tokens: input } : undefined;
@@ -2000,7 +2051,7 @@ export class Runs {
 				...(!stopped && budget && error instanceof ModelError && error.inputTooLong ? { compactionOverflow: budget } : {}),
 			};
 			const schedule = stopped ? undefined : this.compaction.next(memberId, failed, {
-				high: context.inputTokens >= max * OPTIMIZE_RATIO, blockedThrough: through, blockedRunId: through === undefined ? undefined : runId,
+				high: context.measured.tokens >= max * OPTIMIZE_RATIO, blockedThrough: through, blockedRunId: through === undefined ? undefined : runId,
 			});
 			const itemId = this.db.transaction(() => {
 				if (through && !stopped) this.wakeBlockedTools(memberId);
@@ -2185,11 +2236,6 @@ export class Runs {
 		return this.db.get<{ seen_through_item_id: number }>('SELECT seen_through_item_id FROM member_states WHERE member_id = ?', memberId)?.seen_through_item_id ?? 0;
 	}
 
-	/** 准备过程中资源可能被替换或消失，不能用变化前的预算发送，也不能据此建立覆盖证明。 */
-	private verifyImages(input: readonly object[], vision: boolean, digest: string) {
-		if (fingerprint(this.resources.describe(input, vision, true)) !== digest) throw new Error('图片资源已变更，请重新准备请求');
-	}
-
 	private requestBase(member: IMember, model: IResolvedModel) {
 		return {
 			connection: { baseUrl: model.provider.baseUrl, endpointMode: model.provider.endpointMode, apiKey: model.provider.apiKey },
@@ -2206,14 +2252,22 @@ export class Runs {
 		return member.reasoningEffort ?? defaultReasoning ?? null;
 	}
 
-	private async responseInput(memberId: string, through: number, signal: AbortSignal) {
+	private async responseInput(memberId: string, through: number, signal: AbortSignal, requireImages: boolean): Promise<IResponseInput> {
 		await this.snapshots.waitForSandbox();
 		signal.throwIfAborted();
 		this.memberFiles?.assertReady(memberId);
 		const member = this.members.requireAi(memberId);
 		const model = this.models.resolve(member.model);
 		const snapshot = this.snapshots.prepare(member, undefined, true);
-		return { member, model, built: this.context.build(memberId, through, snapshot.memoryReplay), prefix: this.context.prefix(member, snapshot), tools: snapshot.tools };
+		const built = this.context.build(memberId, through, snapshot.memoryReplay);
+		const prefix = this.context.prefix(member, snapshot);
+		const measured = this.optimizer.measured(member, prefix, built.units, snapshot.tools);
+		const room = this.responseSnapshot(member, model, built, prefix, snapshot.tools, measured, requireImages);
+		const { budget, tokens } = room.measured;
+		if (!Number.isSafeInteger(budget) || budget > windowOf(model)) {
+			throw new ModelError('local_input_limit', `当前输入预计 ${tokens} token，安全检查需要 ${budget}，超过对话模型上限 ${windowOf(model)}`, false);
+		}
+		return room;
 	}
 
 	private isOptimizationPhase(state: IRunContinuation | undefined): boolean {
