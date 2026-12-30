@@ -11,7 +11,7 @@ import { ModelConfig } from '../models/config.ts';
 import { Runtime } from '../runtime.ts';
 import { addAi, isCompaction, temporaryDirectory } from '../testing.ts';
 import { readRunDiagnostics } from './requestDiagnostics.ts';
-import { estimateTokens } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateTokens } from './tokens.ts';
 
 const conversation = { provider: 'main', model: 'large' };
 const cheap = { provider: 'other', model: 'small' };
@@ -844,13 +844,140 @@ test('紧凑输入锚、生成思考明细、历史输出与最新输出都只�
 	const after = await preview();
 	assert.equal(after.calibrationBasis, 'scaled');
 	assert.equal(after.calibratedTokens, card.contextUsage!.after!.estimatedTokens);
-	assert.ok(after.totalTokens - after.calibratedTokens > 19000);
-	assert.equal(after.items.filter(item => item.kind === 'thinking').length, 2);
+	assert.deepEqual(after.items.filter(item => item.kind === 'thinking').map(item => item.tokens), [0, 0]);
+	assert.equal(after.totalTokens, after.toolsTokens + after.items.reduce((n, item) => n + item.tokens, 0));
 	assert.ok(proof().length < 1024);
 	await run.restart();
 	assert.equal((await preview()).calibratedTokens, after.calibratedTokens);
 	run.runtime.db.run('UPDATE model_requests SET replay_proof = NULL WHERE request_id = 1');
-	assert.ok((await preview()).calibratedTokens > after.calibratedTokens + 9000);
+	const withoutProof = await preview();
+	// 完整输出证明失效不使思考明细失效；该组回到正文估算，而不是密文长度或 110 的总输出。
+	assert.equal(withoutProof.totalTokens, after.totalTokens);
+	assert.equal(withoutProof.calibratedTokens, after.calibratedTokens + estimateTokens([say('已完成')]) - 110);
+});
+
+for (const details of [true, false]) test(`切换模型整理再切回，按原请求${details ? '思考实报' : '总输出余量'}计整组密文；不依赖整包锚、旧估算版本或凭据`, async t => {
+	const run = setup(t, {}, 128_000, 160_000);
+	const { memberId } = run;
+	const preview = () => run.runtime.runs.contextPreview(memberId);
+	const select = (ref: typeof conversation) => run.runtime.memberFolders.setModel(memberId, { provider: ref.provider, name: ref.model }, 'high');
+	const thought = { type: 'reasoning', encrypted_content: 's'.repeat(600_000), summary: [{ type: 'summary_text', text: 'abcd' }] };
+	run.client.reply = req => isCompaction(req)
+		? { output: [say(JSON.stringify({ ops: [{ op: 'summarize', ids: ids(req).slice(0, 8), summary: '前文' }], memory: [] }))], usage: undefined }
+		: { output: [thought, thought, say('回复')], usage: { inputTokens: 68_000, outputTokens: 470, reasoningTokens: details ? 432 : undefined } };
+	await run.send(40);
+	assert.equal((await preview()).calibratedTokens, 68_470);
+	select(cheap);
+	const foreign = await preview();
+	assert.deepEqual(foreign.items.filter(i => i.kind === 'thinking').map(i => i.tokens), [1, 1]);
+	assert.doesNotMatch(JSON.stringify(foreign.items), /encrypted_content/);
+	await run.optimize();
+	assert.equal(run.records()[0]?.status, 'completed');
+	assert.equal(run.requests.filter(isCompaction).length, 1);
+	const after = await preview();
+	assert.equal(after.items.filter(i => i.kind === 'summary').length, 1);
+	run.runtime.db.run(`UPDATE model_requests SET estimate_version = ?, replay_proof = NULL WHERE kind = 'response'`, ESTIMATE_VERSION - 1);
+	run.config.providers[0]!.apiKey = 'changed';
+	select(conversation);
+	const thinking = details ? 432 : 470 - estimateTokens([say('回复')]);
+	const expected = after.totalTokens - 2 + thinking;
+	for (const restart of [false, true]) {
+		if (restart) await run.restart();
+		assert.equal(run.runtime.runs.contextUsage(memberId).usedTokens, expected);
+		const current = await preview();
+		assert.equal(current.calibrationBasis, 'estimate');
+		assert.equal(current.totalTokens, expected);
+		assert.equal(current.calibratedTokens, expected);
+		assert.deepEqual(current.items.filter(i => i.kind === 'thinking').map(i => i.tokens), [0, thinking]);
+	}
+	await run.send(1);
+	assert.equal(run.requests.length, 3);
+	const next = run.requests.at(-1)!;
+	assert.equal(isCompaction(next), false);
+	assert.deepEqual(next.input.filter(i => 'encrypted_content' in i), [thought, thought]);
+	const actual = run.runtime.db.get<{ raw: number; budget: number; predicted: number }>(`SELECT estimated_input_tokens raw,
+		input_budget_tokens budget, predicted_input_tokens predicted FROM model_requests ORDER BY request_id DESC LIMIT 1`)!;
+	assert.equal(actual.raw, estimateTokens([...next.tools, ...next.input.filter(i => !('encrypted_content' in i))]) + thinking);
+	assert.equal(actual.budget, actual.raw);
+	assert.equal(actual.predicted, actual.raw);
+});
+
+for (const details of [true, false]) test(`混合历史：专用整理和重问只对自身密文用${details ? '思考实报' : '总输出余量'}，每组只计一次`, async t => {
+	const run = setup(t, {}, 180_000, 180_000);
+	const { memberId } = run;
+	const think = (text: string) => ({ type: 'reasoning', encrypted_content: text.repeat(200_000), summary: [{ type: 'summary_text', text: 'abcd' }] });
+	let attempt = 0;
+	run.client.reply = req => {
+		if (!isCompaction(req)) return { output: [think(req.model === 'large' ? 'A' : 'B'), say('好')], usage: { outputTokens: 190, reasoningTokens: details ? (req.model === 'large' ? 115 : 170) : undefined } };
+		return ++attempt === 1 ? { output: [think('C'), think('D'), say('bad')], usage: { inputTokens: 76_000, outputTokens: 200, reasoningTokens: details ? 151 : undefined } }
+			: { output: prune(ids(req).slice(0, 6)), usage: undefined };
+	};
+	await run.send(20);
+	run.runtime.memberFolders.setModel(memberId, { provider: cheap.provider, name: cheap.model }, 'high');
+	await run.send(20);
+	run.runtime.memberFolders.update(memberId, { definition: { model: { provider: conversation.provider, name: conversation.model }, compactionModel: custom } });
+	await run.optimize();
+	const record = run.records()[0]!;
+	assert.equal(record.status, 'completed');
+	assert.equal(record.requests[0]?.retryMode, 'full');
+	const [first, second] = run.requests.filter(isCompaction);
+	const base = (req: IModelRequest) => estimateTokens([...req.tools, ...req.input.filter(v => !('encrypted_content' in v))]);
+	assert.equal(first!.model, cheap.model);
+	assert.deepEqual(first!.input.filter(v => 'encrypted_content' in v), [think('B')]);
+	assert.deepEqual(second!.input.filter(v => 'encrypted_content' in v), [think('B'), think('C'), think('D')]);
+	const raw = run.runtime.db.all<{ raw: number }>(`SELECT estimated_input_tokens raw FROM model_requests WHERE kind='optimization' ORDER BY request_id`);
+	const historical = details ? 170 : 190 - estimateTokens([say('好')]);
+	const retry = details ? 151 : 200 - estimateTokens([say('bad')]);
+	assert.deepEqual(raw.map(r => r.raw), [base(first!) + historical, base(second!) + historical + retry]);
+	assert.equal(record.requests[1]?.predictedInputTokens, 76_000 + base(second!) - base(first!) + retry);
+	assert.equal(record.requests[0]?.reasoningTokens, details ? 151 : undefined);
+});
+
+test('切到从未使用过的小窗口模型，没有任何实报也能自动分段整理再回复', async t => {
+	const run = setup(t, {}, 256_000, 64_000);
+	const { runtime, memberId } = run;
+	run.client.reply = req => {
+		if (isCompaction(req)) return { output: prune(ids(req).slice(0, 18)), usage: undefined };
+		return { output: req.model === conversation.model ? [{ type: 'reasoning', encrypted_content: 'r'.repeat(160_000) }, say('旧回复')] : [say('新回复')], usage: undefined };
+	};
+	await run.send(52);
+	assert.equal(run.requests.length, 1);
+	assert.deepEqual((await runtime.runs.contextPreview(memberId)).items.filter(i => i.kind === 'thinking').map(i => i.tokens), [2487]);
+	runtime.memberFolders.setModel(memberId, { provider: cheap.provider, name: cheap.model }, 'high');
+	assert.equal((await runtime.runs.contextPreview(memberId)).items.some(i => i.kind === 'thinking'), false);
+	await run.send(1);
+	const [first] = run.records();
+	assert.equal(first?.trigger, 'before_request');
+	assert.equal(first.status, 'completed');
+	assert.ok(first.partialTokens && first.partialTokens <= 64_000 * 0.8);
+	assert.equal(first.contextUsage?.before.basis, 'estimate');
+	assert.ok(run.requests.slice(1).every(req => req.model === cheap.model && !req.input.some(x => 'encrypted_content' in x)));
+	assert.equal(isCompaction(run.requests.at(-1)!), false);
+	assert.equal(runtime.runs.stopReason(memberId), undefined);
+});
+
+test('缺明细时用总输出，实报零优先；无总量、矛盾、组不完整和失败逐项兜底', async t => {
+	const run = setup(t, {});
+	const { runtime, memberId } = run;
+	const thought = { type: 'reasoning', encrypted_content: 'x'.repeat(4000) };
+	run.client.reply = () => ({ output: [thought, thought, say('好')], usage: { outputTokens: 500 } });
+	await run.send(1);
+	const chunks = async () => (await runtime.runs.contextPreview(memberId)).items.filter(i => i.kind === 'thinking').map(i => i.tokens);
+	assert.deepEqual(await chunks(), [0, 495]);
+	assert.equal(runtime.db.get<{ r: number | null }>('SELECT reasoning_tokens r FROM model_requests')!.r, null);
+	for (const [amount, total, expected] of [[0, 500, [0, 0]], [501, 500, [49, 49]], [120, 500, [0, 120]],
+		[null, 120, [0, 115]], [null, 1, [0, 0]], [null, 0, [49, 49]], [null, null, [49, 49]], [null, 500, [0, 495]]] as const) {
+		runtime.db.run('UPDATE model_requests SET reasoning_tokens = ?, output_tokens = ?', amount, total);
+		assert.deepEqual(await chunks(), expected);
+	}
+	runtime.db.run(`UPDATE model_requests SET status = 'failed'`);
+	assert.deepEqual(await chunks(), [49, 49]);
+	runtime.db.run(`UPDATE model_requests SET status = 'completed'`);
+	const output = runtime.timeline.all(memberId).filter(i => i.kind === 'model_output');
+	runtime.timeline.setContextState(memberId, [output[0]!.itemId], 'pruned', null);
+	assert.deepEqual(await chunks(), [49]);
+	runtime.db.run('UPDATE model_requests SET reasoning_tokens = 120');
+	assert.deepEqual(await chunks(), [49]);
 });
 
 test('思考明细大于总输出时仍记实报，不能替代尾部，缺报不回填', async t => {
@@ -944,10 +1071,27 @@ test('无图长思考：三笔约 30 万的普通实报，重启后整包首问�
 });
 
 
+test('总输出小于正文估算时，反推归零，硬窗口仍保留正文原估算', async t => {
+	const run = setup(t, {}, 50_000);
+	const { runtime, memberId } = run;
+	run.client.reply = () => ({ output: [{ type: 'reasoning', encrypted_content: 'r'.repeat(864_000) }, say('a'.repeat(108_000))],
+		usage: { inputTokens: 4_000, outputTokens: 10 } });
+	await run.send(1);
+	const preview = await runtime.runs.contextPreview(memberId);
+	assert.equal(preview.calibratedTokens, 4_010);
+	assert.deepEqual(preview.items.filter(i => i.kind === 'thinking').map(i => i.tokens), [0]);
+	runtime.timeline.appendExternalEvent(memberId, { source: 'test', meta: {}, text: 'b'.repeat(80_000) }, true);
+	await runtime.runs.idle();
+	assert.equal(run.requests.length, 1);
+	assert.equal(run.records().length, 0);
+	assert.match(runtime.runs.stopReason(memberId)!.error, /安全检查需要.*超过对话模型上限 50000/);
+});
+
 test('未覆盖的新回放会超过硬窗口，不能只凭较小的生成量放行；无可整理组就停止', async t => {
 	const run = setup(t, {}, 500000);
 	const { runtime, memberId } = run;
-	run.client.reply = () => ({ output: [{ type: 'reasoning', encrypted_content: 'r'.repeat(260000 * 8) }, say('a'.repeat(40000))],
+	// 明文思考仍按回放内容估算，即使生成思考实报为零也不能抹去这一段。
+	run.client.reply = () => ({ output: [{ type: 'reasoning', content: [{ type: 'reasoning_text', text: 'r'.repeat(260000 * 4) }] }, say('a'.repeat(40000))],
 		usage: { inputTokens: 40000, outputTokens: 10000, reasoningTokens: 0 } });
 	await run.send(1);
 	runtime.timeline.appendExternalEvent(memberId, { source: 'test', meta: {}, text: 'b'.repeat(800000) }, true);

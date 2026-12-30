@@ -7,7 +7,7 @@ import { planNoteText } from '../plans/plans.ts';
 import { resourceImage, type Resources } from '../resources/resources.ts';
 import { TOOL_NO_RESULT, placeOf, type IContextPlace, type IContextShapeRow, type IModelOutputItem, type IOmission, type ISummary, type Timeline, type TimelineItem } from '../timeline/timeline.ts';
 import { memorySection, type ContextSnapshots, type IContextSnapshot } from './snapshots.ts';
-import { ESTIMATE_VERSION, estimateTokens, fingerprint, unitTokens, type IUnitTokens } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateTokens, fingerprint, replayUsage, unitTokens, type IUnitTokens, type ReplayUsage } from './tokens.ts';
 
 const formatKeywordsLine = (keywords: readonly string[]) => keywords.length > 0 ? `\n\nKeywords: ${keywords.join(', ')}` : '';
 
@@ -25,7 +25,7 @@ type OmissionItem = Extract<TimelineItem, { kind: 'omission' }>;
  */
 export type ContextUnit =
 	| { readonly kind: 'incoming'; readonly number: number; readonly requestId: null; readonly items: readonly [IncomingItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
-	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly origin?: IModelRef; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
+	| { readonly kind: 'request'; readonly number: number | null; readonly requestId: number; readonly runId: number; readonly origin?: IModelRef; readonly replayUsage?: ReplayUsage; readonly items: readonly RunItem[]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'summary'; readonly number: number; readonly requestId: null; readonly items: readonly [SummaryItem]; readonly itemIds: readonly number[]; readonly input: readonly object[]; readonly tokens: IUnitTokens }
 	| { readonly kind: 'omission'; readonly number: number; readonly requestId: null; readonly items: readonly [OmissionItem]; readonly itemIds: readonly number[]; readonly throughItemId?: number; readonly input: readonly object[]; readonly tokens: IUnitTokens };
 
@@ -65,6 +65,8 @@ interface IPlacedUnit {
 	/** 这次请求是不是别的模型产生的（只对请求单元有意义）。 */
 	readonly foreign: boolean;
 	readonly origin?: IModelRef;
+	/** 原请求的思考明细或总输出，仅在目标模型实际回放密文时使用。 */
+	readonly replayUsage?: ReplayUsage;
 	readonly runId: number;
 	readonly noticeText?: string;
 }
@@ -325,13 +327,21 @@ export class ContextBuilder {
 			// 记忆变动、删除记录、压缩记录给使用者看，不进上下文，查询里已经滤掉。
 		}
 		// 来源也只查本次范围内的请求，不再扫描成员的全部可见条目。
-		const requestInfo = new Map((requests.size ? this.db.all<{ request_id: number; run_id: number; provider: string; model: string }>(`
-			SELECT request_id, run_id, provider, model FROM model_requests WHERE request_id IN (SELECT value FROM json_each(?))
+		// 用原有批量查询取实报。只有带实报的请求才通过 request_id 索引核对条数，缺项或降级后不用整组值。
+		const requestInfo = new Map((requests.size ? this.db.all<{
+			request_id: number; run_id: number; provider: string; model: string;
+			reasoning_tokens: number | null; output_tokens: number | null; item_count: number | null;
+		}>(`
+			SELECT q.request_id, q.run_id, q.provider, q.model, q.reasoning_tokens, q.output_tokens,
+				CASE WHEN q.kind = 'response' AND q.status = 'completed' AND (q.reasoning_tokens IS NOT NULL OR q.output_tokens > 0) THEN
+					(SELECT count(*) FROM timeline_items t WHERE t.request_id = q.request_id) END AS item_count
+			FROM model_requests q WHERE q.request_id IN (SELECT value FROM json_each(?))
 		`, JSON.stringify([...requests.keys()])) : []).map(row => [row.request_id, row]));
 		for (const [requestId, { itemIds, place, firstNumber }] of requests) {
 			const info = requestInfo.get(requestId);
 			const foreign = !!info && !!target && (info.provider !== target.provider || info.model !== target.model);
 			placed.push({ kind: 'request', number: null, requestId, itemIds, place, at: firstNumber, before: false, foreign,
+				replayUsage: info?.item_count === itemIds.length ? replayUsage(info.reasoning_tokens, info.output_tokens) : undefined,
 				origin: info && { provider: info.provider, model: info.model }, runId: info?.run_id ?? 0 });
 		}
 		const order = (requestId: number | null) => requestId ?? Number.MAX_SAFE_INTEGER;
@@ -352,7 +362,8 @@ export class ContextBuilder {
 			const { input, number } = requestInput(group, entry.foreign);
 			return {
 				kind: 'request', number, requestId: entry.requestId!, runId: entry.runId, origin: entry.origin, items: group, itemIds: entry.itemIds, input,
-				tokens: this.replayTokens('request', number !== null, input, vision, previous),
+				replayUsage: entry.replayUsage,
+				tokens: this.replayTokens('request', number !== null, input, vision, previous, entry.foreign || !cache.model ? undefined : entry.replayUsage),
 			};
 		}
 		const item = items.get(entry.itemIds[0]!)!;
@@ -370,9 +381,9 @@ export class ContextBuilder {
 	}
 
 	/** 只换估算用的副本，发送和跨模型整理仍从原始资源引用组装。 */
-	private replayTokens(kind: 'incoming' | 'request', numbered: boolean, input: object[], vision?: boolean, previous?: CachedUnit) {
+	private replayTokens(kind: 'incoming' | 'request', numbered: boolean, input: object[], vision?: boolean, previous?: CachedUnit, usage?: ReplayUsage) {
 		const images = hasImages(input);
-		return unitTokens(kind, numbered, images ? this.resources.describe(input, vision, true) : input, images, previous);
+		return unitTokens(kind, numbered, images ? this.resources.describe(input, vision, true) : input, images, previous, usage);
 	}
 
 	/** 工具结果替代的是缺结果占位，不增加调用项。只有能核对这个请求的当前整组时才走增量。 */
@@ -501,8 +512,8 @@ function inputKind(value: object): ContextInputKind {
 }
 
 /** 键只定位候选；工具组中间项也可能移出。正式组装仍用完整回放指纹核对内容。 */
-function unitKey({ kind, requestId, itemIds }: Pick<IUnitShape, 'kind' | 'requestId' | 'itemIds'>, noticeText?: string | null): string {
-	const base = requestId === null ? `${kind}:${itemIds[0]}` : `r:${requestId}:${itemIds.join(',')}`;
+function unitKey({ kind, requestId, itemIds, replayUsage: usage }: Pick<IUnitShape, 'kind' | 'requestId' | 'itemIds'> & { replayUsage?: ReplayUsage }, noticeText?: string | null): string {
+	const base = requestId === null ? `${kind}:${itemIds[0]}` : `r:${requestId}:${usage?.kind ?? ''}:${usage?.tokens ?? ''}:${itemIds.join(',')}`;
 	return noticeText == null ? base : `${base}:${fingerprint(noticeText)}`;
 }
 

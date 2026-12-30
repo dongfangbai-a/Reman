@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { estimateSize } from '../resources/imageSize.ts';
-import { estimateItemTokens, estimateTokens, fingerprint, unitTokens } from './tokens.ts';
+import { estimateItemTokens, estimateReplayTokens, estimateTokens, fingerprint, replayUsage, unitTokens } from './tokens.ts';
 
 /** 3000 个字节的假二进制，编码成 base64（4000 个字符）。 */
 const BINARY = Buffer.alloc(3000, 7).toString('base64');
@@ -29,7 +29,91 @@ test('实际参数、Schema、文件和长重复文本不当作图片或密文',
 test('密文思考不重复计摘要，纯明文向上取整', () => {
 	const item = { type: 'reasoning', summary: [{ type: 'summary_text', text: '思考' }] };
 	assert.equal(estimateItemTokens(item), 2);
-	assert.equal(estimateItemTokens({ ...item, encrypted_content: BINARY }), 500);
+	assert.equal(estimateItemTokens({ ...item, encrypted_content: BINARY }), 49); // ceil((3000 - 650) / 48)
+	for (const [length, expected] of [[800, 0], [867, 0], [868, 1], [931, 1], [932, 2], [77_476, 1198]] as const) {
+		assert.equal(estimateItemTokens({ ...item, encrypted_content: 'a'.repeat(length) }), expected);
+	}
+});
+
+test('原生密文以每次响应为单位，只在最后一条计量，编号、正文和工具不受影响', () => {
+	const thought = { type: 'reasoning', encrypted_content: BINARY, summary: [{ type: 'summary_text', text: '不再计入' }] };
+	const call = { type: 'function_call', name: 'x', arguments: '{}', call_id: '1' };
+	const message = { type: 'message', content: 'ok' };
+	const result = { type: 'function_call_output', call_id: '1', output: 'done' };
+	const items = [message, thought, call, thought, message, result];
+	const digest = fingerprint(items);
+	const raw = unitTokens('request', true, items);
+	assert.equal(raw.thinking, 98);
+	for (const amount of [0, 73, 4_000]) {
+		const usage = replayUsage(amount, 5000);
+		const tokens = unitTokens('request', true, items, false, { kind: 'request', number: 1, tokens: raw }, usage);
+		assert.deepEqual(tokens.items, [5, 0, 5, amount, 5, 5]);
+		assert.equal(tokens.thinking, amount);
+		assert.equal(tokens.other, 20);
+		assert.equal(tokens.outputs, 5 + amount);
+		assert.equal(tokens.toolCalls, 10);
+		assert.equal(tokens.output?.raw, amount + 10);
+		assert.equal(tokens.output?.digest, raw.output?.digest);
+		assert.equal(tokens.digest, digest);
+		assert.equal(estimateReplayTokens(items, usage, true), amount + 20);
+	}
+	assert.equal(fingerprint(items), digest);
+	const plain = { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'abcd' }] };
+	for (const usage of [replayUsage(500, 510), replayUsage(null, 510)]) {
+		assert.equal(estimateReplayTokens([plain], usage), 1);
+		assert.equal(estimateReplayTokens([thought, plain], usage), 50);
+		assert.equal(estimateReplayTokens([message], usage), 5);
+	}
+});
+
+test('总输出只扣正文和调用，编号、结果和图片另计；反推最低为零，缓存区分来源与数值', () => {
+	const number = { type: 'message', role: 'user', content: 'no' };
+	const thought = { type: 'reasoning', encrypted_content: BINARY };
+	const message = { type: 'message', role: 'assistant', content: 'ok' };
+	const call = { type: 'function_call', name: 'x', arguments: '{}', call_id: '1' };
+	const result = { type: 'function_call_output', call_id: '1', output: 'done' };
+	const items = [number, thought, message, call, thought, result];
+	const usage = replayUsage(null, 73);
+	const tokens = unitTokens('request', true, items, false, undefined, usage);
+	assert.deepEqual(tokens.items, [5, 0, 5, 5, 63, 5]);
+	assert.equal(tokens.thinking, 63);
+	assert.equal(tokens.output?.raw, 73);
+	assert.equal(tokens.outputs, 68);
+	assert.equal(tokens.toolCalls, 10);
+	assert.equal(estimateReplayTokens(items, usage, true), 83);
+	assert.equal(estimateReplayTokens([message, thought, thought], usage), 73);
+	assert.equal(estimateReplayTokens([thought, { type: 'unknown' }], usage), estimateTokens([thought, { type: 'unknown' }]));
+	const previous = { kind: 'request', number: 1, tokens };
+	const again = (total: number, reasoning?: number) => unitTokens('request', true, items, false, previous, replayUsage(reasoning, total));
+	assert.equal(again(73), tokens);
+	assert.equal(again(74).thinking, 64);
+	assert.equal(again(73, 73).thinking, 73);
+	assert.equal(again(73, 0).thinking, 0);
+	assert.equal(again(7).thinking, 0);
+	assert.equal(again(7).output?.raw, 10);
+	assert.equal(again(0).thinking, 98);
+	const image = { ...result, output: [{ type: 'input_image', image_url: 'resource:picture', [estimateSize]: { width: 640, height: 320 } }] };
+	const withImage = unitTokens('request', true, [...items.slice(0, -1), image], true, previous, usage);
+	assert.equal(withImage.thinking, 63);
+	assert.equal(withImage.toolCalls, 209);
+	assert.deepEqual(withImage.output, tokens.output);
+});
+
+test('思考明细优先，缺明细时只信正整数总量；非法或矛盾的实报降级', () => {
+	for (const v of [-1, 1.1, '1', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+		assert.equal(replayUsage(v, 100), undefined);
+		assert.equal(replayUsage(undefined, v), undefined);
+	}
+	assert.deepEqual(replayUsage(0, 0), { kind: 'reasoning', tokens: 0 });
+	assert.deepEqual(replayUsage(10, 10), { kind: 'reasoning', tokens: 10 });
+	assert.deepEqual(replayUsage(10, null), { kind: 'reasoning', tokens: 10 });
+	for (const absent of [null, undefined]) {
+		assert.deepEqual(replayUsage(absent, 100), { kind: 'output', tokens: 100 });
+		assert.equal(replayUsage(absent, 0), undefined);
+		assert.equal(replayUsage(absent, absent), undefined);
+	}
+	assert.equal(replayUsage(11, 10), undefined);
+	assert.equal(replayUsage(10, '20'), undefined);
 });
 
 test('图片按出现次数和尺寸计算，资源未知时使用兜底，不叠加 Base64', () => {

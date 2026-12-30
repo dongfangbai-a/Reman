@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type IUnitShape, userMessage } from './context.ts';
 import { projectInput, replayKey, retainedTokens } from './inputEstimate.ts';
-import { ESTIMATE_VERSION, estimateTokens, fingerprint, unitTokens } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateTokens, fingerprint, replayUsage, unitTokens } from './tokens.ts';
 
-function unit(id: number, input: object[], requestId: number | null = null): IUnitShape {
+function unit(id: number, input: object[], requestId: number | null = null, reasoningTokens?: number): IUnitShape {
 	const kind = requestId === null ? 'incoming' : 'request';
-	return { kind, number: id, itemIds: [id], requestId, tokens: unitTokens(kind, true, input) };
+	return { kind, number: id, itemIds: [id], requestId, tokens: unitTokens(kind, true, input, false, undefined, replayUsage(reasoningTokens, undefined)) };
 }
 
 const original = [unit(10, [userMessage('旧内容')]), unit(14, [userMessage('相同内容')]), unit(13, [userMessage('相同内容')])];
@@ -75,7 +75,7 @@ test('仅对能证明保留的范围局部封顶，独立计算新增项', () =>
 
 test('同证据反例：250K 预计输入不能作为放行依据；预算拦住 510K，而不是改写占用', () => {
 	const text = (id: number, bytes: number) => unit(id, [userMessage('x'.repeat(4 * (bytes - 4)))]);
-	const output = unit(1, [userMessage('1'), { type: 'reasoning', encrypted_content: 'x'.repeat(260000 * 8) },
+	const output = unit(1, [userMessage('1'), { type: 'reasoning', summary: [{ type: 'summary_text', text: 'x'.repeat(260000 * 4) }] },
 		{ type: 'message', content: 'x'.repeat(39984) }], 50);
 	const dropped = text(2, 290000), extra = text(3, 200000);
 	const anchor = { ...proof, actual: 330000, raw: 600000, replacements: new Map([[50, 10000]]),
@@ -104,7 +104,7 @@ test('原问题回归：旧非思考下限越过 512K 七成线；相同前缀�
 });
 
 test('无图长思考、低估补差及历史向上替代，未实报的新增消息不折算', () => {
-	const group = (n: number, raw: number) => unit(n, [userMessage('1'), { type: 'reasoning', encrypted_content: 'a'.repeat(8 * raw) }], n);
+	const group = (n: number, raw: number) => unit(n, [userMessage('1'), { type: 'reasoning', encrypted_content: 'cipher' }], n, raw);
 	const extra = unit(200, [userMessage('x'.repeat(4 * (10000 - 4)))]);
 	for (const [raw, actual, k, size, o, expected] of [[200000,250000,100000,60000,20000,120000],
 		[300000,200000,80000,20000,30000,100000]] as const) {
@@ -124,7 +124,7 @@ test('无图长思考、低估补差及历史向上替代，未实报的新增�
 });
 
 test('最新输出生成与回放不对称，未覆盖组单独留出空间；窗口等于预算才可发送', () => {
-	const generated = [{ type: 'reasoning', encrypted_content: 'x'.repeat(260000 * 8) }, { type: 'message', content: 'x'.repeat(39984) }];
+	const generated = [{ type: 'reasoning', summary: [{ type: 'summary_text', text: 'x'.repeat(260000 * 4) }] }, { type: 'message', content: 'x'.repeat(39984) }];
 	const last = unit(1, [userMessage('1'), ...generated], 55);
 	const tail = unit(2, [userMessage('x'.repeat(4 * (200000 - 4)))]);
 	for (const reported of [10000, 140000, 270000]) {

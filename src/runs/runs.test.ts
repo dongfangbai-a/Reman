@@ -368,7 +368,8 @@ test('上下文预览的合计带校准值：和上下文用量的口径一致�
 	// 模型只按不含思考的内容计数（实测 minimax-m4 的行为），思考占的比例不小：比值明显小于 1。
 	const counted = (input: readonly object[], tools: readonly object[]) =>
 		estimateTokens([...input, ...tools].filter(item => (item as Record<string, unknown>)['type'] !== 'reasoning'));
-	model.script = (_, _index, request) => ({ output: [think('rs_1'), say('好')], usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 } });
+	const thought = { type: 'reasoning', summary: [{ type: 'summary_text', text: 'r'.repeat(40_000) }] };
+	model.script = (_, _index, request) => ({ output: [thought, say('好')], usage: { inputTokens: counted(request.input, request.tools), cachedTokens: 0, outputTokens: 5 } });
 	runtime.runs.start();
 
 	// 没请求过：没有锚点、库里也没有记录，全部按估算，两个合计相等。
@@ -959,13 +960,22 @@ test('调用了工具的回复：编号消息排在这次请求的思考之前�
 	const runtime = testRuntime(t, { models: testModels([{ model: 'fake' }]), modelClient: model });
 	const human = runtime.members.createHuman('张三');
 	const host = addAi(runtime, '沈安', { directMessage: 'all' });
-	model.script = (_, index) => (index === 0 ? [think('rs_1'), sendCall('c1', human, '订好了')] : []);
+	const call = sendCall('c1', human, '订好了');
+	model.script = (_, index) => index === 0 ? { output: [think('rs_1'), call], usage: { outputTokens: 250 } } : [];
 	runtime.runs.start();
 	runtime.messages.send(human.memberId, { kind: 'direct', memberId: host.memberId }, '订会议室');
 	await runtime.runs.idle();
 
 	// 编号 → 思考 → 调用 → 结果：编号不能在思考和调用之间，调用和结果之间不能插进别的东西。
-	assert.deepEqual(heads(model.requests.at(-1)!.input), ['[content 1]', '[content 2]', '思考', '调用:send_message', 'Sent']);
+	const next = model.requests.at(-1)!;
+	assert.deepEqual(heads(next.input), ['[content 1]', '[content 2]', '思考', '调用:send_message', 'Sent']);
+	const preview = await runtime.runs.contextPreview(host.memberId);
+	const remainder = 250 - estimateTokens([call]);
+	assert.deepEqual(preview.items.filter(item => item.kind === 'thinking').map(item => item.tokens), [remainder]);
+	const raw = estimateTokens([...next.tools, ...next.input.filter(item => !('encrypted_content' in item))]) + remainder;
+	assert.equal(preview.totalTokens, raw);
+	assert.equal(runtime.runs.contextUsage(host.memberId).usedTokens, raw);
+	assert.equal(runtime.db.get<{ n: number }>('SELECT estimated_input_tokens n FROM model_requests ORDER BY request_id DESC LIMIT 1')!.n, raw);
 	await runtime.close();
 });
 
@@ -2227,7 +2237,7 @@ test('重启后删改已覆盖的说明则重新估算，预览恢复和新增�
 	assert.equal(preview.calibrationBasis, 'estimate');
 	const appended = preview.items.slice(-6);
 	assert.deepEqual(appended.map(item => item.kind), ['number', 'user_input', 'number', 'change_notice', 'number', 'change_notice']);
-	assert.match(JSON.stringify(appended[3]!.value), /New tools/);
+	assert.match(JSON.stringify(appended[3]!.value), /Available tool:\\n- shell: /);
 	assert.match(JSON.stringify(appended[5]!.value), /Time awareness enabled/);
 	// 原来已见的工具说明被剪掉，不能用已知整包实报做减法。
 	const expected = preview.totalTokens;

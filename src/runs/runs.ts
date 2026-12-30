@@ -28,7 +28,7 @@ import { ApprovalWaits } from './approvalWaits.ts';
 import type { ContextBuilder, ContextUnit, IBuiltContext } from './context.ts';
 import { describeContextPreview, type IContextPreview } from './contextPreview.ts';
 import { calibrationRatio, distribute, outputText, reasoningText, type ICheckedProposal, type IContextUsage, type IOptimizationRequest, type Optimizer } from './optimizer.ts';
-import { ESTIMATE_VERSION, estimateTokens, fingerprint } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateItemTokens, fingerprint } from './tokens.ts';
 import type { UsageBasis } from './inputEstimate.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
 import { readUsageOverview, usageFailedCount, usageGroups, type IUsageOverview, type UsageGranularityInput, type UsageRange } from './usageOverview.ts';
@@ -925,8 +925,9 @@ export class Runs {
 		if (kinds.length !== input.length) throw new Error(`上下文预览的输入类型数量不一致：${kinds.length} 个类型，${input.length} 项输入`);
 		// 正常请求会按当前模型能不能看图处理图片。预览用同一套判定，但只写成占位：不读图片内容、不产生 base64。
 		const previewInput = this.resources.describe(input, model?.entry.vision);
-		const estimateInput = this.resources.describe(input, model?.entry.vision, true);
-		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', estimateValue: estimateInput[index]! }));
+		// 逐项复用组装时的计量，避免把同一次响应的思考实报重复分配，也不必为估算再遍历一遍图片。
+		const tokens = [...prefix.map(estimateItemTokens), ...built.units.flatMap(unit => unit.tokens.items)];
+		const entries = previewInput.map((value, index) => ({ value, kind: kinds[index] ?? 'other', tokens: tokens[index]! }));
 		// 模型配置不可用不影响这份快照；model 和 prompt_cache_key 照样保留。
 		const requestBase = model ? this.requestBase(member, model) : {
 			connection: { baseUrl: '', apiKey: '' }, model: member.model?.model ?? '', reasoningEffort: this.effectiveReasoning(member, this.models.defaultReasoning()),
@@ -1643,7 +1644,7 @@ export class Runs {
 			const mode = packetMemory !== progress.memoryBefore && initialMode === 'full' ? 'feedback_only' : initialMode;
 			const crossModel = !sent || !sameModel(first.sent.target, sent.target);
 			const reported = first.sent.inputProof && first.sent.inputProof === sent?.inputProof ? first.response.usage?.inputTokens : undefined;
-			return this.optimizer.retryInput(base, first.response.output, proposal, reason, reported, mode, crossModel);
+			return this.optimizer.retryInput(base, first.response.output, proposal, reason, reported, mode, crossModel, first.response.usage);
 		};
 		for (;;) {
 			signal.throwIfAborted();
@@ -1656,15 +1657,15 @@ export class Runs {
 				const existing = requests[index];
 				// 旧版本可能在格式降级后、续发同一份方案前停下。关联的失败请求仍计入诊断。
 				const fallbackIds = existing?.formatFallbackRequestIds ?? [];
-				const estimate = (base: IOptimizationRequest, input: readonly object[]) => base.firstEstimate + estimateTokens(input.slice(base.input.length));
+				const prepareInput = () => attempt === 1 ? { input: packet.input, extra: 0 } : buildRetry(packet);
 				const images = { count: 0, base64Bytes: 0 };
 				const state = this.continuation(runId)!;
 				if (id === null) {
 					if (refresh || !target || this.optimizer.memoryChanged(memberId, packetMemory)) refreshPacket(refresh || !target);
-					const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
-					if (!input) throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
+					const prepared = prepareInput();
+					if (!prepared) throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);
 					id = this.requestTransaction(() => {
-						const next = this.insertRequest(runId, 'optimization', target!.model, state.through, estimate(packet, input));
+						const next = this.insertRequest(runId, 'optimization', target!.model, state.through, packet.firstEstimate + prepared.extra);
 						requests[index] = { requestId: next, status: 'running', reasoning: '', output: null, problems: [], retries: existing?.retries ?? [], formatFallbackRequestIds: fallbackIds,
 							...(existing?.formatFallbackUsage && { formatFallbackUsage: existing.formatFallbackUsage }), inputTokens: null, cachedTokens: null, outputTokens: null };
 						this.saveOptimization(runId, progress);
@@ -1685,11 +1686,11 @@ export class Runs {
 						rebuildInputs = true;
 						const actual = target!;
 						if (packet.overBudget) throw new ModelError('compaction_budget', '当前配置无法装入已安排的整理范围', false);
-						const input = attempt === 1 ? packet.input : buildRetry(packet)?.input;
-						if (!input) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
+						const prepared = prepareInput();
+						if (!prepared) throw new ModelError('optimization', '当前配置下无法装入已安排的整理重问', false);
+						const { input, extra } = prepared;
 						images.count = images.base64Bytes = 0;
 						onAttempt(sent!);
-						const extra = estimateTokens(input.slice(packet.input.length));
 						const report = progress.first?.sent.inputProof && progress.first.sent.inputProof === sent?.inputProof ? progress.first.response.usage?.inputTokens : undefined;
 						const real = report && Number.isSafeInteger(report) && report > 0 ? report : 0;
 						const predicted = (real || packet.predicted) + extra;
@@ -1699,7 +1700,7 @@ export class Runs {
 						}
 						const materialized = this.resources.materialize(input, actual.model.entry.vision, images, rebuilding || rebuild);
 						for (const group of packet.imageProof ?? []) this.verifyImages(group.input, actual.model.entry.vision, group.digest);
-						return { model: actual.model, estimated: estimate(packet, input), predicted, budget, partial: packet.partialTokens !== undefined, basis: real ? 'anchor' : packet.basis, reason: real ? 'first_question' : packet.reason, request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
+						return { model: actual.model, estimated: packet.firstEstimate + extra, predicted, budget, partial: packet.partialTokens !== undefined, basis: real ? 'anchor' : packet.basis, reason: real ? 'first_question' : packet.reason, request: { ...this.requestBase(owner, actual.model), reasoningEffort: actual.reasoningEffort,
 							input: materialized, tools,
 						} };
 					}, images);
@@ -1750,7 +1751,7 @@ export class Runs {
 				if (!target || this.optimizer.memoryChanged(memberId, packetMemory)) refreshPacket(!target);
 				const crossModel = !sameModel(previous.target, sent!.target);
 				const retryMode = packetMemory !== progress.memoryBefore && !proposal.memoryOnly ? 'feedback_only' : undefined;
-				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, previous.inputProof && previous.inputProof === sent?.inputProof ? response.usage?.inputTokens : undefined, retryMode, crossModel);
+				const retry = this.optimizer.retryInput(packet, response.output, proposal, retryReason, previous.inputProof && previous.inputProof === sent?.inputProof ? response.usage?.inputTokens : undefined, retryMode, crossModel, response.usage);
 				if (!retry) {
 					if (low) return { proposal, requestId: id, inputEstimate: estimate, fallbackReason: '重问会超出压缩模型窗口，已采用第一次方案', sent: previous };
 					throw new ModelError('optimization', '重问会超出压缩模型上下文窗口，无法重新请求整理方案', false);

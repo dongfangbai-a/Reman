@@ -16,9 +16,9 @@ import { hasVisibleOutput, messageText, type IModelOutputItem, type ILowReductio
 import { searchableItemText } from '../tools/chat/searchHistory.ts';
 import { compactionInput, developerMessage, foreignOutput, replayOutput, summaryMessage, userMessage, type ContextBuilder, type ContextUnit, type IUnitShape } from './context.ts';
 import { externalBody, searchText } from './describe.ts';
-import type { IFunctionTool } from '../models/client.ts';
+import type { IFunctionTool, IModelUsage } from '../models/client.ts';
 import type { ContextSnapshots, IContextSnapshot } from './snapshots.ts';
-import { ESTIMATE_VERSION, estimateTokens, fingerprint } from './tokens.ts';
+import { ESTIMATE_VERSION, estimateReplayTokens, estimateTokens, fingerprint, replayUsage } from './tokens.ts';
 import type { InputEstimates, IMeasuredUsage, UsageBasis } from './inputEstimate.ts';
 export type { IMeasuredUsage, UsageBasis } from './inputEstimate.ts';
 
@@ -309,7 +309,11 @@ export class Optimizer {
 				const image = target.crossModel && unit.tokens.images;
 				if (image || replay !== unit.input) {
 					const measured = image ? target.imageInput(replay) : replay;
-					converted.set(unit, { input: replay, tokens: estimateTokens(measured), digest: fingerprint(measured) });
+					// 整理模型可能正是这次历史回复的来源。只有原生回放才能用原请求的生成量。
+					const usage = unit.kind === 'request' && unit.origin?.provider === target.ref.provider && unit.origin.model === target.ref.model
+						? unit.replayUsage : undefined;
+					const tokens = estimateReplayTokens(measured, usage, unit.number !== null);
+					converted.set(unit, { input: replay, tokens, digest: fingerprint(measured) });
 				}
 			}
 		}
@@ -521,8 +525,8 @@ export class Optimizer {
 	retryInput(
 		request: IOptimizationRequest, output: readonly IModelOutputItem[],
 		proposal: Pick<ICheckedProposal, 'problems' | 'memoryOnly' | 'omitReplay' | 'problemLines' | 'memorySkipped'>, retryReason?: string, reportedInput?: number,
-		mode?: NonNullable<IOptimizationRequestRecord['retryMode']>, crossModel = false,
-	): { input: object[]; mode: NonNullable<IOptimizationRequestRecord['retryMode']> } | undefined {
+		mode?: NonNullable<IOptimizationRequestRecord['retryMode']>, crossModel = false, usage?: IModelUsage,
+	): { input: object[]; extra: number; mode: NonNullable<IOptimizationRequestRecord['retryMode']> } | undefined {
 		const t = compactionPrompt;
 		// 普通重问仍允许记忆修改。先为每类问题和结尾留空间，必要时仅缩短编号列表。
 		const feedback = (omitted: boolean) => {
@@ -556,19 +560,23 @@ export class Optimizer {
 				...calls.map(replayOutput),
 				...calls.map(item => ({ type: 'function_call_output', call_id: String(item['call_id']), output: t.toolNotRun })),
 			];
-			const tokens = estimateTokens(replay);
+			// 每个调用补了一个结果。首问原输出若有缺项，不能拿整组生成量推算剩余密文。
+			const complete = !crossModel && replay.length === output.length + calls.length;
+			const tokens = estimateReplayTokens(replay, complete ? replayUsage(usage?.reasoningTokens, usage?.outputTokens) : undefined);
 			const withinLimit = validBackup || Math.ceil(scale * tokens) <= Math.min(MAX_REPLAY_TOKENS, request.compactionWindow * 0.05);
 			if (replay.length && withinLimit) {
 				const message = feedback(false);
-				if (Math.ceil(scale * (tokens + estimateTokens([message]))) < budget) {
-					return { input: [...request.input, ...replay, message], mode: 'full' };
+				const extra = tokens + estimateTokens([message]);
+				if (Math.ceil(scale * extra) < budget) {
+					return { input: [...request.input, ...replay, message], extra, mode: 'full' };
 				}
 			}
 		}
 		if (mode === 'full' || validBackup && mode === undefined) return undefined;
 		const message = feedback(true);
-		if (Math.ceil(scale * estimateTokens([message])) >= budget) return undefined;
-		return { input: [...request.input, message], mode: mode ?? (proposal.memoryOnly ? 'context_only' : 'feedback_only') };
+		const extra = estimateTokens([message]);
+		if (Math.ceil(scale * extra) >= budget) return undefined;
+		return { input: [...request.input, message], extra, mode: mode ?? (proposal.memoryOnly ? 'context_only' : 'feedback_only') };
 	}
 
 	/**
