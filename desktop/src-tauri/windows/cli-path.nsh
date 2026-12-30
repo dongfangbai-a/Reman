@@ -1,6 +1,7 @@
 !include nsDialogs.nsh
 
-; Only a PATH entry inserted by this installer is owned (and removable) by Reman.
+; The user's choice is independent of ownership: never take over a pre-existing PATH entry.
+!define CLI_PATH_CHOICE "CliAddToPath"
 !define CLI_PATH_VALUE "CliOwnedPath"
 !ifndef CLI_ENVIRONMENT_KEY
   !define CLI_ENVIRONMENT_KEY "Environment"
@@ -10,12 +11,25 @@ Var CliPathCheckbox
 Var CliPathEntry
 Var CliPathRemove
 
+; Read before the maintenance page can uninstall the old version. Older installers
+; recorded only the directory they added, not an explicit unchecked choice.
+Function InitCliPathChoice
+  ReadRegDWORD $CliPathOptIn HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_CHOICE}"
+  ${If} $CliPathOptIn == ""
+    ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
+    ${If} $0 != ""
+      StrCpy $CliPathOptIn 1
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
 Function PageCliPath
   ${If} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "命令行工具" "选择是否在终端中直接使用 reman"
+  !insertmacro MUI_HEADER_TEXT "命令行工具" "配置 Reman 命令行环境"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
@@ -23,11 +37,13 @@ Function PageCliPath
   ${EndIf}
   ${NSD_CreateCheckbox} 0 10u 100% 14u "将 reman 命令加入当前用户的 PATH"
   Pop $CliPathCheckbox
-  ${If} $CliPathOptIn = 1
+  ; Default to checked on the interactive page only. An empty string is not a saved zero.
+  ${If} $CliPathOptIn != "0"
     ${NSD_Check} $CliPathCheckbox
   ${EndIf}
-  ${NSD_CreateLabel} 0 33u 100% 30u "重新打开终端后，运行 reman --help 查看用法。未勾选时仍可通过安装目录中的 runtime\cli\reman.exe 使用。"
+  ${NSD_CreateLabel} 0 33u 100% 16u "勾选后，可在任意目录直接使用 reman 命令。"
   Pop $0
+  ${NSD_OnBack} PageLeaveCliPath
   nsDialogs::Show
 FunctionEnd
 
@@ -128,6 +144,11 @@ FunctionEnd
 !insertmacro DefineCliPathEdit "un."
 
 Function ApplyCliPathChoice
+  ; A silent update without a prior choice must not opt the user in.
+  ${If} $CliPathOptIn == ""
+    Return
+  ${EndIf}
+  WriteRegDWORD HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_CHOICE}" $CliPathOptIn
   ReadRegStr $CliPathEntry HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
   StrCpy $CliPathRemove 1
   ${If} $CliPathOptIn = 1

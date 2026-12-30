@@ -317,11 +317,6 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
-  StrCpy $CliPathOptIn 0
-  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "${CLI_PATH_VALUE}"
-  ${If} $0 != ""
-    StrCpy $CliPathOptIn 1
-  ${EndIf}
   ${GetParameters} $InstallerArgs
   ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -343,6 +338,7 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+  Call InitCliPathChoice
 
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
     ; Remember the install dir passed with `/D=`,

@@ -80,7 +80,7 @@ workflow 会校验 tag 与 `version.json` 一致，并在 Release 中上传安�
 
 ## 不打开桌面端启动运行时
 
-Windows 安装包提供独立的 `reman` 命令。安装时勾选「将 reman 命令加入当前用户的 PATH」，重新打开终端后即可使用。运行 `reman` 或 `reman --help` 查看用法。
+Windows 安装包提供独立的 `reman` 命令。首次安装时默认勾选「将 reman 命令加入当前用户的 PATH」，重装和升级时沿用上次的选择。安装后在新终端中运行 `reman` 或 `reman --help` 查看用法。
 
 在 PowerShell 中初始化并启动一个新实例：
 
